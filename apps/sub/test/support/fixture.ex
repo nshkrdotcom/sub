@@ -1,0 +1,56 @@
+defmodule Sub.Test.Fixture do
+  @moduledoc false
+  import ExUnit.Assertions
+  alias Sub.Contract.{Error, ReadResult}
+  def path do
+    suffix = if match?({:win32, _}, :os.type()), do: ".exe", else: ""
+    Path.join([List.to_string(:code.priv_dir(:sub)), "test-fixtures", "sub-fixture" <> suffix])
+  end
+  def verify! do
+    unless File.regular?(path()), do: raise("native test fixture missing; run ordinary mix test with source compilation")
+    assert {"sub-fixture 0.1.0", 0} == then(System.cmd(path(), ["version"]), fn {v, status} -> {String.trim(v), status} end)
+  end
+  def session(args, opts \\ []) do
+    {:ok, h} = Sub.spawn(path(), args, Keyword.put_new(opts, :owner, nil))
+    ExUnit.Callbacks.on_exit(fn -> cleanup(h, opts) end)
+    h
+  end
+  def cleanup(h, opts \\ []) do
+    case Sub.attach(h, Keyword.take(opts, [:state_dir]) ++ [owner: nil, takeover: true]) do
+      {:ok, %{final: nil}} ->
+        Sub.kill(h)
+        Sub.wait(h, timeout: 10_000)
+        Sub.forget(h)
+      {:ok, _} -> Sub.forget(h)
+      {:error, %Error{code: :not_found}} -> :ok
+      other -> raise "unable to clean up fixture: #{inspect(other)}"
+    end
+  end
+  def state_dir do
+    dir = Path.join(System.tmp_dir!(), "sub-test-" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false))
+    File.mkdir!(dir)
+    if not match?({:win32, _}, :os.type()), do: File.chmod!(dir, 0o700)
+    dir
+  end
+  def read_all(h, channel, cursor \\ 0, chunks \\ []) do
+    case Sub.read(h, channel, cursor, timeout: 10_000, max_bytes: 4096) do
+      {:ok, %ReadResult{eof?: true}} -> IO.iodata_to_binary(Enum.reverse(chunks))
+      {:ok, %ReadResult{gap: gap}} when not is_nil(gap) -> flunk("unexpected output gap #{inspect(gap)}")
+      {:ok, %ReadResult{data: data, next_cursor: next}} ->
+        assert :ok = Sub.ack(h, channel, next)
+        read_all(h, channel, next, [data | chunks])
+      other -> flunk("read failed #{inspect(other)}")
+    end
+  end
+  def read_until(h, channel, marker, cursor \\ 0, accumulated \\ <<>>) do
+    assert {:ok, %ReadResult{data: data, gap: nil, eof?: false, next_cursor: next}} = Sub.read(h, channel, cursor, timeout: 10_000)
+    value = accumulated <> data
+    if :binary.match(value, marker) != :nomatch, do: {value, next}, else: read_until(h, channel, marker, next, value)
+  end
+  def send_bytes(h, bytes) do
+    assert {:ok, receipt} = Sub.write(h, bytes)
+    assert {:ok, %{state: :written, written_bytes: n}} = Sub.await_write(h, receipt.op_id, 10_000)
+    assert n == byte_size(bytes)
+    receipt
+  end
+end

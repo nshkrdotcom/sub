@@ -1,0 +1,48 @@
+defmodule Sub.Wire.Frame do
+  @moduledoc false
+  alias Sub.Wire.Codec
+  @kinds %{hello: 1, challenge: 2, auth: 3, attached: 4, snapshot: 5, snapshot_reply: 6,
+    start: 0x10, write: 0x11, close_stdin: 0x12, op_status: 0x13, interrupt: 0x14,
+    terminate: 0x15, kill: 0x16, cancel: 0x17, resize: 0x18, stats: 0x19, release: 0x1A,
+    credit: 0x20, output: 0x21, ack: 0x22, gap: 0x23, stream_end: 0x24, event: 0x25,
+    event_ack: 0x26, ping: 0x30, pong: 0x31, reply: 0x32, error: 0x33}
+  @reverse Map.new(@kinds, fn {k, v} -> {v, k} end)
+  @raw [:write, :credit, :output, :ack]
+  @async [:output, :gap, :stream_end, :event]
+  @max 262_144
+  def encode(kind, req, epoch, payload) when is_integer(req) and req >= 0 and req <= 18_446_744_073_709_551_615 and is_integer(epoch) and epoch >= 0 and epoch <= 18_446_744_073_709_551_615 do
+    with {:ok, code} <- Map.fetch(@kinds, kind),
+         true <- req != 0 or kind in @async,
+         {:ok, p} <- payload(kind, payload),
+         true <- byte_size(p) + 24 <= @max do
+      {:ok, <<1, code, 0::16, req::64, epoch::64, 0::32, p::binary>>}
+    else
+      _ -> {:error, :invalid_frame}
+    end
+  end
+  def encode(_, _, _, _), do: {:error, :invalid_frame}
+  def decode(<<1, code, 0::16, req::64, epoch::64, 0::32, p::binary>> = b) when byte_size(b) <= @max do
+    with {:ok, kind} <- Map.fetch(@reverse, code), true <- req != 0 or kind in @async,
+         {:ok, payload} <- decode_payload(kind, p) do
+      {:ok, %{kind: kind, request: req, epoch: epoch, payload: payload}}
+    else
+      _ -> {:error, :invalid_frame}
+    end
+  end
+  def decode(_), do: {:error, :invalid_frame}
+  def channel(:stdout), do: 1
+  def channel(:stderr), do: 2
+  def channel(:terminal), do: 3
+  def channel(1), do: :stdout
+  def channel(2), do: :stderr
+  def channel(3), do: :terminal
+  def channel(_), do: nil
+  defp payload(kind, data) when kind in @raw, do: decode_payload(kind, data)
+  defp payload(_, data), do: Codec.encode(data)
+  defp decode_payload(:write, <<_::128, _::64, data::binary>> = b) when byte_size(data) in 1..65_536, do: {:ok, b}
+  defp decode_payload(:output, <<ch, _::64, data::binary>> = b) when ch in 1..3 and byte_size(data) in 1..65_536, do: {:ok, b}
+  defp decode_payload(:credit, <<ch, _::64, n::32>> = b) when ch in 1..3 and n in 1..131_072, do: {:ok, b}
+  defp decode_payload(:ack, <<ch, _::64>> = b) when ch in 1..3, do: {:ok, b}
+  defp decode_payload(kind, _) when kind in @raw, do: {:error, :invalid_frame}
+  defp decode_payload(_, p), do: Codec.decode(p)
+end

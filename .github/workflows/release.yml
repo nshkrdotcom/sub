@@ -1,0 +1,51 @@
+name: Qualified release staging
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Source tag already qualified on both native targets
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    environment: native-release-qualification
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_tag }}
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29.1.2'
+          elixir-version: '1.20.5'
+      - run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
+      - working-directory: native
+        run: cargo test --locked --workspace
+      - working-directory: apps/sub
+        run: mix deps.get
+      - working-directory: apps/sub
+        run: mix test
+      - working-directory: native
+        run: cargo build --locked --release -p subd --target ${{ matrix.target }}
+      - name: Produce native dependency inventory
+        working-directory: native
+        run: cargo metadata --locked --format-version 1 --filter-platform ${{ matrix.target }} > dependency-inventory.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: |
+            native/target/${{ matrix.target }}/release/subd
+            native/target/${{ matrix.target }}/release/subd.exe
+            native/dependency-inventory.json
+          if-no-files-found: error

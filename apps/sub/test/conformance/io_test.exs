@@ -1,0 +1,61 @@
+defmodule Sub.IOTest do
+  use ExUnit.Case, async: true
+  alias Sub.Test.Fixture, as: F
+  alias Sub.Contract.{Error, ReadResult}
+  @moduletag :conformance
+
+  test "binary stdin and independent stdout/stderr, ordered close, explicit ACK" do
+    h = F.session(["echo"])
+    bytes = :binary.list_to_bin(Enum.to_list(0..255)) <> <<0, 255, 0, 128>>
+    receipt = F.send_bytes(h, bytes)
+    assert {:ok, duplicate} = Sub.write(h, bytes, op_id: receipt.op_id, expected_offset: receipt.input_offset)
+    assert duplicate.input_offset == receipt.input_offset
+    assert {:error, %Error{code: :invalid_spec}} = Sub.write(h, "different", op_id: receipt.op_id, expected_offset: receipt.input_offset)
+    assert {:ok, _} = Sub.close_stdin(h)
+    assert {:ok, _} = Sub.close_stdin(h)
+    assert {:error, %Error{code: :stdin_closed}} = Sub.write(h, <<1>>)
+    assert {:error, %Error{code: :invalid_spec}} = Sub.ack(h, :stdout, byte_size(bytes))
+    assert F.read_all(h, :stdout) == bytes
+    assert F.read_all(h, :stderr) == bytes
+    assert {:ok, final} = Sub.wait(h, timeout: 10_000)
+    assert final.output_complete?
+    assert final.root_exit in [{:code, 0}, {:windows_code, 0}]
+    assert {:ok, ^final} = Sub.wait(h)
+  end
+
+  test "argument vector retains empty, quotes, whitespace and shell metacharacters" do
+    args = ["", " ", "a b", "x\\\"y", "&|;<>$()", "snowman \u2603", "tail\\"]
+    assert {:ok, _, %{stdout: out, stderr: <<>>}} = Sub.run(F.path(), ["args" | args])
+    assert JSON.decode!(String.trim(out)) == args
+  end
+
+  test "replace environment is exact and does not inject PATH" do
+    env = %{"SUB_VALUE" => "value"}
+    if match?({:win32, _}, :os.type()), do: assert(is_binary(System.get_env("SystemRoot")))
+    env = if match?({:win32, _}, :os.type()), do: Map.put(env, "SystemRoot", System.fetch_env!("SystemRoot")), else: env
+    assert {:ok, _, %{stdout: out}} = Sub.run(F.path(), ["env", "SUB_VALUE", "PATH"], env_mode: :replace, env: env)
+    assert JSON.decode!(String.trim(out)) == [["SUB_VALUE", "value"], ["PATH", nil]]
+  end
+
+  test "run drains both pipes beyond OS pipe buffer" do
+    assert {:ok, result, %{stdout: stdout, stderr: stderr}} = Sub.run(F.path(), ["flood", "524288"], output: %{bytes: 131072, overflow: :block}, timeout: 20_000)
+    assert stdout == :binary.copy("o", 524_288)
+    assert stderr == :binary.copy("e", 524_288)
+    assert result.output_complete?
+  end
+
+  test "drop-oldest reports missing prefix, does not fabricate bytes" do
+    h = F.session(["flood", "262144"], output: %{bytes: 32768, overflow: :drop_oldest})
+    assert {:ok, result} = Sub.wait(h, timeout: 10_000)
+    refute result.output_complete?
+    assert {:ok, %ReadResult{gap: {0, next, _}}} = Sub.read(h, :stdout, 0)
+    assert next > 0
+    assert :ok = Sub.ack(h, :stdout, next)
+  end
+
+  test "unsupported NIF request happens before touching recovery state" do
+    dir = Path.join(System.tmp_dir!(), "sub-absent-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false))
+    assert {:error, %Error{code: :nif_unavailable, detail: %{reason: :deferred}}} = Sub.spawn(F.path(), ["hold"], lifetime: :recover, state_dir: dir, transport: :nif)
+    refute File.exists?(dir)
+  end
+end

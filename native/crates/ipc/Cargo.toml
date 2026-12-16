@@ -1,0 +1,12 @@
+[package]
+name = "sub-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+[dependencies]
+sub-protocol.workspace = true
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

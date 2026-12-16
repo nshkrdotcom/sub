@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="200" viewBox="0 0 200 200">
+ <defs>
+  <path id="hex" d="M100 2 184.8705 51V149L100 198 15.1295 149V51Z"/>
+  <clipPath id="field"><use xlink:href="#hex"/></clipPath>
+  <linearGradient id="sea" x2="0" y2="1">
+   <stop stop-color="#584135"/><stop offset=".44" stop-color="#283a36"/><stop offset="1" stop-color="#0b1013"/>
+  </linearGradient>
+  <linearGradient id="brass" x2=".14" y2="1">
+   <stop stop-color="#ffdf82"/><stop offset=".23" stop-color="#dda528"/><stop offset=".65" stop-color="#b26d12"/><stop offset="1" stop-color="#733717"/>
+  </linearGradient>
+  <pattern id="etch" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(32)">
+   <path stroke="#241b15" stroke-width="1.4" d="M0 0V4"/>
+  </pattern>
+  <g id="wave" fill="none" stroke="#82917a" stroke-width="1.2">
+   <path d="M0 80q22-14 44-4t44 0 44 0 44 0 44 0"/>
+  </g>
+  <g id="port" stroke="#131d1c">
+   <circle r="10" fill="#ffcf60" stroke-width="2.5"/>
+   <circle r="6.6" fill="#253833" stroke-width="2"/>
+   <path d="M-4 1Q-4-4 1-4" fill="none" stroke="#f4e6b5" stroke-width="2"/>
+  </g>
+  <g id="node"><circle r="5" stroke="#e6b443" stroke-width="2" fill="#101a1b"/><circle r="2" fill="#df542c"/></g>
+ </defs>
+ <g clip-path="url(#field)">
+  <use xlink:href="#hex" fill="url(#sea)"/>
+  <circle cx="100" cy="66" r="39" fill="#d74a24"/>
+  <circle cx="100" cy="66" r="44" fill="none" stroke="#ec9d4a" stroke-dasharray="1 4" stroke-width="5"/>
+  <path fill="#8d3022" d="M58 56h42l-42 2zm84-7h-32l32 2zM55 64h95v2H55zm0 5h95v4H55z"/>
+  <path fill="#283a36" d="M0 80q22-14 44-4t44 0 44 0 44 0 44 0v70H0Z"/>
+  <use xlink:href="#wave"/><use xlink:href="#wave" y="6" opacity=".6"/>
+  <g stroke="#10191a" stroke-width="3" stroke-linejoin="round">
+   <path d="M96 74V53Q96 44 105 44H116V53H106V74" fill="#ebbb53"/>
+   <path d="M113 41H120V56H113Z" fill="#fff0bf"/>
+   <path d="M76 95 82 71Q83 67 88 67H112Q117 67 118 72L122 95Z" fill="url(#brass)"/>
+   <path d="M89 77H111" stroke-width="5" stroke-dasharray="5 3"/>
+   <path d="M49 102 33 88H27L32 109 27 129H34L51 116" fill="url(#brass)"/>
+   <path d="M43 103Q68 86 94 86H134C171 86 184 123 141 130Q87 139 43 115Z" fill="url(#brass)"/>
+  </g>
+  <path d="M45 110Q113 137 166 111Q161 129 135 130Q83 135 45 114Z" fill="url(#etch)"/>
+  <path d="M58 100Q97 81 145 91" stroke="#ffeb9c" stroke-width="2" fill="none"/>
+  <path d="M56 106h12m-12 5h12" stroke="#492814" stroke-width="2"/>
+  <use xlink:href="#port" x="86" y="108"/><use xlink:href="#port" x="112" y="108"/><use xlink:href="#port" x="138" y="108"/>
+  <g fill="none" stroke="#c5c8a0" stroke-width="1.4">
+   <circle cx="151" cy="76" r="3"/><circle cx="159" cy="64" r="5"/><circle cx="149" cy="55" r="1.5"/>
+   <path d="M24 139h43m-29 6h38m62-6h38m-49 6h33M32 62h19m-11-5h12" opacity=".5"/>
+  </g>
+  <path d="M100 133V168M76 155V144H124V155" stroke="#daa843" fill="none" stroke-width="2"/>
+  <use xlink:href="#node" x="100" y="144"/><use xlink:href="#node" x="76" y="155"/><use xlink:href="#node" x="124" y="155"/><use xlink:href="#node" x="100" y="168"/>
+  <use xlink:href="#hex" fill="none" stroke="#0b1013" stroke-width="12"/>
+  <use xlink:href="#hex" fill="none" stroke="#d7ae5f" stroke-width="1.8" transform="translate(5 5) scale(.95)"/>
+ </g>
+</svg>

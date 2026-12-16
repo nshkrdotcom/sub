@@ -1,0 +1,82 @@
+defmodule Sub.LifecycleTest do
+  use ExUnit.Case, async: true
+  alias Sub.Test.Fixture, as: F
+  alias Sub.Contract.Error
+  @moduletag :conformance
+
+  test "direct session ignores inaccessible recovery state and has no disk record" do
+    dir = Path.join(System.tmp_dir!(), "sub-unused-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false))
+    h = F.session(["hold"], state_dir: dir)
+    assert {_, _} = F.read_until(h, :stdout, "READY")
+    refute File.exists?(dir)
+    assert {:ok, pid} = Sub.os_pid(h)
+    assert pid > 0
+    assert {:error, %Error{code: :timeout}} = Sub.wait(h, timeout: 20)
+    assert {:ok, %{phase: :running}} = Sub.status(h)
+    assert :ok = Sub.detach(h)
+    assert {:ok, %{phase: :running}} = Sub.attach(h, owner: nil)
+    assert {:ok, _} = Sub.close_stdin(h)
+    assert {:ok, %{cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 10_000)
+    refute File.exists?(dir)
+  end
+
+  test "monitors bound delivery and final result is queryable" do
+    h = F.session(["hold"])
+    assert {_, _} = F.read_until(h, :stdout, "READY")
+    assert {:ok, ref} = Sub.monitor(h)
+    assert_receive {:sub, ^ref, _, seq, %{tag: :snapshot}}, 1000
+    assert {:ok, _} = Sub.close_stdin(h)
+    assert {:ok, final} = Sub.wait(h, timeout: 10_000)
+    refute_received {:sub, ^ref, _, _, _}
+    assert :ok = Sub.ack_monitor(ref, seq)
+    assert_receive {:sub, ^ref, _, _, %{tag: :finalized, snapshot: %{final: ^final}}}, 5000
+    assert :ok = Sub.demonitor(ref)
+  end
+
+  test "owner death requests native termination" do
+    parent = self()
+    owner = spawn(fn ->
+      {:ok, h} = Sub.spawn(F.path(), ["hold"], cancel_plan: [kill: 0])
+      send(parent, {:session, h})
+      receive do :exit -> :ok end
+    end)
+    assert_receive {:session, h}, 10_000
+    on_exit(fn -> F.cleanup(h) end)
+    F.read_until(h, :stdout, "READY")
+    ref = Process.monitor(owner)
+    send(owner, :exit)
+    assert_receive {:DOWN, ^ref, :process, ^owner, :normal}, 1000
+    assert {:ok, %{termination_reason: :owner_down, cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 10_000)
+  end
+
+  test "native deadline and escalation do not require active polling" do
+    h = F.session(["hold"], deadline_ms: 200, cancel_plan: [kill: 0])
+    assert {:ok, result} = Sub.wait(h, timeout: 10_000)
+    assert result.termination_reason == :deadline
+    assert {:confirmed, _} = result.cleanup
+  end
+
+  test "root exit and containment cleanup are separately observed" do
+    h = F.session(["descendant"], containment: :group, cancel_plan: [kill: 0])
+    F.read_until(h, :stdout, "READY")
+    F.send_bytes(h, "exit-root\n")
+    assert {:ok, code} = Sub.wait(h, scope: :root, timeout: 10_000)
+    assert code in [{:code, 0}, {:windows_code, 0}]
+    assert {:ok, result} = Sub.wait(h, timeout: 10_000)
+    assert {:confirmed, actual} = result.cleanup
+    assert actual in [:group, :strong]
+  end
+
+  test "parallel independent sessions preserve data and identities" do
+    tasks = for n <- 1..8 do
+      Task.async(fn ->
+        {:ok, result, %{stdout: out}} = Sub.run(F.path(), ["args", Integer.to_string(n)])
+        assert JSON.decode!(String.trim(out)) == [Integer.to_string(n)]
+        {:ok, h} = Sub.lookup(result.id)
+        assert :ok = Sub.forget(h)
+        result.id
+      end)
+    end
+    assert length(Enum.uniq(Task.await_many(tasks, 30_000))) == 8
+  end
+end

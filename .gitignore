@@ -1,0 +1,12 @@
+/_build/
+**/_build/
+**/deps/
+**/doc/
+**/erl_crash.dump
+/native/target/
+/apps/sub/priv/native/
+/apps/sub/priv/installed-native.json
+/apps/sub/priv/test-fixtures/
+/dist/
+*.ez
+*.tar

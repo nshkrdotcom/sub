@@ -1,0 +1,125 @@
+# Sub
+
+`Sub` provides an Elixir API for native subprocess sessions. Commands use explicit
+arguments and a verified native executable rather than shell interpolation. Output
+is binary data, not a line-oriented text protocol.
+
+## Installation
+
+For a qualified published package, add the dependency in `mix.exs`:
+
+```elixir
+defp deps do
+  [{:sub, "~> 0.1.0"}]
+end
+```
+
+Then run `mix deps.get` and `mix compile`. A release manifest identifies the
+qualified native artifacts; installation checks its target, digest and version.
+There is no runtime download and no mandatory system daemon. This repository is
+source development, not evidence of a published Hex release or qualified binaries.
+
+For a local checkout, use `{:sub, path: "path/to/sub/apps/sub"}` and select
+`SUB_NATIVE_MODE=source` before compiling the consuming project. Native source
+builds require the pinned installed Rust host toolchain. Normal precompiled
+consumers do not run the developer toolchain check. `SUB_OFFLINE=1` prevents
+network artifact downloads and requests Cargo offline mode for source builds.
+`SUB_NATIVE_CACHE` selects an explicit installation cache.
+
+## Use
+
+```elixir
+{:ok, handle} = Sub.spawn("my-executable", ["--stdio"], stderr: :discard)
+{:ok, receipt} = Sub.write(handle, <<0, 1, 255>>)
+{:ok, _} = Sub.await_write(handle, receipt.op_id, 5_000)
+{:ok, _} = Sub.close_stdin(handle)
+{:ok, read} = Sub.read(handle, :stdout, 0)
+:ok = Sub.ack(handle, :stdout, read.next_cursor)
+{:ok, result} = Sub.wait(handle, timeout: 30_000)
+```
+
+Use `Sub.run/3` for bounded collection of both captured streams. If you use `spawn`,
+service each captured channel or explicitly discard/merge it. Reads do not ACK
+implicitly; `Sub.stream/3` supports explicit ACK or opt-in `ack: :on_next`, which
+acknowledges the previous chunk when the consumer requests another. A gap is a
+real missing interval and is not an empty successful read. `write` acknowledges
+native admission, not that the child consumed the data. An ambiguous write should
+be reconciled with `write_status` using the original operation ID and offset.
+
+### Lifetimes
+
+Default `:terminate_on_vm_exit` uses a private direct connection and does not
+create recovery records, even if a state directory is configured. Owner death
+normally requests termination. `detach` releases ownership but the actor retains
+its direct connection. A lost direct guardian cannot be adopted by PID.
+
+Recoverable sessions must explicitly select `lifetime: :recover` and an absolute,
+private, local `state_dir` (or the configured application state directory).
+
+```elixir
+{:ok, handle} = Sub.spawn("my-executable", [],
+  lifetime: :recover,
+  state_dir: "/home/me/.local/state/sub",
+  owner_death: :detach,
+  stderr: :discard
+)
+
+# The controller can detach and a new controller can attach to this identity.
+:ok = Sub.detach(handle)
+{:ok, _} = Sub.attach(handle,
+  state_dir: "/home/me/.local/state/sub", takeover: true)
+```
+
+On Windows choose an equivalent absolute local path with a restrictive ACL. For
+restart discovery use `Sub.recover(state_dir: path)`; the library never replays
+stored argv to recreate a missing child. An authenticated explicit takeover fences
+the previous controller. The durable primary consumer resumes from the native ACK
+cursor; duplicate delivery can occur after controller death. Downstream effects
+must be made idempotent by the consumer. `cancel` followed by `wait` is the way to
+stop recoverable work deliberately. Closing the BEAM alone does not request
+recoverable cleanup.
+
+## Containment and platform semantics
+
+`Sub.capabilities/1` reports the installed runtime's probe. Requests for capabilities
+that are unavailable must fail before starting the arbitrary executable. Use `:root`,
+`:group` or `:strong` containment; check the actual mechanism and the cleanup result.
+Linux process groups do not contain a process that deliberately escapes its group.
+A delegated cgroup v2 requires an appropriate configured subtree. Windows uses
+creation-time Job Object assignment and explicit child handles. An enclosing job,
+service, cgroup or container can still terminate a guardian. These mechanisms are
+not security sandboxes.
+
+Pipe mode preserves independent stdout/stderr and supports a stdin half-close.
+Terminal mode exposes one `:terminal` channel, resizing, and platform-specific
+terminal behavior; it cannot half-close stdin. Windows exit codes remain unsigned
+DWORD values; no POSIX signal is invented. Headless Windows graceful signals can
+be unsupported. `kill` is forceful; `cancel` escalates in the native owner. A root
+exit is not necessarily final cleanup or EOF. Check the final result's `cleanup`,
+`termination_reason` and `output_complete?` fields. Local `wait` timeouts do not
+stop native execution.
+
+## Retention and security
+
+Default output retention is bounded. `output: %{bytes: n, overflow: policy}` selects
+`:terminate`, `:block` or `:drop_oldest`. Blocking requires consumers to keep reading
+and acknowledging; quota termination may leave incomplete output. Use `forget`
+only on terminal results, after any required output has been consumed.
+
+Recoverable records contain native attachment material and captured output, which
+may be sensitive. Protect the state directory and backups. Do not place it on a
+network share or under application `priv`. Do not treat cleanup as secure erasure.
+Never log raw arguments, environment, input, output or authentication material.
+`os_pid` is diagnostic only. Same-user malicious processes and privileged local
+administrators are outside the protection boundary; sandbox untrusted workloads
+separately.
+
+The initial target matrix is Linux x86-64 GNU and native Windows x86-64 MSVC;
+actual target, containment, terminal, filesystem, recovery and packaging
+qualification is required. macOS and the separately packaged NIF transport remain
+unavailable. Explicit `transport: :nif` fails; `:auto` selects the port.
+
+The standalone guides in the ExDoc menu are reserved for later documentation.
+Public API documentation is in the `Sub` and `Sub.Contract` modules.
+
+[Repository](https://github.com/nshkrdotcom/sub) · MIT license

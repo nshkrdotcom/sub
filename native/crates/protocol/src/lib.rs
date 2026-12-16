@@ -1,0 +1,63 @@
+//! Version-one wire framing, bounded JSON, and authentication transcript.
+use hmac::{Hmac, Mac};
+use rand::{RngCore, rngs::OsRng};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::{fmt, io::{self, Read, Write}};
+
+pub const MAX_FRAME: usize = 262_144;
+pub const MAX_CONTROL: usize = 245_760;
+pub const CHUNK: usize = 65_536;
+pub const HELLO:u8=1; pub const CHALLENGE:u8=2; pub const AUTH:u8=3; pub const ATTACHED:u8=4;
+pub const SNAPSHOT:u8=5; pub const SNAPSHOT_REPLY:u8=6;
+pub const START:u8=0x10; pub const WRITE:u8=0x11; pub const CLOSE_STDIN:u8=0x12; pub const OP_STATUS:u8=0x13;
+pub const INTERRUPT:u8=0x14; pub const TERMINATE:u8=0x15; pub const KILL:u8=0x16; pub const CANCEL:u8=0x17;
+pub const RESIZE:u8=0x18; pub const STATS:u8=0x19; pub const RELEASE:u8=0x1a;
+pub const CREDIT:u8=0x20; pub const OUTPUT:u8=0x21; pub const ACK:u8=0x22; pub const GAP:u8=0x23;
+pub const STREAM_END:u8=0x24; pub const EVENT:u8=0x25; pub const EVENT_ACK:u8=0x26;
+pub const PING:u8=0x30; pub const PONG:u8=0x31; pub const REPLY:u8=0x32; pub const ERROR:u8=0x33;
+pub fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData,"invalid protocol data") }
+pub fn known(t:u8)->bool { matches!(t,1..=6|0x10..=0x1a|0x20..=0x26|0x30..=0x33) }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame { pub kind:u8, pub request:u64, pub epoch:u64, pub payload:Vec<u8> }
+impl Frame {
+    pub fn read(mut r:impl Read)->io::Result<Self>{
+        let mut n=[0;4]; r.read_exact(&mut n)?; let n=u32::from_be_bytes(n) as usize;
+        if !(24..=MAX_FRAME).contains(&n){return Err(invalid());}
+        let mut b=vec![0;n]; r.read_exact(&mut b)?; Self::decode(&b)
+    }
+    pub fn decode(b:&[u8])->io::Result<Self>{
+        if !(24..=MAX_FRAME).contains(&b.len())||b[0]!=1||!known(b[1])||b[2..4]!=[0;2]||b[20..24]!=[0;4]{return Err(invalid());}
+        let f=Self{kind:b[1],request:u64::from_be_bytes(b[4..12].try_into().unwrap()),epoch:u64::from_be_bytes(b[12..20].try_into().unwrap()),payload:b[24..].to_vec()};
+        if matches!(f.kind,OUTPUT|EVENT|GAP|STREAM_END) { } else if f.request==0 {return Err(invalid());}
+        match f.kind { WRITE if !(25..=24+CHUNK).contains(&f.payload.len())=>Err(invalid()),OUTPUT if !(10..=9+CHUNK).contains(&f.payload.len())=>Err(invalid()),CREDIT if f.payload.len()!=13=>Err(invalid()),ACK if f.payload.len()!=9=>Err(invalid()),WRITE|OUTPUT|CREDIT|ACK=>Ok(f),_=>{parse_json(&f.payload)?;Ok(f)} }
+    }
+    pub fn write(&self, mut w:impl Write)->io::Result<()> { let n=24+self.payload.len(); if n>MAX_FRAME{return Err(invalid())} w.write_all(&(n as u32).to_be_bytes())?; w.write_all(&[1,self.kind,0,0])?;w.write_all(&self.request.to_be_bytes())?;w.write_all(&self.epoch.to_be_bytes())?;w.write_all(&[0;4])?;w.write_all(&self.payload)?;w.flush() }
+    pub fn json(kind:u8,request:u64,epoch:u64,v:Value)->Self{Self{kind,request,epoch,payload:serde_json::to_vec(&v).expect("JSON value")}}
+    pub fn value(&self)->io::Result<Value>{parse_json(&self.payload)}
+    pub fn reply(&self,v:Value)->Self{Self::json(REPLY,self.request,self.epoch,json!({"status":"ok","result":v}))}
+    pub fn error(&self,code:&str,stage:&str,retry:&str)->Self{Self::json(REPLY,self.request,self.epoch,json!({"status":"error","error":{"code":code,"stage":stage,"retry":retry,"detail":{}}}))}
+}
+struct Bounded(usize);
+impl<'de> DeserializeSeed<'de> for Bounded {type Value=Value;fn deserialize<D:de::Deserializer<'de>>(self,d:D)->Result<Value,D::Error>{if self.0>16{return Err(de::Error::custom("depth"));}d.deserialize_any(self)}}
+impl<'de> Visitor<'de> for Bounded {
+    type Value=Value;fn expecting(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{write!(f,"bounded JSON")}
+    fn visit_bool<E:de::Error>(self,v:bool)->Result<Value,E>{Ok(v.into())}
+    fn visit_i64<E:de::Error>(self,v:i64)->Result<Value,E>{Ok(v.into())}
+    fn visit_u64<E:de::Error>(self,v:u64)->Result<Value,E>{Ok(v.into())}
+    fn visit_str<E:de::Error>(self,v:&str)->Result<Value,E>{Ok(v.into())}
+    fn visit_unit<E:de::Error>(self)->Result<Value,E>{Ok(Value::Null)}
+    fn visit_none<E:de::Error>(self)->Result<Value,E>{Ok(Value::Null)}
+    fn visit_seq<A:SeqAccess<'de>>(self,mut a:A)->Result<Value,A::Error>{let mut v=Vec::new();while let Some(x)=a.next_element_seed(Bounded(self.0+1))?{if v.len()>=4096{return Err(de::Error::custom("array limit"));}v.push(x);}Ok(v.into())}
+    fn visit_map<A:MapAccess<'de>>(self,mut a:A)->Result<Value,A::Error>{let mut v=Map::new();while let Some(k)=a.next_key::<String>()?{if v.len()>=128||v.contains_key(&k){return Err(de::Error::custom("duplicate or excessive keys"));}v.insert(k,a.next_value_seed(Bounded(self.0+1))?);}Ok(v.into())}
+}
+pub fn parse_json(b:&[u8])->io::Result<Value>{if b.len()>MAX_CONTROL{return Err(invalid());}let mut d=serde_json::Deserializer::from_slice(b);let v=Bounded(0).deserialize(&mut d).map_err(|_|invalid())?;d.end().map_err(|_|invalid())?;Ok(v)}
+pub fn random<const N:usize>()->[u8;N]{let mut b=[0;N];OsRng.fill_bytes(&mut b);b}
+pub fn digest(b:&[u8])->String{hex::encode(Sha256::digest(b))}
+pub fn fixed<const N:usize>(v:&Value)->io::Result<[u8;N]>{let s=v.as_str().ok_or_else(invalid)?;if s.len()!=2*N||s.bytes().any(|c|!matches!(c,b'0'..=b'9'|b'a'..=b'f')){return Err(invalid())}let mut out=[0;N];hex::decode_to_slice(s,&mut out).map_err(|_|invalid())?;Ok(out)}
+pub fn transcript(hello:&Value,server_nonce:&[u8;32])->io::Result<Vec<u8>>{let mut t=Vec::with_capacity(147);t.extend(fixed::<16>(&hello["namespace_id"])?);t.extend(fixed::<16>(&hello["session_id"])?);t.extend(fixed::<16>(&hello["incarnation"])?);t.extend(fixed::<32>(&hello["vm_identity"])?);t.extend(fixed::<32>(&hello["client_nonce"])?);t.extend(server_nonce);t.extend([1,0,u8::from(hello["takeover"].as_bool().ok_or_else(invalid)?)]);Ok(t)}
+pub fn proof(secret:&[u8;32],label:&[u8],t:&[u8])->String{let mut h=Hmac::<Sha256>::new_from_slice(secret).unwrap();h.update(label);h.update(t);hex::encode(h.finalize().into_bytes())}
+pub fn verify(secret:&[u8;32],label:&[u8],t:&[u8],v:&Value)->io::Result<()>{let mut h=Hmac::<Sha256>::new_from_slice(secret).unwrap();h.update(label);h.update(t);h.verify_slice(&fixed::<32>(v)?).map_err(|_|invalid())}
+pub fn number(v:&Value)->io::Result<u64>{let s=v.as_str().ok_or_else(invalid)?;let n=s.parse::<u64>().map_err(|_|invalid())?;if n.to_string()!=s{return Err(invalid());}Ok(n)}
+#[cfg(test)] mod tests{use super::*;#[test]fn rejects_duplicates_and_bounds(){assert!(parse_json(br#"{"x":1,"x":2}"#).is_err());assert!(Frame::read(&[0,4,0,1][..]).is_err());}#[test]fn golden_ping(){let f=Frame::json(PING,1,9,json!({}));let mut b=vec![];f.write(&mut b).unwrap();assert_eq!(b,hex::decode("0000001a0130000000000000000000010000000000000009000000007b7d").unwrap());assert_eq!(Frame::read(&b[..]).unwrap(),f);}#[test]fn proof_direction(){let k=[7;32];let t=b"transcript";let p=Value::String(proof(&k,b"SP1/server",t));assert!(verify(&k,b"SP1/server",t,&p).is_ok());assert!(verify(&k,b"SP1/client",t,&p).is_err());}}

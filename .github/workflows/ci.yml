@@ -1,0 +1,81 @@
+name: Native CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      SUB_NATIVE_MODE: source
+      RUSTUP_AUTO_INSTALL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29.1.2'
+          elixir-version: '1.20.5'
+      - name: Install native toolchain on CI runner
+        run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: cargo-${{ matrix.target }}-1.98.0-${{ hashFiles('native/Cargo.lock') }}
+      - name: Require committed Cargo resolution
+        working-directory: native
+        run: cargo metadata --locked --no-deps --format-version 1
+      - name: Rust format
+        working-directory: native
+        run: cargo fmt --all --check
+      - name: Rust lint
+        working-directory: native
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Rust tests
+        working-directory: native
+        run: cargo test --workspace --locked
+      - name: BEAM dependencies
+        working-directory: apps/sub
+        run: mix deps.get
+      - name: Native and ExUnit conformance
+        working-directory: apps/sub
+        run: mix test
+      - name: Elixir format
+        working-directory: apps/sub
+        run: mix format --check-formatted
+      - name: Compile warnings
+        working-directory: apps/sub
+        run: mix compile --warnings-as-errors
+      - name: Documentation
+        working-directory: apps/sub
+        run: mix docs
+      - name: Independent consumer dependencies
+        working-directory: integration/port_only
+        run: mix deps.get
+      - name: Independent consumer tests
+        working-directory: integration/port_only
+        run: mix test
+      - name: Build consumer release
+        working-directory: integration/port_only
+        env:
+          MIX_ENV: prod
+        run: mix release
+      - name: Companion dependency isolation
+        working-directory: apps/sub_nif
+        run: mix deps.get
+      - name: Companion inert contract
+        working-directory: apps/sub_nif
+        run: mix test
