@@ -34,14 +34,25 @@ defmodule Sub.ResourcesTest do
     end
   end
 
+  test "native text queries preserve complete responses and nonzero exit status" do
+    assert {:ok, path} = Sub.Transport.artifact()
+    assert {:ok, raw} = Sub.NativeCommand.run(path, ["version"], 5000)
+    assert String.trim(raw) == "subd 0.1.0 protocol 1.0"
+
+    assert {:error, %{reason: :probe_exit, exit_status: 1}} =
+             Sub.NativeCommand.run(path, ["vm-identity", "not-a-pid"], 5000)
+
+    assert {:error, %{reason: :probe_oversize}} =
+             Sub.NativeCommand.run(path, ["version"], 5000, max_bytes: 1)
+  end
+
   test "native resource census samples the BEAM and an exact running fixture" do
     h = F.session(["hold"])
     F.read_until(h, :stdout, "READY")
     assert {:ok, pid} = Sub.os_pid(h)
     assert {:ok, helper} = Sub.Transport.artifact()
 
-    assert {raw, 0} =
-             System.cmd(F.path(), ["process-census", System.pid(), helper, F.path()])
+    assert {:ok, raw} = F.command(["process-census", System.pid(), helper, F.path()])
 
     assert %{"beam" => beam, "fixtures" => fixtures, "helpers" => [_ | _]} = JSON.decode!(raw)
     assert beam["pid"] == String.to_integer(System.pid())

@@ -1,5 +1,19 @@
 # Native ownership and maintenance
 
+## Native helper transport
+
+On Windows, framed BEAM ports use actual stdout pipe EOF rather than the
+process-exit event to detect a closed native connection. OTP may deliver that
+exit event before the last pending stdout read. Workload exit codes still come
+from the native lifecycle protocol, never from the port process itself.
+
+For one-line version, capability and process-identity queries, the native
+helper supports `--await-receipt`: it flushes its response and waits for a
+single-byte receipt before exiting. The client checks both the complete line
+and the actual exit status, under a fixed deadline. The normal CLI remains
+unchanged. This avoids timing-dependent probe failures without retrying failed
+commands or using delays to guess when output was delivered.
+
 ## Ownership
 
 The `subd` executable has direct, guardian, bridge, retained-reader and short-lived

@@ -2147,7 +2147,14 @@ fn bridge(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let receipt = matches!(
+        args.first().map(String::as_str),
+        Some("version" | "vm-identity" | "probe")
+    ) && args.last().is_some_and(|arg| arg == "--await-receipt");
+    if receipt {
+        let _ = args.pop();
+    }
     let result = match args.first().map(String::as_str) {
         Some("version") => {
             println!("subd {} protocol 1.0", env!("CARGO_PKG_VERSION"));
@@ -2202,7 +2209,21 @@ fn main() {
         }
         _ => Err(invalid()),
     };
-    if result.is_err() {
+    let result = result.and_then(|()| {
+        if receipt {
+            sub_protocol::await_text_receipt()
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(error) = result {
+        if std::env::var_os("SUB_NATIVE_DIAGNOSTICS").is_some_and(|value| value == "1") {
+            eprintln!(
+                "subd command failed: {:?}, os_error={:?}",
+                error.kind(),
+                error.raw_os_error()
+            );
+        }
         std::process::exit(1)
     }
 }

@@ -102,7 +102,7 @@ defmodule Sub.Transport.Artifacts do
          true <- Base.encode16(:crypto.hash(:sha256, binary), case: :lower) == pin["sha256"],
          remaining when remaining > 0 <- deadline - System.monotonic_time(:millisecond),
          {:ok, raw} <- command(path, ["version"], min(remaining, 5000)),
-         true <- String.trim(raw) == "subd #{pin["version"]} protocol 1.0" do
+         :ok <- verify_version(raw, pin["version"]) do
       {:ok, path}
     else
       [] ->
@@ -114,8 +114,8 @@ defmodule Sub.Transport.Artifacts do
       {:error, %Error{} = error} ->
         {:error, error}
 
-      {:error, reason} when reason in [:probe_failed, :probe_timeout] ->
-        {:error, Error.new(:artifact_integrity, :artifact, :never, %{reason: reason})}
+      {:error, %{reason: reason} = detail} when is_atom(reason) ->
+        {:error, Error.new(:artifact_integrity, :artifact, :never, detail)}
 
       _ ->
         {:error, Error.new(:artifact_integrity, :artifact, :never, %{reason: :retained_helper})}
@@ -124,6 +124,12 @@ defmodule Sub.Transport.Artifacts do
 
   def retained_executable(_, _, _),
     do: {:error, Error.new(:artifact_integrity, :artifact, :never, %{reason: :retained_helper})}
+
+  defp verify_version(raw, version) do
+    if String.trim(raw) == "subd #{version} protocol 1.0",
+      do: :ok,
+      else: {:error, %{reason: :retained_version_mismatch}}
+  end
 
   defp matches_pin?(descriptor, pin) when is_map(descriptor),
     do: Map.delete(descriptor, "path") === pin
@@ -157,6 +163,16 @@ defmodule Sub.Transport.Artifacts do
          true <- byte_size(id) in 1..128 do
       {:ok, id}
     else
+      {:error, %Error{} = error} ->
+        {:error, error}
+
+      {:error, %{reason: reason} = detail} when is_atom(reason) ->
+        {:error,
+         Error.new(:unsupported_capability, :bootstrap, :never, %{
+           reason: :vm_identity_unavailable,
+           probe: detail
+         })}
+
       _ ->
         {:error,
          Error.new(:unsupported_capability, :bootstrap, :never, %{
@@ -171,8 +187,14 @@ defmodule Sub.Transport.Artifacts do
          {:ok, data} <- JSON.decode(raw) do
       {:ok, data}
     else
-      {:error, %Error{} = error} -> {:error, error}
-      _ -> {:error, Error.new(:artifact_integrity, :probe)}
+      {:error, %Error{} = error} ->
+        {:error, error}
+
+      {:error, %{reason: reason} = detail} when is_atom(reason) ->
+        {:error, Error.new(:artifact_integrity, :probe, :never, detail)}
+
+      _ ->
+        {:error, Error.new(:artifact_integrity, :probe)}
     end
   end
 
@@ -225,38 +247,6 @@ defmodule Sub.Transport.Artifacts do
     String.to_charlist(if(byte_size(encoded) <= 16_384, do: encoded, else: "[]"))
   end
 
-  defp command(path, args, timeout \\ 5000) do
-    port =
-      Port.open({:spawn_executable, String.to_charlist(path)}, [
-        :binary,
-        :exit_status,
-        :use_stdio,
-        :hide,
-        env: helper_env(),
-        args: args
-      ])
-
-    try do
-      read_port(port, <<>>, System.monotonic_time(:millisecond) + timeout)
-    after
-      if Port.info(port), do: Port.close(port)
-    end
-  rescue
-    _ -> {:error, :probe_failed}
-  end
-
-  defp read_port(port, acc, deadline) do
-    receive do
-      {^port, {:data, data}} when byte_size(acc) + byte_size(data) <= 16_384 ->
-        read_port(port, acc <> data, deadline)
-
-      {^port, {:exit_status, 0}} ->
-        {:ok, acc}
-
-      {^port, _} ->
-        {:error, :probe_failed}
-    after
-      max(deadline - System.monotonic_time(:millisecond), 0) -> {:error, :probe_timeout}
-    end
-  end
+  defp command(path, args, timeout \\ 5000),
+    do: Sub.NativeCommand.run(path, args, timeout, env: helper_env())
 end

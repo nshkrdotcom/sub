@@ -32,10 +32,15 @@ defmodule Sub.Transport.PortClient do
     Process.flag(:trap_exit, true)
     mon = Process.monitor(owner)
 
+    # On Windows OTP may report process exit before delivering the final
+    # pending stdout read. Actual pipe EOF, not process exit, ends this stream.
+    # Workload exit status is carried by the native protocol on both platforms.
+    end_of_stream = if match?({:win32, _}, :os.type()), do: :eof, else: :exit_status
+
     port =
       Port.open({:spawn_executable, String.to_charlist(path)}, [
         :binary,
-        :exit_status,
+        end_of_stream,
         {:packet, 4},
         :use_stdio,
         :hide,
@@ -60,6 +65,11 @@ defmodule Sub.Transport.PortClient do
   def handle_info({port, {:data, data}}, %{port: port} = s) when byte_size(data) <= 262_144 do
     send(s.owner, {:transport, self(), {:frame, data}})
     {:noreply, s}
+  end
+
+  def handle_info({port, :eof}, %{port: port} = s) do
+    send(s.owner, {:transport, self(), {:down, :stdout_eof}})
+    {:stop, :normal, s}
   end
 
   def handle_info({port, {:exit_status, status}}, %{port: port} = s) do

@@ -1,6 +1,6 @@
 defmodule Sub.Transport do
   @moduledoc false
-  use Boundary, type: :strict, deps: [Sub.Contract, Sub.Wire], exports: []
+  use Boundary, type: :strict, deps: [Sub.Contract, Sub.Wire, Sub.NativeCommand], exports: []
   alias Sub.Contract.Error
   alias Sub.Transport.{Artifacts, PortClient}
   alias Sub.Wire
@@ -286,8 +286,9 @@ defmodule Sub.Transport do
             {:error, Error.new(:protocol_mismatch, :transport, :reconcile), conn}
         end
 
-      {:transport, ^ref, {:down, _}} ->
-        {:error, Error.new(:guardian_lost, :transport, :reconcile), conn}
+      {:transport, ^ref, {:down, reason}} ->
+        detail = if is_integer(reason), do: %{exit_status: reason}, else: %{reason: reason}
+        {:error, Error.new(:guardian_lost, :transport, :reconcile, detail), conn}
     after
       remaining -> {:error, Error.new(:timeout, :transport, :reconcile), conn}
     end

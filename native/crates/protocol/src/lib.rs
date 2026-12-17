@@ -9,6 +9,27 @@ use std::{
     io::{self, Read, Write},
 };
 
+/// A one-line command may opt in to a receipt before exiting. This keeps
+/// process exit from overtaking stdout delivery on Windows BEAM ports.
+/// The reader must send one byte (1) after consuming the complete line.
+pub fn await_text_receipt() -> io::Result<()> {
+    io::stdout().flush()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _reader = std::thread::Builder::new().spawn(move || {
+        let mut receipt = [0];
+        let result = io::stdin().read_exact(&mut receipt).and_then(|()| {
+            if receipt == [1] {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        });
+        let _ = tx.send(result);
+    })?;
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|err| io::Error::new(io::ErrorKind::TimedOut, err))?
+}
+
 pub const MAX_FRAME: usize = 262_144;
 pub const MAX_CONTROL: usize = 245_760;
 pub const CHUNK: usize = 65_536;

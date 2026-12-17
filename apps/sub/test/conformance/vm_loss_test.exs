@@ -224,7 +224,7 @@ defmodule Sub.VMLossTest do
   end
 
   defp lock_status(path) do
-    assert {text, 0} = System.cmd(F.path(), ["lock-status", path])
+    assert {:ok, text} = F.command(["lock-status", path])
     String.trim(text)
   end
 end

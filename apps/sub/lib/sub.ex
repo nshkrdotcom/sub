@@ -10,7 +10,7 @@ defmodule Sub do
 
   use Boundary,
     type: :strict,
-    deps: [],
+    deps: [Sub.NativeCommand],
     exports: [
       Contract.Handle,
       Contract.SpawnSpec,

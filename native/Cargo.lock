@@ -229,6 +229,7 @@ dependencies = [
  "fs2",
  "libc",
  "serde_json",
+ "sub-protocol",
  "windows-sys",
 ]
 

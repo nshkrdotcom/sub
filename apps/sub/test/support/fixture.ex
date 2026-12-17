@@ -1,6 +1,11 @@
 defmodule Sub.Test.Fixture do
   @moduledoc false
-  use Boundary, top_level?: true, type: :strict, deps: [Sub, ExUnit], exports: []
+  use Boundary,
+    top_level?: true,
+    type: :strict,
+    deps: [Sub, ExUnit, Sub.NativeCommand],
+    exports: []
+
   import ExUnit.Assertions
   alias Sub.Contract.{Error, ReadResult}
 
@@ -13,9 +18,11 @@ defmodule Sub.Test.Fixture do
     unless File.regular?(path()),
       do: raise("native test fixture missing; run ordinary mix test with source compilation")
 
-    assert {"sub-fixture 0.1.0", 0} ==
-             then(System.cmd(path(), ["version"]), fn {v, status} -> {String.trim(v), status} end)
+    assert {:ok, raw} = command(["version"])
+    assert String.trim(raw) == "sub-fixture 0.1.0"
   end
+
+  def command(args), do: Sub.NativeCommand.run(path(), args, 10_000, max_bytes: 1_048_576)
 
   def session(args, opts \\ []) do
     {:ok, h} = Sub.spawn(path(), args, Keyword.put_new(opts, :owner, nil))

@@ -562,7 +562,7 @@ defmodule Sub.Dev.Profile do
   # exact installed helper and fixture paths, excluding its own process.
   defp native_resources do
     {:ok, helper} = Sub.Transport.artifact()
-    {raw, 0} = System.cmd(F.path(), ["process-census", System.pid(), helper, F.path()])
+    {:ok, raw} = F.command(["process-census", System.pid(), helper, F.path()])
     resources = JSON.decode!(raw)
     %{"beam" => %{"pid" => pid, "rss_bytes" => rss, "threads" => threads}} = resources
     true = pid == String.to_integer(System.pid())

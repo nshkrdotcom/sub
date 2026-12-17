@@ -486,6 +486,33 @@ defmodule Sub.RecoveryTest do
     end
   end
 
+  test "short-lived native inspection delivers its reply before transport closure" do
+    alias Sub.Transport.PortClient
+
+    dir = F.recovery_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    assert {:ok, path} = Transport.artifact()
+
+    for {read_only, expected} <- [{true, "error"}, {false, "ok"}] do
+      assert {:ok, ref} = PortClient.connect(self(), %{path: path, args: ["inspect"]})
+      on_exit(fn -> PortClient.close(ref) end)
+
+      assert {:ok, frame} =
+               Sub.Wire.encode(:hello, 1, 0, %{state_dir: dir, read_only: read_only})
+
+      assert :ok = PortClient.send_frame(ref, frame)
+      # Match the first message of either kind, not just a selective frame receive.
+      assert_receive {:transport, ^ref, message}, 5000
+      assert {:frame, raw} = message
+
+      assert {:ok, %{kind: :reply, request: 1, payload: %{"status" => ^expected}}} =
+               Sub.Wire.decode(raw)
+
+      assert_receive {:transport, ^ref, {:down, reason}}, 5000
+      assert reason == if(match?({:win32, _}, :os.type()), do: :stdout_eof, else: 0)
+    end
+  end
+
   test "native inspection paginates corrupt records and preserves quarantine evidence" do
     dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)

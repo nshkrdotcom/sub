@@ -46,7 +46,15 @@ fn report_terminal() -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
-    let mut args = std::env::args().skip(1);
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let receipt = matches!(
+        args.first().map(String::as_str),
+        Some("version" | "lock-status" | "process-census")
+    ) && args.last().is_some_and(|arg| arg == "--await-receipt");
+    if receipt {
+        let _ = args.pop();
+    }
+    let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("version") => println!("sub-fixture {}", env!("CARGO_PKG_VERSION")),
         Some("process-census") => {
@@ -296,6 +304,9 @@ fn main() -> io::Result<()> {
                 "unknown fixture mode",
             ));
         }
+    }
+    if receipt {
+        sub_protocol::await_text_receipt()?;
     }
     Ok(())
 }

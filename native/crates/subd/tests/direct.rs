@@ -12,6 +12,63 @@ impl Drop for Guardian {
         let _ = self.0.wait();
     }
 }
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn text_commands_require_receipt_before_exit() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        sync::mpsc,
+    };
+
+    let pid = std::process::id().to_string();
+    let identity = sub_platform::identity(std::process::id()).unwrap();
+    for (args, accept) in [
+        (vec!["version"], true),
+        (vec!["vm-identity", pid.as_str()], true),
+        (vec!["probe"], true),
+        (vec!["version"], false),
+    ] {
+        let mut g = Guardian(
+            Command::new(env!("CARGO_BIN_EXE_subd"))
+                .args(&args)
+                .arg("--await-receipt")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = g.0.stdout.take().unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+            let _ = tx.send(result);
+        });
+        let line = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        reader.join().unwrap();
+        assert!(line.ends_with('\n'));
+        match args[0] {
+            "version" => assert_eq!(
+                line.trim(),
+                concat!("subd ", env!("CARGO_PKG_VERSION"), " protocol 1.0")
+            ),
+            "vm-identity" => assert_eq!(line.trim(), identity),
+            "probe" => assert!(
+                serde_json::from_str::<serde_json::Value>(&line)
+                    .unwrap()
+                    .is_object()
+            ),
+            _ => unreachable!(),
+        }
+        assert!(g.0.try_wait().unwrap().is_none(), "exited before receipt");
+        let mut stdin = g.0.stdin.take().unwrap();
+        stdin.write_all(&[u8::from(accept)]).unwrap();
+        drop(stdin);
+        assert_eq!(g.0.wait().unwrap().success(), accept);
+    }
+}
+
 // Workloads need only their own explicit environment, not Cargo metadata or
 // CI credentials. Exercise the large-environment wire form with synthetic data.
 fn fixture_environment() -> std::collections::BTreeMap<String, String> {

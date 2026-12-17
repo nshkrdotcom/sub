@@ -404,13 +404,13 @@ defmodule Sub.Mix.Native do
     verify_development_artifact!(signing, path)
     executable!(path)
 
-    case System.cmd(path, ["version"], stderr_to_stdout: true) do
-      {output, 0} ->
+    case Sub.NativeCommand.run(path, ["version"], 5000) do
+      {:ok, output} ->
         unless String.trim(output) == "subd #{version()} protocol 1.0",
           do: Mix.raise("native executable version mismatch")
 
-      _ ->
-        Mix.raise("native executable version probe failed")
+      {:error, detail} ->
+        Mix.raise("native executable version probe failed: #{inspect(detail)}")
     end
 
     atomic!(
