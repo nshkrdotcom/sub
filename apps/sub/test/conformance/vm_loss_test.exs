@@ -16,7 +16,7 @@ defmodule Sub.VMLossTest do
       {port, _id} = external_beam(lock, loss, state_dir: unused, cancel_plan: [kill: 0])
       assert lock_status(lock) == "held"
       lose_vm(port, loss)
-      await_lock(lock, "free", System.monotonic_time(:millisecond) + 20_000)
+      F.await_unlocked(lock, 20_000)
       refute File.exists?(unused)
     end
 
@@ -226,25 +226,5 @@ defmodule Sub.VMLossTest do
   defp lock_status(path) do
     assert {text, 0} = System.cmd(F.path(), ["lock-status", path])
     String.trim(text)
-  end
-
-  defp await_lock(path, expected, deadline) do
-    observed = lock_status(path)
-
-    cond do
-      observed == expected ->
-        :ok
-
-      System.monotonic_time(:millisecond) >= deadline ->
-        flunk("workload lock remains #{observed}")
-
-      true ->
-        receive do
-        after
-          20 -> :ok
-        end
-
-        await_lock(path, expected, deadline)
-    end
   end
 end

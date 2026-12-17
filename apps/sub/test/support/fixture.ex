@@ -55,6 +55,16 @@ defmodule Sub.Test.Fixture do
     dir
   end
 
+  # Use the same OS file-lock primitive as native custody. The fixture exits
+  # only after acquiring the lock; its own direct guardian bounds failure and
+  # cleans up the blocked waiter if the deadline is exceeded.
+  def await_unlocked(path, timeout) do
+    h = session(["wait-lock", path], lifetime: :terminate_on_vm_exit)
+    assert {:ok, %{root_exit: exit, cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: timeout)
+    assert exit in [{:code, 0}, {:windows_code, 0}]
+    assert :ok = Sub.forget(h)
+  end
+
   def read_all(h, channel, cursor \\ 0, chunks \\ []) do
     case Sub.read(h, channel, cursor, timeout: 10_000, max_bytes: 4096) do
       {:ok, %ReadResult{eof?: true}} ->

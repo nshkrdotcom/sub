@@ -427,15 +427,63 @@ defmodule Sub.RecoveryTest do
   test "corrupt records are not treated as permission to launch or kill" do
     dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)
-    assert {:ok, _} = Sub.list(state_dir: dir)
-    id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
-    record = Path.join([dir, "sessions", id])
-    File.mkdir_p!(record)
-    if not match?({:win32, _}, :os.type()), do: File.chmod!(record, 0o700)
-    File.write!(Path.join(record, "manifest.json"), "{broken")
-    assert {:ok, entries} = Sub.list(state_dir: dir)
-    assert Enum.any?(entries, &(&1.outcome == :outcome_unknown))
-    assert File.read!(Path.join(record, "manifest.json")) == "{broken"
+    h = F.session(["exit", "0"], lifetime: :recover, state_dir: dir)
+    assert {:ok, %{cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 10_000)
+    assert :ok = Sub.detach(h)
+
+    id = h.id
+    name = Base.encode16(id, case: :lower)
+    key = "0" <> name
+    record = Path.join([dir, "sessions", name])
+    manifest = Path.join(record, "manifest.json")
+
+    # The native creator supplies the correct owner, DACL/mode and lock file.
+    # Wait for the guardian or retained reader to release native custody before
+    # altering its manifest. A finished snapshot alone is not a lock barrier.
+    F.await_unlocked(Path.join(record, "lock"), 10_000)
+
+    assert {:ok, [%{id: ^id, record_key: ^key, outcome: :finished}]} =
+             Sub.list(state_dir: dir, read_only: true)
+
+    original = File.read!(manifest)
+
+    try do
+      # Truncate the existing file in place, preserving its native ownership
+      # and permissions. Exercise malformed content, not foreign ownership.
+      File.write!(manifest, "{broken")
+
+      assert {:ok,
+              [
+                %{
+                  id: ^id,
+                  record_key: ^key,
+                  outcome: :outcome_unknown,
+                  reason: "manifest_corrupt",
+                  incarnation: nil,
+                  snapshot: nil,
+                  result: nil
+                }
+              ]} = Sub.list(state_dir: dir, read_only: true)
+
+      assert {:ok, %{entries: [%{id: ^id, outcome: :outcome_unknown}]}} =
+               Sub.recover(state_dir: dir)
+
+      assert {:error, %Error{code: :outcome_unknown}} = Recover.lookup(dir, id)
+
+      assert {:error, %Error{code: :session_exists}} =
+               Sub.spawn(F.path(), ["exit", "0"],
+                 lifetime: :recover,
+                 state_dir: dir,
+                 session_id: id,
+                 owner: nil
+               )
+
+      assert File.read!(manifest) == "{broken"
+    after
+      # Restore only our isolated test record so the normal fixture cleanup
+      # can authenticate and forget it, including after a failed assertion.
+      File.write!(manifest, original)
+    end
   end
 
   test "native inspection paginates corrupt records and preserves quarantine evidence" do
