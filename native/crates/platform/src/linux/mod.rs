@@ -729,7 +729,7 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
     if spec.on_root_exit == "wait_containment" && spec.containment == "group" {
         return Err(unsupported());
     }
-    let (cgroup, procs) = if spec.containment == "strong" {
+    let (mut cgroup, procs) = if spec.containment == "strong" {
         let (c, p, membership) = Cgroup::create(spec)
             .map_err(|_| io::Error::new(io::ErrorKind::Unsupported, "containment_unavailable"))?;
         (Some(c), Some((p, membership)))
@@ -886,9 +886,23 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
                     libc::kill(-(pid as i32), libc::SIGKILL);
                 }
             }
+            if let Some(cgroup) = &mut cgroup {
+                let _ = cgroup.kill();
+            }
             let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
+            let exited = child.wait().is_ok();
+            let actual = match spec.containment.as_str() {
+                "strong" => "strong",
+                "group" => "group",
+                _ => "root",
+            };
+            // Without the pinned identity, no further group observation can
+            // safely prove absence of descendants. Preserve that uncertainty.
+            return Err(LaunchFailure::wrap(
+                e,
+                Some(actual),
+                (exited && actual == "root").then_some("root"),
+            ));
         }
     };
     let actual = match spec.containment.as_str() {

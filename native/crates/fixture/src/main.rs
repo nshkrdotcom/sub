@@ -36,7 +36,7 @@ fn terminal_mode() -> io::Result<(bool, u16, u16)> {
 fn report_terminal() -> io::Result<()> {
     let (echo, rows, columns) = terminal_mode()?;
     println!(
-        "MODE echo={} rows={} columns={}",
+        "MODE echo={} rows={} columns={} END",
         u8::from(echo),
         rows,
         columns

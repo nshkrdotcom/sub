@@ -20,12 +20,16 @@ defmodule Sub.TerminalTest do
 
   test "terminal echo and initial dimensions are applied before the program runs" do
     for echo <- [true, false] do
-      h = F.session(["terminal-mode"], io: {:terminal, %{rows: 25, columns: 90, echo: echo}})
-      flag = if echo, do: 1, else: 0
-      {_, cursor} = F.read_until(h, :terminal, "MODE echo=#{flag} rows=25 columns=90")
+      opts = [io: {:terminal, %{rows: 25, columns: 90, echo: echo}}]
+      opts = if match?({:win32, _}, :os.type()), do: [limits: %{pids: 1}] ++ opts, else: opts
+      h = F.session(["terminal-mode"], opts)
+      flag = if echo, do: "1", else: "0"
+      {mode, cursor} = F.read_until(h, :terminal, " END")
+      assert [_, ^flag, "25", "90"] = terminal_mode(mode)
       assert :ok = Sub.resize(h, 30, 100)
       F.send_bytes(h, "report\r")
-      {_, cursor} = F.read_until(h, :terminal, "MODE echo=#{flag} rows=30 columns=100", cursor)
+      {mode, cursor} = F.read_until(h, :terminal, " END", cursor)
+      assert [_, ^flag, "30", "100"] = terminal_mode(mode)
       assert cursor > 0
       F.send_bytes(h, "exit\r")
       assert {:ok, result} = Sub.wait(h, timeout: 15_000)
@@ -41,6 +45,12 @@ defmodule Sub.TerminalTest do
     assert {:ok, result} = Sub.wait(h, timeout: 15_000)
     refute result.root_exit in [{:code, 0}, {:windows_code, 0}]
     assert {:ok, %{accepted_input: 0}} = Sub.status(h)
+  end
+
+  defp terminal_mode(data) do
+    # Parse what the native program actually observed. Waiting for the expected
+    # value would turn a wrong echo flag or size into an opaque read timeout.
+    Regex.run(~r/MODE echo=([01]) rows=(\d+) columns=(\d+) END/, data)
   end
 
   test "Windows preserves unsigned process exit codes; Linux returns native POSIX code" do

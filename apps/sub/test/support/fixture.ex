@@ -72,15 +72,30 @@ defmodule Sub.Test.Fixture do
     end
   end
 
-  def read_until(h, channel, marker, cursor \\ 0, accumulated \\ <<>>) do
-    assert {:ok, %ReadResult{data: data, gap: nil, eof?: false, next_cursor: next}} =
-             Sub.read(h, channel, cursor, timeout: 10_000)
+  def read_until(h, channel, marker, cursor \\ 0) do
+    read_until(h, channel, marker, cursor, <<>>, System.monotonic_time(:millisecond) + 10_000)
+  end
 
-    value = accumulated <> data
+  defp read_until(h, channel, marker, cursor, accumulated, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
 
-    if :binary.match(value, marker) != :nomatch,
-      do: {value, next},
-      else: read_until(h, channel, marker, next, value)
+    if remaining <= 0 do
+      flunk("fixture marker #{inspect(marker)} missing; received #{inspect(accumulated)}")
+    end
+
+    case Sub.read(h, channel, cursor, timeout: remaining) do
+      {:ok, %ReadResult{data: data, gap: nil, eof?: false, next_cursor: next}} ->
+        value = accumulated <> data
+
+        if :binary.match(value, marker) != :nomatch,
+          do: {value, next},
+          else: read_until(h, channel, marker, next, value, deadline)
+
+      other ->
+        flunk(
+          "fixture marker #{inspect(marker)} missing; received #{inspect(accumulated)}; read returned #{inspect(other)}"
+        )
+    end
   end
 
   def send_bytes(h, bytes) do

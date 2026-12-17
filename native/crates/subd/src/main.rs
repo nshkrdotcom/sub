@@ -97,6 +97,7 @@ struct Engine {
     retained_snapshot: Option<Value>,
     final_stats: Option<Value>,
     session_capabilities: Option<Value>,
+    failed_containment: Option<&'static str>,
     life: Lifecycle,
     epoch: u64,
     attached: bool,
@@ -175,11 +176,23 @@ fn native_error(f: &Frame, e: &io::Error, stage: &str) -> Frame {
     } else {
         "cleanup_unconfirmed"
     };
+    let rollback = sub_platform::LaunchFailure::get(e);
+    let uncertain = rollback.is_some_and(|failure| failure.cleanup[0] != "confirmed");
+    let detail = if stage == "spawn" {
+        json!({"cleanup":rollback.map_or_else(|| json!(["not_requested"]), |f| f.cleanup.clone()),
+               "containment_actual":rollback.and_then(|f| f.actual)})
+    } else {
+        json!({})
+    };
+    let native = rollback.map_or_else(
+        || e.raw_os_error(),
+        sub_platform::LaunchFailure::native_code,
+    );
     Frame::json(
         REPLY,
         f.request,
         f.epoch,
-        json!({"status":"error","error":{"code":code,"stage":stage,"retry":if stage=="spawn" && !matches!(code,"unsupported_capability"|"containment_unavailable"|"invalid_spec"){"reconcile"}else{"never"},"native":{"code":e.raw_os_error()},"detail":{}}}),
+        json!({"status":"error","error":{"code":code,"stage":stage,"retry":if uncertain || stage=="spawn" && !matches!(code,"unsupported_capability"|"containment_unavailable"|"invalid_spec"){"reconcile"}else{"never"},"native":{"code":native},"detail":detail}}),
     )
 }
 impl Engine {
@@ -234,6 +247,7 @@ impl Engine {
             retained_snapshot,
             final_stats,
             session_capabilities: None,
+            failed_containment: None,
             life,
             epoch: 0,
             attached: false,
@@ -305,7 +319,12 @@ impl Engine {
         v["streams"] = self.stream_snapshot.clone();
         v["retained_bytes"] = json!(self.physical);
         v["pid"] = json!(self.child.as_ref().map(|c| c.pid()));
-        v["containment_actual"] = json!(self.child.as_ref().map(|c| c.actual()));
+        v["containment_actual"] = json!(
+            self.child
+                .as_ref()
+                .map(|c| c.actual())
+                .or(self.failed_containment)
+        );
         if let Some(capabilities) = &self.session_capabilities {
             v["capabilities"] = capabilities.clone();
         }
@@ -522,8 +541,18 @@ impl Engine {
             Err(e) => {
                 self.reason = "spawn_error".into();
                 self.spec = Some(spec);
-                self.cleanup = Some(json!(["not_requested"]));
-                self.streams_done = true;
+                let rollback = sub_platform::LaunchFailure::get(&e);
+                self.failed_containment = rollback.and_then(|failure| failure.actual);
+                self.cleanup = Some(rollback.map_or_else(
+                    || json!(["not_requested"]),
+                    |failure| failure.cleanup.clone(),
+                ));
+                // ConPTY starts its reader before process creation. Failed
+                // startup must release that worker as well as the job.
+                self.abort_output();
+                self.drain = Some(Instant::now());
+                // Wait for the storage worker to observe truncation; retry at
+                // the drain deadline if its command queue was full.
                 self.input.writer_closed();
                 self.writer_done = true;
                 self.life.observe_exit(json!(["unknown", "spawn_failed"]));
@@ -1309,7 +1338,11 @@ impl Engine {
                 self.final_stats = Some(stats);
             }
             let mut v = self.snapshot();
-            let actual = self.child.as_ref().map(|p| p.actual());
+            let actual = self
+                .child
+                .as_ref()
+                .map(|p| p.actual())
+                .or(self.failed_containment);
             v["phase"] = json!("finalized");
             v["final"] = json!({"id":self.identity.id,"incarnation":self.identity.incarnation,"root_exit":self.life.root,"termination_reason":self.reason,"started_at_wall_ms":self.started_wall,"finished_at_wall_ms":wall_ms(),"elapsed_ms":self.started.map(|t|t.elapsed().as_millis()as u64).unwrap_or(0),"containment_requested":self.spec.as_ref().map(|s|&s.containment),"containment_actual":actual,"cleanup":self.cleanup,"final_event_seq":self.life.sequence+1,"stream_summaries":self.stream_snapshot,"output_complete":false});
             v["final"]["native_stats"] = json!(self.final_stats);

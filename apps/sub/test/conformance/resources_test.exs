@@ -59,6 +59,21 @@ defmodule Sub.ResourcesTest do
     end
   end
 
+  test "missing executable reports no process creation and retains the native failure identity" do
+    missing = Path.join(F.recovery_dir(), "missing.exe")
+
+    assert {:error, %Error{code: :spawn_failed, stage: :spawn, session_id: id, detail: detail}} =
+             Sub.spawn(missing, [])
+
+    assert detail["cleanup"] == ["not_requested"]
+    assert detail["containment_actual"] == nil
+    assert {:ok, h} = Sub.lookup(id)
+    on_exit(fn -> F.cleanup(h) end)
+    assert {:ok, result} = Sub.wait(h, timeout: 10_000)
+    assert result.termination_reason == :spawn_error
+    assert result.cleanup == :not_requested
+  end
+
   test "Unix credential requests require an exact configured identity" do
     request = {:unix, %{uid: 65_534, gid: 65_534}, []}
 

@@ -146,3 +146,95 @@ fn guardian_pushes_lifecycle_events_and_requires_exact_ack() {
     drop(g);
     reader.join().unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn forced_guardian_death_closes_the_last_job_handle() {
+    use std::{
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        path::PathBuf,
+    };
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        Storage::FileSystem::SYNCHRONIZE,
+        System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+        },
+    };
+    let exe = env!("CARGO_BIN_EXE_subd");
+    let id = hex::encode(random::<16>());
+    let ns = hex::encode(random::<16>());
+    let inc = hex::encode(random::<16>());
+    let pid = std::process::id();
+    let identity = sub_platform::identity(pid).unwrap();
+    let mut guardian = Guardian(
+        Command::new(exe)
+            .args(["direct", &ns, &id, &inc, &pid.to_string(), &identity])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let attached = transact(
+        &mut guardian,
+        Frame::json(
+            HELLO,
+            1,
+            0,
+            json!({"namespace_id":ns,"session_id":id,"incarnation":inc,
+        "vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),
+        "minor_range":[0,0],"takeover":false}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(attached.kind, ATTACHED);
+    // A stock Windows process that runs for about a minute on loopback, with
+    // no controller-dependent input or output pipes whose closure could exit it.
+    let ping = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+        .join("System32")
+        .join("PING.EXE");
+    let spec = json!({"executable":ping,"args":["-n","60","127.0.0.1"],"cwd":std::env::current_dir().unwrap(),
+        "env":std::env::vars().collect::<std::collections::BTreeMap<_,_>>(),
+        "containment":"strong","stdin":"closed","stdout":"discard","stderr":"discard","terminal":null,
+        "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":5000,"on_root_exit":"wait_containment",
+        "limits":{},"credentials":"current","cgroup_dir":null,"overflow":"terminate","output_bytes":1048576,
+        "cancel_plan":[["kill",0]]});
+    let start = json!({"op_id":hex::encode(random::<16>()),"spec_digest":digest(&serde_json::to_vec(&spec).unwrap()),"spec":spec});
+    let started = transact(&mut guardian, Frame::json(START, 2, attached.epoch, start))
+        .unwrap()
+        .value()
+        .unwrap();
+    assert_eq!(started["status"], "ok");
+    let snapshot = transact(
+        &mut guardian,
+        Frame::json(SNAPSHOT, 3, attached.epoch, json!({})),
+    )
+    .unwrap()
+    .value()
+    .unwrap();
+    assert_eq!(snapshot["phase"], "running");
+    assert_eq!(snapshot["containment_actual"], "strong");
+    let workload = u32::try_from(snapshot["pid"].as_u64().unwrap()).unwrap();
+    let creation = sub_platform::identity(workload).unwrap();
+    let watch = sub_platform::watch_identity(workload, &creation).unwrap();
+    // Keep a termination-capable handle solely for sacrificial test cleanup.
+    // The original creation identity remains pinned by the watch above.
+    let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, 0, workload) };
+    assert!(!handle.is_null());
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    assert!(!watch.dead().unwrap());
+    // Child::kill uses TerminateProcess; no protocol cancellation, EOF or
+    // ordinary guardian destructor is allowed to perform the job cleanup.
+    guardian.0.kill().unwrap();
+    guardian.0.wait().unwrap();
+    let observed = unsafe { WaitForSingleObject(handle.as_raw_handle(), 10_000) };
+    if observed != WAIT_OBJECT_0 {
+        unsafe {
+            TerminateProcess(handle.as_raw_handle(), 1);
+            WaitForSingleObject(handle.as_raw_handle(), 5000);
+        }
+    }
+    assert_eq!(observed, WAIT_OBJECT_0, "workload survived guardian death");
+    assert!(watch.dead().unwrap());
+}

@@ -223,6 +223,53 @@ pub struct Launched {
     pub child: Box<dyn ManagedChild>,
     pub stdin: Option<Writer>,
 }
+/// A process was created, but launch failed before START could succeed.
+/// The platform supplies observations from the original native handles.
+#[derive(Debug)]
+pub struct LaunchFailure {
+    cause: io::Error,
+    pub actual: Option<&'static str>,
+    pub cleanup: Value,
+}
+impl std::fmt::Display for LaunchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.cause, f)
+    }
+}
+impl std::error::Error for LaunchFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+impl LaunchFailure {
+    pub fn get(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+    pub fn native_code(&self) -> Option<i32> {
+        Self::get(&self.cause).map_or_else(|| self.cause.raw_os_error(), Self::native_code)
+    }
+    pub fn wrap(
+        cause: io::Error,
+        actual: Option<&'static str>,
+        confirmed: Option<&str>,
+    ) -> io::Error {
+        // An uncertain initializer rollback must not be hidden by successful
+        // cleanup of the workload itself.
+        let nested_uncertain = Self::get(&cause).is_some_and(|f| f.cleanup[0] != "confirmed");
+        let cleanup = match confirmed.filter(|_| !nested_uncertain) {
+            Some(strength) => json!(["confirmed", strength]),
+            None => json!(["unconfirmed", "observation_failed", {"launch_rollback":true}]),
+        };
+        io::Error::new(
+            cause.kind(),
+            Self {
+                cause,
+                actual,
+                cleanup,
+            },
+        )
+    }
+}
 pub trait VmWatch: Send {
     fn dead(&self) -> io::Result<bool>;
 }

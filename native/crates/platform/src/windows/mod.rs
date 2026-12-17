@@ -220,17 +220,7 @@ impl ManagedChild for Process {
         if self.actual == "root" {
             return Ok(self.root_exit()?.is_some());
         }
-        let mut a: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
-        win(unsafe {
-            QueryInformationJobObject(
-                raw(&self.job),
-                JobObjectBasicAccountingInformation,
-                (&mut a as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                null_mut(),
-            )
-        })?;
-        Ok(a.ActiveProcesses == 0)
+        job_empty(&self.job)
     }
     fn resize(&mut self, r: u16, c: u16) -> io::Result<()> {
         if r == 0 || c == 0 || r > 32767 || c > 32767 {
@@ -313,11 +303,93 @@ impl Drop for Process {
         self.console.take();
     }
 }
-fn job(spec: &Spec) -> io::Result<OwnedHandle> {
+fn job_empty(job: &OwnedHandle) -> io::Result<bool> {
+    let mut a: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+    win(unsafe {
+        QueryInformationJobObject(
+            raw(job),
+            JobObjectBasicAccountingInformation,
+            (&mut a as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+            size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+            null_mut(),
+        )
+    })?;
+    Ok(a.ActiveProcesses == 0)
+}
+// Called only with handles returned by this launch. Termination requests
+// alone do not establish cleanup; observe both the root and the private job.
+fn rollback_launch(
+    job: &OwnedHandle,
+    root: &OwnedHandle,
+    cause: io::Error,
+    actual: Option<&'static str>,
+) -> io::Error {
+    use std::time::{Duration, Instant};
+    unsafe {
+        TerminateJobObject(raw(job), 1);
+        // Also terminate the original process if membership was not verified.
+        if actual.is_none() {
+            TerminateProcess(raw(root), 1);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let root_exited = unsafe { WaitForSingleObject(raw(root), 5000) } == WAIT_OBJECT_0;
+    let confirmed = if root_exited {
+        loop {
+            match job_empty(job) {
+                Ok(true) => break Some(actual.unwrap_or("root")),
+                Ok(false) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break None,
+            }
+        }
+    } else {
+        None
+    };
+    LaunchFailure::wrap(cause, actual, confirmed)
+}
+fn suspended_handles(
+    job: &OwnedHandle,
+    pi: PROCESS_INFORMATION,
+    actual: &'static str,
+) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let root = owned(pi.hProcess);
+    let primary = owned(pi.hThread);
+    let root = match root {
+        Ok(root) => root,
+        Err(error) => {
+            unsafe { TerminateJobObject(raw(job), 1) };
+            return Err(LaunchFailure::wrap(error, None, None));
+        }
+    };
+    let mut assigned = 0;
+    if unsafe { IsProcessInJob(raw(&root), raw(job), &mut assigned) } == 0 || assigned == 0 {
+        return Err(rollback_launch(
+            job,
+            &root,
+            io::Error::other("containment_unavailable"),
+            None,
+        ));
+    }
+    let primary = primary.map_err(|error| rollback_launch(job, &root, error, Some(actual)))?;
+    if unsafe { GetProcessId(raw(&root)) } != pi.dwProcessId {
+        return Err(rollback_launch(
+            job,
+            &root,
+            io::Error::other("process identity mismatch"),
+            Some(actual),
+        ));
+    }
+    process_identity(raw(&root))
+        .map_err(|error| rollback_launch(job, &root, error, Some(actual)))?;
+    Ok((root, primary))
+}
+fn job(limits: &BTreeMap<String, u64>) -> io::Result<OwnedHandle> {
     let j = owned(unsafe { CreateJobObjectW(null(), null()) })?;
     let mut i: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
     i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    for (k, v) in &spec.limits {
+    for (k, v) in limits {
         match k.as_str() {
             "memory_bytes" => {
                 i.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
@@ -376,11 +448,23 @@ fn terminal_trace(stage: &str) {
         let _ = writeln!(io::stderr().lock(), "sub: ConPTY {stage}");
     }
 }
-// ConPTY's host handle is not a console input-buffer handle. A short-lived
-// trusted console client configures the shared input mode before the requested
-// executable can run. It uses the same creation-time job attribute and exits
-// before the workload is created. No process attaches to the BEAM's console.
-fn configure_echo(startup: &STARTUPINFOEXW, job: &OwnedHandle, echo: bool) -> io::Result<()> {
+// The workload is already created suspended in its job before this client
+// attaches. Initializing an otherwise empty pseudoconsole can lose the input
+// mode when its first/last client exits. The trusted initializer has its own
+// kill-on-close job, so it does not consume the workload's configured limits.
+fn configure_echo(console: HPCON, echo: bool) -> io::Result<()> {
+    let init_job = job(&BTreeMap::new())?;
+    let jobs = [raw(&init_job)];
+    let mut attrs = Attributes::new(2)?;
+    attrs.set(0x0002000d, jobs.as_ptr().cast(), size_of::<HANDLE>())?;
+    attrs.set(0x00020016, console as *const c_void, size_of::<HPCON>())?;
+    let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.lpAttributeList = attrs.list;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+    startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+    startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
     let exe = std::env::current_exe()?;
     let exe = exe.to_str().ok_or_else(unsupported)?;
     let app = wide(exe);
@@ -404,31 +488,31 @@ fn configure_echo(startup: &STARTUPINFOEXW, job: &OwnedHandle, echo: bool) -> io
             &mut pi,
         )
     })?;
-    let process = owned(pi.hProcess)?;
-    let primary = owned(pi.hThread)?;
-    let mut assigned = 0;
-    if unsafe { IsProcessInJob(raw(&process), raw(job), &mut assigned) } == 0 || assigned == 0 {
-        unsafe { TerminateProcess(raw(&process), 1) };
-        return Err(io::Error::other("containment_unavailable"));
+    let (process, primary) = suspended_handles(&init_job, pi, "strong")?;
+    let initialize = (|| {
+        resume(&primary)?;
+        if unsafe { WaitForSingleObject(raw(&process), 5000) } != WAIT_OBJECT_0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "terminal initialization",
+            ));
+        }
+        let mut code = 1;
+        win(unsafe { GetExitCodeProcess(raw(&process), &mut code) })?;
+        if code != 0 || !job_empty(&init_job)? {
+            return Err(io::Error::other("terminal input mode unavailable"));
+        }
+        Ok(())
+    })();
+    initialize.map_err(|error| rollback_launch(&init_job, &process, error, Some("strong")))
+}
+
+fn resume(thread: &OwnedHandle) -> io::Result<()> {
+    match unsafe { ResumeThread(raw(thread)) } {
+        1 => Ok(()),
+        u32::MAX => Err(io::Error::last_os_error()),
+        _ => Err(io::Error::other("unexpected primary thread suspend count")),
     }
-    if unsafe { ResumeThread(raw(&primary)) } != 1 {
-        let error = io::Error::last_os_error();
-        unsafe { TerminateJobObject(raw(job), 1) };
-        return Err(error);
-    }
-    let mut code = 1;
-    if unsafe { WaitForSingleObject(raw(&process), 5000) } != WAIT_OBJECT_0 {
-        unsafe { TerminateJobObject(raw(job), 1) };
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "terminal initialization",
-        ));
-    }
-    win(unsafe { GetExitCodeProcess(raw(&process), &mut code) })?;
-    if code != 0 {
-        return Err(io::Error::other("terminal input mode unavailable"));
-    }
-    Ok(())
 }
 
 // Only used by the fixed native console initialization entry point. The
@@ -498,7 +582,7 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
     if block.len() == 1 {
         block.push(0);
     }
-    let job = job(spec)?;
+    let job = job(&spec.limits)?;
     let mut attrs = Attributes::new(2)?;
     let jobs = [raw(&job)];
     attrs.set(0x0002000d, jobs.as_ptr().cast(), size_of::<HANDLE>())?;
@@ -543,9 +627,6 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
         terminal_trace("CreatePseudoConsole: returned");
         console = Some(Console(h));
         attrs.set(0x00020016, h as *const c_void, size_of::<HPCON>())?;
-        terminal_trace("configure echo: begin");
-        configure_echo(&startup, &job, t.echo)?;
-        terminal_trace("configure echo: returned");
         // Keep the console-side handles alive through CreateProcessW, then
         // close our redundant copies, as required by the ConPTY API.
         child_handles.push(rin);
@@ -624,33 +705,31 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
     if console.is_some() {
         terminal_trace("CreateProcessW: returned");
     }
-    let root = owned(pi.hProcess)?;
-    let thread = owned(pi.hThread)?;
-    drop(child_handles);
-    let mut assigned = 0;
-    if unsafe { IsProcessInJob(raw(&root), raw(&job), &mut assigned) } == 0 || assigned == 0 {
-        let _ = unsafe { TerminateProcess(raw(&root), 1) };
-        return Err(io::Error::other("containment_unavailable"));
-    }
-    for (channel, reader) in readers {
-        start_reader(channel, reader);
-    }
-    if console.is_some() {
-        terminal_trace("ResumeThread: begin");
-    }
-    if unsafe { ResumeThread(raw(&thread)) } != 1 {
-        let e = io::Error::last_os_error();
-        let _ = unsafe { TerminateJobObject(raw(&job), 1) };
-        return Err(e);
-    }
-    if console.is_some() {
-        terminal_trace("ResumeThread: returned");
-    }
     let actual = if spec.containment == "root" {
         "root"
     } else {
         "strong"
     };
+    let (root, thread) = suspended_handles(&job, pi, actual)?;
+    drop(child_handles);
+    for (channel, reader) in readers {
+        start_reader(channel, reader);
+    }
+    if let (Some(console), Some(terminal)) = (&console, &spec.terminal) {
+        terminal_trace("configure echo: begin");
+        if let Err(error) = configure_echo(console.0, terminal.echo) {
+            return Err(rollback_launch(&job, &root, error, Some(actual)));
+        }
+        terminal_trace("configure echo: returned");
+        terminal_trace("ResumeThread: begin");
+    }
+    if let Err(error) = resume(&thread) {
+        return Err(rollback_launch(&job, &root, error, Some(actual)));
+    }
+    drop(thread);
+    if console.is_some() {
+        terminal_trace("ResumeThread: returned");
+    }
     Ok(Launched {
         child: Box::new(Process {
             pid: pi.dwProcessId,
@@ -666,6 +745,53 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_suspended_launch_observes_original_process_exit_and_job_empty() {
+        let job = job(&BTreeMap::new()).unwrap();
+        let jobs = [raw(&job)];
+        let mut attrs = Attributes::new(1).unwrap();
+        attrs
+            .set(0x0002000d, jobs.as_ptr().cast(), size_of::<HANDLE>())
+            .unwrap();
+        let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.lpAttributeList = attrs.list;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+        startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+        startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+        // Use this real executable, but never resume its primary thread.
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let app = wide(exe);
+        let mut cmd = wide(&quote(exe));
+        let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+        win(unsafe {
+            CreateProcessW(
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                null(),
+                null(),
+                &startup.StartupInfo,
+                &mut pi,
+            )
+        })
+        .unwrap();
+        let (root, _primary) = suspended_handles(&job, pi, "strong").unwrap();
+        let alive_before = unsafe { WaitForSingleObject(raw(&root), 0) } == WAIT_TIMEOUT;
+        let nonempty_before = !job_empty(&job).unwrap();
+        let error = rollback_launch(&job, &root, io::Error::from_raw_os_error(5), Some("strong"));
+        let failure = LaunchFailure::get(&error).unwrap();
+        assert!(alive_before && nonempty_before);
+        assert_eq!(failure.native_code(), Some(5));
+        assert_eq!(failure.cleanup, json!(["confirmed", "strong"]));
+        assert_eq!(unsafe { WaitForSingleObject(raw(&root), 0) }, WAIT_OBJECT_0);
+        assert!(job_empty(&job).unwrap());
+    }
     #[test]
     fn quote_rules() {
         assert_eq!(quote(""), "\"\"");

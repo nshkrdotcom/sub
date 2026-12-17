@@ -105,7 +105,11 @@ defmodule Sub.LifecycleTest do
   end
 
   test "expired queued calls retain capacity until processed and cannot write late" do
-    h = F.session(["echo"])
+    # Use a private recovery namespace so concurrent discovery tests cannot
+    # submit observations against this session's admission counter.
+    dir = F.recovery_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    h = F.session(["echo"], lifetime: :recover, state_dir: dir)
     [{pid, {^h, counter}}] = Registry.lookup(Sub.Runtime.Registry, {h.namespace, h.id})
     :ok = :sys.suspend(pid)
 
@@ -134,7 +138,11 @@ defmodule Sub.LifecycleTest do
   end
 
   test "a stalled transport cannot block caller deadlines or send a write after expiry" do
-    h = F.session(["echo"])
+    # Use a private recovery namespace so concurrent discovery tests cannot
+    # submit observations against this session's admission counter.
+    dir = F.recovery_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    h = F.session(["echo"], lifetime: :recover, state_dir: dir)
     [{pid, {^h, slots}}] = Registry.lookup(Sub.Runtime.Registry, {h.namespace, h.id})
     worker = :sys.get_state(pid).worker
     assert :erlang.suspend_process(worker)
