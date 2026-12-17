@@ -108,6 +108,7 @@ defmodule SubPortConsumer do
 
   @doc "Run the same consumer checks inside an assembled OTP release."
   def release_smoke do
+    report_controller()
     target = installed_target!()
     :ok = smoke!()
     IO.puts("Standalone port-only consumer release passed (#{target})")
@@ -116,6 +117,7 @@ defmodule SubPortConsumer do
 
   @doc "Start a live recoverable workload, then let this release VM exit."
   def release_restart_start do
+    report_controller()
     installed_target!()
     {:ok, _} = Application.ensure_all_started(:sub_port_consumer)
     dir = System.fetch_env!("SUB_CONSUMER_RESTART_DIR")
@@ -161,6 +163,7 @@ defmodule SubPortConsumer do
 
   @doc "Recover the same workload through automatic startup discovery and finish its I/O."
   def release_restart_resume do
+    report_controller()
     target = installed_target!()
     dir = System.fetch_env!("SUB_CONSUMER_RESTART_DIR")
     {:ok, _} = Application.ensure_all_started(:sub_port_consumer)
@@ -257,6 +260,13 @@ defmodule SubPortConsumer do
          {:ok, _} <- Sub.wait(h, timeout: 15_000) do
       Sub.forget(h)
     end
+  end
+
+  # The external acceptance runner observes this exact OS process separately
+  # from the recoverable workload. A surviving child must not keep its logging
+  # pipeline alive or be terminated to make a controller-exit check pass.
+  defp report_controller do
+    IO.puts("SUB_CONSUMER_VM " <> System.pid())
   end
 
   defp hex(bytes), do: Base.encode16(bytes, case: :lower)

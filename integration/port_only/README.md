@@ -29,5 +29,13 @@ store supplies the actual recovery identity. No application-side journal is
 used. A three-minute workload deadline limits abandoned test processes; on
 failure preserve uncertain native records. Use only a new dedicated namespace.
 
+The release entrypoints also emit `SUB_CONSUMER_VM` with the controller's OS
+PID, distinct from the workload PID. External acceptance runners should record
+stdout and stderr in files, wait for the controller to exit with a finite
+process-level deadline, and check its exit status before launching the next
+VM. Waiting for the whole process tree or for inherited output pipes to close
+is not a valid controller-exit check: the recoverable subprocess is expected
+to survive. A controller timeout is a failed test, not successful recovery.
+
 The smoke uses the regular platform sort executable and does not depend on a
 shell, a native test fixture, privileged containment or a signed distribution.
