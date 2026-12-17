@@ -833,7 +833,7 @@ fn replace(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 pub fn hex_string(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    hex::encode(b)
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Segment {
@@ -2017,6 +2017,63 @@ mod tests {
             None,
         )
     }
+    #[test]
+    fn hex_encoding_preserves_all_bytes_and_identity_widths() {
+        // The old implementation is an independent oracle, not a dependency
+        // of the runtime. Include leading zeroes and every possible byte.
+        let bytes: Vec<u8> = (0..=255).collect();
+        for input in [&bytes[..0], &bytes[..1], &bytes[..16], &bytes[..32], &bytes[..]] {
+            let expected: String = input.iter().map(|x| format!("{x:02x}")).collect();
+            assert_eq!(hex_string(input), expected);
+            assert_eq!(hex_string(input).len(), input.len() * 2);
+        }
+        assert_eq!(hex_string(&[0, 1, 15, 16, 171, 255]), "00010f10abff");
+    }
+
+    #[test]
+    fn hex_encoded_identity_and_secret_survive_native_discovery() {
+        // Compare to independently authored v1 discovery values, including
+        // a leading-zero secret. No new record format or decoder is involved.
+        let raw = include_bytes!("../tests/fixtures/discovery-v1.json");
+        let golden: Discovery = serde_json::from_slice(raw).unwrap();
+        let namespace_bytes: Vec<u8> = (0..16).map(|n| n * 17).collect();
+        let mut id_bytes = namespace_bytes.clone();
+        id_bytes.rotate_left(1);
+        let id = hex_string(&id_bytes);
+        id_bytes.rotate_left(1);
+        let incarnation = hex_string(&id_bytes);
+        let secret = hex_string(&(0..32).collect::<Vec<u8>>());
+        assert_eq!(id, golden.session_id);
+        assert_eq!(incarnation, golden.incarnation);
+        assert_eq!(secret, golden.secret);
+        assert_eq!(hex_string(&namespace_bytes), golden.namespace_id);
+
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let session = ns
+            .create(
+                &id,
+                incarnation.clone(),
+                secret.clone(),
+                golden.endpoint,
+                100,
+                None,
+            )
+            .unwrap();
+        drop(session);
+        let reopened = Namespace::open(&root.0).unwrap();
+        assert_eq!(reopened.id, ns.id);
+        assert_eq!(reopened.entries().unwrap(), vec![id.clone()]);
+        let (record, held) = reopened.discover(&id).unwrap();
+        assert!(!held);
+        assert_eq!(record.namespace_id, ns.id);
+        assert_eq!(record.session_id, id);
+        assert_eq!(record.incarnation, incarnation);
+        assert_eq!(record.secret, secret);
+        reopened.forget(&id, &incarnation).unwrap();
+        assert!(reopened.entries().unwrap().is_empty());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn admission_scope_releases_even_if_a_fork_inherited_the_descriptor() {

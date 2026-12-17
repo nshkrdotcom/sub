@@ -280,6 +280,7 @@ name = "sub-spool"
 version = "0.1.0"
 dependencies = [
  "fs2",
+ "hex",
  "libc",
  "serde",
  "serde_json",

@@ -8,6 +8,7 @@ repository.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 fs2.workspace = true
+hex.workspace = true
 sub-protocol.workspace = true
 sub-guardian-core.workspace = true
 sub-platform.workspace = true
