@@ -702,12 +702,9 @@ mod disk {
 }
 #[cfg(target_os = "linux")]
 use disk::{check_ancestry, check_private_dir, private_dir};
-fn open_lock(p: &Path, create: bool) -> io::Result<File> {
-    disk::record(p, create, false)
-}
 pub fn locked(p: &Path, create: bool) -> io::Result<File> {
-    let f = open_lock(p, create)?;
-    f.try_lock_exclusive()?;
+    let f = disk::record(p, create, false)?;
+    f.try_lock()?;
     Ok(f)
 }
 // Admission is a short-lived critical section, not the session lifetime lock.
@@ -717,7 +714,7 @@ pub fn locked(p: &Path, create: bool) -> io::Result<File> {
 struct AdmissionLock(File);
 impl Drop for AdmissionLock {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.0);
+        let _ = self.0.unlock();
     }
 }
 fn admission_lock(root: &Path, create: bool) -> io::Result<AdmissionLock> {
@@ -2078,6 +2075,39 @@ mod tests {
         assert_eq!(record.secret, secret);
         reopened.forget(&id, &incarnation).unwrap();
         assert!(reopened.entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn exclusive_lock_distinguishes_contention_from_missing_record() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let path = ns.root.join("admission.lock");
+        let owner = locked(&path, false).unwrap();
+        let busy = locked(&path, false).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        assert!(is_contention(&busy));
+        let missing = locked(&ns.root.join("absent.lock"), false).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(!is_contention(&missing));
+        drop(owner);
+        assert!(locked(&path, false).is_ok());
+    }
+
+    #[test]
+    fn lifetime_lock_is_held_independently_of_admission() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let session = create(&ns, 100).unwrap();
+        let id = session.manifest.session_id.clone();
+        let incarnation = session.manifest.incarnation.clone();
+        let lock = session.dir.join("lock");
+        assert!(is_contention(&locked(&lock, false).unwrap_err()));
+        assert!(ns.discover(&id).unwrap().1);
+        assert!(admission_lock(&ns.root, false).is_ok());
+        drop(session);
+        assert!(!ns.discover(&id).unwrap().1);
+        assert!(locked(&lock, false).is_ok());
+        ns.forget(&id, &incarnation).unwrap();
     }
 
     #[cfg(target_os = "linux")]

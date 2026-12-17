@@ -8,8 +8,6 @@ repository.workspace = true
 serde_json.workspace = true
 sub-protocol.workspace = true
 
-fs2.workspace = true
-
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 

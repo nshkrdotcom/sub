@@ -1,6 +1,5 @@
 //! Deterministic native subprocess used by conformance tests.
 mod census;
-use fs2::FileExt;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, Read, Write};
 use std::process::{Command, Stdio};
@@ -124,7 +123,7 @@ fn main() -> io::Result<()> {
             )?;
             io::stdout().write_all(b"o")?;
             io::stdout().flush()?;
-            FileExt::lock_exclusive(&file)?;
+            file.lock()?;
         }
         Some("flood") => {
             let bytes = args
@@ -185,7 +184,7 @@ fn main() -> io::Result<()> {
                     args.next()
                         .ok_or_else(|| io::Error::other("missing lock path"))?,
                 )?;
-            file.try_lock_exclusive()?;
+            file.try_lock()?;
             println!("READY");
             io::stdout().flush()?;
             let mut buf = [0; 4096];
@@ -199,7 +198,7 @@ fn main() -> io::Result<()> {
             )?;
             println!("INHERITED_READY");
             io::stdout().flush()?;
-            FileExt::lock_exclusive(&file)?;
+            file.lock()?;
         }
         Some("inherit-pipes") => {
             let lock = args
@@ -218,12 +217,10 @@ fn main() -> io::Result<()> {
                 args.next()
                     .ok_or_else(|| io::Error::other("missing lock path"))?,
             )?;
-            match file.try_lock_exclusive() {
+            match file.try_lock() {
                 Ok(()) => println!("free"),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(33) => {
-                    println!("held")
-                }
-                Err(e) => return Err(e),
+                Err(std::fs::TryLockError::WouldBlock) => println!("held"),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
             }
         }
         Some("hold-no-stdin") => {

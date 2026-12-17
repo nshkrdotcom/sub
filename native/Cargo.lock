@@ -261,7 +261,6 @@ dependencies = [
 name = "sub-fixture"
 version = "0.1.0"
 dependencies = [
- "fs2",
  "libc",
  "serde_json",
  "sub-protocol",
