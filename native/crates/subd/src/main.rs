@@ -119,6 +119,14 @@ fn respond(r: Reply, frames: Vec<Frame>) {
 fn one(r: Reply, f: Frame) {
     respond(r, vec![f]);
 }
+fn invalid_start(f: &Frame, reason: &str) -> Frame {
+    Frame::json(
+        REPLY,
+        f.request,
+        f.epoch,
+        json!({"status":"error","error":{"code":"invalid_spec","stage":"start","retry":"never","detail":{"reason":reason}}}),
+    )
+}
 fn native_error(f: &Frame, e: &io::Error, stage: &str) -> Frame {
     let code = if e.kind() == io::ErrorKind::Unsupported {
         "unsupported_capability"
@@ -308,11 +316,19 @@ impl Engine {
             return;
         }
         let Ok(spec) = serde_json::from_value::<Spec>(v["spec"].clone()) else {
-            one(r, f.error("invalid_spec", "start", "never"));
+            one(r, invalid_start(&f, "spec_shape"));
             return;
         };
-        if spec.validate().is_err() {
-            one(r, f.error("invalid_spec", "start", "never"));
+        if let Err(e) = spec.validate() {
+            // Spec::validate emits fixed diagnostic labels, never argv or environment values.
+            let reason = match e.to_string().as_str() {
+                "invalid cwd" => "cwd",
+                "invalid environment" => "environment",
+                "metadata too large" => "metadata",
+                "invalid terminal configuration" => "terminal",
+                _ => "spec_constraints",
+            };
+            one(r, invalid_start(&f, reason));
             return;
         }
         let op = v["op_id"].as_str().unwrap().to_owned();
@@ -322,7 +338,7 @@ impl Engine {
             .send(storage::Command::Prepare {
                 op,
                 digest: dg,
-                spec: spec.clone(),
+                spec: Box::new(spec.clone()),
             })
             .is_err()
         {
@@ -489,15 +505,15 @@ impl Engine {
         let data = &f.payload[24..];
         match self.input.admit(id.clone(), off, data) {
             Ok((rec, new)) => {
-                if new {
-                    if self.writer.as_ref().is_none_or(|w| {
+                if new
+                    && self.writer.as_ref().is_none_or(|w| {
                         w.try_send(InputCommand::Bytes(id.clone(), data.to_vec()))
                             .is_err()
-                    }) {
-                        self.input.complete(&id, 0, false);
-                        one(r, f.error("stdin_closed", "write", "reconcile"));
-                        return;
-                    }
+                    })
+                {
+                    self.input.complete(&id, 0, false);
+                    one(r, f.error("stdin_closed", "write", "reconcile"));
+                    return;
                 }
                 one(r, f.reply(rec.value()));
             }
@@ -643,13 +659,10 @@ impl Engine {
                 } else {
                     storage::Command::Ack(f, r)
                 };
-                if let Err(c) = self.storage.send(command) {
-                    match c {
-                        storage::Command::Read(f, r) | storage::Command::Ack(f, r) => {
-                            one(r, f.error("busy", "storage", "safe"))
-                        }
-                        _ => {}
-                    }
+                if let Err(storage::Command::Read(f, r) | storage::Command::Ack(f, r)) =
+                    self.storage.send(command)
+                {
+                    one(r, f.error("busy", "storage", "safe"));
                 }
             }
             RESIZE => {
@@ -737,31 +750,32 @@ impl Engine {
             }
             return;
         }
-        if self.life.phase == Phase::Running {
-            if let Some(s) = &self.spec {
-                let deadline = s.deadline_ms.is_some_and(|ms| {
-                    self.started
-                        .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(ms))
-                });
-                let idle = s.idle_timeout_ms.is_some_and(|ms| {
-                    now.duration_since(self.last_activity) >= Duration::from_millis(ms)
-                });
-                if deadline || idle {
-                    self.begin_cancel("containment", "deadline", false)
-                }
+        if self.life.phase == Phase::Running
+            && let Some(s) = &self.spec
+        {
+            let deadline = s.deadline_ms.is_some_and(|ms| {
+                self.started
+                    .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(ms))
+            });
+            let idle = s.idle_timeout_ms.is_some_and(|ms| {
+                now.duration_since(self.last_activity) >= Duration::from_millis(ms)
+            });
+            if deadline || idle {
+                self.begin_cancel("containment", "deadline", false)
             }
         }
-        if let Some(c) = &mut self.cancel {
-            if c.stage < c.plan.len() && now >= c.when {
-                let (stage, delay) = &c.plan[c.stage];
-                let delivered = self
-                    .child
-                    .as_mut()
-                    .is_some_and(|p| p.signal(stage, &c.scope).is_ok());
-                c.stage += 1;
-                c.when = now + Duration::from_millis(if delivered { *delay } else { 0 });
-                self.life.sequence += 1;
-            }
+        if let Some(c) = &mut self.cancel
+            && c.stage < c.plan.len()
+            && now >= c.when
+        {
+            let (stage, delay) = &c.plan[c.stage];
+            let delivered = self
+                .child
+                .as_mut()
+                .is_some_and(|p| p.signal(stage, &c.scope).is_ok());
+            c.stage += 1;
+            c.when = now + Duration::from_millis(if delivered { *delay } else { 0 });
+            self.life.sequence += 1;
         }
         if let Some(p) = &mut self.child {
             match p.root_exit() {
@@ -852,7 +866,7 @@ impl Engine {
                 }) => self.attach(takeover, request, reply),
                 Ok(Control::Request(f, r)) => self.request(f, r),
                 Ok(Control::Disconnected(epoch)) => {
-                    if epoch == self.epoch {
+                    if epoch == self.epoch || self.retained && self.epoch == 0 {
                         self.attached = false;
                         self.life.sequence += 1;
                         if !self.recover {
@@ -904,10 +918,10 @@ impl Engine {
         }
         self.stop_workers.store(true, Ordering::Release);
         let _ = self.storage.send(storage::Command::Stop);
-        if self.life.phase != Phase::Finalized {
-            if let Some(p) = &mut self.child {
-                let _ = p.signal("kill", "containment");
-            }
+        if self.life.phase != Phase::Finalized
+            && let Some(p) = &mut self.child
+        {
+            let _ = p.signal("kill", "containment");
         }
     }
 }
@@ -957,7 +971,7 @@ fn admin_error(f: &Frame, e: &io::Error) -> Frame {
         "quota_exceeded" => "quota_exceeded",
         "not_finalized" => "not_finalized",
         _ if e.kind() == io::ErrorKind::NotFound => "not_found",
-        _ if e.kind() == io::ErrorKind::WouldBlock => "namespace_busy",
+        _ if sub_spool::is_contention(e) => "namespace_busy",
         _ => "persistence_unavailable",
     };
     f.error(code, "bootstrap", "safe")
@@ -1023,7 +1037,29 @@ fn inspect() -> io::Result<()> {
         };
         let mut entries = vec![];
         for id in ids {
-            match ns.inspect(&id){Ok((m,mut outcome))=>{let mut snapshot=m.snapshot.clone();if outcome=="unreachable"{if let Ok(live)=connection::inspect_live(&Identity::from_manifest(&m)?,&m.endpoint){outcome=match live["phase"].as_str(){Some("running"|"finalizing")=>"running",Some("finalized")=>"finished",_=>"outcome_unknown"};snapshot=live;}}let mut e=m.public();e["outcome"]=json!(outcome);e["snapshot"]=snapshot;e["endpoint"]=json!(m.endpoint);e["secret"]=json!(m.secret);entries.push(e);},Err(e)if e.kind()==io::ErrorKind::NotFound&&v["session_id"].is_string()=>return Err(e),Err(_)=>entries.push(json!({"session_id":id,"outcome":"outcome_unknown","reason":"manifest_corrupt"}))}
+            match ns.inspect(&id) {
+                Ok((m, mut outcome)) => {
+                    let mut snapshot = m.snapshot.clone();
+                    if outcome == "unreachable"
+                        && let Ok(live) = connection::inspect_live(&Identity::from_manifest(&m)?, &m.endpoint)
+                    {
+                        outcome = match live["phase"].as_str() {
+                            Some("running" | "finalizing") => "running",
+                            Some("finalized") => "finished",
+                            _ => "outcome_unknown",
+                        };
+                        snapshot = live;
+                    }
+                    let mut e = m.public();
+                    e["outcome"] = json!(outcome);
+                    e["snapshot"] = snapshot;
+                    e["endpoint"] = json!(m.endpoint);
+                    e["secret"] = json!(m.secret);
+                    entries.push(e);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound && v["session_id"].is_string() => return Err(e),
+                Err(_) => entries.push(json!({"session_id":id,"outcome":"outcome_unknown","reason":"manifest_corrupt"})),
+            }
         }
         Ok::<_, io::Error>(json!({"entries":entries,"namespace_id":ns.id}))
     })();
@@ -1056,10 +1092,29 @@ fn bridge(args: &[String]) -> io::Result<()> {
     if m.incarnation != *inc {
         return Err(invalid());
     }
-    if let Ok(s) = sub_ipc::connect(&m.endpoint) {
-        return connection::relay(s);
+    // A finalized manifest may be visible just before the live guardian releases
+    // its lifetime lock. Prefer the retained reader, rather than attach to an
+    // endpoint which is shutting down. Never reconstruct or relaunch a child.
+    let session = if m.phase == "finalized" {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match ns.retained(id) {
+                Ok(session) => break session,
+                Err(e) if sub_spool::is_contention(&e) && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        match sub_ipc::connect(&m.endpoint) {
+            Ok(s) => return connection::relay(s),
+            Err(_) => ns.retained(id)?,
+        }
+    };
+    if session.manifest.incarnation != *inc {
+        return Err(invalid());
     }
-    let session = ns.retained(id)?;
     let identity = Identity::from_manifest(&session.manifest)?;
     let (tx, rx) = mpsc::sync_channel(64);
     let itx = tx.clone();

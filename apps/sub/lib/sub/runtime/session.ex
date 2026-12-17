@@ -22,6 +22,9 @@ defmodule Sub.Runtime.Session do
         secret: config[:secret],
         conn: nil,
         snapshot: nil,
+        # Volatile evidence of contiguous delivery to this local controller. The
+        # durable ACK remains native; this is cleared on deliberate reattachment.
+        delivered: %{},
         spec: config[:spec],
         owner: nil,
         owner_ref: nil,
@@ -107,7 +110,7 @@ defmodule Sub.Runtime.Session do
           else: {{:error, Error.new(:guardian_lost, :attach)}, s, false}
 
       true ->
-        s = disconnect(s)
+        s = %{disconnect(s) | delivered: %{}}
 
         case connect(s, takeover, timeout) do
           {:ok, s} -> status(adopt(s, owner), timeout)
@@ -117,7 +120,7 @@ defmodule Sub.Runtime.Session do
   end
 
   defp perform(:detach, _timeout, _, s) do
-    s = adopt(s, nil)
+    s = %{adopt(s, nil) | delivered: %{}}
     s = if s.lifetime == :recover, do: disconnect(s), else: s
     {:ok, s, false}
   end
@@ -189,19 +192,14 @@ defmodule Sub.Runtime.Session do
 
     if ch && is_integer(cursor) && cursor >= 0 && cursor <= 18_446_744_073_709_551_615 &&
          is_integer(bytes) && bytes in 1..131_072 do
-      case ensure(s, timeout) do
-        {:ok, s} ->
-          {res, s} = request(s, :credit, <<ch, cursor::64, bytes::32>>, timeout)
+      {res, s} = observe(s, :credit, <<ch, cursor::64, bytes::32>>, deadline(timeout))
 
-          value =
-            case res do
-              {:ok, r, frames} -> parse_read(channel, cursor, r, frames)
-              {:error, e} -> {:error, e}
-            end
+      case res do
+        {:ok, r, frames} ->
+          value = parse_read(channel, cursor, r, frames)
+          {value, note_delivery(s, channel, value), false}
 
-          {value, s, false}
-
-        {:error, e, s} ->
+        {:error, e} ->
           {{:error, e}, s, false}
       end
     else
@@ -213,8 +211,24 @@ defmodule Sub.Runtime.Session do
     ch = Transport.channel(channel)
 
     if ch && is_integer(cursor) && cursor >= 0 && cursor <= 18_446_744_073_709_551_615 do
+      until = deadline(timeout)
       {result, s, false} = action(s, :ack, <<ch, cursor::64>>, timeout, & &1)
-      {if(match?({:ok, _}, result), do: :ok, else: result), s, false}
+
+      case result do
+        {:ok, _} ->
+          {:ok, s, false}
+
+        {:error, %Error{code: code}} when code in [:guardian_lost, :invalid_spec] ->
+          if s.lifetime == :recover and Map.get(s.delivered, channel, -1) >= cursor do
+            {result, s} = reconcile_final_ack(s, channel, ch, cursor, until, result)
+            {result, s, false}
+          else
+            {result, s, false}
+          end
+
+        _ ->
+          {result, s, false}
+      end
     else
       {{:error, Error.new(:invalid_spec, :ack)}, s, false}
     end
@@ -336,31 +350,134 @@ defmodule Sub.Runtime.Session do
   end
 
   defp status(s, timeout) do
-    case ensure(s, timeout) do
-      {:ok, s} ->
-        {res, s} = request(s, :snapshot, %{}, timeout)
+    {res, s} = observe(s, :snapshot, %{}, deadline(timeout))
 
-        case res do
-          {:ok, v, _} ->
-            s = remember(s, v)
+    case res do
+      {:ok, v, _} ->
+        s = remember(s, v)
 
-            if s.lifetime == :terminate_on_vm_exit and s.snapshot.phase == :finalized,
-              do: Namespace.shrink(self(), s.snapshot.retained_bytes || 0)
+        if s.lifetime == :terminate_on_vm_exit and s.snapshot.phase == :finalized,
+          do: Namespace.shrink(self(), s.snapshot.retained_bytes || 0)
 
-            {{:ok, s.snapshot}, s, false}
+        {{:ok, s.snapshot}, s, false}
 
-          {:error, %Error{code: :guardian_lost}} when s.lifetime == :recover ->
-            case connect(disconnect(s), false, timeout) do
-              {:ok, s} -> {{:ok, s.snapshot}, s, false}
-              {:error, e, s} -> {{:error, e}, s, false}
-            end
+      {:error, e} ->
+        {{:error, e}, s, false}
+    end
+  end
 
-          {:error, e} ->
-            {{:error, e}, s, false}
+  # A recoverable guardian normally exits after publishing its final result.
+  # Observations may be repeated against the authenticated retained reader. No
+  # START, WRITE or control operation is ever repeated by this path.
+  defp observe(s, kind, payload, until) do
+    remaining = until - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {{:error, Error.new(:timeout, :transport, :reconcile)}, s}
+    else
+      {result, s} =
+        case ensure(s, remaining) do
+          {:ok, s} ->
+            request(s, kind, payload, max(1, until - System.monotonic_time(:millisecond)))
+
+          {:error, e, s} ->
+            {{:error, e}, s}
         end
 
-      {:error, error, s} ->
-        {{:error, error}, s, false}
+      case result do
+        {:error, %Error{code: :guardian_lost}} when s.lifetime == :recover ->
+          # The old native process may still hold the final manifest lock.
+          receive do
+          after
+            min(10, max(0, until - System.monotonic_time(:millisecond))) -> :ok
+          end
+
+          observe(s, kind, payload, until)
+
+        _ ->
+          {result, s}
+      end
+    end
+  end
+
+  defp deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
+
+  defp native_ack(s, channel) do
+    with %Status{streams: streams} when is_map(streams) <- s.snapshot,
+         %{"ack" => ack} <- Map.get(streams, Atom.to_string(channel)) do
+      Sub.Contract.Cursor.parse(ack)
+    else
+      _ -> 0
+    end
+  end
+
+  defp note_delivery(%{lifetime: :recover} = s, channel, {:ok, %ReadResult{} = r}) do
+    prefix = max(Map.get(s.delivered, channel, 0), native_ack(s, channel))
+
+    if r.cursor <= prefix do
+      %{s | delivered: Map.put(s.delivered, channel, max(prefix, r.next_cursor))}
+    else
+      s
+    end
+  end
+
+  defp note_delivery(s, _, _), do: s
+
+  # An explicit ACK can cross the live-to-retained handoff only when this local
+  # consumer previously received that contiguous prefix. Re-establish native
+  # credit delivery in the new attachment before requesting the same ACK.
+  defp reconcile_final_ack(s, channel, ch, cursor, until, original) do
+    case observe(s, :snapshot, %{}, until) do
+      {{:ok, snapshot, _}, s} ->
+        s = remember(s, snapshot)
+        ack = native_ack(s, channel)
+
+        cond do
+          s.snapshot.phase != :finalized or ack > cursor -> {original, s}
+          ack == cursor -> {:ok, s}
+          true -> redeliver_for_ack(s, channel, ch, ack, cursor, until)
+        end
+
+      {error, s} ->
+        {error, s}
+    end
+  end
+
+  defp redeliver_for_ack(s, channel, ch, from, cursor, until) when from < cursor do
+    remaining = until - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {{:error, Error.new(:timeout, :ack, :reconcile)}, s}
+    else
+      bytes = min(cursor - from, 65_536)
+      {result, s} = request(s, :credit, <<ch, from::64, bytes::32>>, remaining)
+
+      case result do
+        {:ok, value, frames} ->
+          case parse_read(channel, from, value, frames) do
+            {:ok, %ReadResult{next_cursor: next}} when next > from ->
+              redeliver_for_ack(s, channel, ch, next, cursor, until)
+
+            _ ->
+              {{:error, Error.new(:invalid_spec, :ack)}, s}
+          end
+
+        error ->
+          {error, s}
+      end
+    end
+  end
+
+  defp redeliver_for_ack(s, _channel, ch, _from, cursor, until) do
+    remaining = until - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {{:error, Error.new(:timeout, :ack, :reconcile)}, s}
+    else
+      case request(s, :ack, <<ch, cursor::64>>, remaining) do
+        {{:ok, _, _}, s} -> {:ok, s}
+        {error, s} -> {error, s}
+      end
     end
   end
 
@@ -497,7 +614,7 @@ defmodule Sub.Runtime.Session do
 
       {:noreply, s}
     else
-      {:noreply, if(s.lifetime == :recover, do: disconnect(s), else: s)}
+      {:noreply, if(s.lifetime == :recover, do: %{disconnect(s) | delivered: %{}}, else: s)}
     end
   end
 

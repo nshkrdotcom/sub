@@ -159,7 +159,12 @@ defmodule Sub.Core.Validate do
 
     if valid and length(Enum.uniq(Enum.map(Map.keys(env), norm))) == map_size(env) and
          (mode != :inherit or map_size(env) == 0) do
-      base = if mode == :replace, do: %{}, else: inherited
+      base =
+        cond do
+          mode == :replace -> %{}
+          windows -> Map.reject(inherited, fn {k, _} -> k == "" or String.contains?(k, "=") end)
+          true -> inherited
+        end
 
       result =
         Enum.reduce(env, base, fn {k, v}, acc ->

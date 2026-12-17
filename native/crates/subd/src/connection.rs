@@ -63,13 +63,16 @@ pub fn serve<R: Read, W: Write>(
         .map_err(|_| invalid())?;
     let epoch = attached.first().ok_or_else(invalid)?.epoch;
     let ok = attached[0].kind == ATTACHED;
-    for f in attached {
-        f.write(&mut w)?
-    }
     if !ok {
+        for f in attached {
+            f.write(&mut w)?;
+        }
         return Ok(());
     }
     let result = (|| {
+        for f in attached {
+            f.write(&mut w)?;
+        }
         let mut last = request;
         loop {
             let f = Frame::read(&mut r)?;

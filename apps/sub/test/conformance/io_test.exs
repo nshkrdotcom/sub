@@ -53,6 +53,29 @@ defmodule Sub.IOTest do
     assert JSON.decode!(String.trim(out)) == [["SUB_VALUE", "value"], ["PATH", nil]]
   end
 
+  test "Windows inherited drive directory entries are not passed as ordinary environment keys" do
+    context = %{
+      owner: self(),
+      id: <<0::128>>,
+      cwd: "C:/work",
+      env: %{"=C:" => "C:/work", "" => "C:=C:/work", "Path" => "C:/tools", "EMPTY" => ""},
+      windows: true,
+      state_dir: nil,
+      transport: :port
+    }
+
+    assert {:ok, spec} = Sub.Core.validate("fixture.exe", [], [env_mode: :inherit], context)
+    assert spec.native.env == %{"Path" => "C:/tools", "EMPTY" => ""}
+
+    assert {:error, %Error{code: :invalid_spec}} =
+             Sub.Core.validate("fixture.exe", [], [env: %{"=C:" => "C:/work"}], context)
+
+    assert {:ok, spec} =
+             Sub.Core.validate("fixture.exe", [], [env: %{"PATH" => "C:/other"}], context)
+
+    assert spec.native.env == %{"PATH" => "C:/other", "EMPTY" => ""}
+  end
+
   test "run drains both pipes beyond OS pipe buffer" do
     assert {:ok, result, %{stdout: stdout, stderr: stderr}} =
              Sub.run(F.path(), ["flood", "524288"],

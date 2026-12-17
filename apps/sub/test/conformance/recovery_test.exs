@@ -33,6 +33,32 @@ defmodule Sub.RecoveryTest do
     assert after_recovery.cleanup == result.cleanup
   end
 
+  test "final publication preserves reads and explicitly acknowledged prior delivery" do
+    dir = F.state_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    h = F.session(["echo"], lifetime: :recover, state_dir: dir)
+    bytes = <<0, 255, 13, 10, 1>>
+    F.send_bytes(h, bytes)
+    assert {:ok, first} = Sub.read(h, :stdout, 0)
+    assert first.data == bytes
+    # No implicit acknowledgement is allowed for a channel the consumer has not read.
+    assert {:error, %Error{code: :invalid_spec}} = Sub.ack(h, :stderr, byte_size(bytes))
+    assert {:ok, _} = Sub.close_stdin(h)
+    assert {:ok, final} = Sub.wait(h, timeout: 10_000)
+
+    # The old guardian can exit between delivery and explicit ACK.
+    assert :ok = Sub.ack(h, :stdout, first.next_cursor)
+    assert F.read_all(h, :stderr) == bytes
+    assert {:ok, ^final} = Sub.wait(h)
+
+    assert :ok = Sub.detach(h)
+    assert {:ok, _} = Sub.attach(h, state_dir: dir, owner: nil)
+    assert {:ok, status} = Sub.status(h)
+    assert status.final == final
+    assert status.streams["stdout"]["ack"] == Integer.to_string(byte_size(bytes))
+    assert status.streams["stderr"]["ack"] == Integer.to_string(byte_size(bytes))
+  end
+
   test "stable ID collision does not launch a second process" do
     dir = F.state_dir()
     on_exit(fn -> File.rm_rf!(dir) end)

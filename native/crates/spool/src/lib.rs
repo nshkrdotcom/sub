@@ -19,13 +19,13 @@ fn err(s: &str) -> io::Error {
 }
 fn private_dir(p: &Path) -> io::Result<()> {
     if !p.exists() {
-        let mut b = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            b.mode(0o700);
+            fs::DirBuilder::new().mode(0o700).create(p)?;
         }
-        b.create(p)?;
+        #[cfg(not(unix))]
+        fs::create_dir(p)?;
     }
     let m = fs::symlink_metadata(p)?;
     if !m.is_dir() || m.file_type().is_symlink() {
@@ -72,8 +72,8 @@ pub fn locked(p: &Path, create: bool) -> io::Result<File> {
     f.try_lock_exclusive()?;
     Ok(f)
 }
-fn is_contention(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(33)
+pub fn is_contention(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::WouldBlock || (cfg!(windows) && e.raw_os_error() == Some(33))
 }
 fn safe_id(s: &str) -> io::Result<()> {
     fixed::<16>(&Value::String(s.into())).map(|_| ())

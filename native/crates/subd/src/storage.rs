@@ -19,7 +19,7 @@ pub enum Command {
     Prepare {
         op: String,
         digest: String,
-        spec: Spec,
+        spec: Box<Spec>,
     },
     Running(Value),
     Data(Output),
@@ -81,13 +81,11 @@ fn name(c: u8) -> &'static str {
 impl Store {
     fn new(session: Option<Session>, retained: bool, event: SyncSender<Event>) -> Self {
         let mut channels = BTreeMap::new();
-        if retained {
-            if let Some(s) = &session {
-                for (c, r) in &s.manifest.streams {
-                    let mut r = r.clone();
-                    r.state.reset_attachment();
-                    channels.insert(*c, Channel::retained(*c, s.output(), r));
-                }
+        if retained && let Some(s) = &session {
+            for (c, r) in &s.manifest.streams {
+                let mut r = r.clone();
+                r.state.reset_attachment();
+                channels.insert(*c, Channel::retained(*c, s.output(), r));
             }
         }
         Self {
@@ -155,7 +153,7 @@ impl Store {
     fn handle(&mut self, c: Command) {
         match c {
             Command::Prepare { op, digest, spec } => {
-                let ok = self.prepare(op, digest, spec);
+                let ok = self.prepare(op, digest, *spec);
                 self.notify();
                 let _ = self.event.send(Event::Prepared(ok));
             }

@@ -43,13 +43,34 @@ defmodule Sub.Runtime.Recover do
   end
 
   def forget(h, dir, timeout) do
-    case Transport.admin(
-           "forget",
-           %{state_dir: dir, session_id: hex(h.id), incarnation: hex(h.incarnation)},
-           timeout
-         ) do
-      {:ok, _} -> :ok
-      e -> e
+    forget_until(h, dir, System.monotonic_time(:millisecond) + timeout)
+  end
+
+  defp forget_until(h, dir, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {:error, Error.new(:namespace_busy, :forget, :safe)}
+    else
+      case Transport.admin(
+             "forget",
+             %{state_dir: dir, session_id: hex(h.id), incarnation: hex(h.incarnation)},
+             remaining
+           ) do
+        {:ok, _} ->
+          :ok
+
+        {:error, %Error{code: :namespace_busy}} ->
+          receive do
+          after
+            min(10, max(0, deadline - System.monotonic_time(:millisecond))) -> :ok
+          end
+
+          forget_until(h, dir, deadline)
+
+        e ->
+          e
+      end
     end
   end
 

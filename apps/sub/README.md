@@ -46,6 +46,11 @@ real missing interval and is not an empty successful read. `write` acknowledges
 native admission, not that the child consumed the data. An ambiguous write should
 be reconciled with `write_status` using the original operation ID and offset.
 
+Windows drive-current-directory pseudo-variables are not inherited as ordinary
+environment entries. Explicit keys containing `=` are rejected; use `cwd` to set
+the working directory. `env_mode: :replace` includes only explicitly supplied
+entries, including any Windows environment entries the executable requires.
+
 ### Lifetimes
 
 Default `:terminate_on_vm_exit` uses a private direct connection and does not

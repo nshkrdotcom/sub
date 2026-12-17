@@ -40,16 +40,23 @@ pub struct Spec {
 impl Spec {
     pub fn validate(&self) -> io::Result<()> {
         let text = |s: &str| !s.contains('\0');
+        if !Path::new(&self.cwd).is_absolute() || !text(&self.cwd) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid cwd"));
+        }
+        if self
+            .env
+            .iter()
+            .any(|(k, v)| k.is_empty() || k.contains('=') || !text(k) || !text(v))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid environment",
+            ));
+        }
         if self.executable.is_empty()
             || !text(&self.executable)
             || self.args.len() > 4096
             || self.args.iter().any(|s| !text(s))
-            || !Path::new(&self.cwd).is_absolute()
-            || !text(&self.cwd)
-            || self
-                .env
-                .iter()
-                .any(|(k, v)| k.is_empty() || k.contains('=') || !text(k) || !text(v))
             || !matches!(self.containment.as_str(), "root" | "group" | "strong")
             || !matches!(self.stdin.as_str(), "pipe" | "closed")
             || !matches!(self.stdout.as_str(), "capture" | "discard")
