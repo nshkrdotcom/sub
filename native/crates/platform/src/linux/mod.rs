@@ -46,6 +46,14 @@ impl VmWatch for Watch {
 pub fn watch(pid: u32) -> io::Result<Box<dyn VmWatch>> {
     Ok(Box::new(Watch(pidfd(pid)?)))
 }
+pub fn boot_identity() -> io::Result<String> {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let id = boot.trim().replace('-', "");
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other("invalid boot identity"));
+    }
+    Ok(format!("linux:{}", id.to_ascii_lowercase()))
+}
 pub fn identity(pid: u32) -> io::Result<String> {
     let s = fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let tail = s

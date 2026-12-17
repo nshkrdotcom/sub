@@ -143,13 +143,28 @@ fn err(s: &str) -> io::Error {
 }
 
 #[cfg(test)]
-thread_local! {
-    static FAIL_BEFORE_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicationFault {
+    Create,
+    Write,
+    Flush,
+    Replace,
+    AfterReplace,
 }
-
 #[cfg(test)]
-fn before_replace() -> io::Result<()> {
-    if FAIL_BEFORE_REPLACE.with(|flag| flag.replace(false)) {
+thread_local! {
+    static PUBLICATION_FAULT: std::cell::Cell<Option<PublicationFault>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+fn fault_at(stage: PublicationFault) -> io::Result<()> {
+    if PUBLICATION_FAULT.with(|fault| {
+        if fault.get() == Some(stage) {
+            fault.set(None);
+            true
+        } else {
+            false
+        }
+    }) {
         return Err(err("injected publication failure"));
     }
     Ok(())
@@ -369,19 +384,27 @@ mod disk {
             drop(open_file_at(&d, &target, false, false)?);
         }
         let tmp = name(temp.file_name().ok_or_else(invalid)?)?;
+        #[cfg(test)]
+        super::fault_at(super::PublicationFault::Create)?;
         let mut f = open_file_at(&d, &tmp, true, true)?;
         let result = (|| {
+            #[cfg(test)]
+            super::fault_at(super::PublicationFault::Write)?;
             f.write_all(data)?;
+            #[cfg(test)]
+            super::fault_at(super::PublicationFault::Flush)?;
             f.sync_all()?;
             drop(f);
             #[cfg(test)]
-            super::before_replace()?;
+            super::fault_at(super::PublicationFault::Replace)?;
             if unsafe {
                 libc::renameat(d.as_raw_fd(), tmp.as_ptr(), d.as_raw_fd(), target.as_ptr())
             } != 0
             {
                 return Err(io::Error::last_os_error());
             }
+            #[cfg(test)]
+            super::fault_at(super::PublicationFault::AfterReplace)?;
             d.sync_all()
         })();
         if result.is_err() {
@@ -579,14 +602,22 @@ mod disk {
         if exists(p)? {
             drop(record(p, false, false)?);
         }
+        #[cfg(test)]
+        super::fault_at(super::PublicationFault::Create)?;
         let mut f = record(temp, true, true)?;
         let result = (|| {
+            #[cfg(test)]
+            super::fault_at(super::PublicationFault::Write)?;
             f.write_all(data)?;
+            #[cfg(test)]
+            super::fault_at(super::PublicationFault::Flush)?;
             f.sync_all()?;
             drop(f);
             #[cfg(test)]
-            super::before_replace()?;
+            super::fault_at(super::PublicationFault::Replace)?;
             super::replace(temp, p)?;
+            #[cfg(test)]
+            super::fault_at(super::PublicationFault::AfterReplace)?;
             sync_dir(p.parent().ok_or_else(super::invalid)?)
         })();
         if result.is_err() {
@@ -619,7 +650,8 @@ pub fn locked(p: &Path, create: bool) -> io::Result<File> {
     Ok(f)
 }
 pub fn is_contention(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::WouldBlock || (cfg!(windows) && e.raw_os_error() == Some(33))
+    e.kind() == io::ErrorKind::WouldBlock
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)))
 }
 fn regular(m: &fs::Metadata) -> bool {
     if !m.is_file() || m.file_type().is_symlink() {
@@ -924,11 +956,33 @@ pub struct Manifest {
     pub start_op: Option<String>,
     pub spec_digest: Option<String>,
     pub created_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_identity: Option<String>,
     pub retention_until: Option<u64>,
     #[serde(default)]
     pub metadata: BTreeMap<String, Value>,
 }
+fn valid_boot_identity(value: &str) -> bool {
+    match value.split_once(':') {
+        Some(("linux", id)) => safe_id(id).is_ok(),
+        Some(("windows", id)) => id.parse::<u32>().is_ok_and(|n| n.to_string() == id),
+        _ => false,
+    }
+}
 impl Manifest {
+    /// Compare only positively observed, same-platform boot evidence. Old
+    /// manifests and unavailable providers remain uncertain, not restarted.
+    pub fn host_restarted(&self) -> bool {
+        self.boot_identity.as_deref().is_some_and(|stored| {
+            sub_platform::boot_identity().is_ok_and(|current| {
+                valid_boot_identity(stored)
+                    && valid_boot_identity(&current)
+                    && stored.split_once(':').map(|(kind, _)| kind)
+                        == current.split_once(':').map(|(kind, _)| kind)
+                    && stored != current
+            })
+        })
+    }
     pub fn validate(&self, id: &str, ns: &str) -> io::Result<()> {
         safe_id(id)?;
         safe_id(ns)?;
@@ -944,6 +998,10 @@ impl Manifest {
             || !self.snapshot.is_object()
             || self.reservation > RESERVATION
             || self.streams.len() > 3
+            || self
+                .boot_identity
+                .as_deref()
+                .is_some_and(|id| !valid_boot_identity(id))
         {
             return Err(invalid());
         }
@@ -1236,6 +1294,9 @@ impl Namespace {
             start_op: None,
             spec_digest: None,
             created_ms,
+            boot_identity: sub_platform::boot_identity()
+                .ok()
+                .filter(|id| valid_boot_identity(id)),
             retention_until: None,
             metadata: BTreeMap::new(),
         };
@@ -1729,23 +1790,37 @@ mod tests {
         let old = serde_json::to_value(ns.load(&id).unwrap()).unwrap();
         s.manifest.phase = "running".into();
         s.manifest.snapshot = json!({"phase":"running"});
-        FAIL_BEFORE_REPLACE.with(|flag| flag.set(true));
-        assert_eq!(
-            s.publish().unwrap_err().to_string(),
-            "injected publication failure"
-        );
-        assert_eq!(serde_json::to_value(ns.load(&id).unwrap()).unwrap(), old);
-        assert!(
-            !disk::entries(&s.dir, MAX_TEMP_FILES + 8)
-                .unwrap()
-                .iter()
-                .any(|n| n.to_string_lossy().starts_with(".manifest.tmp-"))
-        );
+        for stage in [
+            PublicationFault::Create,
+            PublicationFault::Write,
+            PublicationFault::Flush,
+            PublicationFault::Replace,
+        ] {
+            PUBLICATION_FAULT.with(|fault| fault.set(Some(stage)));
+            assert_eq!(
+                s.publish().unwrap_err().to_string(),
+                "injected publication failure"
+            );
+            assert_eq!(serde_json::to_value(ns.load(&id).unwrap()).unwrap(), old);
+            assert!(
+                !disk::entries(&s.dir, MAX_TEMP_FILES + 8)
+                    .unwrap()
+                    .iter()
+                    .any(|n| n.to_string_lossy().starts_with(".manifest.tmp-"))
+            );
+        }
+        // A replacement may become visible before a later durability error.
+        // Do not report successful publication or restore old bytes in place.
+        PUBLICATION_FAULT.with(|fault| fault.set(Some(PublicationFault::AfterReplace)));
+        assert!(s.publish().is_err());
+        let visible = ns.load(&id).unwrap();
+        assert_eq!(visible.phase, "running");
+        assert!(visible.revision > old["revision"].as_u64().unwrap());
         assert!(ns.retained(&id).is_err());
         s.publish().unwrap();
         let new = ns.load(&id).unwrap();
         assert_eq!(new.phase, "running");
-        assert!(new.revision > old["revision"].as_u64().unwrap());
+        assert!(new.revision > visible.revision);
     }
 
     #[cfg(unix)]

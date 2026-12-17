@@ -14,6 +14,9 @@ pub fn watch(_: u32) -> io::Result<Box<dyn VmWatch>> {
 }
 pub fn detach(_: &mut std::process::Command) {}
 
+pub fn boot_identity() -> io::Result<String> {
+    Err(unsupported())
+}
 pub fn identity(_: u32) -> io::Result<String> {
     Err(unsupported())
 }

@@ -378,6 +378,10 @@ pub fn watch(pid: u32) -> io::Result<Box<dyn VmWatch>> {
 pub fn identity(pid: u32) -> io::Result<String> {
     backend::identity(pid)
 }
+/// Native boot-session evidence for recovery diagnostics, not process ownership.
+pub fn boot_identity() -> io::Result<String> {
+    backend::boot_identity()
+}
 pub fn watch_identity(pid: u32, expected: &str) -> io::Result<Box<dyn VmWatch>> {
     backend::watch_identity(pid, expected)
 }

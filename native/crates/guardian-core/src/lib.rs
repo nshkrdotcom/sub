@@ -19,6 +19,7 @@ pub enum Phase {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Transition {
     StartAuthorized,
+    AbortPrepared,
     LaunchObserved,
     BeginFinal,
     FinalPublished,
@@ -44,6 +45,7 @@ impl Lifecycle {
     pub fn step(&mut self, event: Transition) -> Result<(), &'static str> {
         self.phase = match (self.phase, event) {
             (Phase::Prepared, Transition::StartAuthorized) => Phase::Starting,
+            (Phase::Prepared, Transition::AbortPrepared) => Phase::Finalizing,
             (Phase::Starting, Transition::LaunchObserved) => Phase::Running,
             (Phase::Starting | Phase::Running, Transition::BeginFinal) => Phase::Finalizing,
             (Phase::Finalizing, Transition::FinalPublished) => Phase::Finalized,

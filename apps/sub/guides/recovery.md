@@ -78,6 +78,20 @@ charges; an incomplete report is not admission authorization. Inspection remains
 bounded and non-atomic across multiple pages. `mix sub.recover --report` and
 `mix sub.doctor` use this read-only path without starting the recovery coordinator.
 
+If a running receipt cannot be durably published after native creation, spawn
+returns `:outcome_unknown` rather than attempting to launch the command again.
+The guardian continues enforcing process and output limits and retries its
+receipt. `Sub.status/1` exposes `durability_pending?` when publication is pending;
+a native recovery report can show `persistence_failure` with live evidence.
+A prepared guardian that definitively has not accepted START publishes no-start
+terminal evidence on controller disconnect or after 60 seconds without START.
+
+A new native record contains boot evidence when the platform provides it. A
+validated unlocked nonterminal record with differing boot evidence reports the
+`host_restarted` reason, without claiming cleanup or authorizing a new launch.
+Older records without that evidence retain their conservative classifications.
+A live guardian's authenticated observations take precedence over boot evidence.
+
 `Sub.stats/1` includes sampled native queue and output counters. Connected live
 clients sample these at most once per second when their command queue permits,
 without reconnecting solely for telemetry. The `[:sub, :input, :queue]`,

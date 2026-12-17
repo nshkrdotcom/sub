@@ -73,6 +73,13 @@ jobs:
         env:
           MIX_ENV: prod
         run: mix release
+      - name: Execute independent consumer release
+        working-directory: integration/port_only
+        shell: pwsh
+        run: |
+          $release = if ($IsWindows) { '.\_build\prod\rel\sub_port_consumer\bin\sub_port_consumer.bat' } else { './_build/prod/rel/sub_port_consumer/bin/sub_port_consumer' }
+          & $release eval 'SubPortConsumer.smoke!()'
+          if ($LASTEXITCODE -ne 0) { throw "Independent consumer release failed: $LASTEXITCODE" }
       - name: Companion dependency isolation
         working-directory: apps/sub_nif
         run: mix deps.get

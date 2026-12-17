@@ -149,6 +149,42 @@ fn process_identity(handle: HANDLE) -> io::Result<String> {
     win(unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) })?;
     Ok(((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)).to_string())
 }
+pub fn boot_identity() -> io::Result<String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    // ProcessTelemetryIdInformation (64) includes the OS boot sequence in
+    // PROCESS_TELEMETRY_ID_INFORMATION_TYPE. Resolve the NT entry point at
+    // runtime and validate the returned header before reading BootId. The
+    // BCD boot entry GUID is not a per-boot identity.
+    type Query = unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+    let module = unsafe { GetModuleHandleW(wide("ntdll.dll").as_ptr()) };
+    if module.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let function = unsafe { GetProcAddress(module, c"NtQueryInformationProcess".as_ptr().cast()) }
+        .ok_or_else(unsupported)?;
+    // SAFETY: the resolved export has the documented NT query signature.
+    let query: Query = unsafe { std::mem::transmute(function) };
+    // The structure has variable trailing strings. Use an aligned bounded
+    // buffer and never expose its contents (including command-line text).
+    let mut buffer = vec![0u64; 32 * 1024];
+    let mut returned = 0u32;
+    let status = unsafe {
+        query(
+            GetCurrentProcess(),
+            64,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * size_of::<u64>()) as u32,
+            &mut returned,
+        )
+    };
+    let header = buffer[0] as u32;
+    let pid = (buffer[0] >> 32) as u32;
+    if status < 0 || header < 64 || returned < header || pid != std::process::id() {
+        return Err(io::Error::other("boot identity unavailable"));
+    }
+    // BootId is the ULONG at byte offset 60, on the supported little-endian ABI.
+    Ok(format!("windows:{}", (buffer[7] >> 32) as u32))
+}
 pub fn identity(pid: u32) -> io::Result<String> {
     let h = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
     process_identity(raw(&h))

@@ -119,6 +119,10 @@ struct Engine {
     spec: Option<Spec>,
     start: Option<Start>,
     running_reply: Option<(Frame, Reply)>,
+    running_snapshot: Option<Value>,
+    running_inflight: bool,
+    running_retry: Instant,
+    running_retry_delay: Duration,
     stream_snapshot: Value,
     physical: u64,
     pending_output: usize,
@@ -281,6 +285,10 @@ impl Engine {
             spec: None,
             start: None,
             running_reply: None,
+            running_snapshot: None,
+            running_inflight: false,
+            running_retry: now,
+            running_retry_delay: Duration::from_millis(100),
             stream_snapshot: streams,
             physical,
             pending_output: 0,
@@ -342,6 +350,10 @@ impl Engine {
             v["capabilities"] = capabilities.clone();
         }
         v["cleanup"] = self.cleanup.clone().unwrap_or(Value::Null);
+        v["durability_pending"] = json!(
+            self.recover
+                && (self.running_snapshot.is_some() || self.life.phase == Phase::Finalizing)
+        );
         v["pending_controls"] = json!({"cancel":self.cancel.as_ref().map(|c|json!({"scope":c.scope,"next_stage":c.stage,"plan":c.plan})),"outcomes":self.cancel_outcomes});
         v
     }
@@ -372,6 +384,7 @@ impl Engine {
         }
         self.event_sink = None;
         self.events = EventWindow::default();
+        let was_attached = self.attached;
         if self.attached {
             self.attached = false;
             self.life.sequence += 1;
@@ -381,6 +394,8 @@ impl Engine {
             self.begin_cancel("containment", "vm_down", false);
         } else if self.retained {
             self.terminate = true;
+        } else if was_attached {
+            self.abort_prepared();
         }
     }
     fn refresh_attachment(&mut self) {
@@ -543,13 +558,8 @@ impl Engine {
                 }
                 let _ = self.life.step(Transition::LaunchObserved);
                 self.running_reply = Some((frame, reply));
-                if self
-                    .storage
-                    .send(storage::Command::Running(self.snapshot()))
-                    .is_err()
-                {
-                    self.running_publication(false);
-                }
+                self.running_snapshot = Some(self.snapshot());
+                self.try_running_publication();
             }
             Err(e) => {
                 self.reason = "spawn_error".into();
@@ -575,20 +585,57 @@ impl Engine {
             }
         }
     }
+    fn try_running_publication(&mut self) {
+        if self.running_inflight {
+            return;
+        }
+        if let Some(snapshot) = &self.running_snapshot {
+            self.running_inflight = self
+                .storage
+                .send(storage::Command::Running(snapshot.clone()))
+                .is_ok();
+            if !self.running_inflight {
+                self.running_publication(false);
+            }
+        }
+    }
     fn running_publication(&mut self, ok: bool) {
-        if let Some((f, r)) = self.running_reply.take() {
-            if ok {
-                self.life.sequence += 1;
+        self.running_inflight = false;
+        let reply = self.running_reply.take();
+        if ok {
+            self.running_snapshot = None;
+            self.life.sequence += 1;
+            if let Some((f, r)) = reply {
                 one(r, f.reply(self.snapshot()));
-                self.events.offer("started", json!({}));
-            } else {
+            }
+            self.events.offer("started", json!({}));
+        } else {
+            if let Some((f, r)) = reply {
                 one(
                     r,
                     f.error("outcome_unknown", "running_publication", "reconcile"),
                 );
-                self.begin_cancel("containment", "persistence_failure", true);
             }
+            // Creation has already been observed. Keep native custody and
+            // retry the original receipt, never the process creation request.
+            self.running_retry = Instant::now() + self.running_retry_delay;
+            self.running_retry_delay = (self.running_retry_delay * 2).min(Duration::from_secs(5));
+            self.life.sequence += 1;
+            self.events
+                .offer("recovery_required", json!({"reason":"persistence_failure"}));
         }
+    }
+    fn abort_prepared(&mut self) {
+        if self.life.phase != Phase::Prepared || self.start.is_some() {
+            return;
+        }
+        self.reason = "spawn_error".into();
+        self.cleanup = Some(json!(["not_requested"]));
+        self.life.observe_exit(json!(["unknown", "spawn_failed"]));
+        self.input.writer_closed();
+        self.writer_done = true;
+        self.streams_done = true;
+        let _ = self.life.step(Transition::AbortPrepared);
     }
     fn spawn_writer(&mut self, mut w: sub_platform::Writer) {
         let (tx, rx) = mpsc::sync_channel(65);
@@ -1190,10 +1237,14 @@ impl Engine {
         }
         if self.life.phase == Phase::Prepared
             && self.start.is_none()
-            && now.duration_since(self.created) > Duration::from_secs(30)
+            && now.duration_since(self.created) >= Duration::from_secs(60)
         {
-            self.terminate = true;
-            return;
+            if self.recover {
+                self.abort_prepared();
+            } else {
+                self.terminate = true;
+                return;
+            }
         }
         self.refresh_attachment();
         if self.life.phase == Phase::Finalized {
@@ -1204,6 +1255,9 @@ impl Engine {
                 self.terminate = true;
             }
             return;
+        }
+        if self.running_snapshot.is_some() && !self.running_inflight && now >= self.running_retry {
+            self.try_running_publication();
         }
         if self.life.phase == Phase::Running
             && let Some(s) = &self.spec
@@ -1359,7 +1413,7 @@ impl Engine {
             && self.streams_done
             && self.writer_done
             && self.output_workers.is_empty()
-            && self.running_reply.is_none()
+            && self.running_snapshot.is_none()
             && !self.final_pending
             && now >= self.final_retry
         {
@@ -1380,6 +1434,7 @@ impl Engine {
                 .map(|p| p.actual())
                 .or(self.failed_containment);
             v["phase"] = json!("finalized");
+            v["durability_pending"] = json!(false);
             v["final"] = json!({"id":self.identity.id,"incarnation":self.identity.incarnation,"root_exit":self.life.root,"termination_reason":self.reason,"started_at_wall_ms":self.started_wall,"finished_at_wall_ms":wall_ms(),"elapsed_ms":self.started.map(|t|t.elapsed().as_millis()as u64).unwrap_or(0),"containment_requested":self.spec.as_ref().map(|s|&s.containment),"containment_actual":actual,"cleanup":self.cleanup,"final_event_seq":self.life.sequence+1,"stream_summaries":self.stream_snapshot,"output_complete":false});
             v["final"]["native_stats"] = self
                 .final_stats
@@ -1606,7 +1661,14 @@ fn inspect_entry(ns: &Namespace, id: &str, targeted: bool, deadline: Instant) ->
                     connection::inspect_live(&Identity::from_manifest(&m)?, &m.endpoint, deadline)
                 {
                     outcome = match live["phase"].as_str() {
-                        Some("running" | "finalizing") => "running",
+                        Some("running" | "finalizing") if !live["pid"].is_null() => "running",
+                        Some("finalized")
+                            if live["final"]["cleanup"] == json!(["not_requested"])
+                                && live["final"]["root_exit"]
+                                    == json!(["unknown", "spawn_failed"]) =>
+                        {
+                            "never_started"
+                        }
                         Some("finalized") if !live["final"].is_null() => "finished",
                         _ => "outcome_unknown",
                     };
@@ -1635,6 +1697,16 @@ fn inspect_entry(ns: &Namespace, id: &str, targeted: bool, deadline: Instant) ->
             e["outcome"] = json!(outcome);
             e["reason"] = match outcome {
                 "unreachable" => json!("inspection_unavailable"),
+                "lost" | "outcome_unknown"
+                    if !live_observed
+                        && matches!(m.phase.as_str(), "starting" | "running")
+                        && m.host_restarted() =>
+                {
+                    json!("host_restarted")
+                }
+                "running" if live_observed && snapshot["durability_pending"] == true => {
+                    json!("persistence_failure")
+                }
                 "lost" => json!("guardian_lost"),
                 "outcome_unknown" if snapshot["phase"] == "prepared" => json!("preparing"),
                 "outcome_unknown" if snapshot["phase"] == "starting" => json!("starting"),
@@ -1808,33 +1880,57 @@ fn forget() -> io::Result<()> {
         Err(e) => admin_error(&f, &e).write(io::stdout().lock()),
     }
 }
+enum BridgeRoute {
+    Live(sub_ipc::Stream),
+    Retained(Box<Session>),
+}
+
+fn bridge_route(state: &Path, id: &str, inc: &str, deadline: Instant) -> io::Result<BridgeRoute> {
+    let ns = Namespace::open_existing(state)?;
+    let (m, outcome) = ns.inspect(id)?;
+    if m.incarnation != inc || m.endpoint != sub_ipc::endpoint(&ns.root, id, inc) {
+        return Err(invalid());
+    }
+    if m.phase == "finalized" {
+        // Final publication can precede lifetime lock release. Never relay to
+        // the exiting guardian once the immutable terminal record is visible.
+        let session = ns.retained(id)?;
+        if session.manifest.incarnation != inc {
+            return Err(invalid());
+        }
+        return Ok(BridgeRoute::Retained(Box::new(session)));
+    }
+    if outcome != "unreachable" {
+        // A free lifetime lock and nonterminal manifest cannot serve requests.
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    let budget = deadline.saturating_duration_since(Instant::now());
+    if budget.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    match sub_ipc::connect_for(&m.endpoint, budget.min(Duration::from_millis(250))) {
+        Ok(stream) => Ok(BridgeRoute::Live(stream)),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+        // The endpoint can disappear between observing a held lifetime lock
+        // and connecting. Resolve again rather than assuming a final record.
+        Err(_) => Err(io::ErrorKind::WouldBlock.into()),
+    }
+}
+
 fn bridge(args: &[String]) -> io::Result<()> {
     let state = PathBuf::from(args.first().ok_or_else(invalid)?);
     let id = args.get(1).ok_or_else(invalid)?;
     let inc = args.get(2).ok_or_else(invalid)?;
-    let ns = Namespace::open_existing(&state)?;
-    let m = ns.load(id)?;
-    if m.incarnation != *inc || m.endpoint != sub_ipc::endpoint(&ns.root, id, inc) {
-        return Err(invalid());
-    }
-    // A finalized manifest may be visible just before the live guardian releases
-    // its lifetime lock. Prefer the retained reader, rather than attach to an
-    // endpoint which is shutting down. Never reconstruct or relaunch a child.
-    let session = if m.phase == "finalized" {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            match ns.retained(id) {
-                Ok(session) => break session,
-                Err(e) if sub_spool::is_contention(&e) && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => return Err(e),
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let session = loop {
+        match bridge_route(&state, id, inc, deadline) {
+            Ok(BridgeRoute::Live(stream)) => return connection::relay(stream),
+            Ok(BridgeRoute::Retained(session)) => break *session,
+            Err(e) if sub_spool::is_contention(&e) && Instant::now() < deadline => {
+                // Poll only the unresolved native lock/endpoint predicate.
+                thread::sleep(Duration::from_millis(5));
             }
-        }
-    } else {
-        match sub_ipc::connect(&m.endpoint) {
-            Ok(s) => return connection::relay(s),
-            Err(_) => ns.retained(id)?,
+            Err(e) => return Err(e),
         }
     };
     if session.manifest.incarnation != *inc {
@@ -1921,6 +2017,155 @@ mod inspection_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn test_session(label: &str) -> (TestRoot, Namespace, Session) {
+        let root = TestRoot(
+            std::env::temp_dir().join(format!("sub-{label}-{}", hex::encode(random::<16>()))),
+        );
+        let ns = Namespace::open(&root.0).unwrap();
+        let id = hex::encode(random::<16>());
+        let inc = hex::encode(random::<16>());
+        let endpoint = sub_ipc::endpoint(&ns.root, &id, &inc);
+        let session = ns
+            .create(&id, inc, hex::encode(random::<32>()), endpoint, 100)
+            .unwrap();
+        (root, ns, session)
+    }
+
+    fn stop_storage(engine: &Engine) {
+        assert!(engine.storage.send(storage::Command::Stop).is_ok());
+        assert!(matches!(
+            engine.storage.events.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn prepared_abort_commits_no_execution_and_denies_start() {
+        let (_root, ns, session) = test_session("prepared");
+        let identity = Identity::from_manifest(&session.manifest).unwrap();
+        let id = identity.id.clone();
+        let inc = identity.incarnation.clone();
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let mut engine = Engine::new(identity, Some(session), false, rx, None);
+        // Definitively attached controller disconnected before START acceptance.
+        engine.epoch = 1;
+        engine.attached = true;
+        engine.disconnect_epoch(1);
+        assert_eq!(engine.life.phase, Phase::Finalizing);
+        let (tx, rx) = mpsc::sync_channel(1);
+        engine.start_command(Frame::json(START, 1, 1, json!({})), tx);
+        let reply = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(reply[0].value().unwrap()["error"]["code"], "session_exists");
+        engine.tick();
+        let event = engine
+            .storage
+            .events
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(&event, storage::Event::Final(true, _)));
+        engine.event(event);
+        assert_eq!(engine.life.phase, Phase::Finalized);
+        assert!(engine.terminate);
+        // A bridge must not take ownership before the guardian releases its lock.
+        assert!(matches!(bridge_route(&ns.root, &id, &inc, Instant::now()),
+            Err(e) if sub_spool::is_contention(&e)));
+        stop_storage(&engine);
+        let record = inspect_entry(&ns, &id, false, Instant::now()).unwrap();
+        assert_eq!(record["outcome"], "never_started");
+        assert_eq!(
+            record["snapshot"]["final"]["cleanup"],
+            json!(["not_requested"])
+        );
+        assert!(matches!(
+            bridge_route(&ns.root, &id, &inc, Instant::now()),
+            Ok(BridgeRoute::Retained(_))
+        ));
+        assert!(bridge_route(&ns.root, &id, &hex::encode(random::<16>()), Instant::now()).is_err());
+    }
+
+    #[test]
+    fn failed_running_receipt_retries_without_new_start_or_cancel() {
+        let (_root, ns, mut session) = test_session("running-retry");
+        session.manifest.phase = "starting".into();
+        session.publish().unwrap();
+        let identity = Identity::from_manifest(&session.manifest).unwrap();
+        let id = identity.id.clone();
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let mut engine = Engine::new(identity, Some(session), false, rx, None);
+        // Inject an unsuccessful completion into the reactor after observed
+        // launch. The retry itself uses the real native storage worker.
+        engine.life.step(Transition::StartAuthorized).unwrap();
+        engine.life.step(Transition::LaunchObserved).unwrap();
+        engine.running_snapshot = Some(engine.snapshot());
+        let (tx, rx) = mpsc::sync_channel(1);
+        engine.running_reply = Some((Frame::json(START, 1, 1, json!({})), tx));
+        engine.running_inflight = true;
+        engine.running_publication(false);
+        let reply = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            reply[0].value().unwrap()["error"]["code"],
+            "outcome_unknown"
+        );
+        assert_eq!(engine.snapshot()["durability_pending"], true);
+        assert!(engine.cancel.is_none() && engine.start.is_none());
+        assert_eq!(ns.load(&id).unwrap().phase, "starting");
+        engine.running_retry = Instant::now();
+        engine.tick();
+        let event = engine
+            .storage
+            .events
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(&event, storage::Event::Running(true)));
+        engine.event(event);
+        assert_eq!(engine.life.phase, Phase::Running);
+        assert_eq!(engine.snapshot()["durability_pending"], false);
+        assert_eq!(ns.load(&id).unwrap().phase, "running");
+        assert!(engine.cancel.is_none() && engine.start.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        stop_storage(&engine);
+    }
+
+    #[test]
+    fn stale_boot_evidence_never_overrides_live_lock_or_old_record_uncertainty() {
+        let (_root, ns, mut session) = test_session("boot");
+        let id = session.manifest.session_id.clone();
+        let current = sub_platform::boot_identity().unwrap();
+        assert_eq!(
+            session.manifest.boot_identity.as_deref(),
+            Some(current.as_str())
+        );
+        assert!(!session.manifest.host_restarted());
+        let prior = if let Some(boot) = current.strip_prefix("windows:") {
+            format!("windows:{}", boot.parse::<u32>().unwrap().wrapping_add(1))
+        } else {
+            assert!(current.starts_with("linux:"));
+            if current == "linux:11111111111111111111111111111111" {
+                "linux:22222222222222222222222222222222".into()
+            } else {
+                "linux:11111111111111111111111111111111".into()
+            }
+        };
+        session.manifest.boot_identity = None;
+        session.manifest.phase = "running".into();
+        session.publish().unwrap();
+        assert!(!session.manifest.host_restarted());
+        session.manifest.boot_identity = Some(prior);
+        session.publish().unwrap();
+        let live = inspect_entry(&ns, &id, false, Instant::now()).unwrap();
+        assert_eq!(live["outcome"], "unreachable");
+        assert_ne!(live["reason"], "host_restarted");
+        drop(session);
+        let stale = inspect_entry(&ns, &id, false, Instant::now()).unwrap();
+        assert_eq!(stale["outcome"], "lost");
+        assert_eq!(stale["reason"], "host_restarted");
+        assert_eq!(stale["snapshot"]["freshness"], "stale");
+        assert!(stale["snapshot"]["final"].is_null());
     }
 
     #[test]

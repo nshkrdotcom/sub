@@ -48,6 +48,22 @@ its single `SNAPSHOT_REPLY` has epoch zero. An authenticated snapshot or a
 validated locked manifest, never a cached attachment flag, supplies recovery
 evidence. Failed observation remains uncertainty, not proof of workload loss.
 
+An accepted launch with a failed running publication reports `outcome_unknown`.
+The guardian retains process authority and retries the original running receipt
+with bounded backoff, without re-executing START or cancelling solely because
+publication failed. Live status exposes `durability_pending?`; a recovery
+report can identify pending persistence without interpreting it as process loss.
+A prepared guardian with no accepted START publishes a definitive no-start
+record after authenticated controller disconnect or a 60-second prepare limit.
+
+New recoverable records carry native boot evidence when available: the Linux
+kernel boot UUID or the Windows process telemetry `BootId` ([query API](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess),
+[structure](https://learn.microsoft.com/en-us/windows/win32/devnotes/process_telemetry_id_information_type)).
+Only a validated, unlocked nonterminal record with positively differing boot
+evidence receives the `host_restarted` reason. Missing legacy boot evidence or
+an unavailable provider does not establish a restart. This reason does not
+prove descendant cleanup, authorize deletion, or trigger a new launch.
+
 IPC handshakes and complete frames have finite deadlines. An otherwise idle
 live controller is not automatically displaced; explicit takeover invalidates
 its epoch and wakes its connection worker. A retained reader releases its
@@ -59,7 +75,9 @@ The guardian sends lifecycle events independently of client requests. The
 attachment owns one unacknowledged event and one coalesced pending transition.
 The client acknowledges the native sequence separately from each subscriber's
 acknowledgment. Subscribers receive snapshots and lifecycle transitions, not raw
-output. Final results remain available through status or the retained reader even
+output. The bridge re-resolves the same incarnation if final publication races its live
+endpoint connection; only failed attachment handshakes can be retried.
+Final results remain available through status or the retained reader even
 if the guardian exits before sending its last notification. Cancellation snapshots
 include stage delivery outcomes, including unsupported or failed native signals.
 

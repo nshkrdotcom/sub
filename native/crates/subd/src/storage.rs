@@ -221,7 +221,8 @@ impl Store {
     }
     fn publish(&mut self, kind: usize) -> bool {
         let started = Instant::now();
-        let ok = self.publish_unmeasured();
+        let ok = (self.session.is_none() || self.channels.values().all(|c| c.flush().is_ok()))
+            && self.publish_unmeasured();
         if self.session.is_some() {
             self.metrics.barriers[kind].record(started, ok);
         }
