@@ -1,4 +1,4 @@
 defmodule Sub.Mix do
   @moduledoc false
-  use Boundary, type: :strict, deps: [Sub, Mix], exports: []
+  use Boundary, top_level?: true, type: :strict, deps: [Sub, Mix], exports: []
 end

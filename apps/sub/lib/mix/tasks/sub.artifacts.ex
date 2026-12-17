@@ -5,21 +5,31 @@ defmodule Mix.Tasks.Sub.Artifacts do
   @shortdoc "Verify or prefetch qualified native assets"
   @impl true
   def run(args) do
-    {opts, [], []} = OptionParser.parse(args, strict: [verify: :boolean, prefetch: :boolean, target: :string])
+    {opts, [], []} =
+      OptionParser.parse(args, strict: [verify: :boolean, prefetch: :boolean, target: :string])
+
     target = opts[:target] || Native.target!()
+
     cond do
-      opts[:prefetch] -> Native.fetch!(target); Mix.shell().info("Verified native asset for #{target}")
+      opts[:prefetch] ->
+        Native.fetch!(target)
+        Mix.shell().info("Verified native asset for #{target}")
+
       opts[:verify] ->
         if Native.mode() == "source" do
           Mix.Task.run("app.start")
+
           case Sub.capabilities() do
             {:ok, caps} -> Mix.shell().info(inspect(caps))
             {:error, e} -> Mix.raise(Exception.message(e))
           end
         else
-          Native.fetch!(target); Mix.shell().info("Verified native asset for #{target}")
+          Native.fetch!(target)
+          Mix.shell().info("Verified native asset for #{target}")
         end
-      true -> Mix.raise("choose --verify or --prefetch [--target TRIPLE]")
+
+      true ->
+        Mix.raise("choose --verify or --prefetch [--target TRIPLE]")
     end
   end
 end

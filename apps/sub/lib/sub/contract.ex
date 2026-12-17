@@ -3,7 +3,24 @@ defmodule Sub.Contract do
   use Boundary,
     type: :strict,
     deps: [],
-    exports: [Handle, SpawnSpec, Capabilities, Error, Event, Result, Cursor, Transport,
-              Bootstrap, Clock, IdSource, ReadResult, WriteReceipt, WriteStatus, Status,
-              RecoveryEntry, RecoveryReport, Stats]
+    exports: [
+      Handle,
+      SpawnSpec,
+      Capabilities,
+      Error,
+      Event,
+      Result,
+      Cursor,
+      Transport,
+      Bootstrap,
+      Clock,
+      IdSource,
+      ReadResult,
+      WriteReceipt,
+      WriteStatus,
+      Status,
+      RecoveryEntry,
+      RecoveryReport,
+      Stats
+    ]
 end

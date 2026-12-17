@@ -21,6 +21,8 @@ defmodule Sub.TerminalTest do
   test "Windows preserves unsigned process exit codes; Linux returns native POSIX code" do
     code = if match?({:win32, _}, :os.type()), do: 4_294_967_294, else: 254
     assert {:ok, result, _} = Sub.run(F.path(), ["exit", Integer.to_string(code)])
-    assert result.root_exit == if(match?({:win32, _}, :os.type()), do: {:windows_code, code}, else: {:code, code})
+
+    assert result.root_exit ==
+             if(match?({:win32, _}, :os.type()), do: {:windows_code, code}, else: {:code, code})
   end
 end

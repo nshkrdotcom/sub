@@ -5,7 +5,12 @@ defmodule Sub.LifecycleTest do
   @moduletag :conformance
 
   test "direct session ignores inaccessible recovery state and has no disk record" do
-    dir = Path.join(System.tmp_dir!(), "sub-unused-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false))
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "sub-unused-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+      )
+
     h = F.session(["hold"], state_dir: dir)
     assert {_, _} = F.read_until(h, :stdout, "READY")
     refute File.exists?(dir)
@@ -35,18 +40,26 @@ defmodule Sub.LifecycleTest do
 
   test "owner death requests native termination" do
     parent = self()
-    owner = spawn(fn ->
-      {:ok, h} = Sub.spawn(F.path(), ["hold"], cancel_plan: [kill: 0])
-      send(parent, {:session, h})
-      receive do :exit -> :ok end
-    end)
+
+    owner =
+      spawn(fn ->
+        {:ok, h} = Sub.spawn(F.path(), ["hold"], cancel_plan: [kill: 0])
+        send(parent, {:session, h})
+
+        receive do
+          :exit -> :ok
+        end
+      end)
+
     assert_receive {:session, h}, 10_000
     on_exit(fn -> F.cleanup(h) end)
     F.read_until(h, :stdout, "READY")
     ref = Process.monitor(owner)
     send(owner, :exit)
     assert_receive {:DOWN, ^ref, :process, ^owner, :normal}, 1000
-    assert {:ok, %{termination_reason: :owner_down, cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 10_000)
+
+    assert {:ok, %{termination_reason: :owner_down, cleanup: {:confirmed, _}}} =
+             Sub.wait(h, timeout: 10_000)
   end
 
   test "native deadline and escalation do not require active polling" do
@@ -68,15 +81,17 @@ defmodule Sub.LifecycleTest do
   end
 
   test "parallel independent sessions preserve data and identities" do
-    tasks = for n <- 1..8 do
-      Task.async(fn ->
-        {:ok, result, %{stdout: out}} = Sub.run(F.path(), ["args", Integer.to_string(n)])
-        assert JSON.decode!(String.trim(out)) == [Integer.to_string(n)]
-        {:ok, h} = Sub.lookup(result.id)
-        assert :ok = Sub.forget(h)
-        result.id
-      end)
-    end
+    tasks =
+      for n <- 1..8 do
+        Task.async(fn ->
+          {:ok, result, %{stdout: out}} = Sub.run(F.path(), ["args", Integer.to_string(n)])
+          assert JSON.decode!(String.trim(out)) == [Integer.to_string(n)]
+          {:ok, h} = Sub.lookup(result.id)
+          assert :ok = Sub.forget(h)
+          result.id
+        end)
+      end
+
     assert length(Enum.uniq(Task.await_many(tasks, 30_000))) == 8
   end
 end

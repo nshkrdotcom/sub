@@ -7,14 +7,28 @@ defmodule Mix.Tasks.Sub.Recover do
     {opts, [], []} = OptionParser.parse(args, strict: [report: :boolean, state_dir: :string])
     unless opts[:report], do: Mix.raise("use --report for read-only recovery inspection")
     Mix.Task.run("app.start")
-    report(opts[:state_dir] || Application.get_env(:sub, :state_dir) || Mix.raise("configure a recovery state directory"))
+
+    report(
+      opts[:state_dir] || Application.get_env(:sub, :state_dir) ||
+        Mix.raise("configure a recovery state directory")
+    )
   end
+
   def report(dir) do
     case Sub.list(state_dir: dir) do
       {:ok, entries} ->
-        Mix.shell().info("Recovery evidence: #{inspect(Enum.frequencies_by(entries, & &1.outcome))}")
-        Enum.each(entries, fn e -> Mix.shell().info("#{if is_binary(e.id), do: Base.encode16(e.id, case: :lower), else: "unknown"} #{e.outcome} #{inspect(e.reason)}") end)
-      {:error, error} -> Mix.raise(Exception.message(error))
+        Mix.shell().info(
+          "Recovery evidence: #{inspect(Enum.frequencies_by(entries, & &1.outcome))}"
+        )
+
+        Enum.each(entries, fn e ->
+          Mix.shell().info(
+            "#{if is_binary(e.id), do: Base.encode16(e.id, case: :lower), else: "unknown"} #{e.outcome} #{inspect(e.reason)}"
+          )
+        end)
+
+      {:error, error} ->
+        Mix.raise(Exception.message(error))
     end
   end
 end

@@ -8,9 +8,18 @@ defmodule Sub.IOTest do
     h = F.session(["echo"])
     bytes = :binary.list_to_bin(Enum.to_list(0..255)) <> <<0, 255, 0, 128>>
     receipt = F.send_bytes(h, bytes)
-    assert {:ok, duplicate} = Sub.write(h, bytes, op_id: receipt.op_id, expected_offset: receipt.input_offset)
+
+    assert {:ok, duplicate} =
+             Sub.write(h, bytes, op_id: receipt.op_id, expected_offset: receipt.input_offset)
+
     assert duplicate.input_offset == receipt.input_offset
-    assert {:error, %Error{code: :invalid_spec}} = Sub.write(h, "different", op_id: receipt.op_id, expected_offset: receipt.input_offset)
+
+    assert {:error, %Error{code: :invalid_spec}} =
+             Sub.write(h, "different",
+               op_id: receipt.op_id,
+               expected_offset: receipt.input_offset
+             )
+
     assert {:ok, _} = Sub.close_stdin(h)
     assert {:ok, _} = Sub.close_stdin(h)
     assert {:error, %Error{code: :stdin_closed}} = Sub.write(h, <<1>>)
@@ -32,13 +41,25 @@ defmodule Sub.IOTest do
   test "replace environment is exact and does not inject PATH" do
     env = %{"SUB_VALUE" => "value"}
     if match?({:win32, _}, :os.type()), do: assert(is_binary(System.get_env("SystemRoot")))
-    env = if match?({:win32, _}, :os.type()), do: Map.put(env, "SystemRoot", System.fetch_env!("SystemRoot")), else: env
-    assert {:ok, _, %{stdout: out}} = Sub.run(F.path(), ["env", "SUB_VALUE", "PATH"], env_mode: :replace, env: env)
+
+    env =
+      if match?({:win32, _}, :os.type()),
+        do: Map.put(env, "SystemRoot", System.fetch_env!("SystemRoot")),
+        else: env
+
+    assert {:ok, _, %{stdout: out}} =
+             Sub.run(F.path(), ["env", "SUB_VALUE", "PATH"], env_mode: :replace, env: env)
+
     assert JSON.decode!(String.trim(out)) == [["SUB_VALUE", "value"], ["PATH", nil]]
   end
 
   test "run drains both pipes beyond OS pipe buffer" do
-    assert {:ok, result, %{stdout: stdout, stderr: stderr}} = Sub.run(F.path(), ["flood", "524288"], output: %{bytes: 131072, overflow: :block}, timeout: 20_000)
+    assert {:ok, result, %{stdout: stdout, stderr: stderr}} =
+             Sub.run(F.path(), ["flood", "524288"],
+               output: %{bytes: 131_072, overflow: :block},
+               timeout: 20_000
+             )
+
     assert stdout == :binary.copy("o", 524_288)
     assert stderr == :binary.copy("e", 524_288)
     assert result.output_complete?
@@ -54,8 +75,15 @@ defmodule Sub.IOTest do
   end
 
   test "unsupported NIF request happens before touching recovery state" do
-    dir = Path.join(System.tmp_dir!(), "sub-absent-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false))
-    assert {:error, %Error{code: :nif_unavailable, detail: %{reason: :deferred}}} = Sub.spawn(F.path(), ["hold"], lifetime: :recover, state_dir: dir, transport: :nif)
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "sub-absent-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+      )
+
+    assert {:error, %Error{code: :nif_unavailable, detail: %{reason: :deferred}}} =
+             Sub.spawn(F.path(), ["hold"], lifetime: :recover, state_dir: dir, transport: :nif)
+
     refute File.exists?(dir)
   end
 end

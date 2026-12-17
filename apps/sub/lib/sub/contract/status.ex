@@ -1,17 +1,52 @@
 defmodule Sub.Contract.Status do
   @moduledoc "An observed native snapshot. A stale observation is never evidence of liveness."
   alias Sub.Contract.Result
-  defstruct [:id, :incarnation, :phase, :root_exit, :final, :event_seq, :attachment_epoch,
-             :attached?, :freshness, :accepted_input, :written_input, :stdin_closed?,
-             :streams, :retained_bytes, :pid, :containment_actual, :cleanup]
+
+  defstruct [
+    :id,
+    :incarnation,
+    :phase,
+    :root_exit,
+    :final,
+    :event_seq,
+    :attachment_epoch,
+    :attached?,
+    :freshness,
+    :accepted_input,
+    :written_input,
+    :stdin_closed?,
+    :streams,
+    :retained_bytes,
+    :pid,
+    :containment_actual,
+    :cleanup
+  ]
+
   @type t :: %__MODULE__{}
   def from_wire(m) do
-    %__MODULE__{id: Base.decode16!(m["session_id"], case: :lower), incarnation: Base.decode16!(m["incarnation"], case: :lower),
-      phase: Enum.find([:prepared, :starting, :running, :finalizing, :finalized], :unknown, &(Atom.to_string(&1) == m["phase"])),
-      root_exit: Result.exit(m["root_exit"]), final: Result.from_wire(m["final"]), event_seq: m["event_seq"],
-      attachment_epoch: Sub.Contract.Cursor.parse(m["attachment_epoch"] || "0"), attached?: m["attached"], freshness: :authoritative,
-      accepted_input: Sub.Contract.Cursor.parse(m["accepted_input"] || "0"), written_input: Sub.Contract.Cursor.parse(m["written_input"] || "0"),
-      stdin_closed?: m["stdin_closed"], streams: m["streams"], retained_bytes: m["retained_bytes"], pid: m["pid"],
-      containment_actual: Result.atom(m["containment_actual"]), cleanup: Result.cleanup(m["cleanup"])}
+    %__MODULE__{
+      id: Base.decode16!(m["session_id"], case: :lower),
+      incarnation: Base.decode16!(m["incarnation"], case: :lower),
+      phase:
+        Enum.find(
+          [:prepared, :starting, :running, :finalizing, :finalized],
+          :unknown,
+          &(Atom.to_string(&1) == m["phase"])
+        ),
+      root_exit: Result.exit(m["root_exit"]),
+      final: Result.from_wire(m["final"]),
+      event_seq: m["event_seq"],
+      attachment_epoch: Sub.Contract.Cursor.parse(m["attachment_epoch"] || "0"),
+      attached?: m["attached"],
+      freshness: :authoritative,
+      accepted_input: Sub.Contract.Cursor.parse(m["accepted_input"] || "0"),
+      written_input: Sub.Contract.Cursor.parse(m["written_input"] || "0"),
+      stdin_closed?: m["stdin_closed"],
+      streams: m["streams"],
+      retained_bytes: m["retained_bytes"],
+      pid: m["pid"],
+      containment_actual: Result.atom(m["containment_actual"]),
+      cleanup: Result.cleanup(m["cleanup"])
+    }
   end
 end

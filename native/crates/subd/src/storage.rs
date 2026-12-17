@@ -1,52 +1,388 @@
 //! Serialized storage effects. Filesystem stalls do not stop process observation or kill.
-use serde_json::{Value,json};
-use std::{collections::{BTreeMap,VecDeque},sync::mpsc::{self,Receiver,SyncSender,TrySendError},thread};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
+    thread,
+};
 use sub_platform::Spec;
 use sub_protocol::*;
-use sub_spool::{Channel,Session};
-pub type Reply=SyncSender<Vec<Frame>>;
-pub struct Output {pub channel:u8,pub data:Option<Vec<u8>>,pub error:bool,pub permit:SyncSender<()>}
-pub enum Command { Prepare{op:String,digest:String,spec:Spec}, Running(Value), Data(Output), Read(Frame,Reply), Ack(Frame,Reply), Reset, Truncate, Final(Value), Stop }
-pub enum Event { Prepared(bool), Running(bool), State(Value,u64,bool), Final(bool,Value), Overflow(&'static str) }
-pub struct Worker{tx:SyncSender<Command>,pub events:Receiver<Event>}
-impl Worker {
- pub fn new(session:Option<Session>,retained:bool)->Self{let(tx,rx)=mpsc::sync_channel(16);let(et,events)=mpsc::sync_channel(16);thread::spawn(move||{let mut s=Store::new(session,retained,et);while let Ok(c)=rx.recv(){if matches!(c,Command::Stop){break}s.handle(c);}});Self{tx,events}}
- pub fn send(&self,c:Command)->Result<(),Command>{self.tx.try_send(c).map_err(|e|match e{TrySendError::Full(c)|TrySendError::Disconnected(c)=>c})}
+use sub_spool::{Channel, Session};
+pub type Reply = SyncSender<Vec<Frame>>;
+pub struct Output {
+    pub channel: u8,
+    pub data: Option<Vec<u8>>,
+    pub error: bool,
+    pub permit: SyncSender<()>,
 }
-struct Store{session:Option<Session>,channels:BTreeMap<u8,Channel>,budget:u64,overflow:String,pending:VecDeque<Output>,event:SyncSender<Event>,discarding:bool}
-fn name(c:u8)->&'static str{match c{1=>"stdout",2=>"stderr",_=>"terminal"}}
+pub enum Command {
+    Prepare {
+        op: String,
+        digest: String,
+        spec: Spec,
+    },
+    Running(Value),
+    Data(Output),
+    Read(Frame, Reply),
+    Ack(Frame, Reply),
+    Reset,
+    Truncate,
+    Final(Value),
+    Stop,
+}
+pub enum Event {
+    Prepared(bool),
+    Running(bool),
+    State(Value, u64, bool),
+    Final(bool, Value),
+    Overflow(&'static str),
+}
+pub struct Worker {
+    tx: SyncSender<Command>,
+    pub events: Receiver<Event>,
+}
+impl Worker {
+    pub fn new(session: Option<Session>, retained: bool) -> Self {
+        let (tx, rx) = mpsc::sync_channel(16);
+        let (et, events) = mpsc::sync_channel(16);
+        thread::spawn(move || {
+            let mut s = Store::new(session, retained, et);
+            while let Ok(c) = rx.recv() {
+                if matches!(c, Command::Stop) {
+                    break;
+                }
+                s.handle(c);
+            }
+        });
+        Self { tx, events }
+    }
+    pub fn send(&self, c: Command) -> Result<(), Command> {
+        self.tx.try_send(c).map_err(|e| match e {
+            TrySendError::Full(c) | TrySendError::Disconnected(c) => c,
+        })
+    }
+}
+struct Store {
+    session: Option<Session>,
+    channels: BTreeMap<u8, Channel>,
+    budget: u64,
+    overflow: String,
+    pending: VecDeque<Output>,
+    event: SyncSender<Event>,
+    discarding: bool,
+}
+fn name(c: u8) -> &'static str {
+    match c {
+        1 => "stdout",
+        2 => "stderr",
+        _ => "terminal",
+    }
+}
 impl Store {
- fn new(session:Option<Session>,retained:bool,event:SyncSender<Event>)->Self{let mut channels=BTreeMap::new();if retained{if let Some(s)=&session{for(c,r)in &s.manifest.streams{let mut r=r.clone();r.state.reset_attachment();channels.insert(*c,Channel::retained(*c,s.output(),r));}}}Self{session,channels,budget:64*1024*1024,overflow:"terminate".into(),pending:VecDeque::new(),event,discarding:false}}
- fn state(&self)->Value{Value::Object(self.channels.iter().map(|(k,c)|(name(*k).into(),c.index.state.value())).collect())}
- fn physical(&self)->u64{self.channels.values().map(Channel::physical).sum()}
- fn notify(&self){let _=self.event.send(Event::State(self.state(),self.physical(),self.channels.values().all(|c|c.index.state.eof)));}
- fn publish(&mut self)->bool{if let Some(s)=&mut self.session{s.manifest.streams=self.channels.iter().map(|(k,c)|(*k,c.index.clone())).collect();s.publish().is_ok()}else{true}}
- fn prepare(&mut self,op:String,digest:String,spec:Spec)->bool{self.budget=spec.output_bytes;self.overflow=spec.overflow;let dir=self.session.as_ref().map(Session::output);if spec.terminal.is_some(){self.channels.insert(3,Channel::new(3,dir));}else{if spec.stdout=="capture"{self.channels.insert(1,Channel::new(1,dir.clone()));}if spec.stderr=="capture"{self.channels.insert(2,Channel::new(2,dir));}}if let Some(s)=&mut self.session{s.manifest.phase="starting".into();s.manifest.start_op=Some(op);s.manifest.spec_digest=Some(digest);s.manifest.metadata=spec.metadata;}self.publish()}
- fn handle(&mut self,c:Command){match c{
-  Command::Prepare{op,digest,spec}=>{let ok=self.prepare(op,digest,spec);self.notify();let _=self.event.send(Event::Prepared(ok));},
-  Command::Running(snapshot)=>{if let Some(s)=&mut self.session{s.manifest.phase="running".into();s.manifest.snapshot=snapshot;}let ok=self.publish();let _=self.event.send(Event::Running(ok));},
-  Command::Data(d)=>{self.data(d);self.notify();},
-  Command::Read(f,r)=>{let frames=self.read(&f);let _=r.send(frames);},
-  Command::Ack(f,r)=>{let frames=self.ack(&f);let _=r.send(frames);self.drain_pending();self.notify();},
-  Command::Reset=>{for c in self.channels.values_mut(){c.index.state.reset_attachment();}},
-  Command::Truncate=>{self.discarding=true;for c in self.channels.values_mut(){if !c.index.state.eof{c.index.state.eof=true;c.index.state.truncated=true;c.index.state.reason=Some("drain_timeout".into());}}while let Some(o)=self.pending.pop_front(){let _=o.permit.try_send(());}self.notify();},
-  Command::Final(mut snapshot)=>{let ok=self.channels.values().all(|c|c.flush().is_ok());snapshot["streams"]=self.state();snapshot["final"]["stream_summaries"]=self.state();snapshot["final"]["output_complete"]=json!(self.channels.values().all(|c|c.index.state.eof&&!c.index.state.truncated));if let Some(s)=&mut self.session{s.manifest.phase="finalized".into();s.manifest.snapshot=snapshot.clone();s.manifest.retention_until=Some(crate::wall_ms()+86_400_000);}let ok=ok&&self.publish();let _=self.event.send(Event::Final(ok,snapshot));},
-  Command::Stop=>{},
- }}
- fn trim(&mut self,channel:u8,through:u64)->bool{
-   let Some(c)=self.channels.get_mut(&channel)else{return false};let old=c.index.clone();c.index.state.earliest=through;let mut planned=c.index.clone();while planned.segments.front().is_some_and(|s|s.start+s.len<=through){planned.segments.pop_front();}
-   if let Some(s)=&mut self.session{s.manifest.streams=self.channels.iter().map(|(k,c)|(*k,c.index.clone())).collect();s.manifest.streams.insert(channel,planned);if s.publish().is_err(){self.channels.get_mut(&channel).unwrap().index=old;return false}}
-   let c=self.channels.get_mut(&channel).unwrap();c.index.state.earliest=old.state.earliest;c.trim(through).is_ok()
- }
- fn make_room(&mut self,n:u64)->bool{while self.physical().saturating_add(n)>self.budget{let Some((&ch,c))=self.channels.iter().filter(|(_,c)|c.physical()>0).max_by_key(|(_,c)|c.physical())else{return false};let excess=self.physical()+n-self.budget;let through=if let Some(s)=c.index.segments.front(){s.start+s.len}else{c.index.state.earliest+excess.min(c.physical())};if let Some(c)=self.channels.get_mut(&ch){c.index.state.truncated=true;c.index.state.reason=Some("drop_oldest".into());}if !self.trim(ch,through){return false}}true}
- fn data(&mut self,o:Output){let ch=o.channel;let Some(c)=self.channels.get(&ch)else{let _=o.permit.try_send(());return};if c.index.state.eof{let _=o.permit.try_send(());return}
-   if let Some(data)=&o.data{let n=data.len()as u64;let exceeds=self.physical()+n>self.budget;if !self.discarding&&exceeds&&self.overflow=="block"{self.pending.push_back(o);return}let retain=!self.discarding&&(!exceeds||self.overflow=="drop_oldest"&&self.make_room(n));let c=self.channels.get_mut(&ch).unwrap();if retain{if c.append(data).is_err(){self.discarding=true;c.index.state.truncated=true;c.index.state.reason=Some("spool_failure".into());let _=self.event.send(Event::Overflow("spool_failure"));}}else{c.discard(data.len(),"output_quota");if !self.discarding{self.discarding=true;let _=self.event.send(Event::Overflow("output_quota"));}}}else{let c=self.channels.get_mut(&ch).unwrap();c.index.state.eof=true;if o.error{c.index.state.truncated=true;c.index.state.reason=Some("read_failure".into());}}
-   let _=o.permit.try_send(());
- }
- fn drain_pending(&mut self){let n=self.pending.len();for _ in 0..n{if let Some(d)=self.pending.pop_front(){self.data(d);}}}
- fn read(&mut self,f:&Frame)->Vec<Frame>{let ch=f.payload[0];let cursor=u64::from_be_bytes(f.payload[1..9].try_into().unwrap());let bytes=u32::from_be_bytes(f.payload[9..13].try_into().unwrap())as usize;if bytes==0||bytes>131_072{return vec![f.error("invalid_spec","read","never")]}let Some(c)=self.channels.get_mut(&ch)else{return vec![f.error("unsupported_capability","read","never")]};let s=&c.index.state;if cursor>s.next{return vec![f.error("invalid_spec","read","never")]}
-   let gap=if cursor<s.earliest{Some((s.earliest,s.reason.clone().unwrap_or("acknowledged".into())))}else if cursor>=c.retained_end()&&cursor<s.next{Some((s.next,s.reason.clone().unwrap_or("discarded".into())))}else{None};if let Some((to,reason))=gap{let _=c.index.state.deliver(cursor,to);return vec![Frame::json(GAP,0,f.epoch,json!({"channel":name(ch),"from":cursor.to_string(),"to":to.to_string(),"reason":reason})),f.reply(json!({"cursor":cursor.to_string(),"next_cursor":to.to_string(),"eof":false}))]}
-   match c.read(cursor,bytes.min(CHUNK)){Ok(data)if !data.is_empty()=>{let end=cursor+data.len()as u64;let _=c.index.state.deliver(cursor,end);let mut p=vec![ch];p.extend(cursor.to_be_bytes());p.extend(data);vec![Frame{kind:OUTPUT,request:0,epoch:f.epoch,payload:p},f.reply(json!({"cursor":cursor.to_string(),"next_cursor":end.to_string(),"eof":false}))]},Ok(_)if c.index.state.eof=>vec![Frame::json(STREAM_END,0,f.epoch,json!({"channel":name(ch),"next_offset":cursor.to_string(),"status":if c.index.state.truncated{"truncated"}else{"eof"},"reason":c.index.state.reason})),f.reply(json!({"cursor":cursor.to_string(),"next_cursor":cursor.to_string(),"eof":true}))],Ok(_)=>vec![f.error("busy","read","safe")],Err(_)=>vec![f.error("output_gap","read","never")]}
- }
- fn ack(&mut self,f:&Frame)->Vec<Frame>{let ch=f.payload[0];let cursor=u64::from_be_bytes(f.payload[1..9].try_into().unwrap());let Some(c)=self.channels.get_mut(&ch)else{return vec![f.error("invalid_spec","ack","never")]};let old=c.index.state.clone();if c.index.state.acknowledge(cursor).is_err(){return vec![f.error("invalid_spec","ack","never")]}let through=cursor.max(c.index.state.earliest);if !self.trim(ch,through){self.channels.get_mut(&ch).unwrap().index.state=old;return vec![f.error("persistence_unavailable","ack","reconcile")]}vec![f.reply(json!({"ack":cursor.to_string()}))]}
+    fn new(session: Option<Session>, retained: bool, event: SyncSender<Event>) -> Self {
+        let mut channels = BTreeMap::new();
+        if retained {
+            if let Some(s) = &session {
+                for (c, r) in &s.manifest.streams {
+                    let mut r = r.clone();
+                    r.state.reset_attachment();
+                    channels.insert(*c, Channel::retained(*c, s.output(), r));
+                }
+            }
+        }
+        Self {
+            session,
+            channels,
+            budget: 64 * 1024 * 1024,
+            overflow: "terminate".into(),
+            pending: VecDeque::new(),
+            event,
+            discarding: false,
+        }
+    }
+    fn state(&self) -> Value {
+        Value::Object(
+            self.channels
+                .iter()
+                .map(|(k, c)| (name(*k).into(), c.index.state.value()))
+                .collect(),
+        )
+    }
+    fn physical(&self) -> u64 {
+        self.channels.values().map(Channel::physical).sum()
+    }
+    fn notify(&self) {
+        let _ = self.event.send(Event::State(
+            self.state(),
+            self.physical(),
+            self.channels.values().all(|c| c.index.state.eof),
+        ));
+    }
+    fn publish(&mut self) -> bool {
+        if let Some(s) = &mut self.session {
+            s.manifest.streams = self
+                .channels
+                .iter()
+                .map(|(k, c)| (*k, c.index.clone()))
+                .collect();
+            s.publish().is_ok()
+        } else {
+            true
+        }
+    }
+    fn prepare(&mut self, op: String, digest: String, spec: Spec) -> bool {
+        self.budget = spec.output_bytes;
+        self.overflow = spec.overflow;
+        let dir = self.session.as_ref().map(Session::output);
+        if spec.terminal.is_some() {
+            self.channels.insert(3, Channel::new(3, dir));
+        } else {
+            if spec.stdout == "capture" {
+                self.channels.insert(1, Channel::new(1, dir.clone()));
+            }
+            if spec.stderr == "capture" {
+                self.channels.insert(2, Channel::new(2, dir));
+            }
+        }
+        if let Some(s) = &mut self.session {
+            s.manifest.phase = "starting".into();
+            s.manifest.start_op = Some(op);
+            s.manifest.spec_digest = Some(digest);
+            s.manifest.metadata = spec.metadata;
+        }
+        self.publish()
+    }
+    fn handle(&mut self, c: Command) {
+        match c {
+            Command::Prepare { op, digest, spec } => {
+                let ok = self.prepare(op, digest, spec);
+                self.notify();
+                let _ = self.event.send(Event::Prepared(ok));
+            }
+            Command::Running(snapshot) => {
+                if let Some(s) = &mut self.session {
+                    s.manifest.phase = "running".into();
+                    s.manifest.snapshot = snapshot;
+                }
+                let ok = self.publish();
+                let _ = self.event.send(Event::Running(ok));
+            }
+            Command::Data(d) => {
+                self.data(d);
+                self.notify();
+            }
+            Command::Read(f, r) => {
+                let frames = self.read(&f);
+                let _ = r.send(frames);
+            }
+            Command::Ack(f, r) => {
+                let frames = self.ack(&f);
+                let _ = r.send(frames);
+                self.drain_pending();
+                self.notify();
+            }
+            Command::Reset => {
+                for c in self.channels.values_mut() {
+                    c.index.state.reset_attachment();
+                }
+            }
+            Command::Truncate => {
+                self.discarding = true;
+                for c in self.channels.values_mut() {
+                    if !c.index.state.eof {
+                        c.index.state.eof = true;
+                        c.index.state.truncated = true;
+                        c.index.state.reason = Some("drain_timeout".into());
+                    }
+                }
+                while let Some(o) = self.pending.pop_front() {
+                    let _ = o.permit.try_send(());
+                }
+                self.notify();
+            }
+            Command::Final(mut snapshot) => {
+                let ok = self.channels.values().all(|c| c.flush().is_ok());
+                snapshot["streams"] = self.state();
+                snapshot["final"]["stream_summaries"] = self.state();
+                snapshot["final"]["output_complete"] = json!(
+                    self.channels
+                        .values()
+                        .all(|c| c.index.state.eof && !c.index.state.truncated)
+                );
+                if let Some(s) = &mut self.session {
+                    s.manifest.phase = "finalized".into();
+                    s.manifest.snapshot = snapshot.clone();
+                    s.manifest.retention_until = Some(crate::wall_ms() + 86_400_000);
+                }
+                let ok = ok && self.publish();
+                let _ = self.event.send(Event::Final(ok, snapshot));
+            }
+            Command::Stop => {}
+        }
+    }
+    fn trim(&mut self, channel: u8, through: u64) -> bool {
+        let Some(c) = self.channels.get_mut(&channel) else {
+            return false;
+        };
+        let old = c.index.clone();
+        c.index.state.earliest = through;
+        let mut planned = c.index.clone();
+        while planned
+            .segments
+            .front()
+            .is_some_and(|s| s.start + s.len <= through)
+        {
+            planned.segments.pop_front();
+        }
+        if let Some(s) = &mut self.session {
+            s.manifest.streams = self
+                .channels
+                .iter()
+                .map(|(k, c)| (*k, c.index.clone()))
+                .collect();
+            s.manifest.streams.insert(channel, planned);
+            if s.publish().is_err() {
+                self.channels.get_mut(&channel).unwrap().index = old;
+                return false;
+            }
+        }
+        let c = self.channels.get_mut(&channel).unwrap();
+        c.index.state.earliest = old.state.earliest;
+        c.trim(through).is_ok()
+    }
+    fn make_room(&mut self, n: u64) -> bool {
+        while self.physical().saturating_add(n) > self.budget {
+            let Some((&ch, c)) = self
+                .channels
+                .iter()
+                .filter(|(_, c)| c.physical() > 0)
+                .max_by_key(|(_, c)| c.physical())
+            else {
+                return false;
+            };
+            let excess = self.physical() + n - self.budget;
+            let through = if let Some(s) = c.index.segments.front() {
+                s.start + s.len
+            } else {
+                c.index.state.earliest + excess.min(c.physical())
+            };
+            if let Some(c) = self.channels.get_mut(&ch) {
+                c.index.state.truncated = true;
+                c.index.state.reason = Some("drop_oldest".into());
+            }
+            if !self.trim(ch, through) {
+                return false;
+            }
+        }
+        true
+    }
+    fn data(&mut self, o: Output) {
+        let ch = o.channel;
+        let Some(c) = self.channels.get(&ch) else {
+            let _ = o.permit.try_send(());
+            return;
+        };
+        if c.index.state.eof {
+            let _ = o.permit.try_send(());
+            return;
+        }
+        if let Some(data) = &o.data {
+            let n = data.len() as u64;
+            let exceeds = self.physical() + n > self.budget;
+            if !self.discarding && exceeds && self.overflow == "block" {
+                self.pending.push_back(o);
+                return;
+            }
+            let retain = !self.discarding
+                && (!exceeds || self.overflow == "drop_oldest" && self.make_room(n));
+            let c = self.channels.get_mut(&ch).unwrap();
+            if retain {
+                if c.append(data).is_err() {
+                    self.discarding = true;
+                    c.index.state.truncated = true;
+                    c.index.state.reason = Some("spool_failure".into());
+                    let _ = self.event.send(Event::Overflow("spool_failure"));
+                }
+            } else {
+                c.discard(data.len(), "output_quota");
+                if !self.discarding {
+                    self.discarding = true;
+                    let _ = self.event.send(Event::Overflow("output_quota"));
+                }
+            }
+        } else {
+            let c = self.channels.get_mut(&ch).unwrap();
+            c.index.state.eof = true;
+            if o.error {
+                c.index.state.truncated = true;
+                c.index.state.reason = Some("read_failure".into());
+            }
+        }
+        let _ = o.permit.try_send(());
+    }
+    fn drain_pending(&mut self) {
+        let n = self.pending.len();
+        for _ in 0..n {
+            if let Some(d) = self.pending.pop_front() {
+                self.data(d);
+            }
+        }
+    }
+    fn read(&mut self, f: &Frame) -> Vec<Frame> {
+        let ch = f.payload[0];
+        let cursor = u64::from_be_bytes(f.payload[1..9].try_into().unwrap());
+        let bytes = u32::from_be_bytes(f.payload[9..13].try_into().unwrap()) as usize;
+        if bytes == 0 || bytes > 131_072 {
+            return vec![f.error("invalid_spec", "read", "never")];
+        }
+        let Some(c) = self.channels.get_mut(&ch) else {
+            return vec![f.error("unsupported_capability", "read", "never")];
+        };
+        let s = &c.index.state;
+        if cursor > s.next {
+            return vec![f.error("invalid_spec", "read", "never")];
+        }
+        let gap = if cursor < s.earliest {
+            Some((
+                s.earliest,
+                s.reason.clone().unwrap_or("acknowledged".into()),
+            ))
+        } else if cursor >= c.retained_end() && cursor < s.next {
+            Some((s.next, s.reason.clone().unwrap_or("discarded".into())))
+        } else {
+            None
+        };
+        if let Some((to, reason)) = gap {
+            let _ = c.index.state.deliver(cursor, to);
+            return vec![
+                Frame::json(
+                    GAP,
+                    0,
+                    f.epoch,
+                    json!({"channel":name(ch),"from":cursor.to_string(),"to":to.to_string(),"reason":reason}),
+                ),
+                f.reply(
+                    json!({"cursor":cursor.to_string(),"next_cursor":to.to_string(),"eof":false}),
+                ),
+            ];
+        }
+        match c.read(cursor,bytes.min(CHUNK)){Ok(data)if !data.is_empty()=>{let end=cursor+data.len()as u64;let _=c.index.state.deliver(cursor,end);let mut p=vec![ch];p.extend(cursor.to_be_bytes());p.extend(data);vec![Frame{kind:OUTPUT,request:0,epoch:f.epoch,payload:p},f.reply(json!({"cursor":cursor.to_string(),"next_cursor":end.to_string(),"eof":false}))]},Ok(_)if c.index.state.eof=>vec![Frame::json(STREAM_END,0,f.epoch,json!({"channel":name(ch),"next_offset":cursor.to_string(),"status":if c.index.state.truncated{"truncated"}else{"eof"},"reason":c.index.state.reason})),f.reply(json!({"cursor":cursor.to_string(),"next_cursor":cursor.to_string(),"eof":true}))],Ok(_)=>vec![f.error("busy","read","safe")],Err(_)=>vec![f.error("output_gap","read","never")]}
+    }
+    fn ack(&mut self, f: &Frame) -> Vec<Frame> {
+        let ch = f.payload[0];
+        let cursor = u64::from_be_bytes(f.payload[1..9].try_into().unwrap());
+        let Some(c) = self.channels.get_mut(&ch) else {
+            return vec![f.error("invalid_spec", "ack", "never")];
+        };
+        let old = c.index.state.clone();
+        if c.index.state.acknowledge(cursor).is_err() {
+            return vec![f.error("invalid_spec", "ack", "never")];
+        }
+        let through = cursor.max(c.index.state.earliest);
+        if !self.trim(ch, through) {
+            self.channels.get_mut(&ch).unwrap().index.state = old;
+            return vec![f.error("persistence_unavailable", "ack", "reconcile")];
+        }
+        vec![f.reply(json!({"ack":cursor.to_string()}))]
+    }
 }

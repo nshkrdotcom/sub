@@ -1,21 +1,41 @@
 defmodule Sub.Transport.Artifacts do
   @moduledoc false
   alias Sub.Contract.Error
+
   def target do
     arch = :erlang.system_info(:system_architecture) |> List.to_string()
+
     case {:os.type(), arch, :erlang.system_info(:wordsize)} do
-      {{:win32, _}, a, 8} -> if String.contains?(a, ["x86_64", "amd64"]), do: {:ok, "x86_64-pc-windows-msvc"}, else: unsupported()
-      {{:unix, :linux}, a, 8} -> if String.starts_with?(a, "x86_64") and not String.contains?(a, "musl"), do: {:ok, "x86_64-unknown-linux-gnu"}, else: unsupported()
-      _ -> unsupported()
+      {{:win32, _}, a, 8} ->
+        if String.contains?(a, ["x86_64", "amd64"]),
+          do: {:ok, "x86_64-pc-windows-msvc"},
+          else: unsupported()
+
+      {{:unix, :linux}, a, 8} ->
+        if String.starts_with?(a, "x86_64") and not String.contains?(a, "musl"),
+          do: {:ok, "x86_64-unknown-linux-gnu"},
+          else: unsupported()
+
+      _ ->
+        unsupported()
     end
   end
+
   defp unsupported, do: {:error, Error.new(:unsupported_platform, :artifact)}
+
   def executable do
     with {:ok, target} <- target(),
          priv when is_list(priv) <- :code.priv_dir(:sub),
          dir = List.to_string(priv),
          {:ok, raw} <- File.read(Path.join(dir, "installed-native.json")),
-         {:ok, %{"target" => ^target, "name" => name, "size" => size, "sha256" => hash, "protocol_major" => 1}} <- JSON.decode(raw),
+         {:ok,
+          %{
+            "target" => ^target,
+            "name" => name,
+            "size" => size,
+            "sha256" => hash,
+            "protocol_major" => 1
+          }} <- JSON.decode(raw),
          true <- name == Path.basename(name) and String.starts_with?(name, "subd-"),
          path = Path.join([dir, "native", name]),
          {:ok, %File.Stat{type: :regular, size: ^size}} <- File.lstat(path),
@@ -29,23 +49,43 @@ defmodule Sub.Transport.Artifacts do
       _ -> {:error, Error.new(:artifact_integrity, :artifact)}
     end
   end
+
   def vm_identity do
-    with {:ok, path} <- executable(), {:ok, raw} <- command(path, ["vm-identity", System.pid()]), id = String.trim(raw), true <- byte_size(id) in 1..128 do
+    with {:ok, path} <- executable(),
+         {:ok, raw} <- command(path, ["vm-identity", System.pid()]),
+         id = String.trim(raw),
+         true <- byte_size(id) in 1..128 do
       {:ok, id}
     else
-      _ -> {:error, Error.new(:unsupported_capability, :bootstrap, :never, %{reason: :vm_identity_unavailable})}
+      _ ->
+        {:error,
+         Error.new(:unsupported_capability, :bootstrap, :never, %{
+           reason: :vm_identity_unavailable
+         })}
     end
   end
+
   def probe do
-    with {:ok, path} <- executable(), {:ok, raw} <- command(path, ["probe"]), {:ok, data} <- JSON.decode(raw) do
+    with {:ok, path} <- executable(),
+         {:ok, raw} <- command(path, ["probe"]),
+         {:ok, data} <- JSON.decode(raw) do
       {:ok, data}
     else
       {:error, %Error{} = error} -> {:error, error}
       _ -> {:error, Error.new(:artifact_integrity, :probe)}
     end
   end
+
   defp command(path, args) do
-    port = Port.open({:spawn_executable, String.to_charlist(path)}, [:binary, :exit_status, :use_stdio, :hide, args: args])
+    port =
+      Port.open({:spawn_executable, String.to_charlist(path)}, [
+        :binary,
+        :exit_status,
+        :use_stdio,
+        :hide,
+        args: args
+      ])
+
     try do
       read_port(port, <<>>, System.monotonic_time(:millisecond) + 5000)
     after
@@ -54,11 +94,17 @@ defmodule Sub.Transport.Artifacts do
   rescue
     _ -> {:error, :probe_failed}
   end
+
   defp read_port(port, acc, deadline) do
     receive do
-      {^port, {:data, data}} when byte_size(acc) + byte_size(data) <= 16_384 -> read_port(port, acc <> data, deadline)
-      {^port, {:exit_status, 0}} -> {:ok, acc}
-      {^port, _} -> {:error, :probe_failed}
+      {^port, {:data, data}} when byte_size(acc) + byte_size(data) <= 16_384 ->
+        read_port(port, acc <> data, deadline)
+
+      {^port, {:exit_status, 0}} ->
+        {:ok, acc}
+
+      {^port, _} ->
+        {:error, :probe_failed}
     after
       max(deadline - System.monotonic_time(:millisecond), 0) -> {:error, :probe_timeout}
     end

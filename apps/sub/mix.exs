@@ -16,25 +16,50 @@ defmodule Sub.MixProject do
       package: [
         licenses: ["MIT"],
         links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"},
-        files: ~w(lib scripts/prerequisites.exs native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml .tool-versions native/crates/protocol native/crates/guardian-core native/crates/platform native/crates/ipc native/crates/spool native/crates/subd priv/native-manifest.json priv/artifacts mix.exs README.md LICENSE CHANGELOG.md guides NOTICE)
+        files:
+          ~w(lib scripts/prerequisites.exs native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml .tool-versions native/crates/protocol native/crates/guardian-core native/crates/platform native/crates/ipc native/crates/spool native/crates/subd priv/native-manifest.json priv/artifacts mix.exs README.md LICENSE CHANGELOG.md guides NOTICE)
       ],
       boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],
       docs: [
         main: "readme",
-        extras: ["README.md", "CHANGELOG.md", {"LICENSE", [title: "License", filename: "license"]}] ++ guides(),
-        groups_for_extras: [Introduction: ["README.md"], Guides: ~r/^guides\//, Project: ["CHANGELOG.md", "LICENSE"]],
-        groups_for_modules: ["Public API": [Sub], "Contracts and types": ~r/^Sub\.Contract\./, "Developer tooling": ~r/^Mix\.Tasks\.Sub\./]
+        extras:
+          ["README.md", "CHANGELOG.md", {"LICENSE", [title: "License", filename: "license"]}] ++
+            guides(),
+        groups_for_extras: [
+          Introduction: ["README.md"],
+          Guides: ~r/^guides\//,
+          Project: ["CHANGELOG.md", "LICENSE"]
+        ],
+        groups_for_modules: [
+          "Public API": [Sub],
+          "Contracts and types": ~r/^Sub\.Contract\./,
+          "Developer tooling": ~r/^Mix\.Tasks\.Sub\./
+        ]
       ]
     ]
   end
 
   def application do
-    [mod: {Sub.Application, []},
-     extra_applications: [:logger, :crypto, {:public_key, :optional}, {:ssl, :optional}, {:inets, :optional}]]
+    [
+      mod: {Sub.Application, []},
+      extra_applications: [
+        :logger,
+        :crypto,
+        {:public_key, :optional},
+        {:ssl, :optional},
+        {:inets, :optional}
+      ]
+    ]
   end
+
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
-  defp guides, do: Path.wildcard(Path.join(__DIR__, "guides/*.md")) |> Enum.map(&Path.relative_to(&1, __DIR__)) |> Enum.sort()
+
+  defp guides,
+    do:
+      Path.wildcard(Path.join(__DIR__, "guides/*.md"))
+      |> Enum.map(&Path.relative_to(&1, __DIR__))
+      |> Enum.sort()
 
   defp deps do
     [
@@ -46,8 +71,11 @@ defmodule Sub.MixProject do
   end
 
   defp aliases do
-    [test: [&check_prerequisites/1, "test"], "sub.prereqs": &check_prerequisites/1,
-     "hex.build": [&validate_staging/1, "hex.build"]]
+    [
+      test: [&check_prerequisites/1, "test"],
+      "sub.prereqs": &check_prerequisites/1,
+      "hex.build": [&validate_staging/1, "hex.build"]
+    ]
   end
 
   defp check_prerequisites(_args) do

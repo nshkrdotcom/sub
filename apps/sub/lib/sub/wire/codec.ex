@@ -4,6 +4,7 @@ defmodule Sub.Wire.Codec do
   def encode(value) do
     try do
       binary = JSON.encode!(value)
+
       case decode(binary) do
         {:ok, _} -> {:ok, binary}
         error -> error
@@ -12,6 +13,7 @@ defmodule Sub.Wire.Codec do
       _ -> {:error, :invalid_json}
     end
   end
+
   def decode(binary) when is_binary(binary) and byte_size(binary) <= @max do
     decoders = [
       object_start: fn old -> {depth(old) + 1, %{}} |> limit_depth() end,
@@ -28,6 +30,7 @@ defmodule Sub.Wire.Codec do
       array_finish: fn {_d, _n, list}, old -> {Enum.reverse(list), old} end,
       float: fn _ -> throw(:invalid_json) end
     ]
+
     case JSON.decode(binary, :root, decoders) do
       {value, :root, <<>>} -> {:ok, value}
       _ -> {:error, :invalid_json}
@@ -37,9 +40,11 @@ defmodule Sub.Wire.Codec do
   catch
     :invalid_json -> {:error, :invalid_json}
   end
+
   def decode(_), do: {:error, :invalid_json}
   defp depth(:root), do: 0
   defp depth(v), do: elem(v, 0)
+
   defp limit_depth(v) do
     if elem(v, 0) > 16, do: throw(:invalid_json), else: v
   end

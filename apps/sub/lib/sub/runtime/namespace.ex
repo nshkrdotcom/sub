@@ -12,21 +12,28 @@ defmodule Sub.Runtime.Namespace do
   def init(_), do: {:ok, %{id: :crypto.strong_rand_bytes(16), slots: %{}}}
   @impl true
   def handle_call(:id, _from, s), do: {:reply, s.id, s}
+
   def handle_call({:reserve, pid, bytes}, _from, s) do
     charged = Enum.sum(for {_pid, {_ref, n}} <- s.slots, do: n)
+
     if map_size(s.slots) < @slots and charged + bytes <= @budget do
       {:reply, :ok, put_in(s.slots[pid], {Process.monitor(pid), bytes})}
     else
       {:reply, {:error, Error.new(:quota_exceeded, :spawn, :safe)}, s}
     end
   end
+
   @impl true
   def handle_cast({:shrink, pid, bytes}, s) do
     case s.slots do
-      %{^pid => {ref, old}} when bytes >= 0 and bytes <= old -> {:noreply, put_in(s.slots[pid], {ref, bytes})}
-      _ -> {:noreply, s}
+      %{^pid => {ref, old}} when bytes >= 0 and bytes <= old ->
+        {:noreply, put_in(s.slots[pid], {ref, bytes})}
+
+      _ ->
+        {:noreply, s}
     end
   end
+
   @impl true
   def handle_info({:DOWN, ref, :process, pid, _}, s) do
     case s.slots do

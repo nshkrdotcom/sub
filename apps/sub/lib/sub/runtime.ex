@@ -9,16 +9,29 @@ defmodule Sub.Runtime do
   @supervisor Sub.Runtime.SessionSupervisor
   @timeout 5000
   def start_link(_) do
-    children = [{Registry, keys: :unique, name: @registry}, Namespace, {DynamicSupervisor, strategy: :one_for_one, name: @supervisor}, {Task.Supervisor, name: Sub.Runtime.TaskSupervisor, max_children: 64}]
+    children = [
+      {Registry, keys: :unique, name: @registry},
+      Namespace,
+      {DynamicSupervisor, strategy: :one_for_one, name: @supervisor},
+      {Task.Supervisor, name: Sub.Runtime.TaskSupervisor, max_children: 64}
+    ]
+
     Supervisor.start_link(children, strategy: :one_for_one, name: Sub.Runtime.Supervisor)
   end
+
   def capabilities(opts) do
     case Keyword.get(opts, :transport, Application.get_env(:sub, :transport, :port)) do
-      :nif -> {:error, Error.new(:nif_unavailable, :transport_selection, :never, %{reason: :deferred})}
-      v when v in [:port, :auto] -> with {:ok, m} <- Transport.probe(), do: {:ok, Capabilities.from_wire(m)}
-      _ -> {:error, Error.new(:invalid_spec, :transport_selection)}
+      :nif ->
+        {:error, Error.new(:nif_unavailable, :transport_selection, :never, %{reason: :deferred})}
+
+      v when v in [:port, :auto] ->
+        with {:ok, m} <- Transport.probe(), do: {:ok, Capabilities.from_wire(m)}
+
+      _ ->
+        {:error, Error.new(:invalid_spec, :transport_selection)}
     end
   end
+
   def spawn(exe, args, opts) do
     with {:ok, timeout} <- timeout(opts),
          {:ok, spec} <- Core.validate(exe, args, opts, context()),
@@ -28,29 +41,67 @@ defmodule Sub.Runtime do
       call(config.handle, :start, timeout)
     end
   end
+
   defp context do
-    %{owner: self(), id: :crypto.strong_rand_bytes(16), cwd: File.cwd!(), env: System.get_env(),
-      windows: match?({:win32, _}, :os.type()), state_dir: Application.get_env(:sub, :state_dir), transport: Application.get_env(:sub, :transport, :port)}
+    %{
+      owner: self(),
+      id: :crypto.strong_rand_bytes(16),
+      cwd: File.cwd!(),
+      env: System.get_env(),
+      windows: match?({:win32, _}, :os.type()),
+      state_dir: Application.get_env(:sub, :state_dir),
+      transport: Application.get_env(:sub, :transport, :port)
+    }
   end
+
   defp check_capabilities([], _), do: :ok
+
   defp check_capabilities(reqs, opts) do
     with {:ok, c} <- capabilities(opts) do
       if Enum.all?(reqs, fn
-           {k, v} when is_atom(k) -> Map.get(c, k) == v or (is_list(Map.get(c, k)) and v in Map.get(c, k))
-           k when is_atom(k) -> Map.get(c, k) == true
-           _ -> false
+           {k, v} when is_atom(k) ->
+             Map.get(c, k) == v or (is_list(Map.get(c, k)) and v in Map.get(c, k))
+
+           k when is_atom(k) ->
+             Map.get(c, k) == true
+
+           _ ->
+             false
          end), do: :ok, else: {:error, Error.new(:unsupported_capability, :validation)}
     end
   end
+
   defp config(%{lifetime: :terminate_on_vm_exit} = spec, _) do
-    handle = %Handle{namespace: Namespace.id(), id: spec.session_id, incarnation: :crypto.strong_rand_bytes(16)}
-    {:ok, %{handle: handle, lifetime: spec.lifetime, state_dir: nil, spec: spec, owner_death: spec.owner_death}}
+    handle = %Handle{
+      namespace: Namespace.id(),
+      id: spec.session_id,
+      incarnation: :crypto.strong_rand_bytes(16)
+    }
+
+    {:ok,
+     %{
+       handle: handle,
+       lifetime: spec.lifetime,
+       state_dir: nil,
+       spec: spec,
+       owner_death: spec.owner_death
+     }}
   end
+
   defp config(%{lifetime: :recover} = spec, timeout) do
     with {:ok, h, secret} <- Recover.launch(spec.state_dir, spec.session_id, timeout) do
-      {:ok, %{handle: h, lifetime: :recover, state_dir: spec.state_dir, secret: secret, spec: spec, owner_death: spec.owner_death}}
+      {:ok,
+       %{
+         handle: h,
+         lifetime: :recover,
+         state_dir: spec.state_dir,
+         secret: secret,
+         spec: spec,
+         owner_death: spec.owner_death
+       }}
     end
   end
+
   defp start_session(config) do
     case DynamicSupervisor.start_child(@supervisor, {Session, config}) do
       {:ok, p} -> {:ok, p}
@@ -58,13 +109,20 @@ defmodule Sub.Runtime do
       {:error, _} -> {:error, Error.new(:busy, :spawn, :safe)}
     end
   end
+
   def call(%Handle{} = h, op, timeout \\ @timeout) do
     case Registry.lookup(@registry, {h.namespace, h.id}) do
-      [{pid, {^h, slots}}] -> bounded_call(pid, slots, op, timeout)
-      [{_, _}] -> {:error, Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
-      [] -> {:error, Error.new(:not_found, :request)}
+      [{pid, {^h, slots}}] ->
+        bounded_call(pid, slots, op, timeout)
+
+      [{_, _}] ->
+        {:error, Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
+
+      [] ->
+        {:error, Error.new(:not_found, :request)}
     end
   end
+
   defp bounded_call(pid, slots, op, timeout) do
     if :atomics.add_get(slots, 1, 1) > 64 do
       :atomics.sub(slots, 1, 1)
@@ -80,52 +138,95 @@ defmodule Sub.Runtime do
       end
     end
   end
+
   def lookup(<<_::128>> = id) do
     local = Enum.find(local_handles(), &(&1.id == id))
+
     if local do
       {:ok, local}
     else
-      with {:ok, %{"entries" => [e]}} <- Recover.inspect(Application.get_env(:sub, :state_dir), id), {:ok, h, _secret} <- Recover.identity(e), do: {:ok, h}
+      with {:ok, %{"entries" => [e]}} <-
+             Recover.inspect(Application.get_env(:sub, :state_dir), id),
+           {:ok, h, _secret} <- Recover.identity(e),
+           do: {:ok, h}
     end
   end
+
   def lookup(_), do: {:error, Error.new(:invalid_spec, :recover)}
+
   def attach(%Handle{} = h, opts) do
     with {:ok, timeout} <- timeout(opts) do
       case call(h, {:attach, opts}, timeout) do
         {:error, %Error{code: :not_found}} ->
           dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir))
+
           with {:ok, %{"entries" => [e]}} <- Recover.inspect(dir, h.id, timeout),
                {:ok, ^h, secret} <- Recover.identity(e),
-               {:ok, _} <- start_session(%{handle: h, lifetime: :recover, state_dir: dir, secret: secret}) do
+               {:ok, _} <-
+                 start_session(%{handle: h, lifetime: :recover, state_dir: dir, secret: secret}) do
             call(h, {:attach, opts}, timeout)
           else
-            {:ok, _, _} -> {:error, Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
-            {:error, _} = e -> e
-            _ -> {:error, Error.new(:not_found, :attach)}
+            {:ok, _, _} ->
+              {:error,
+               Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
+
+            {:error, _} = e ->
+              e
+
+            _ ->
+              {:error, Error.new(:not_found, :attach)}
           end
-        result -> result
+
+        result ->
+          result
       end
     end
   end
+
   def local_handles do
-    Registry.select(@registry, [{{{:"$1", :"$2"}, :_, {:"$3", :_}}, [], [:"$3"]}]) |> Enum.filter(&is_struct(&1, Handle))
+    Registry.select(@registry, [{{{:"$1", :"$2"}, :_, {:"$3", :_}}, [], [:"$3"]}])
+    |> Enum.filter(&is_struct(&1, Handle))
   end
+
   def list(opts) do
     with {:ok, timeout} <- timeout(opts) do
-      local = Enum.map(local_handles(), fn h ->
-        case call(h, :status, timeout) do
-          {:ok, s} -> %RecoveryEntry{id: h.id, incarnation: h.incarnation, outcome: if(s.final, do: :finished, else: :running), snapshot: s, result: s.final, cleanup: s.cleanup, freshness: s.freshness, attachment: :attached}
-          {:error, e} -> %RecoveryEntry{id: h.id, incarnation: h.incarnation, outcome: :unreachable, reason: e.code, freshness: :stale}
-        end
-      end)
+      local =
+        Enum.map(local_handles(), fn h ->
+          case call(h, :status, timeout) do
+            {:ok, s} ->
+              %RecoveryEntry{
+                id: h.id,
+                incarnation: h.incarnation,
+                outcome: if(s.final, do: :finished, else: :running),
+                snapshot: s,
+                result: s.final,
+                cleanup: s.cleanup,
+                freshness: s.freshness,
+                attachment: :attached
+              }
+
+            {:error, e} ->
+              %RecoveryEntry{
+                id: h.id,
+                incarnation: h.incarnation,
+                outcome: :unreachable,
+                reason: e.code,
+                freshness: :stale
+              }
+          end
+        end)
+
       dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir))
+
       if dir do
-        with {:ok, report} <- Recover.report(dir, timeout), do: {:ok, Enum.uniq_by(local ++ report.entries, &{&1.id, &1.incarnation})}
+        with {:ok, report} <- Recover.report(dir, timeout),
+             do: {:ok, Enum.uniq_by(local ++ report.entries, &{&1.id, &1.incarnation})}
       else
         {:ok, local}
       end
     end
   end
+
   def recover(opts) do
     with {:ok, timeout} <- timeout(opts),
          dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir)),
@@ -134,33 +235,54 @@ defmodule Sub.Runtime do
       {:ok, %{report | entries: entries}}
     end
   end
-  defp recover_entry(%RecoveryEntry{outcome: outcome, id: id, incarnation: inc} = entry, namespace, dir, opts, timeout)
+
+  defp recover_entry(
+         %RecoveryEntry{outcome: outcome, id: id, incarnation: inc} = entry,
+         namespace,
+         dir,
+         opts,
+         timeout
+       )
        when outcome in [:running, :finished, :unreachable] and is_binary(id) and is_binary(inc) do
     h = %Handle{namespace: namespace, id: id, incarnation: inc}
 
     # A local controller or retained reader may itself hold the session lock.
     # Query its authenticated connection before attempting any replacement attach.
     case call(h, :recovery_observation, timeout) do
-      {:ok, status} -> recover_observed(entry, status)
+      {:ok, status} ->
+        recover_observed(entry, status)
+
       {:error, _} when outcome in [:running, :finished] ->
         case attach(h, Keyword.merge(opts, state_dir: dir, owner: nil)) do
           {:ok, status} -> recover_observed(entry, status)
           {:error, e} -> %{entry | outcome: :unreachable, reason: e.code, freshness: :stale}
         end
-      {:error, _} -> entry
+
+      {:error, _} ->
+        entry
     end
   end
+
   defp recover_entry(entry, _namespace, _dir, _opts, _timeout), do: entry
 
   defp recover_observed(entry, %Sub.Contract.Status{} = status) do
-    {outcome, reason} = case status do
-      %{phase: :finalized, final: %Sub.Contract.Result{}} -> {:finished, nil}
-      %{phase: phase} when phase in [:running, :finalizing] -> {:running, nil}
-      _ -> {:outcome_unknown, :preparing}
-    end
+    {outcome, reason} =
+      case status do
+        %{phase: :finalized, final: %Sub.Contract.Result{}} -> {:finished, nil}
+        %{phase: phase} when phase in [:running, :finalizing] -> {:running, nil}
+        _ -> {:outcome_unknown, :preparing}
+      end
 
-    %{entry | outcome: outcome, reason: reason, snapshot: status, result: status.final,
-      freshness: status.freshness, cleanup: status.cleanup, attachment: :attached}
+    %{
+      entry
+      | outcome: outcome,
+        reason: reason,
+        snapshot: status,
+        result: status.final,
+        freshness: status.freshness,
+        cleanup: status.cleanup,
+        attachment: :attached
+    }
   end
 
   def monitor_call(ref, op) do
@@ -169,9 +291,14 @@ defmodule Sub.Runtime do
       [] -> :ok
     end
   end
+
   def timeout(opts) when is_list(opts) do
     t = Keyword.get(opts, :timeout, @timeout)
-    if is_integer(t) and t > 0 and t <= 60_000, do: {:ok, t}, else: {:error, Error.new(:invalid_spec, :validation, :never, %{field: :timeout})}
+
+    if is_integer(t) and t > 0 and t <= 60_000,
+      do: {:ok, t},
+      else: {:error, Error.new(:invalid_spec, :validation, :never, %{field: :timeout})}
   end
+
   def timeout(_), do: {:error, Error.new(:invalid_spec, :validation)}
 end

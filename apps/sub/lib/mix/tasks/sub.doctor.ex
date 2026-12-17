@@ -6,10 +6,12 @@ defmodule Mix.Tasks.Sub.Doctor do
   def run(args) do
     {opts, [], []} = OptionParser.parse(args, strict: [state_dir: :string])
     Mix.Task.run("app.start")
+
     case Sub.capabilities() do
       {:ok, caps} -> Mix.shell().info(inspect(caps, pretty: true))
       {:error, e} -> Mix.raise(Exception.message(e))
     end
+
     if dir = Keyword.get(opts, :state_dir) || Application.get_env(:sub, :state_dir) do
       Mix.Tasks.Sub.Recover.report(dir)
     end

@@ -9,7 +9,7 @@ defmodule Sub.VMLossTest do
     on_exit(fn -> File.rm_rf!(dir) end)
     lock = Path.join(dir, "workload.lock")
     unused = Path.join(dir, "unused-state")
-    {port, _id} = external_beam(lock, [state_dir: unused, cancel_plan: [kill: 0]])
+    {port, _id} = external_beam(lock, state_dir: unused, cancel_plan: [kill: 0])
     assert lock_status(lock) == "held"
     halt_vm(port)
     await_lock(lock, "free", System.monotonic_time(:millisecond) + 20_000)
@@ -21,7 +21,7 @@ defmodule Sub.VMLossTest do
     on_exit(fn -> File.rm_rf!(dir) end)
     lock = Path.join(dir, "workload.lock")
     state = Path.join(dir, "state")
-    {port, h} = external_beam(lock, [lifetime: :recover, state_dir: state, owner_death: :detach])
+    {port, h} = external_beam(lock, lifetime: :recover, state_dir: state, owner_death: :detach)
     on_exit(fn -> F.cleanup(h, state_dir: state) end)
     assert lock_status(lock) == "held"
     halt_vm(port)
@@ -35,6 +35,7 @@ defmodule Sub.VMLossTest do
 
   defp external_beam(lock, opts) do
     payload = inspect({F.path(), lock, opts}, limit: :infinity, printable_limit: :infinity)
+
     script = """
     {:ok, _} = Application.ensure_all_started(:sub)
     {exe, lock, opts} = #{payload}
@@ -49,39 +50,70 @@ defmodule Sub.VMLossTest do
     IO.gets("")
     System.halt(99)
     """
+
     erl = System.find_executable("erl") || raise "erl not found"
     paths = Enum.flat_map(:code.get_path(), fn p -> ["-pa", List.to_string(p)] end)
-    port = Port.open({:spawn_executable, String.to_charlist(erl)}, [:binary, :use_stdio, :exit_status, :stderr_to_stdout, :hide, args: ["-noshell"] ++ paths ++ ["-s", "elixir", "start_cli", "-extra", "-e", script]])
+
+    port =
+      Port.open({:spawn_executable, String.to_charlist(erl)}, [
+        :binary,
+        :use_stdio,
+        :exit_status,
+        :stderr_to_stdout,
+        :hide,
+        args: ["-noshell"] ++ paths ++ ["-s", "elixir", "start_cli", "-extra", "-e", script]
+      ])
+
     on_exit(fn -> if Port.info(port), do: Port.close(port) end)
     await_ready(port, "", System.monotonic_time(:millisecond) + 30_000)
   end
+
   defp await_ready(port, buffer, deadline) do
     case Regex.run(~r/SUB_READY ([A-Za-z0-9+\/=]+)\r?\n/, buffer) do
-      [_, data] -> {port, struct!(Sub.Contract.Handle, :erlang.binary_to_term(Base.decode64!(data), [:safe]))}
+      [_, data] ->
+        {port,
+         struct!(Sub.Contract.Handle, :erlang.binary_to_term(Base.decode64!(data), [:safe]))}
+
       nil ->
         receive do
-          {^port, {:data, data}} when byte_size(buffer) + byte_size(data) < 65536 -> await_ready(port, buffer <> data, deadline)
-          {^port, {:exit_status, code}} -> flunk("external BEAM exited before readiness: #{code}\n#{buffer}")
+          {^port, {:data, data}} when byte_size(buffer) + byte_size(data) < 65536 ->
+            await_ready(port, buffer <> data, deadline)
+
+          {^port, {:exit_status, code}} ->
+            flunk("external BEAM exited before readiness: #{code}\n#{buffer}")
         after
-          max(deadline - System.monotonic_time(:millisecond), 0) -> flunk("external BEAM readiness deadline")
+          max(deadline - System.monotonic_time(:millisecond), 0) ->
+            flunk("external BEAM readiness deadline")
         end
     end
   end
+
   defp halt_vm(port) do
     assert Port.command(port, "halt\n")
     assert_receive {^port, {:exit_status, 99}}, 15_000
   end
+
   defp lock_status(path) do
     assert {text, 0} = System.cmd(F.path(), ["lock-status", path])
     String.trim(text)
   end
+
   defp await_lock(path, expected, deadline) do
     observed = lock_status(path)
+
     cond do
-      observed == expected -> :ok
-      System.monotonic_time(:millisecond) >= deadline -> flunk("workload lock remains #{observed}")
+      observed == expected ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        flunk("workload lock remains #{observed}")
+
       true ->
-        receive do after 20 -> :ok end
+        receive do
+        after
+          20 -> :ok
+        end
+
         await_lock(path, expected, deadline)
     end
   end
