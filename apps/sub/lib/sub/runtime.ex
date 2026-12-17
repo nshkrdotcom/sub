@@ -183,29 +183,38 @@ defmodule Sub.Runtime do
 
       case call(h, {:attach, opts}, timeout) do
         {:error, %Error{code: :not_found}} ->
-          dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir))
-
-          with {:ok, remaining} <- remaining(deadline),
-               {:ok, %{"entries" => [e]}} <- Recover.inspect(dir, h.id, remaining),
-               {:ok, ^h, secret} <- Recover.identity(e),
-               :ok <- ensure_session(h, dir, secret),
-               {:ok, remaining} <- remaining(deadline) do
-            call(h, {:attach, opts}, remaining)
+          # The direct namespace is VM-local. A forgotten or expired direct
+          # handle must never enter discovery, even with a configured state dir.
+          if h.namespace == Namespace.id() do
+            {:error, Error.new(:not_found, :attach)}
           else
-            {:ok, _, _} ->
-              {:error,
-               Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
-
-            {:error, _} = e ->
-              e
-
-            _ ->
-              {:error, Error.new(:not_found, :attach)}
+            attach_recovered(h, opts, deadline)
           end
 
         result ->
           result
       end
+    end
+  end
+
+  defp attach_recovered(h, opts, deadline) do
+    dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir))
+
+    with {:ok, remaining} <- remaining(deadline),
+         {:ok, %{"entries" => [e]}} <- Recover.inspect(dir, h.id, remaining),
+         {:ok, ^h, secret} <- Recover.identity(e),
+         :ok <- ensure_session(h, dir, secret),
+         {:ok, remaining} <- remaining(deadline) do
+      call(h, {:attach, opts}, remaining)
+    else
+      {:ok, _, _} ->
+        {:error, Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
+
+      {:error, _} = e ->
+        e
+
+      _ ->
+        {:error, Error.new(:not_found, :attach)}
     end
   end
 

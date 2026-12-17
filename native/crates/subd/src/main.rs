@@ -1,5 +1,7 @@
 //! Native executable: direct owner, detached guardian, relay, and administration.
 mod connection;
+#[cfg(test)]
+mod crash_tests;
 mod storage;
 use serde_json::{Value, json};
 use std::{
@@ -559,6 +561,8 @@ impl Engine {
         let chunk = spec.output_bytes.min(CHUNK as u64).max(1) as usize;
         match sub_platform::spawn(&spec, |ch, reader| self.spawn_reader(ch, reader, chunk)) {
             Ok(p) => {
+                #[cfg(test)]
+                crash_tests::gate("root_created", Some(p.child.pid()));
                 self.started = Some(Instant::now());
                 self.started_wall = wall_ms();
                 self.last_activity = Instant::now();

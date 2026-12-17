@@ -135,7 +135,8 @@ secret is not included in public entries.
 Before replacing a deployed native executable, retain its verified installed
 bytes with `mix sub.artifacts --retain DIRECTORY`. The directory must be an
 administrator-controlled location outside recovery storage. The task creates a
-version/target/digest-specific executable and emits a JSON descriptor. Supply
+target/digest-specific executable (`TARGET/SHA256/subd` or `subd.exe`) and
+emits a JSON descriptor that also pins its package version. Supply
 these descriptors from trusted deployment configuration as a list under the
 `:sub` application's `:retained_native_helpers` key. Each descriptor must have
 exactly the emitted string-key fields, including its absolute `path`. Retain

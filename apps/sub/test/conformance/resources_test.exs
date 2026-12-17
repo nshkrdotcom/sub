@@ -34,6 +34,28 @@ defmodule Sub.ResourcesTest do
     end
   end
 
+  test "native resource census samples the BEAM and an exact running fixture" do
+    h = F.session(["hold"])
+    F.read_until(h, :stdout, "READY")
+    assert {:ok, pid} = Sub.os_pid(h)
+    assert {:ok, helper} = Sub.Transport.artifact()
+
+    assert {raw, 0} =
+             System.cmd(F.path(), ["process-census", System.pid(), helper, F.path()])
+
+    assert %{"beam" => beam, "fixtures" => fixtures, "helpers" => [_ | _]} = JSON.decode!(raw)
+    assert beam["pid"] == String.to_integer(System.pid())
+    assert is_integer(beam["rss_bytes"]) and beam["rss_bytes"] > 0
+    assert is_integer(beam["threads"]) and beam["threads"] > 0
+    workload = Enum.find(fixtures, &(&1["pid"] == pid))
+    assert %{"pid" => ^pid} = workload
+    assert is_integer(workload["rss_bytes"]) and workload["rss_bytes"] > 0
+    assert is_integer(workload["threads"]) and workload["threads"] > 0
+    field = if match?({:win32, _}, :os.type()), do: "handles", else: "file_descriptors"
+    assert is_integer(beam[field]) and beam[field] > 0
+    assert is_integer(workload[field]) and workload[field] > 0
+  end
+
   test "requested memory limit rejects an actual allocation above the limit" do
     assert {:ok, result, %{stdout: output}} =
              Sub.run(F.path(), ["memory-limit"], limits: %{memory_bytes: 128 * 1024 * 1024})

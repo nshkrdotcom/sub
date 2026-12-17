@@ -294,7 +294,13 @@ impl Store {
     fn handle(&mut self, c: Command) {
         match c {
             Command::Prepare { op, digest, spec } => {
+                #[cfg(test)]
+                crate::crash_tests::gate("starting_before", None);
                 let ok = self.prepare(op, digest, *spec);
+                #[cfg(test)]
+                if ok {
+                    crate::crash_tests::gate("starting_published", None);
+                }
                 self.notify(None);
                 let _ = self.event.send(Event::Prepared(ok));
             }
@@ -308,6 +314,10 @@ impl Store {
                     s.manifest.snapshot = snapshot;
                 }
                 let ok = self.publish(1);
+                #[cfg(test)]
+                if ok {
+                    crate::crash_tests::gate("running_published", None);
+                }
                 let _ = self.event.send(Event::Running(ok));
             }
             Command::Data(d) => {
@@ -410,6 +420,10 @@ impl Store {
                 } else {
                     ok
                 };
+                #[cfg(test)]
+                if ok {
+                    crate::crash_tests::gate("final_published", None);
+                }
                 let _ = self.event.send(Event::Final(ok, snapshot));
             }
             Command::Stop => {}

@@ -423,7 +423,11 @@ defmodule Sub.Mix.Native do
          true <- is_integer(size) and size in 1..@max_bytes,
          true <- version == version() do
       binary = verify!(Path.join([priv(), "native", name]), installed)
-      path = Path.join([Path.expand(directory), version, target, hash, name])
+      # The digest already selects the exact build. Do not repeat it in the
+      # filename: Windows executable launch can fail on otherwise valid long
+      # paths even when the filesystem APIs accepted the copy.
+      filename = if target == "x86_64-pc-windows-msvc", do: "subd.exe", else: "subd"
+      path = Path.join([Path.expand(directory), target, hash, filename])
       File.mkdir_p!(Path.dirname(path))
       unless present?(path), do: atomic!(path, binary)
       verify!(path, installed)

@@ -1,4 +1,5 @@
 //! Deterministic native subprocess used by conformance tests.
+mod census;
 use fs2::FileExt;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, Read, Write};
@@ -48,6 +49,28 @@ fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("version") => println!("sub-fixture {}", env!("CARGO_PKG_VERSION")),
+        Some("process-census") => {
+            let missing =
+                || io::Error::new(io::ErrorKind::InvalidInput, "invalid census arguments");
+            let beam = args
+                .next()
+                .ok_or_else(missing)?
+                .parse::<u32>()
+                .map_err(|_| missing())?;
+            let helper = args.next().ok_or_else(missing)?;
+            let fixture = args.next().ok_or_else(missing)?;
+            if args.next().is_some() {
+                return Err(missing());
+            }
+            println!(
+                "{}",
+                census::sample(
+                    beam,
+                    std::path::Path::new(&helper),
+                    std::path::Path::new(&fixture)
+                )?
+            );
+        }
         Some("echo") => {
             let mut buf = [0; 4096];
             let mut input = io::stdin().lock();

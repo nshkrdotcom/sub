@@ -139,7 +139,7 @@ exact build identity, individual direct/recoverable samples, separate write
 acceptance/completion observations, first observed byte after input submission,
 per-stream read/ACK rates, live and final native statistics, live reconnect and
 replay, retained-reader attachment, cancellation under saturated output, batch
-percentiles and BEAM resource/scheduler counters. The echo fixtures check
+percentiles and BEAM resource/scheduler/mailbox counters. The echo fixtures check
 independent output hashes and monotonic cursors, and terminal cleanup must
 release the native namespace charges. The first-byte measurement includes the
 first write completion observation; it is not an isolated kernel latency.
@@ -154,3 +154,30 @@ and review quiescent counters and native OS process/handle/thread observations
 before qualifying memory budgets, tail latencies or soak duration. The workload
 uses no fixed-delay readiness assumptions and never removes unresolved native
 recovery evidence.
+
+
+The native fixture sampler reports resident bytes and thread counts for the
+BEAM and visible live processes whose executable paths match the installed
+helper or workload fixture. Linux additionally reports open file descriptor
+counts; Windows reports process handle counts. Individual unavailable counters
+are null. The workload requires a valid BEAM observation, records the exact
+live echo workload, and waits for the matching helper and fixture processes to
+exit after each batch. The census excludes the sampler itself and never emits
+command lines, environment variables or executable paths. Run without other
+workloads using the same exact executable paths. This is a bounded local
+observation, not a system-wide leak detector: inaccessible processes, renamed
+images and other executable builds are outside its visibility.
+
+## Native crash tests
+
+The native reactor/storage test executable exercises separate-process guardian
+termination at five controlled boundaries: before starting publication, after
+starting publication, after root creation, after running publication and after
+final publication. The private gate and workload witness are compiled only in
+the test executable. The parent kills its exact child process while the gate
+is held and checks the unchanged durable record, refusal of duplicate session
+creation, conservative recovery classification, exact root termination when
+applicable and retained output for a confirmed final record. Unresolved records
+cannot be forgotten through the native store. These tests do not exercise the
+wire handshake, power failure, host reboot, the platform-internal creation or
+resume window, or every descendant containment condition.

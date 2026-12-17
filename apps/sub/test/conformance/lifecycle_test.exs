@@ -25,6 +25,18 @@ defmodule Sub.LifecycleTest do
     refute File.exists?(dir)
   end
 
+  test "forgotten direct handles cannot enter native recovery discovery" do
+    dir = F.recovery_dir()
+    h = F.session(["hold"], state_dir: dir)
+    assert {_, _} = F.read_until(h, :stdout, "READY")
+    assert {:ok, _} = Sub.close_stdin(h)
+    assert {:ok, %{cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 10_000)
+    assert :ok = Sub.forget(h)
+    assert {:error, %Error{code: :not_found}} = Sub.attach(h)
+    assert {:error, %Error{code: :not_found}} = Sub.attach(h, state_dir: dir)
+    refute File.exists?(dir)
+  end
+
   test "monitors bound delivery and final result is queryable" do
     h = F.session(["hold"])
     assert {_, _} = F.read_until(h, :stdout, "READY")

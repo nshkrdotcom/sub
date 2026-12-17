@@ -32,6 +32,7 @@ defmodule Sub.Dev.Profile do
     })
 
     check_retention_tool(target)
+    emit(%{event: :quiescent_baseline, resources: quiescent()})
     payload = :binary.copy(:binary.list_to_bin(Enum.to_list(0..255)), div(size, 256))
     started = System.monotonic_time(:second)
     batches(payload, count, seconds, started, 1)
@@ -79,6 +80,7 @@ defmodule Sub.Dev.Profile do
       batch: batch,
       before: before,
       after: beam(),
+      quiescent_resources: quiescent(),
       elapsed_seconds: System.monotonic_time(:second) - started
     })
 
@@ -161,6 +163,9 @@ defmodule Sub.Dev.Profile do
         end)
 
       {:ok, sample} = Sub.stats(h)
+      resources = native_resources()
+      true = Enum.any?(resources["fixtures"], &(&1["pid"] == pid))
+      true = resources["helpers"] != []
 
       {{:ok, final}, finalize_us} =
         timed(fn ->
@@ -222,6 +227,7 @@ defmodule Sub.Dev.Profile do
         per_stream: stream_rates,
         read_ack_bytes_per_second: div(size * 2 * 1_000_000, max(1, read_us)),
         native_live: sample.fields,
+        native_resources: resources,
         native_final: final.native_stats
       }
     end)
@@ -263,6 +269,7 @@ defmodule Sub.Dev.Profile do
                                                                                            spawn_us ->
       {"R", 1} = F.read_until(h, :stdout, "R")
       sample = await_full(h, System.monotonic_time(:millisecond) + 5000)
+      resources = native_resources()
 
       {{:ok, final}, cancel_us} =
         timed(fn ->
@@ -281,6 +288,7 @@ defmodule Sub.Dev.Profile do
         spawn_us: spawn_us,
         cancel_to_final_us: cancel_us,
         native_saturated: sample,
+        native_resources: resources,
         native_final: final.native_stats
       }
     end)
@@ -299,6 +307,43 @@ defmodule Sub.Dev.Profile do
     end
   end
 
+  # The sampler is a test fixture, not a runtime dependency. It matches the
+  # exact installed helper and fixture paths, excluding its own process.
+  defp native_resources do
+    {:ok, helper} = Sub.Transport.artifact()
+    {raw, 0} = System.cmd(F.path(), ["process-census", System.pid(), helper, F.path()])
+    resources = JSON.decode!(raw)
+    %{"beam" => %{"pid" => pid, "rss_bytes" => rss, "threads" => threads}} = resources
+    true = pid == String.to_integer(System.pid())
+    true = is_integer(rss) and rss > 0 and is_integer(threads) and threads > 0
+    field = if match?({:win32, _}, :os.type()), do: "handles", else: "file_descriptors"
+    true = is_integer(resources["beam"][field]) and resources["beam"][field] > 0
+    resources
+  end
+
+  defp quiescent do
+    await_quiescence(System.monotonic_time(:millisecond) + 15_000)
+  end
+
+  defp await_quiescence(deadline) do
+    resources = native_resources()
+
+    cond do
+      resources["helpers"] == [] and resources["fixtures"] == [] and
+          resources["unresolved_candidates"] == 0 ->
+        {:ok, []} = Sub.list()
+        resources
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        emit(%{event: :resource_quiescence_failed, resources: resources})
+        raise "native helper or workload processes remain after the quiescence deadline"
+
+      true ->
+        :erlang.yield()
+        await_quiescence(deadline)
+    end
+  end
+
   defp timed(fun) do
     start = System.monotonic_time(:microsecond)
     result = fun.()
@@ -308,7 +353,17 @@ defmodule Sub.Dev.Profile do
   defp beam do
     :erlang.garbage_collect()
 
+    {queued, largest} =
+      Enum.reduce(Process.list(), {0, 0}, fn pid, {total, maximum} ->
+        case Process.info(pid, :message_queue_len) do
+          {:message_queue_len, count} -> {total + count, max(maximum, count)}
+          nil -> {total, maximum}
+        end
+      end)
+
     %{
+      mailbox_messages: queued,
+      largest_mailbox_messages: largest,
       memory_bytes: Map.new(:erlang.memory()),
       processes: :erlang.system_info(:process_count),
       ports: :erlang.system_info(:port_count),

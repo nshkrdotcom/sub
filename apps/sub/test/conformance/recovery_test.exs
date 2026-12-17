@@ -332,6 +332,19 @@ defmodule Sub.RecoveryTest do
              )
   end
 
+  test "retention tooling publishes a compact executable path usable by the native launcher" do
+    dir = F.state_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    assert {:ok, target} = Transport.target()
+    descriptor = Sub.Mix.Native.retain!(dir, target)
+    pin = Map.delete(descriptor, "path")
+    path = descriptor["path"]
+    filename = if target == "x86_64-pc-windows-msvc", do: "subd.exe", else: "subd"
+    assert path == Path.join([Path.expand(dir), target, pin["sha256"], filename])
+    assert {:ok, ^path} = Sub.Transport.Artifacts.retained_executable(pin, [descriptor], 5000)
+    assert ^descriptor = Sub.Mix.Native.retain!(dir, target)
+  end
+
   test "recoverable records expose build provenance without exposing credentials" do
     dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)

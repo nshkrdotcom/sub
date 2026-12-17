@@ -1983,6 +1983,48 @@ mod tests {
     }
 
     #[test]
+    fn default_namespace_reserves_thirty_two_records_and_rejects_the_next() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut sessions: Vec<_> = (0..32).map(|_| create(&ns, 100).unwrap()).collect();
+        let deadline = || Instant::now() + std::time::Duration::from_secs(15);
+        let report = ns.maintenance(100, deadline(), true).unwrap();
+        assert_eq!(report["reserved_records"], 32);
+        assert_eq!(report["locked_records"], 32);
+        assert_eq!(report["logical_charge_bytes"], DISK_QUOTA);
+        assert_eq!(
+            create(&ns, 100).err().unwrap().to_string(),
+            "quota_exceeded"
+        );
+
+        // Releasing the lifetime lock alone is not a durable cleanup proof.
+        let first = sessions.pop().unwrap();
+        let id = first.manifest.session_id.clone();
+        let inc = first.manifest.incarnation.clone();
+        drop(first);
+        assert_eq!(
+            create(&ns, 100).err().unwrap().to_string(),
+            "quota_exceeded"
+        );
+        ns.forget(&id, &inc).unwrap();
+        sessions.push(create(&ns, 100).unwrap());
+        assert_eq!(
+            ns.maintenance(100, deadline(), true).unwrap()["logical_charge_bytes"],
+            DISK_QUOTA
+        );
+        for session in sessions {
+            let id = session.manifest.session_id.clone();
+            let inc = session.manifest.incarnation.clone();
+            drop(session);
+            ns.forget(&id, &inc).unwrap();
+        }
+        let report = ns.maintenance(100, deadline(), true).unwrap();
+        assert_eq!(report["records"], 0);
+        assert_eq!(report["logical_charge_bytes"], 0);
+        assert_eq!(report["physical_charge_bytes"], 0);
+    }
+
+    #[test]
     fn configured_capacity_is_persisted_and_cannot_change_with_records() {
         let root = TestRoot::new();
         let small = Capacity {

@@ -114,6 +114,9 @@ defmodule Sub.Transport.Artifacts do
       {:error, %Error{} = error} ->
         {:error, error}
 
+      {:error, reason} when reason in [:probe_failed, :probe_timeout] ->
+        {:error, Error.new(:artifact_integrity, :artifact, :never, %{reason: reason})}
+
       _ ->
         {:error, Error.new(:artifact_integrity, :artifact, :never, %{reason: :retained_helper})}
     end
@@ -139,9 +142,9 @@ defmodule Sub.Transport.Artifacts do
          target
        )
        when pin_target == target and map_size(pin) == 6 and is_binary(version) and
-              byte_size(version) in 1..64 and
+              byte_size(version) >= 1 and byte_size(version) <= 64 and
               is_binary(hash) and byte_size(hash) == 64 and is_integer(size) and
-              size in 1..(64 * 1024 * 1024) do
+              size >= 1 and size <= 64 * 1024 * 1024 do
     Regex.match?(~r/\A[A-Za-z0-9.+-]+\z/, version) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash)
   end
 
