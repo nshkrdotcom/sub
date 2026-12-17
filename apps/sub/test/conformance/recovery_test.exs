@@ -1,7 +1,7 @@
 defmodule Sub.RecoveryTest do
   use ExUnit.Case, async: true
   alias Sub.Test.Fixture, as: F
-  alias Sub.Contract.Error
+  alias Sub.Contract.{Error, ReadResult}
   @moduletag :conformance
 
   test "recoverable detach and reattach keep incarnation and replay unacknowledged bytes" do
@@ -10,15 +10,15 @@ defmodule Sub.RecoveryTest do
     h = F.session(["echo"], lifetime: :recover, state_dir: dir)
     bytes = <<0, 255, 1, 13, 10>>
     F.send_bytes(h, bytes)
-    assert {:ok, first} = Sub.read(h, :stdout, 0)
-    assert first.data == bytes
+    expected_cursor = byte_size(bytes)
+    assert {^bytes, ^expected_cursor} = read_unacked(h, expected_cursor, 2)
     assert :ok = Sub.detach(h)
     assert {:ok, _} = Sub.attach(h, state_dir: dir, takeover: true, owner: nil)
-    assert {:ok, replay} = Sub.read(h, :stdout, 0)
-    assert replay.data == bytes
-    assert :ok = Sub.ack(h, :stdout, replay.next_cursor)
+    assert {^bytes, ^expected_cursor} = read_unacked(h, expected_cursor)
+    assert :ok = Sub.ack(h, :stdout, expected_cursor)
     assert {:ok, _} = Sub.close_stdin(h)
     assert F.read_all(h, :stderr) == bytes
+    assert F.read_all(h, :stdout, expected_cursor) == <<>>
     assert {:ok, result} = Sub.wait(h, timeout: 10_000)
     assert result.incarnation == h.incarnation
     assert {:ok, before_recovery} = Sub.status(h)
@@ -39,15 +39,16 @@ defmodule Sub.RecoveryTest do
     h = F.session(["echo"], lifetime: :recover, state_dir: dir)
     bytes = <<0, 255, 13, 10, 1>>
     F.send_bytes(h, bytes)
-    assert {:ok, first} = Sub.read(h, :stdout, 0)
-    assert first.data == bytes
+    expected_cursor = byte_size(bytes)
+    assert {^bytes, ^expected_cursor} = read_unacked(h, expected_cursor)
     # No implicit acknowledgement is allowed for a channel the consumer has not read.
     assert {:error, %Error{code: :invalid_spec}} = Sub.ack(h, :stderr, byte_size(bytes))
     assert {:ok, _} = Sub.close_stdin(h)
     assert {:ok, final} = Sub.wait(h, timeout: 10_000)
 
     # The old guardian can exit between delivery and explicit ACK.
-    assert :ok = Sub.ack(h, :stdout, first.next_cursor)
+    assert :ok = Sub.ack(h, :stdout, expected_cursor)
+    assert F.read_all(h, :stdout, expected_cursor) == <<>>
     assert F.read_all(h, :stderr) == bytes
     assert {:ok, ^final} = Sub.wait(h)
     assert {:ok, acknowledged} = Sub.status(h)
@@ -89,5 +90,37 @@ defmodule Sub.RecoveryTest do
     assert {:ok, entries} = Sub.list(state_dir: dir)
     assert Enum.any?(entries, &(&1.outcome == :outcome_unknown))
     assert File.read!(Path.join(record, "manifest.json")) == "{broken"
+  end
+
+  # Pipe writes and reads have no shared message boundaries. Collect the expected
+  # prefix without acknowledging it, so replay and post-finalization ACK remain
+  # under test even when the operating system splits a write across reads.
+  defp read_unacked(h, count, chunk_size \\ 65_536) do
+    deadline = System.monotonic_time(:millisecond) + 10_000
+    read_unacked(h, count, chunk_size, 0, [], deadline)
+  end
+
+  defp read_unacked(_h, count, _chunk_size, cursor, chunks, _deadline) when cursor == count do
+    {IO.iodata_to_binary(Enum.reverse(chunks)), cursor}
+  end
+
+  defp read_unacked(h, count, chunk_size, cursor, chunks, deadline) do
+    timeout = deadline - System.monotonic_time(:millisecond)
+    assert timeout > 0, "deadline reading unacknowledged stdout"
+    limit = min(count - cursor, chunk_size)
+
+    assert {:ok,
+            %ReadResult{
+              channel: :stdout,
+              cursor: ^cursor,
+              next_cursor: next,
+              data: data,
+              gap: nil,
+              eof?: false
+            }} = Sub.read(h, :stdout, cursor, max_bytes: limit, timeout: timeout)
+
+    assert byte_size(data) in 1..limit
+    assert next == cursor + byte_size(data)
+    read_unacked(h, count, chunk_size, next, [data | chunks], deadline)
   end
 end
