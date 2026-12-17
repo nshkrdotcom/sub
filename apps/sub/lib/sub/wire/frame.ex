@@ -36,12 +36,13 @@ defmodule Sub.Wire.Frame do
   @raw [:write, :credit, :output, :ack]
   @async [:output, :gap, :stream_end, :event]
   @max 262_144
+  @max_cursor 18_446_744_073_709_551_615
   def encode(kind, req, epoch, payload)
       when is_integer(req) and req >= 0 and req <= 18_446_744_073_709_551_615 and
              is_integer(epoch) and epoch >= 0 and epoch <= 18_446_744_073_709_551_615 do
     with {:ok, code} <- Map.fetch(@kinds, kind),
          true <- req != 0 or kind in @async,
-         true <- kind != :event or req == 0,
+         true <- kind not in [:output, :stream_end, :event] or req == 0,
          {:ok, p} <- payload(kind, payload),
          true <- byte_size(p) + 24 <= @max do
       {:ok, <<1, code, 0::16, req::64, epoch::64, 0::32, p::binary>>}
@@ -56,7 +57,7 @@ defmodule Sub.Wire.Frame do
       when byte_size(b) <= @max do
     with {:ok, kind} <- Map.fetch(@reverse, code),
          true <- req != 0 or kind in @async,
-         true <- kind != :event or req == 0,
+         true <- kind not in [:output, :stream_end, :event] or req == 0,
          {:ok, payload} <- decode_payload(kind, p) do
       {:ok, %{kind: kind, request: req, epoch: epoch, payload: payload}}
     else
@@ -69,14 +70,18 @@ defmodule Sub.Wire.Frame do
   defp payload(kind, data) when kind in @raw, do: decode_payload(kind, data)
   defp payload(_, data), do: Codec.encode(data)
 
-  defp decode_payload(:write, <<_::128, _::64, data::binary>> = b)
-       when byte_size(data) in 1..65_536, do: {:ok, b}
+  defp decode_payload(:write, <<_::128, offset::64, data::binary>> = b)
+       when byte_size(data) in 1..65_536 and offset <= @max_cursor - byte_size(data),
+       do: {:ok, b}
 
-  defp decode_payload(:output, <<ch, _::64, data::binary>> = b)
-       when ch in 1..3 and byte_size(data) in 1..65_536, do: {:ok, b}
+  defp decode_payload(:output, <<ch, offset::64, data::binary>> = b)
+       when ch in 1..3 and byte_size(data) in 1..65_536 and
+              offset <= @max_cursor - byte_size(data),
+       do: {:ok, b}
 
-  defp decode_payload(:credit, <<ch, _::64, n::32>> = b) when ch in 1..3 and n in 1..131_072,
-    do: {:ok, b}
+  defp decode_payload(:credit, <<ch, offset::64, n::32>> = b)
+       when ch in 1..3 and n in 1..131_072 and offset <= @max_cursor - n,
+       do: {:ok, b}
 
   defp decode_payload(:ack, <<ch, _::64>> = b) when ch in 1..3, do: {:ok, b}
   defp decode_payload(kind, _) when kind in @raw, do: {:error, :invalid_frame}

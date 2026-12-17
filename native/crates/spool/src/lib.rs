@@ -62,6 +62,19 @@ impl Accounting {
 fn err(s: &str) -> io::Error {
     io::Error::other(s)
 }
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_BEFORE_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn before_replace() -> io::Result<()> {
+    if FAIL_BEFORE_REPLACE.with(|flag| flag.replace(false)) {
+        return Err(err("injected publication failure"));
+    }
+    Ok(())
+}
 #[cfg(target_os = "linux")]
 mod disk {
     use super::{checked_file, err, invalid};
@@ -282,6 +295,8 @@ mod disk {
             f.write_all(data)?;
             f.sync_all()?;
             drop(f);
+            #[cfg(test)]
+            super::before_replace()?;
             if unsafe {
                 libc::renameat(d.as_raw_fd(), tmp.as_ptr(), d.as_raw_fd(), target.as_ptr())
             } != 0
@@ -490,6 +505,8 @@ mod disk {
             f.write_all(data)?;
             f.sync_all()?;
             drop(f);
+            #[cfg(test)]
+            super::before_replace()?;
             super::replace(temp, p)?;
             sync_dir(p.parent().ok_or_else(super::invalid)?)
         })();
@@ -1320,6 +1337,34 @@ mod tests {
         }});
         s.manifest.retention_until = Some(until);
         s.publish().unwrap();
+    }
+
+    #[test]
+    fn failed_publication_preserves_previous_revision_until_retry() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut s = create(&ns, 100).unwrap();
+        let id = s.manifest.session_id.clone();
+        let old = serde_json::to_value(ns.load(&id).unwrap()).unwrap();
+        s.manifest.phase = "running".into();
+        s.manifest.snapshot = json!({"phase":"running"});
+        FAIL_BEFORE_REPLACE.with(|flag| flag.set(true));
+        assert_eq!(
+            s.publish().unwrap_err().to_string(),
+            "injected publication failure"
+        );
+        assert_eq!(serde_json::to_value(ns.load(&id).unwrap()).unwrap(), old);
+        assert!(
+            !disk::entries(&s.dir, MAX_TEMP_FILES + 8)
+                .unwrap()
+                .iter()
+                .any(|n| n.to_string_lossy().starts_with(".manifest.tmp-"))
+        );
+        assert!(ns.retained(&id).is_err());
+        s.publish().unwrap();
+        let new = ns.load(&id).unwrap();
+        assert_eq!(new.phase, "running");
+        assert!(new.revision > old["revision"].as_u64().unwrap());
     }
 
     #[cfg(unix)]

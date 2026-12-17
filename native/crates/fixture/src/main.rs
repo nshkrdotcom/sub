@@ -98,6 +98,41 @@ fn main() -> io::Result<()> {
                 err.write_all(&vec![b'e'; n])?;
             }
         }
+        Some("kill-child") => {
+            // This fixture owns the actual process handle (or unreaped child
+            // PID), so the crash harness never kills a process by a guessed PID.
+            let exe = args
+                .next()
+                .ok_or_else(|| io::Error::other("missing executable"))?;
+            let mut child = Command::new(exe)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()?;
+            let control = (|| {
+                println!("SUB_CHILD {}", child.id());
+                io::stdout().flush()?;
+                let mut byte = [0];
+                io::stdin().read_exact(&mut byte)?;
+                if byte != [b'K'] {
+                    return Err(io::Error::other("invalid crash command"));
+                }
+                Ok(())
+            })();
+            // On controller EOF or error, also clean up the owned child.
+            let already_exited = child.try_wait()?.is_some();
+            if !already_exited {
+                child.kill()?;
+            }
+            let _ = child.wait()?;
+            control?;
+            if already_exited {
+                return Err(io::Error::other("child exited before hard kill"));
+            }
+            println!("SUB_KILLED");
+            io::stdout().flush()?;
+        }
         Some("lock-hold") => {
             let file = OpenOptions::new()
                 .read(true)

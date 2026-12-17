@@ -25,7 +25,7 @@ defmodule Mix.Tasks.Sub.Manifest do
         name = Native.asset_name(target)
         path = Path.join(assets, name)
 
-        with {:ok, %File.Stat{type: :regular, size: size}} when size in 1..(64 * 1024 * 1024) <-
+        with {:ok, %File.Stat{type: :regular, size: size}} when size in 1..(64 * 1024 * 1024)//1 <-
                File.lstat(path),
              {:ok, binary} when byte_size(binary) == size <- File.read(path) do
           asset = %{

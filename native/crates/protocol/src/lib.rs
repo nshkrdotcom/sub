@@ -80,22 +80,39 @@ impl Frame {
             epoch: u64::from_be_bytes(b[12..20].try_into().unwrap()),
             payload: b[24..].to_vec(),
         };
-        if (f.kind == EVENT && f.request != 0)
+        if (matches!(f.kind, OUTPUT | STREAM_END | EVENT) && f.request != 0)
             || (f.request == 0 && !matches!(f.kind, OUTPUT | EVENT | GAP | STREAM_END))
         {
             return Err(invalid());
         }
-        match f.kind {
-            WRITE if !(25..=24 + CHUNK).contains(&f.payload.len()) => Err(invalid()),
-            OUTPUT if !(10..=9 + CHUNK).contains(&f.payload.len()) => Err(invalid()),
-            CREDIT if f.payload.len() != 13 => Err(invalid()),
-            ACK if f.payload.len() != 9 => Err(invalid()),
-            WRITE | OUTPUT | CREDIT | ACK => Ok(f),
-            _ => {
-                parse_json(&f.payload)?;
-                Ok(f)
+        let p = &f.payload;
+        let fits = |offset: usize, len: u64| {
+            u64::from_be_bytes(p[offset..offset + 8].try_into().unwrap())
+                .checked_add(len)
+                .is_some()
+        };
+        let valid = match f.kind {
+            WRITE => (25..=24 + CHUNK).contains(&p.len()) && fits(16, (p.len() - 24) as u64),
+            OUTPUT => {
+                (10..=9 + CHUNK).contains(&p.len())
+                    && (1..=3).contains(&p[0])
+                    && fits(1, (p.len() - 9) as u64)
             }
-        }
+            CREDIT => {
+                if p.len() == 13 && (1..=3).contains(&p[0]) {
+                    let n = u32::from_be_bytes(p[9..13].try_into().unwrap());
+                    (1..=131_072).contains(&n) && fits(1, u64::from(n))
+                } else {
+                    false
+                }
+            }
+            ACK => p.len() == 9 && (1..=3).contains(&p[0]),
+            _ => {
+                parse_json(p)?;
+                true
+            }
+        };
+        if valid { Ok(f) } else { Err(invalid()) }
     }
     pub fn write(&self, mut w: impl Write) -> io::Result<()> {
         let n = 24 + self.payload.len();
@@ -281,6 +298,117 @@ mod tests {
         );
         assert_eq!(Frame::read(&b[..]).unwrap(), f);
     }
+    #[test]
+    fn raw_frames_validate_channel_credit_and_cursor_arithmetic() {
+        let max = u64::MAX.to_be_bytes();
+        let last = (u64::MAX - 1).to_be_bytes();
+        let one = 1u32.to_be_bytes();
+        let too_much = 131_073u32.to_be_bytes();
+        let zero = 0u32.to_be_bytes();
+        for (kind, payload, valid) in [
+            (WRITE, [&[0; 16][..], &max, &[0]].concat(), false),
+            (WRITE, [&[0; 16][..], &last, &[0]].concat(), true),
+            (OUTPUT, [&[4][..], &last, &[0]].concat(), false),
+            (OUTPUT, [&[2][..], &max, &[0]].concat(), false),
+            (OUTPUT, [&[2][..], &last, &[0]].concat(), true),
+            (CREDIT, [&[0][..], &last, &one].concat(), false),
+            (CREDIT, [&[1][..], &[0; 8], &too_much].concat(), false),
+            (CREDIT, [&[1][..], &[0; 8], &zero].concat(), false),
+            (CREDIT, [&[1][..], &max, &one].concat(), false),
+            (CREDIT, [&[1][..], &last, &one].concat(), true),
+            (ACK, [&[0][..], &max].concat(), false),
+            (ACK, [&[3][..], &max].concat(), true),
+        ] {
+            let request = if kind == OUTPUT { 0 } else { 1 };
+            let frame = Frame {
+                kind,
+                request,
+                epoch: 9,
+                payload,
+            };
+            let mut bytes = Vec::new();
+            frame.write(&mut bytes).unwrap();
+            assert_eq!(Frame::read(&bytes[..]).is_ok(), valid, "kind {kind:#x}");
+        }
+    }
+
+    #[test]
+    fn raw_wire_vectors_survive_fragmentation_and_coalescing() {
+        struct Fragmented<R>(R);
+        impl<R: Read> Read for Fragmented<R> {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                let n = b.len().min(1);
+                self.0.read(&mut b[..n])
+            }
+        }
+        let vectors = [
+            (
+                CREDIT,
+                7,
+                "02000000000000002a00010000",
+                "0000002501200000000000000000000700000000000000090000000002000000000000002a00010000",
+            ),
+            (
+                OUTPUT,
+                0,
+                "02000000000000002a00ff",
+                "0000002301210000000000000000000000000000000000090000000002000000000000002a00ff",
+            ),
+            (
+                ACK,
+                7,
+                "02000000000000002c",
+                "0000002101220000000000000000000700000000000000090000000002000000000000002c",
+            ),
+        ];
+        let mut stream = Vec::new();
+        let mut expected = Vec::new();
+        for (kind, request, payload, encoded) in vectors {
+            let f = Frame {
+                kind,
+                request,
+                epoch: 9,
+                payload: hex::decode(payload).unwrap(),
+            };
+            let mut bytes = Vec::new();
+            f.write(&mut bytes).unwrap();
+            assert_eq!(bytes, hex::decode(encoded).unwrap());
+            stream.extend(bytes);
+            expected.push(f);
+        }
+        let mut fragmented = Fragmented(&stream[..]);
+        for f in expected {
+            assert_eq!(Frame::read(&mut fragmented).unwrap(), f);
+        }
+        assert_eq!(
+            Frame::read(&mut fragmented).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn recovery_authentication_matches_frozen_transcript() {
+        let hello = json!({"namespace_id": "01".repeat(16), "session_id": "02".repeat(16),
+            "incarnation": "03".repeat(16), "vm_identity": "04".repeat(32),
+            "client_nonce": "05".repeat(32), "takeover": true});
+        let t = transcript(&hello, &[6; 32]).unwrap();
+        assert_eq!(t.len(), 147);
+        let key = [7; 32];
+        for (label, expected) in [
+            (
+                &b"SP1/server"[..],
+                "963d75f9a6438fc7db30b4563e90e68380eb2908be6a6e0a80f589aa1459d8ad",
+            ),
+            (
+                &b"SP1/client"[..],
+                "7ab1b9d1c277e49d372642df48ceb97db02a3244485067cee6677c78ec839b6b",
+            ),
+        ] {
+            assert_eq!(proof(&key, label, &t), expected);
+            assert!(verify(&key, label, &t, &json!(expected)).is_ok());
+        }
+    }
+
     #[test]
     fn proof_direction() {
         let k = [7; 32];

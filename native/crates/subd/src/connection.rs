@@ -161,10 +161,13 @@ fn serve_channel(
         return Err(invalid());
     }
     let v = hello.value()?;
+    let compatible = v["minor_range"].as_array().is_some_and(|r| {
+        r.len() == 2 && r[0].as_u64() == Some(0) && r[1].as_u64().is_some_and(|n| n <= 255)
+    });
     if v["namespace_id"] != identity.namespace
         || v["session_id"] != identity.id
         || v["incarnation"] != identity.incarnation
-        || v["minor_range"] != json!([0, 0])
+        || !compatible
     {
         return Err(invalid());
     }

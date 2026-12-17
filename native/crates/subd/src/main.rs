@@ -1711,9 +1711,14 @@ fn main() {
         Some("forget") => forget(),
         Some("bridge") => bridge(&args[1..]),
         #[cfg(windows)]
-        Some("console-echo") => match args.get(1).map(String::as_str) {
-            Some("on") => sub_platform::console_echo(true),
-            Some("off") => sub_platform::console_echo(false),
+        Some("console-echo") => match (
+            args.get(1).map(String::as_str),
+            args.get(2).and_then(|v| v.parse::<usize>().ok()),
+            args.get(3).and_then(|v| v.parse::<usize>().ok()),
+        ) {
+            (Some(mode @ ("on" | "off")), Some(ready), Some(root)) if args.len() == 4 => {
+                sub_platform::console_echo(mode == "on", ready, root)
+            }
             _ => Err(invalid()),
         },
         #[cfg(target_os = "linux")]

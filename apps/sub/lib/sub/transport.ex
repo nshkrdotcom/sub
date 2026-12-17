@@ -62,12 +62,12 @@ defmodule Sub.Transport do
                {:ok, server_proof} <- Base.decode16(value["server_proof"] || "", case: :lower),
                true <- byte_size(server_proof) == 32,
                true <- value["major"] == 1 and value["minor"] == 0 do
-            transcript = transcript(hello, nonce)
-            expected = :crypto.mac(:hmac, :sha256, secret, ["SP1/server", transcript])
+            transcript = Wire.transcript(hello, nonce)
+            expected = Wire.proof(secret, :server, transcript)
 
             if :crypto.hash_equals(expected, server_proof) do
               proof =
-                :crypto.mac(:hmac, :sha256, secret, ["SP1/client", transcript])
+                Wire.proof(secret, :client, transcript)
                 |> Base.encode16(case: :lower)
 
               case request(conn, :auth, %{client_proof: proof, role: "controller"}, timeout) do
@@ -91,17 +91,6 @@ defmodule Sub.Transport do
           {:error, Error.new(:protocol_mismatch, :attach), conn}
       end
     end
-  end
-
-  defp transcript(hello, nonce) do
-    fields = [:namespace_id, :session_id, :incarnation, :vm_identity, :client_nonce]
-
-    [
-      Enum.map(fields, &Base.decode16!(Map.fetch!(hello, &1), case: :lower)),
-      nonce,
-      <<1, 0, if(hello.takeover, do: 1, else: 0)>>
-    ]
-    |> IO.iodata_to_binary()
   end
 
   def request(conn, kind, payload, timeout, event_target \\ nil) do

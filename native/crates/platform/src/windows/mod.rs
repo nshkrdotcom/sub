@@ -93,11 +93,14 @@ impl Drop for Attributes {
         unsafe { DeleteProcThreadAttributeList(self.list) }
     }
 }
-struct Console(HPCON);
+struct Console(HPCON, Option<OwnedHandle>);
 // SAFETY: HPCON is owned by one process object; resize and close are serialized by reactor.
 unsafe impl Send for Console {}
 impl Drop for Console {
     fn drop(&mut self) {
+        // The initializer is in its own kill-on-close job. Release it before
+        // closing the pseudoconsole, even if the workload never attached.
+        drop(self.1.take());
         let h = self.0 as usize;
         std::thread::spawn(move || unsafe { ClosePseudoConsole(h as HPCON) });
     }
@@ -489,16 +492,40 @@ fn terminal_trace(stage: &str) {
         let _ = writeln!(io::stderr().lock(), "sub: ConPTY {stage}");
     }
 }
-// The workload is already created suspended in its job before this client
-// attaches. Initializing an otherwise empty pseudoconsole can lose the input
-// mode when its first/last client exits. The trusted initializer has its own
-// kill-on-close job, so it does not consume the workload's configured limits.
-fn configure_echo(console: HPCON, echo: bool) -> io::Result<()> {
+// A suspended console process has not necessarily connected to conhost yet.
+// Keep the initializer connected across ResumeThread: exiting the last console
+// client before the workload connects can reset the mode. The private job
+// guarantees initializer cleanup without using the workload's process quota.
+fn configure_echo(console: HPCON, root: &OwnedHandle, echo: bool) -> io::Result<OwnedHandle> {
     let init_job = job(&BTreeMap::new())?;
+    let ready = owned(unsafe { CreateEventW(null(), 1, 0, null()) })?;
+    inheritable(&ready)?;
+    let mut watch = null_mut();
+    let current = unsafe { GetCurrentProcess() };
+    win(unsafe {
+        DuplicateHandle(
+            current,
+            raw(root),
+            current,
+            &mut watch,
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            1,
+            0,
+        )
+    })?;
+    let watch = owned(watch)?;
     let jobs = [raw(&init_job)];
-    let mut attrs = Attributes::new(2)?;
+    let handles = [raw(&ready), raw(&watch)];
+    let mut attrs = Attributes::new(3)?;
     attrs.set(0x0002000d, jobs.as_ptr().cast(), size_of::<HANDLE>())?;
     attrs.set(0x00020016, console as *const c_void, size_of::<HPCON>())?;
+    // Only this trusted initializer receives the two synchronization handles;
+    // the user workload still has bInheritHandles=FALSE in terminal mode.
+    attrs.set(
+        0x00020002,
+        handles.as_ptr().cast(),
+        std::mem::size_of_val(&handles),
+    )?;
     let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.lpAttributeList = attrs.list;
@@ -510,9 +537,11 @@ fn configure_echo(console: HPCON, echo: bool) -> io::Result<()> {
     let exe = exe.to_str().ok_or_else(unsupported)?;
     let app = wide(exe);
     let mut cmd = wide(&format!(
-        "{} console-echo {}",
+        "{} console-echo {} {} {}",
         quote(exe),
-        if echo { "on" } else { "off" }
+        if echo { "on" } else { "off" },
+        raw(&ready) as usize,
+        raw(&watch) as usize,
     ));
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
     win(unsafe {
@@ -521,7 +550,7 @@ fn configure_echo(console: HPCON, echo: bool) -> io::Result<()> {
             cmd.as_mut_ptr(),
             null(),
             null(),
-            0,
+            1,
             CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
             null(),
             null(),
@@ -530,22 +559,26 @@ fn configure_echo(console: HPCON, echo: bool) -> io::Result<()> {
         )
     })?;
     let (process, primary) = suspended_handles(&init_job, pi, "strong")?;
+    // Inheritance is no longer necessary after creation. The ready event is
+    // private and the limited root handle cannot terminate the workload.
     let initialize = (|| {
+        win(unsafe { SetHandleInformation(raw(&ready), HANDLE_FLAG_INHERIT, 0) })?;
         resume(&primary)?;
-        if unsafe { WaitForSingleObject(raw(&process), 5000) } != WAIT_OBJECT_0 {
-            return Err(io::Error::new(
+        let wait = [raw(&process), raw(&ready)];
+        match unsafe { WaitForMultipleObjects(wait.len() as u32, wait.as_ptr(), 0, 5000) } {
+            n if n == WAIT_OBJECT_0 + 1 => Ok(()),
+            WAIT_OBJECT_0 => Err(io::Error::other(
+                "terminal initializer exited before readiness",
+            )),
+            WAIT_TIMEOUT => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "terminal initialization",
-            ));
+            )),
+            _ => Err(io::Error::last_os_error()),
         }
-        let mut code = 1;
-        win(unsafe { GetExitCodeProcess(raw(&process), &mut code) })?;
-        if code != 0 || !job_empty(&init_job)? {
-            return Err(io::Error::other("terminal input mode unavailable"));
-        }
-        Ok(())
     })();
-    initialize.map_err(|error| rollback_launch(&init_job, &process, error, Some("strong")))
+    initialize.map_err(|error| rollback_launch(&init_job, &process, error, Some("strong")))?;
+    Ok(init_job)
 }
 
 fn resume(thread: &OwnedHandle) -> io::Result<()> {
@@ -558,7 +591,16 @@ fn resume(thread: &OwnedHandle) -> io::Result<()> {
 
 // Only used by the fixed native console initialization entry point. The
 // client is connected to the newly created private pseudoconsole by Win32.
-pub fn console_echo(echo: bool) -> io::Result<()> {
+pub fn console_echo(echo: bool, ready: usize, root: usize) -> io::Result<()> {
+    // The handle list transfers only an event and a limited process watch.
+    let ready = owned(ready as HANDLE)?;
+    let root = owned(root as HANDLE)?;
+    let pid = unsafe { GetProcessId(raw(&root)) };
+    if pid == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Terminal Ctrl+C belongs to the workload, not the trusted initializer.
+    win(unsafe { SetConsoleCtrlHandler(None, 1) })?;
     let input = wide("CONIN$");
     let handle = owned(unsafe {
         CreateFileW(
@@ -583,7 +625,26 @@ pub fn console_echo(echo: bool) -> io::Result<()> {
     if (mode & ENABLE_ECHO_INPUT != 0) != echo {
         return Err(unsupported());
     }
-    Ok(())
+    win(unsafe { SetEvent(raw(&ready)) })?;
+    // Do not change the mode after readiness: the workload owns subsequent
+    // console settings. Wait for observed attachment or root exit, rather
+    // than guessing how long the Windows loader takes to connect.
+    let mut processes = [0u32; 64];
+    loop {
+        let count =
+            unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) };
+        if count != 0
+            && count as usize <= processes.len()
+            && processes[..count as usize].contains(&pid)
+        {
+            return Ok(());
+        }
+        match unsafe { WaitForSingleObject(raw(&root), 20) } {
+            WAIT_OBJECT_0 => return Ok(()),
+            WAIT_TIMEOUT => (),
+            _ => return Err(io::Error::last_os_error()),
+        }
+    }
 }
 
 pub fn spawn(spec: &Spec, start_reader: impl FnMut(u8, Reader)) -> io::Result<Launched> {
@@ -681,7 +742,7 @@ fn spawn_with_token(
             return Err(io::Error::from_raw_os_error(hr));
         }
         terminal_trace("CreatePseudoConsole: returned");
-        console = Some(Console(h));
+        console = Some(Console(h, None));
         attrs.set(0x00020016, h as *const c_void, size_of::<HPCON>())?;
         // Keep the console-side handles alive through CreateProcessW, then
         // close our redundant copies, as required by the ConPTY API.
@@ -800,11 +861,12 @@ fn spawn_with_token(
     for (channel, reader) in readers {
         start_reader(channel, reader);
     }
-    if let (Some(console), Some(terminal)) = (&console, &spec.terminal) {
+    if let (Some(console), Some(terminal)) = (&mut console, &spec.terminal) {
         terminal_trace("configure echo: begin");
-        if let Err(error) = configure_echo(console.0, terminal.echo) {
-            return Err(rollback_launch(&job, &root, error, Some(actual)));
-        }
+        console.1 = Some(
+            configure_echo(console.0, &root, terminal.echo)
+                .map_err(|error| rollback_launch(&job, &root, error, Some(actual)))?,
+        );
         terminal_trace("configure echo: returned");
         terminal_trace("ResumeThread: begin");
     }

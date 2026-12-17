@@ -2,6 +2,8 @@ defmodule Sub.RecoveryTest do
   use ExUnit.Case, async: true
   alias Sub.Test.Fixture, as: F
   alias Sub.Contract.{Error, ReadResult}
+  alias Sub.Runtime.Recover
+  alias Sub.Transport
   @moduletag :conformance
 
   test "recoverable detach and reattach keep incarnation and replay unacknowledged bytes" do
@@ -138,6 +140,86 @@ defmodule Sub.RecoveryTest do
       %{attachment: :detached, freshness: :authoritative} = entry -> entry
       _ -> await_detached(h, dir, deadline)
     end
+  end
+
+  test "version one maintenance client reattaches, reads, acknowledges and kills" do
+    dir = F.recovery_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    h = F.session(["echo"], lifetime: :recover, state_dir: dir)
+    bytes = <<0, 255, 13, 10, 1>>
+    F.send_bytes(h, bytes)
+    assert {^bytes, 5} = read_unacked(h, 5)
+    assert {:ok, before} = Sub.status(h)
+    assert :ok = Sub.detach(h)
+    await_detached(h, dir, System.monotonic_time(:millisecond) + 10_000)
+
+    # Use only the frozen maintenance commands, without the session runtime.
+    assert {:ok, %{"entries" => [entry]}} = Recover.inspect(dir, h.id)
+    assert {:ok, ^h, secret} = Recover.identity(entry)
+    hex = fn bytes -> Base.encode16(bytes, case: :lower) end
+
+    hello = %{
+      namespace_id: hex.(h.namespace),
+      session_id: hex.(h.id),
+      incarnation: hex.(h.incarnation),
+      vm_identity: hex.(:crypto.hash(:sha256, System.pid())),
+      client_nonce: hex.(:crypto.strong_rand_bytes(32)),
+      minor_range: [0, 4],
+      takeover: false
+    }
+
+    assert {:ok, snapshot, conn} =
+             Transport.open(
+               "bridge",
+               [dir, hello.session_id, hello.incarnation],
+               hello,
+               secret,
+               5000
+             )
+
+    try do
+      assert conn.epoch == before.attachment_epoch + 1
+      assert snapshot["incarnation"] == hello.incarnation
+      assert snapshot["pid"] == before.pid
+      assert {:ok, _, _, conn} = Transport.request(conn, :snapshot, %{}, 5000)
+
+      assert {:ok, %{"next_cursor" => "1"}, frames, conn} =
+               Transport.request(conn, :credit, <<1, 0::64, 1::32>>, 5000)
+
+      assert Enum.any?(frames, &match?(%{kind: :output, payload: <<1, 0::64, 0>>}, &1))
+
+      assert {:ok, %{"ack" => "1"}, _, conn} =
+               Transport.request(conn, :ack, <<1, 1::64>>, 5000)
+
+      assert {:ok, %{"next_cursor" => "1"}, frames, conn} =
+               Transport.request(conn, :credit, <<1, 0::64, 1::32>>, 5000)
+
+      assert Enum.any?(frames, &match?(%{kind: :gap, payload: %{"from" => "0", "to" => "1"}}, &1))
+
+      assert {:ok, %{"next_cursor" => "2"}, frames, conn} =
+               Transport.request(conn, :credit, <<1, 1::64, 1::32>>, 5000)
+
+      assert Enum.any?(frames, &match?(%{kind: :output, payload: <<1, 1::64, 255>>}, &1))
+
+      assert {:ok, %{"accepted" => true}, _, _} =
+               Transport.request(
+                 conn,
+                 :kill,
+                 %{scope: "containment", op_id: hex.(:crypto.strong_rand_bytes(16))},
+                 5000
+               )
+    after
+      Transport.close(conn)
+    end
+
+    assert {:ok, _} = Sub.attach(h, state_dir: dir, takeover: true, owner: nil)
+
+    assert {:ok, %{cleanup: {:confirmed, _}, incarnation: incarnation}} =
+             Sub.wait(h, timeout: 10_000)
+
+    assert incarnation == h.incarnation
+    assert {:ok, status} = Sub.status(h)
+    assert status.streams["stdout"]["ack"] == "1"
   end
 
   test "stable ID collision does not launch a second process" do
