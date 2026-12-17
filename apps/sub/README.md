@@ -24,6 +24,8 @@ For a local checkout, use `{:sub, path: "path/to/sub/apps/sub"}` and select
 builds require the pinned installed Rust host toolchain. Normal precompiled
 consumers do not run the developer toolchain check. `SUB_OFFLINE=1` prevents
 network artifact downloads and requests Cargo offline mode for source builds.
+`mix sub.artifacts --prefetch --target TRIPLE` verifies and seeds the
+content-addressed cache, including when the artifact is bundled.
 `SUB_NATIVE_CACHE` selects an explicit installation cache.
 
 ## Use
@@ -182,6 +184,7 @@ qualification is required. macOS and the separately packaged NIF transport remai
 unavailable. Explicit `transport: :nif` fails; `:auto` selects the port.
 
 The standalone guides in the ExDoc menu are reserved for later documentation.
-Public API documentation is in the `Sub` and `Sub.Contract` modules.
+Public API documentation is in `Sub` and the individual contract modules, such as
+`Sub.Contract.Handle`, `Sub.Contract.Result`, and `Sub.Contract.Status`.
 
 [Repository](https://github.com/nshkrdotcom/sub) · MIT license

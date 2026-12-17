@@ -12,7 +12,7 @@ defmodule Mix.Tasks.Sub.Artifacts do
 
     cond do
       opts[:prefetch] ->
-        Native.fetch!(target)
+        Native.prefetch!(target)
         Mix.shell().info("Verified native asset for #{target}")
 
       opts[:verify] ->

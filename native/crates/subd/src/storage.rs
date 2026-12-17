@@ -5,14 +5,14 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use sub_platform::Spec;
 use sub_protocol::*;
-use sub_spool::{Channel, Session};
+use sub_spool::{Channel, Retained, Session, StreamPublication};
 pub type Reply = SyncSender<Vec<Frame>>;
 pub struct Output {
     pub channel: u8,
@@ -43,6 +43,7 @@ pub enum Event {
         streams: Value,
         physical: u64,
         pending: usize,
+        durability_pending: bool,
         done: bool,
         completion: Option<(Reply, Vec<Frame>)>,
     },
@@ -111,11 +112,18 @@ impl Worker {
         thread::spawn(move || {
             let mut s = Store::new(session, retained, et, worker_metrics);
             s.update_metrics();
-            while let Ok(c) = rx.recv() {
-                if matches!(c, Command::Stop) {
-                    break;
+            loop {
+                let next = if let Some(pending) = &s.pending_trim {
+                    rx.recv_timeout(pending.retry_at.saturating_duration_since(Instant::now()))
+                } else {
+                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                };
+                match next {
+                    Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(c) => s.handle(c),
+                    Err(RecvTimeoutError::Timeout) => {}
                 }
-                s.handle(c);
+                s.retry_trim();
             }
         });
         Self {
@@ -133,6 +141,18 @@ impl Worker {
         })
     }
 }
+#[derive(Clone, Copy)]
+struct Trim {
+    channel: u8,
+    through: u64,
+    ack: Option<u64>,
+    kind: usize,
+}
+struct PendingTrim {
+    intent: Trim,
+    retry_at: Instant,
+    delay: Duration,
+}
 struct Store {
     session: Option<Session>,
     channels: BTreeMap<u8, Channel>,
@@ -140,6 +160,8 @@ struct Store {
     retention_ms: u64,
     overflow: String,
     pending: VecDeque<Output>,
+    pending_trim: Option<PendingTrim>,
+    final_snapshot: Option<Value>,
     event: SyncSender<Event>,
     discarding: bool,
     cancellation_drain: bool,
@@ -174,6 +196,8 @@ impl Store {
             retention_ms: sub_platform::DEFAULT_RETENTION_MS,
             overflow: "terminate".into(),
             pending: VecDeque::new(),
+            pending_trim: None,
+            final_snapshot: None,
             event,
             discarding: false,
             cancellation_drain: false,
@@ -215,6 +239,7 @@ impl Store {
             streams: self.state(),
             physical: self.physical(),
             pending: self.pending.len(),
+            durability_pending: self.pending_trim.is_some(),
             done: self.channels.values().all(|c| c.index.state.eof),
             completion,
         });
@@ -229,6 +254,9 @@ impl Store {
         ok
     }
     fn publish_unmeasured(&mut self) -> bool {
+        if self.pending_trim.is_some() {
+            return false;
+        }
         if let Some(s) = &mut self.session {
             s.manifest.streams = self
                 .channels
@@ -271,6 +299,10 @@ impl Store {
                 let _ = self.event.send(Event::Prepared(ok));
             }
             Command::Running(snapshot) => {
+                if self.pending_trim.is_some() {
+                    let _ = self.event.send(Event::Running(false));
+                    return;
+                }
                 if let Some(s) = &mut self.session {
                     s.manifest.phase = "running".into();
                     s.manifest.snapshot = snapshot;
@@ -340,18 +372,30 @@ impl Store {
                 self.notify(None);
             }
             Command::Final(mut snapshot) => {
-                snapshot["event_seq"] = snapshot["final"]["final_event_seq"].clone();
+                if self.pending_trim.is_some() {
+                    let _ = self.event.send(Event::Final(false, snapshot));
+                    return;
+                }
                 let barrier_started = Instant::now();
                 let ok = self.channels.values().all(|c| c.flush().is_ok());
-                self.update_metrics();
-                snapshot["final"]["native_stats"]["final_guardian_output"] = self.metrics.value();
-                snapshot["streams"] = self.state();
-                snapshot["final"]["stream_summaries"] = self.state();
-                snapshot["final"]["output_complete"] = json!(
-                    self.channels
-                        .values()
-                        .all(|c| c.index.state.eof && !c.index.state.truncated)
-                );
+                if let Some(frozen) = &self.final_snapshot {
+                    snapshot = frozen.clone();
+                } else {
+                    snapshot["event_seq"] = snapshot["final"]["final_event_seq"].clone();
+                    self.update_metrics();
+                    snapshot["final"]["native_stats"]["final_guardian_output"] =
+                        self.metrics.value();
+                    snapshot["streams"] = self.state();
+                    snapshot["final"]["stream_summaries"] = self.state();
+                    snapshot["final"]["output_complete"] = json!(
+                        self.channels
+                            .values()
+                            .all(|c| c.index.state.eof && !c.index.state.truncated)
+                    );
+                    // Even an unconfirmed replacement may be visible to a
+                    // later reader. Never change terminal facts on retry.
+                    self.final_snapshot = Some(snapshot.clone());
+                }
                 if let Some(s) = &mut self.session {
                     s.manifest.phase = "finalized".into();
                     s.manifest.snapshot = snapshot.clone();
@@ -371,48 +415,109 @@ impl Store {
             Command::Stop => {}
         }
     }
-    fn trim(&mut self, channel: u8, through: u64, kind: usize) -> bool {
-        let Some(c) = self.channels.get_mut(&channel) else {
-            return false;
+    fn apply_trim(
+        &mut self,
+        intent: Trim,
+        retry: bool,
+        publish: impl FnOnce(&mut Session, BTreeMap<u8, Retained>) -> StreamPublication,
+    ) -> StreamPublication {
+        let Some(c) = self.channels.get(&intent.channel) else {
+            return StreamPublication::Unchanged;
         };
-        let old = c.index.clone();
-        c.index.state.earliest = through;
         let mut planned = c.index.clone();
+        planned.state.earliest = intent.through;
+        if let Some(ack) = intent.ack {
+            planned.state.ack = ack;
+            // A new attachment may have reset delivery while this already
+            // validated ACK was awaiting its native durability barrier.
+            planned.state.delivered = planned.state.delivered.max(ack);
+        } else if !planned.state.truncated {
+            planned.state.truncated = true;
+            planned.state.reason = Some("drop_oldest".into());
+        }
         while planned
             .segments
             .front()
-            .is_some_and(|s| s.start + s.len <= through)
+            .is_some_and(|s| s.start + s.len <= intent.through)
         {
             planned.segments.pop_front();
         }
         if let Some(s) = &mut self.session {
-            s.manifest.streams = self
+            let mut streams: BTreeMap<_, _> = self
                 .channels
                 .iter()
                 .map(|(k, c)| (*k, c.index.clone()))
                 .collect();
-            s.manifest.streams.insert(channel, planned);
-            // Every still-referenced segment must reach the storage barrier
-            // before a durable ACK or dropped-prefix index is published.
+            streams.insert(intent.channel, planned.clone());
             let started = Instant::now();
-            let ok = self.channels.values().all(|c| c.flush().is_ok()) && s.publish().is_ok();
-            self.metrics.barriers[kind].record(started, ok);
-            if !ok {
-                self.channels.get_mut(&channel).unwrap().index = old;
-                return false;
+            let outcome = if self.channels.values().all(|c| c.flush().is_ok()) {
+                publish(s, streams)
+            } else {
+                StreamPublication::Unchanged
+            };
+            self.metrics.barriers[intent.kind]
+                .record(started, outcome == StreamPublication::Confirmed);
+            if outcome != StreamPublication::Confirmed {
+                return if retry {
+                    StreamPublication::Pending
+                } else {
+                    outcome
+                };
             }
         }
-        let c = self.channels.get_mut(&channel).unwrap();
-        c.index.state.earliest = old.state.earliest;
-        // The index has already committed. If physical deletion fails, keep
-        // charging the remaining files and stop retention, but never roll back
-        // the published ACK or gap. Admission reconstructs this charge on disk.
-        if c.trim(through).is_err() {
-            c.index.state.earliest = through;
+        let c = self.channels.get_mut(&intent.channel).unwrap();
+        // Publication precedes deletion. Failed physical reclamation cannot
+        // resurrect a descriptor or release its conservative charge.
+        if c.trim(intent.through).is_err() {
             self.discarding = true;
             let _ = self.event.send(Event::Overflow("spool_failure"));
         }
-        true
+        c.index.state = planned.state;
+        StreamPublication::Confirmed
+    }
+    fn trim(&mut self, intent: Trim) -> bool {
+        self.trim_with(intent, Session::publish_streams)
+    }
+    fn trim_with(
+        &mut self,
+        intent: Trim,
+        publish: impl FnOnce(&mut Session, BTreeMap<u8, Retained>) -> StreamPublication,
+    ) -> bool {
+        if self.pending_trim.is_some() {
+            return false;
+        }
+        match self.apply_trim(intent, false, publish) {
+            StreamPublication::Confirmed => true,
+            StreamPublication::Unchanged => false,
+            StreamPublication::Pending => {
+                let delay = Duration::from_millis(100);
+                self.pending_trim = Some(PendingTrim {
+                    intent,
+                    retry_at: Instant::now() + delay,
+                    delay,
+                });
+                false
+            }
+        }
+    }
+    fn retry_trim(&mut self) {
+        let Some(mut pending) = self.pending_trim.take() else {
+            return;
+        };
+        if Instant::now() < pending.retry_at {
+            self.pending_trim = Some(pending);
+            return;
+        }
+        if self.apply_trim(pending.intent, true, Session::publish_streams)
+            == StreamPublication::Confirmed
+        {
+            self.drain_pending();
+            self.notify(None);
+        } else {
+            pending.delay = (pending.delay * 2).min(Duration::from_secs(5));
+            pending.retry_at = Instant::now() + pending.delay;
+            self.pending_trim = Some(pending);
+        }
     }
     fn make_room(&mut self, n: u64) -> bool {
         while self.physical().saturating_add(n) > self.budget {
@@ -430,12 +535,14 @@ impl Store {
             } else {
                 c.index.state.earliest + excess.min(c.physical())
             };
-            if let Some(c) = self.channels.get_mut(&ch) {
-                c.index.state.truncated = true;
-                c.index.state.reason = Some("drop_oldest".into());
-            }
             let before = self.physical();
-            if !self.trim(ch, through, 4) || self.discarding || self.physical() >= before {
+            let intent = Trim {
+                channel: ch,
+                through,
+                ack: None,
+                kind: 4,
+            };
+            if !self.trim(intent) || self.discarding || self.physical() >= before {
                 return false;
             }
         }
@@ -504,6 +611,9 @@ impl Store {
         }
     }
     fn read(&mut self, f: &Frame) -> Vec<Frame> {
+        if self.pending_trim.is_some() {
+            return vec![f.error("persistence_unavailable", "read", "reconcile")];
+        }
         let ch = f.payload[0];
         let cursor = u64::from_be_bytes(f.payload[1..9].try_into().unwrap());
         let bytes = u32::from_be_bytes(f.payload[9..13].try_into().unwrap()) as usize;
@@ -544,20 +654,159 @@ impl Store {
         match c.read(cursor,bytes.min(CHUNK)){Ok(data)if !data.is_empty()=>{let end=cursor+data.len()as u64;let _=c.index.state.deliver(cursor,end);let mut p=vec![ch];p.extend(cursor.to_be_bytes());p.extend(data);vec![Frame{kind:OUTPUT,request:0,epoch:f.epoch,payload:p},f.reply(json!({"cursor":cursor.to_string(),"next_cursor":end.to_string(),"eof":false}))]},Ok(_)if c.index.state.eof=>vec![Frame::json(STREAM_END,0,f.epoch,json!({"channel":name(ch),"next_offset":cursor.to_string(),"status":if c.index.state.truncated{"truncated"}else{"eof"},"reason":c.index.state.reason})),f.reply(json!({"cursor":cursor.to_string(),"next_cursor":cursor.to_string(),"eof":true}))],Ok(_)=>vec![f.error("busy","read","safe")],Err(_)=>vec![f.error("output_gap","read","never")]}
     }
     fn ack(&mut self, f: &Frame) -> Vec<Frame> {
+        if self.pending_trim.is_some() {
+            return vec![f.error("persistence_unavailable", "ack", "reconcile")];
+        }
         let ch = f.payload[0];
         let cursor = u64::from_be_bytes(f.payload[1..9].try_into().unwrap());
-        let Some(c) = self.channels.get_mut(&ch) else {
+        let Some(c) = self.channels.get(&ch) else {
             return vec![f.error("invalid_spec", "ack", "never")];
         };
-        let old = c.index.state.clone();
-        if c.index.state.acknowledge(cursor).is_err() {
+        let mut state = c.index.state.clone();
+        if state.acknowledge(cursor).is_err() {
             return vec![f.error("invalid_spec", "ack", "never")];
         }
-        let through = cursor.max(c.index.state.earliest);
-        if !self.trim(ch, through, 3) {
-            self.channels.get_mut(&ch).unwrap().index.state = old;
+        if cursor == c.index.state.ack {
+            return vec![f.reply(json!({"ack":cursor.to_string()}))];
+        }
+        let intent = Trim {
+            channel: ch,
+            through: cursor.max(state.earliest),
+            ack: Some(cursor),
+            kind: 3,
+        };
+        if !self.trim(intent) {
             return vec![f.error("persistence_unavailable", "ack", "reconcile")];
         }
         vec![f.reply(json!({"ack":cursor.to_string()}))]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sub_spool::{Namespace, hex_string};
+
+    struct Root(std::path::PathBuf);
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn store() -> (Root, Namespace, Store, Receiver<Event>) {
+        let root =
+            Root(std::env::temp_dir().join(format!("sub-storage-{}", hex_string(&random::<16>()))));
+        let ns = Namespace::open(&root.0).unwrap();
+        let id = hex_string(&random::<16>());
+        let mut session = ns
+            .create(
+                &id,
+                hex_string(&random::<16>()),
+                hex_string(&random::<32>()),
+                "private".into(),
+                100,
+            )
+            .unwrap();
+        let mut channel = Channel::new(1, Some(session.output()));
+        channel.append(b"abcdefgh").unwrap();
+        channel.flush().unwrap();
+        channel.index.state.deliver(0, 8).unwrap();
+        session.manifest.streams.insert(1, channel.index.clone());
+        session.publish().unwrap();
+        let (tx, rx) = mpsc::sync_channel(16);
+        let mut store = Store::new(Some(session), false, tx, Arc::new(Metrics::default()));
+        store.channels.insert(1, channel);
+        (root, ns, store, rx)
+    }
+
+    #[test]
+    fn visible_unconfirmed_trim_fences_other_publications_and_reconciles_after_reset() {
+        let (_root, ns, mut store, events) = store();
+        let id = store.session.as_ref().unwrap().manifest.session_id.clone();
+        let intent = Trim {
+            channel: 1,
+            through: 8,
+            ack: Some(8),
+            kind: 3,
+        };
+        // Model a failed confirmation after actual atomic publication. The
+        // spool crate independently injects failure at that filesystem boundary.
+        assert!(!store.trim_with(intent, |session, streams| {
+            assert_eq!(
+                session.publish_streams(streams),
+                StreamPublication::Confirmed
+            );
+            StreamPublication::Pending
+        }));
+        assert_eq!(store.channels[&1].index.state.ack, 0);
+        assert_eq!(store.channels[&1].physical(), 8);
+        assert_eq!(ns.load(&id).unwrap().streams[&1].state.ack, 8);
+        assert!(!store.publish_unmeasured());
+        store.handle(Command::Running(json!({"phase":"running"})));
+        assert!(matches!(events.try_recv().unwrap(), Event::Running(false)));
+        store.handle(Command::Final(json!({})));
+        assert!(matches!(events.try_recv().unwrap(), Event::Final(false, _)));
+        store.handle(Command::Reset);
+        assert_eq!(store.channels[&1].index.state.delivered, 0);
+        // Output can arrive while the barrier is pending. It must not be lost
+        // or trimmed as part of the previous ACK.
+        store.channels.get_mut(&1).unwrap().append(b"tail").unwrap();
+        store.pending_trim.as_mut().unwrap().retry_at = Instant::now();
+        store.retry_trim();
+        assert!(store.pending_trim.is_none());
+        let index = &store.channels[&1].index;
+        assert_eq!(index.state.ack, 8);
+        assert_eq!(index.state.delivered, 8);
+        assert_eq!(index.state.earliest, 8);
+        assert_eq!(store.channels[&1].read(8, 4).unwrap(), b"tail");
+        assert_eq!(ns.load(&id).unwrap().streams[&1].state.ack, 8);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::State {
+                durability_pending: false,
+                ..
+            }
+        ));
+        assert!(store.publish_unmeasured());
+        assert_eq!(ns.load(&id).unwrap().streams[&1].state.ack, 8);
+    }
+
+    #[test]
+    fn final_result_remains_immutable_across_republication_and_retained_ack() {
+        let (root, ns, mut store, events) = store();
+        let session = store.session.as_ref().unwrap();
+        let id = session.manifest.session_id.clone();
+        let inc = session.manifest.incarnation.clone();
+        let segment = session.output().join("1-00000000000000000000.bin");
+        let backup = root.0.join("test-segment-backup");
+        std::fs::rename(&segment, &backup).unwrap();
+        store.channels.get_mut(&1).unwrap().index.state.eof = true;
+        let initial = json!({"phase":"finalized","final":{"id":id,"incarnation":inc,"root_exit":["code",0],"cleanup":["confirmed","group"],"finished_at_wall_ms":200,"final_event_seq":9,"native_stats":{}}});
+        store.handle(Command::Final(initial.clone()));
+        let Event::Final(false, first) = events.try_recv().unwrap() else {
+            panic!("expected failed final flush")
+        };
+        std::fs::rename(&backup, &segment).unwrap();
+        assert!(store.trim(Trim {
+            channel: 1,
+            through: 8,
+            ack: Some(8),
+            kind: 3
+        }));
+        let mut changed = initial;
+        changed["final"]["finished_at_wall_ms"] = json!(500);
+        changed["final"]["final_event_seq"] = json!(12);
+        store.handle(Command::Final(changed));
+        let Event::Final(true, again) = events.try_recv().unwrap() else {
+            panic!("final retry")
+        };
+        assert_eq!(first["final"], again["final"]);
+        let manifest = ns.load(&id).unwrap();
+        assert_eq!(manifest.snapshot["final"], first["final"]);
+        assert_eq!(manifest.streams[&1].state.ack, 8);
+        assert_eq!(
+            manifest.retention_until,
+            Some(200 + sub_platform::DEFAULT_RETENTION_MS)
+        );
     }
 }

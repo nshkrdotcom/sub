@@ -126,6 +126,7 @@ struct Engine {
     stream_snapshot: Value,
     physical: u64,
     pending_output: usize,
+    trim_pending: bool,
     streams_done: bool,
     created: Instant,
     started: Option<Instant>,
@@ -138,6 +139,7 @@ struct Engine {
     drain: Option<Instant>,
     final_pending: bool,
     final_retry: Instant,
+    final_retry_delay: Duration,
     direct_expiry: Option<Instant>,
     vm: Option<Box<dyn VmWatch>>,
     stop_workers: Arc<AtomicBool>,
@@ -292,6 +294,7 @@ impl Engine {
             stream_snapshot: streams,
             physical,
             pending_output: 0,
+            trim_pending: false,
             streams_done: retained,
             created: now,
             started: None,
@@ -304,6 +307,7 @@ impl Engine {
             drain: None,
             final_pending: false,
             final_retry: now,
+            final_retry_delay: Duration::from_millis(100),
             direct_expiry: None,
             vm,
             stop_workers: Arc::new(AtomicBool::new(false)),
@@ -324,6 +328,7 @@ impl Engine {
             v["freshness"] = json!("authoritative");
             v["streams"] = self.stream_snapshot.clone();
             v["retained_bytes"] = json!(self.physical);
+            v["durability_pending"] = json!(self.trim_pending);
             return v;
         }
         let mut v = self.identity.public();
@@ -352,7 +357,9 @@ impl Engine {
         v["cleanup"] = self.cleanup.clone().unwrap_or(Value::Null);
         v["durability_pending"] = json!(
             self.recover
-                && (self.running_snapshot.is_some() || self.life.phase == Phase::Finalizing)
+                && (self.trim_pending
+                    || self.running_snapshot.is_some()
+                    || self.life.phase == Phase::Finalizing)
         );
         v["pending_controls"] = json!({"cancel":self.cancel.as_ref().map(|c|json!({"scope":c.scope,"next_stage":c.stage,"plan":c.plan})),"outcomes":self.cancel_outcomes});
         v
@@ -1158,6 +1165,7 @@ impl Engine {
                 streams,
                 physical,
                 pending,
+                durability_pending,
                 done,
                 completion,
             } => {
@@ -1181,6 +1189,7 @@ impl Engine {
                 self.stream_snapshot = streams;
                 self.physical = physical;
                 self.pending_output = pending;
+                self.trim_pending = durability_pending;
                 self.streams_done = done;
                 // Report ACK completion only after the reactor observes the
                 // corresponding native state, so later status cannot lag it.
@@ -1206,7 +1215,9 @@ impl Engine {
                             Some(Instant::now() + Duration::from_millis(retention_ms));
                     }
                 } else {
-                    self.final_retry = Instant::now() + Duration::from_secs(1);
+                    self.final_retry = Instant::now() + self.final_retry_delay;
+                    self.final_retry_delay =
+                        (self.final_retry_delay * 2).min(Duration::from_secs(5));
                 }
             }
             storage::Event::Overflow(reason) => self.begin_cancel("containment", reason, true),

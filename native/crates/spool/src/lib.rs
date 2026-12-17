@@ -775,6 +775,7 @@ pub struct Channel {
     memory: VecDeque<u8>,
     dir: Option<PathBuf>,
     code: u8,
+    unreclaimed: u64,
 }
 impl Channel {
     pub fn new(code: u8, dir: Option<PathBuf>) -> Self {
@@ -783,6 +784,7 @@ impl Channel {
             memory: VecDeque::new(),
             dir,
             code,
+            unreclaimed: 0,
         }
     }
     pub fn retained(code: u8, dir: PathBuf, index: Retained) -> Self {
@@ -791,6 +793,7 @@ impl Channel {
             memory: VecDeque::new(),
             dir: Some(dir),
             code,
+            unreclaimed: 0,
         }
     }
     fn file(&self, start: u64) -> PathBuf {
@@ -812,7 +815,7 @@ impl Channel {
     }
     pub fn physical(&self) -> u64 {
         if self.dir.is_some() {
-            self.index.segments.iter().map(|s| s.len).sum()
+            self.index.segments.iter().map(|s| s.len).sum::<u64>() + self.unreclaimed
         } else {
             self.memory.len() as u64
         }
@@ -920,15 +923,22 @@ impl Channel {
             let n = (through - self.index.state.earliest).min(self.memory.len() as u64);
             self.memory.drain(..n as usize);
         } else {
+            let mut failure = None;
             while self
                 .index
                 .segments
                 .front()
                 .is_some_and(|s| s.start + s.len <= through)
             {
-                let start = self.index.segments.front().unwrap().start;
-                disk::remove_file(&self.file(start))?;
-                self.index.segments.pop_front();
+                let segment = self.index.segments.pop_front().unwrap();
+                if let Err(e) = disk::remove_file(&self.file(segment.start)) {
+                    self.unreclaimed += segment.len;
+                    failure = Some(e);
+                }
+            }
+            self.index.state.earliest = through;
+            if let Some(e) = failure {
+                return Err(e);
             }
         }
         self.index.state.earliest = through;
@@ -1364,6 +1374,8 @@ impl Namespace {
         let mut expired = 0usize;
         let mut reclaimed = 0usize;
         let mut deletion_failures = 0usize;
+        let mut ack_reclaimed_bytes = 0u64;
+        let mut ack_reclamation_failures = 0usize;
         let mut temporary_records = 0usize;
         let mut complete = true;
         for name in names {
@@ -1407,8 +1419,8 @@ impl Namespace {
                     id,
                     lock,
                     manifest,
-                    logical,
-                    physical,
+                    mut logical,
+                    mut physical,
                 })) => {
                     if manifest.expired(now) {
                         expired += 1;
@@ -1423,6 +1435,28 @@ impl Namespace {
                             charge.reserve(overhead)?;
                             charge.records += 1;
                             continue;
+                        }
+                    }
+                    let indexed: u64 = manifest
+                        .streams
+                        .values()
+                        .flat_map(|stream| &stream.segments)
+                        .map(|seg| seg.len)
+                        .sum();
+                    if !read_only && logical > indexed && Instant::now() < deadline {
+                        let path = self.session(&id)?;
+                        match reclaim_published_prefixes(&path, &manifest, deadline).and_then(
+                            |bytes| {
+                                retained_allocation(&path, &manifest, unit)
+                                    .map(|allocation| (bytes, allocation))
+                            },
+                        ) {
+                            Ok((bytes, (remaining, allocated))) => {
+                                ack_reclaimed_bytes += bytes;
+                                logical = remaining;
+                                physical = allocated;
+                            }
+                            Err(_) => ack_reclamation_failures += 1,
                         }
                     }
                     charge.charge(logical, physical)?;
@@ -1447,8 +1481,10 @@ impl Namespace {
             "expired_records": expired,
             "reclaimed_records": reclaimed,
             "deletion_failures": deletion_failures,
+            "ack_reclaimed_bytes": ack_reclaimed_bytes,
+            "ack_reclamation_failures": ack_reclamation_failures,
             "scan_complete": complete,
-            "accounting_complete": complete && quarantined == 0 && remnants == 0 && deletion_failures == 0,
+            "accounting_complete": complete && quarantined == 0 && remnants == 0 && deletion_failures == 0 && ack_reclamation_failures == 0,
             "logical_charge_bytes": charge.logical,
             "physical_charge_bytes": charge.physical,
             "volume_available_bytes": volume.available_space(),
@@ -1545,6 +1581,64 @@ impl Namespace {
         result
     }
 }
+// Called only after validated allocation and with admission and lifetime locks.
+// Reconfirm the visible record before reclaiming whole, unreferenced segments
+// wholly below its published retained floor. Unknown tails are evidence.
+fn reclaim_published_prefixes(
+    path: &Path,
+    manifest: &Manifest,
+    deadline: Instant,
+) -> io::Result<u64> {
+    let output = path.join("output");
+    let mut eligible = Vec::new();
+    for entry in disk::entries(&output, MAX_SEGMENT_FILES)? {
+        if Instant::now() >= deadline {
+            return Err(err("maintenance deadline"));
+        }
+        let name = entry.into_string().map_err(|_| invalid())?;
+        let (code, offset) = name.split_once('-').ok_or_else(invalid)?;
+        let code = code.parse::<u8>().map_err(|_| invalid())?;
+        let start = offset
+            .strip_suffix(".bin")
+            .ok_or_else(invalid)?
+            .parse::<u64>()
+            .map_err(|_| invalid())?;
+        if name != format!("{code}-{start:020}.bin") {
+            return Err(invalid());
+        }
+        let Some(stream) = manifest.streams.get(&code) else {
+            continue;
+        };
+        if stream.segments.iter().any(|s| s.start == start) {
+            continue;
+        }
+        let file = output.join(name);
+        let len = disk::record(&file, false, false)?.metadata()?.len();
+        if len > 0
+            && start
+                .checked_add(len)
+                .is_some_and(|end| end <= stream.state.earliest)
+        {
+            eligible.push((file, len));
+        }
+    }
+    if eligible.is_empty() {
+        return Ok(0);
+    }
+    disk::record(&path.join("manifest.json"), false, false)?.sync_all()?;
+    disk::sync_dir(path)?;
+    let mut reclaimed = 0;
+    for (file, len) in eligible {
+        if Instant::now() >= deadline {
+            return Err(err("maintenance deadline"));
+        }
+        disk::remove_file(&file)?;
+        reclaimed += len;
+    }
+    disk::sync_dir(&output)?;
+    Ok(reclaimed)
+}
+
 // Reconstruct terminal charge from actual segment files, including files left
 // behind by a crash after durable ACK publication. Charge entire files, not
 // just their unacknowledged suffix. Refuse unknown allocation or file layouts.
@@ -1629,6 +1723,15 @@ fn retained_allocation(path: &Path, manifest: &Manifest, unit: u64) -> io::Resul
     }
     Ok((total, physical))
 }
+/// Outcome of a native stream-index publication attempt. Only Confirmed
+/// authorizes physical deletion; Pending must be reconciled before another
+/// snapshot can publish a different index.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamPublication {
+    Confirmed,
+    Unchanged,
+    Pending,
+}
 pub struct Session {
     pub dir: PathBuf,
     pub manifest: Manifest,
@@ -1645,6 +1748,33 @@ impl Session {
         }
         atomic(&self.dir.join("manifest.json"), &data)
     }
+    fn visible_bytes(&self) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        disk::record(&self.dir.join("manifest.json"), false, false)?
+            .take(MAX_MANIFEST_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(invalid());
+        }
+        Ok(bytes)
+    }
+
+    pub fn publish_streams(&mut self, streams: BTreeMap<u8, Retained>) -> StreamPublication {
+        let before = self.visible_bytes().ok();
+        let previous = std::mem::replace(&mut self.manifest.streams, streams);
+        if self.publish().is_ok() {
+            return StreamPublication::Confirmed;
+        }
+        self.manifest.streams = previous;
+        // The lifetime lock excludes other writers. Only exact equality of
+        // the complete prior record proves replacement did not become visible.
+        if before.is_some() && before == self.visible_bytes().ok() {
+            StreamPublication::Unchanged
+        } else {
+            StreamPublication::Pending
+        }
+    }
+
     pub fn output(&self) -> PathBuf {
         self.dir.join("output")
     }
@@ -1821,6 +1951,46 @@ mod tests {
         let new = ns.load(&id).unwrap();
         assert_eq!(new.phase, "running");
         assert!(new.revision > visible.revision);
+    }
+
+    #[test]
+    fn stream_publication_distinguishes_rejected_and_visible_unconfirmed_ack() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut session = create(&ns, 100).unwrap();
+        let id = session.manifest.session_id.clone();
+        let mut channel = Channel::new(1, Some(session.output()));
+        channel.append(b"retained").unwrap();
+        channel.flush().unwrap();
+        session.manifest.streams.insert(1, channel.index.clone());
+        session.publish().unwrap();
+        let mut index = channel.index.clone();
+        index.state.deliver(0, 8).unwrap();
+        index.state.acknowledge(8).unwrap();
+        index.state.earliest = 8;
+        index.segments.clear();
+        let planned = BTreeMap::from([(1, index)]);
+        PUBLICATION_FAULT.with(|fault| fault.set(Some(PublicationFault::Replace)));
+        assert_eq!(
+            session.publish_streams(planned.clone()),
+            StreamPublication::Unchanged
+        );
+        assert_eq!(ns.load(&id).unwrap().streams[&1].state.ack, 0);
+        PUBLICATION_FAULT.with(|fault| fault.set(Some(PublicationFault::AfterReplace)));
+        assert_eq!(
+            session.publish_streams(planned.clone()),
+            StreamPublication::Pending
+        );
+        assert_eq!(session.manifest.streams[&1].state.ack, 0);
+        assert_eq!(ns.load(&id).unwrap().streams[&1].state.ack, 8);
+        assert_eq!(channel.read(0, 8).unwrap(), b"retained");
+        assert_eq!(
+            session.publish_streams(planned),
+            StreamPublication::Confirmed
+        );
+        channel.trim(8).unwrap();
+        assert_eq!(channel.physical(), 0);
+        assert_eq!(ns.load(&id).unwrap().streams[&1].state.ack, 8);
     }
 
     #[cfg(unix)]
@@ -2116,6 +2286,49 @@ mod tests {
         assert_eq!(report["reclaimed_records"], 1);
         assert!(!ns.session(&held_id).unwrap().exists());
         assert!(invalid_path.exists());
+    }
+
+    #[test]
+    fn maintenance_reclaims_only_durably_published_unreferenced_prefixes() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut session = create(&ns, 100).unwrap();
+        let id = session.manifest.session_id.clone();
+        let mut c = Channel::new(1, Some(session.output()));
+        c.append(b"hello").unwrap();
+        c.flush().unwrap();
+        c.index.state.deliver(0, 5).unwrap();
+        c.index.state.acknowledge(5).unwrap();
+        c.index.state.earliest = 5;
+        c.index.state.eof = true;
+        let mut planned = c.index.clone();
+        planned.segments.clear();
+        session.manifest.streams.insert(1, planned);
+        finalize(&mut session, json!(["confirmed", "group"]), 1000);
+        // A crash after publication may leave the acknowledged file. An
+        // unrelated tail is not proven reclaimable, even if unreferenced.
+        let prefix = c.file(0);
+        let tail = c.file(100);
+        let mut extra = disk::record(&tail, true, true).unwrap();
+        extra.write_all(b"evidence").unwrap();
+        extra.sync_all().unwrap();
+        drop(extra);
+        let deadline = || Instant::now() + std::time::Duration::from_secs(10);
+        assert_eq!(
+            ns.maintenance(300, deadline(), false).unwrap()["ack_reclaimed_bytes"],
+            0
+        );
+        drop(session);
+        assert_eq!(
+            ns.maintenance(300, deadline(), true).unwrap()["logical_charge_bytes"],
+            13
+        );
+        assert!(prefix.exists());
+        let report = ns.maintenance(300, deadline(), false).unwrap();
+        assert_eq!(report["ack_reclaimed_bytes"], 5);
+        assert_eq!(report["logical_charge_bytes"], 8);
+        assert!(!prefix.exists() && tail.exists());
+        assert_eq!(ns.load(&id).unwrap().streams[&1].state.ack, 5);
     }
 
     #[test]

@@ -50,7 +50,18 @@ defmodule Mix.Tasks.Sub.Stage do
         Path.join(dest, "rust-toolchain.toml")
       )
 
-      File.cp!(Path.join(workspace, "Cargo.lock"), Path.join(dest, "Cargo.lock"))
+      lock = File.read!(Path.join(workspace, "Cargo.lock"))
+      # The excluded workspace packages have no exclusive third-party dependencies.
+      # Keep the exact verified resolution; locked metadata below fails if that changes.
+      lock =
+        lock
+        |> String.split("\n[[package]]\n")
+        |> Enum.reject(fn block ->
+          String.starts_with?(block, [~s(name = "sub-fixture"\n), ~s(name = "transport-nif"\n)])
+        end)
+        |> Enum.join("\n[[package]]\n")
+
+      File.write!(Path.join(dest, "Cargo.lock"), lock)
       members = JSON.encode!(Enum.map(@members, &"crates/#{&1}"))
 
       cargo =
@@ -59,12 +70,11 @@ defmodule Mix.Tasks.Sub.Stage do
         |> String.replace(~r/^default-members = .*$/m, "default-members = " <> members)
 
       File.write!(Path.join(dest, "Cargo.toml"), cargo)
-      Native.cargo!(%{report | workspace: dest}, ["generate-lockfile", "--offline"])
 
       Native.cargo!(%{report | workspace: dest}, [
         "metadata",
         "--locked",
-        "--no-deps",
+        "--offline",
         "--format-version",
         "1"
       ])

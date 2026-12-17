@@ -97,7 +97,11 @@ defmodule Sub.Mix.Native do
   end
 
   def cargo!(report, args) do
-    offline = if System.get_env("SUB_OFFLINE") in ["1", "true"], do: ["--offline"], else: []
+    offline =
+      if System.get_env("SUB_OFFLINE") in ["1", "true"] and "--offline" not in args,
+        do: ["--offline"],
+        else: []
+
     [command | rest] = args
 
     {_, code} =
@@ -170,18 +174,14 @@ defmodule Sub.Mix.Native do
   def fetch!(target) do
     asset = manifest!() |> entry!(target)
 
-    cache =
-      System.get_env("SUB_NATIVE_CACHE") ||
-        Path.join(:filename.basedir(:user_cache, ~c"sub") |> to_string(), "native")
-
-    cached = Path.join([cache, version(), target, asset["sha256"], asset["name"]])
+    cached = cache_path(target, asset)
     bundled = Path.join([root(), "priv/artifacts", asset["name"]])
 
     cond do
-      File.exists?(bundled) ->
+      present?(bundled) ->
         verify!(bundled, asset)
 
-      File.exists?(cached) ->
+      present?(cached) ->
         verify!(cached, asset)
 
       System.get_env("SUB_OFFLINE") in ["1", "true"] ->
@@ -191,6 +191,43 @@ defmodule Sub.Mix.Native do
         download!(asset, cached)
         verify!(cached, asset)
     end
+  end
+
+  # A broken link or unreadable object is not a missing cache entry. Fail
+  # closed in verify! instead of downloading or replacing it.
+  defp present?(path) do
+    case File.lstat(path) do
+      {:error, :enoent} -> false
+      _ -> true
+    end
+  end
+
+  defp cache_path(target, asset) do
+    cache =
+      System.get_env("SUB_NATIVE_CACHE") ||
+        Path.join(:filename.basedir(:user_cache, ~c"sub") |> to_string(), "native")
+
+    Path.join([cache, version(), target, asset["sha256"], asset["name"]])
+  end
+
+  def prefetch!(target) do
+    asset = manifest!() |> entry!(target)
+    binary = fetch!(target)
+    cached = cache_path(target, asset)
+
+    unless present?(cached) do
+      File.mkdir_p!(Path.dirname(cached))
+      if not match?({:win32, _}, :os.type()), do: File.chmod!(Path.dirname(cached), 0o700)
+
+      try do
+        atomic!(cached, binary)
+      rescue
+        error in File.Error ->
+          unless present?(cached), do: reraise(error, __STACKTRACE__)
+      end
+    end
+
+    verify!(cached, asset)
   end
 
   def verify!(path, %{"size" => size, "sha256" => hash}) do

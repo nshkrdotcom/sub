@@ -106,3 +106,20 @@ snapshots. Final results preserve the guardian input and output sample taken
 before final manifest publication; that immutable record cannot include timing
 of its own successful publication. Subsequent retained reads or ACKs do not
 rewrite the final result.
+
+A failed ACK publication is not an acknowledgement. When native replacement
+may already have become visible, the helper preserves all affected bytes,
+reports `durability_pending?`, and prevents conflicting reads, ACKs and later
+manifest publications until it reconfirms that cursor. Reconciliation retries
+use bounded backoff; callers may query status and then resume at the confirmed
+cursor. Segment deletion occurs only after the barrier succeeds. If deletion
+fails, the removed logical prefix is never restored to the index, and the
+unreclaimed allocation remains charged. A terminal publication retry preserves
+the same immutable final result and retention deadline, even if subsequent
+retained ACKs change the current stream bounds.
+Native maintenance can also reclaim a wholly acknowledged or explicitly dropped
+segment left behind by an interrupted deletion. This requires the same locks,
+verified terminal allocation and a newly confirmed manifest barrier. It does
+not remove unreferenced tails or unknown files. The report includes
+`ack_reclaimed_bytes` and `ack_reclamation_failures`; read-only inspection never
+performs this reclamation.
