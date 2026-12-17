@@ -41,13 +41,15 @@ defmodule Sub.Test.Fixture do
     end
   end
 
-  def state_dir do
-    dir =
-      Path.join(
-        System.tmp_dir!(),
-        "sub-test-" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
-      )
+  def recovery_dir do
+    Path.join(
+      System.tmp_dir!(),
+      "sub-test-" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    )
+  end
 
+  def state_dir do
+    dir = recovery_dir()
     File.mkdir!(dir)
     if not match?({:win32, _}, :os.type()), do: File.chmod!(dir, 0o700)
     dir

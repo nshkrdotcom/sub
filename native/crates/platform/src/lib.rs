@@ -173,6 +173,7 @@ fn validate_executable(p: PathBuf) -> io::Result<PathBuf> {
 pub type Reader = Box<dyn Read + Send>;
 pub type Writer = Box<dyn Write + Send>;
 pub trait ManagedChild: Send {
+    fn maintain(&mut self) {}
     fn pid(&self) -> u32;
     fn actual(&self) -> &'static str;
     fn root_exit(&mut self) -> io::Result<Option<Value>>;
@@ -215,6 +216,24 @@ pub fn identity(pid: u32) -> io::Result<String> {
 pub fn watch_identity(pid: u32, expected: &str) -> io::Result<Box<dyn VmWatch>> {
     backend::watch_identity(pid, expected)
 }
+/// Request interruption of a dedicated blocking pipe worker. The worker
+/// retains ownership of its buffer and handle until the OS call completes.
+/// On Linux parent pipes use nonblocking readiness waits instead.
+pub fn interrupt_worker(worker: &std::thread::JoinHandle<()>) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        // A request can race with entry into the next synchronous I/O call.
+        // The reactor retries until the worker has reported completion.
+        if !worker.is_finished() {
+            unsafe {
+                windows_sys::Win32::System::IO::CancelSynchronousIo(worker.as_raw_handle());
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = worker;
+}
 pub fn detach(command: &mut std::process::Command) {
     backend::detach(command)
 }
@@ -229,3 +248,7 @@ mod backend;
 mod backend;
 #[cfg(target_os = "linux")]
 pub use backend::custodian;
+
+#[cfg(windows)]
+#[path = "windows/security.rs"]
+pub mod windows_security;

@@ -24,12 +24,19 @@ fn err(s: &str) -> io::Error {
 fn private_dir(p: &Path) -> io::Result<()> {
     if !p.exists() {
         #[cfg(unix)]
-        {
+        let result = {
             use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(p)?;
+            fs::DirBuilder::new().mode(0o700).create(p)
+        };
+        #[cfg(windows)]
+        let result = sub_platform::windows_security::create_directory(p);
+        #[cfg(not(any(unix, windows)))]
+        let result = fs::create_dir(p);
+        match result {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
-        #[cfg(not(unix))]
-        fs::create_dir(p)?;
     }
     check_private_dir(p)
 }
@@ -53,6 +60,7 @@ fn check_private_dir(p: &Path) -> io::Result<()> {
         if m.file_attributes() & 0x400 != 0 {
             return Err(err("reparse point"));
         }
+        sub_platform::windows_security::check_directory(p)?;
     }
     Ok(())
 }
@@ -69,16 +77,13 @@ fn options() -> OpenOptions {
     {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
     o
 }
 fn open_lock(p: &Path, create: bool) -> io::Result<File> {
     let f = options().create(create).open(p)?;
-    if !regular(&f.metadata()?) {
-        return Err(err("invalid lock file"));
-    }
-    Ok(f)
+    checked_file(f)
 }
 pub fn locked(p: &Path, create: bool) -> io::Result<File> {
     let f = open_lock(p, create)?;
@@ -108,13 +113,64 @@ fn regular(m: &fs::Metadata) -> bool {
     }
     true
 }
+// Validate the opened object, not merely the path used to open it.
+fn checked_file(f: File) -> io::Result<File> {
+    if !regular(&f.metadata()?) {
+        return Err(err("unsafe state file"));
+    }
+    #[cfg(windows)]
+    sub_platform::windows_security::check_record(&f)?;
+    Ok(f)
+}
+fn check_ancestry(p: &Path) -> io::Result<()> {
+    use std::path::Component;
+    if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(invalid());
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if !matches!(p.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        {
+            return Err(err("state directory must be on a local drive"));
+        }
+        sub_platform::windows_security::check_local_drive(p)?;
+    }
+    // Existing ancestors may be shared (e.g. /tmp), but not links or reparse
+    // points. The namespace itself and every child directory must be private.
+    let mut ancestors: Vec<_> = p.ancestors().collect();
+    ancestors.reverse();
+    for path in ancestors {
+        #[cfg(windows)]
+        if !path.has_root() {
+            continue;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(m) => {
+                if !m.is_dir() || m.file_type().is_symlink() {
+                    return Err(err("unsafe state directory ancestry"));
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if m.file_attributes() & 0x400 != 0 {
+                        return Err(err("reparse point in state directory ancestry"));
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && path == p => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 fn safe_id(s: &str) -> io::Result<()> {
     fixed::<16>(&Value::String(s.into())).map(|_| ())
 }
 fn atomic(p: &Path, data: &[u8]) -> io::Result<()> {
     let temp = p.with_file_name(format!(".manifest.tmp-{}", hex_string(&random::<16>())));
     let result = (|| {
-        let mut f = options().create_new(true).open(&temp)?;
+        let mut f = checked_file(options().create_new(true).open(&temp)?)?;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
@@ -234,7 +290,7 @@ impl Channel {
             };
             let n = data.len().min(SEGMENT - len as usize);
             let p = self.file(segment_start);
-            let mut f = options().create_new(new).open(&p)?;
+            let mut f = checked_file(options().create_new(new).open(&p)?)?;
             f.seek(SeekFrom::Start(len))?;
             if let Err(e) = f.write_all(&data[..n]) {
                 // Keep the last known prefix. A failed rollback leaves a file
@@ -262,7 +318,7 @@ impl Channel {
     pub fn flush(&self) -> io::Result<()> {
         if let Some(dir) = &self.dir {
             for s in &self.index.segments {
-                options().open(self.file(s.start))?.sync_all()?;
+                checked_file(options().open(self.file(s.start))?)?.sync_all()?;
             }
             #[cfg(unix)]
             File::open(dir)?.sync_all()?;
@@ -296,7 +352,7 @@ impl Channel {
                 break;
             }
             let count = (seg.start + seg.len - pos).min((n - out.len()) as u64) as usize;
-            let mut f = options().open(self.file(seg.start))?;
+            let mut f = checked_file(options().open(self.file(seg.start))?)?;
             f.seek(SeekFrom::Start(pos - seg.start))?;
             let old = out.len();
             out.resize(old + count, 0);
@@ -469,16 +525,17 @@ pub struct Namespace {
 }
 impl Namespace {
     pub fn open(root: &Path) -> io::Result<Self> {
-        if !root.is_absolute() {
-            return Err(invalid());
-        }
+        check_ancestry(root)?;
         private_dir(root)?;
         let _admission = locked(&root.join("admission.lock"), true)?;
         private_dir(&root.join("sessions"))?;
         private_dir(&root.join(".deleting"))?;
         let p = root.join("namespace.id");
         let id = if p.exists() {
-            let id = fs::read_to_string(p)?;
+            let mut id = String::new();
+            checked_file(options().open(&p)?)?
+                .take(33)
+                .read_to_string(&mut id)?;
             safe_id(&id)?;
             id
         } else {
@@ -516,10 +573,7 @@ impl Namespace {
         }
         check_private_dir(&p)?;
         let mut b = Vec::new();
-        let file = options().open(p.join("manifest.json"))?;
-        if !regular(&file.metadata()?) {
-            return Err(invalid());
-        }
+        let file = checked_file(options().open(p.join("manifest.json"))?)?;
         file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut b)?;
         let m: Manifest = serde_json::from_value(parse_json(&b)?).map_err(|_| invalid())?;
         m.validate(id, &self.id)?;
@@ -648,6 +702,7 @@ impl Namespace {
         if m.phase != "finalized" {
             return Err(err("not_finalized"));
         }
+        check_private_dir(&p.join("output"))?;
         Ok(Session {
             dir: p,
             manifest: m,
@@ -699,8 +754,8 @@ fn retained_allocation(path: &Path, manifest: &Manifest) -> io::Result<u64> {
         }
         let entry = entry?;
         let name = entry.file_name().into_string().map_err(|_| invalid())?;
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if !regular(&metadata) || metadata.len() > SEGMENT as u64 {
+        let metadata = checked_file(options().open(entry.path())?)?.metadata()?;
+        if metadata.len() > SEGMENT as u64 {
             return Err(invalid());
         }
         let name_bytes = name.as_bytes();
@@ -731,10 +786,7 @@ fn retained_allocation(path: &Path, manifest: &Manifest) -> io::Result<u64> {
         if name == "output" {
             continue;
         }
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if !regular(&metadata) {
-            return Err(invalid());
-        }
+        let metadata = checked_file(options().open(entry.path())?)?.metadata()?;
         if name == "lock" && metadata.len() == 0
             || name == "manifest.json" && metadata.len() <= MAX_MANIFEST_BYTES
         {
@@ -804,6 +856,27 @@ mod tests {
         }});
         s.manifest.retention_until = Some(until);
         s.publish().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_paths_and_records_reject_links_and_foreign_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let linked = TestRoot::new();
+        symlink(&root.0, &linked.0).unwrap();
+        assert!(Namespace::open(&linked.0).is_err());
+        assert!(Namespace::open(&linked.0.join("nested")).is_err());
+        fs::remove_file(&linked.0).unwrap();
+        let id = root.0.join("namespace.id");
+        fs::set_permissions(&id, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Namespace::open(&root.0).is_err());
+        fs::set_permissions(&id, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(Namespace::open(&root.0).unwrap().id, ns.id);
+        let alias = root.0.join("alias");
+        fs::hard_link(&id, &alias).unwrap();
+        assert!(Namespace::open(&root.0).is_err());
     }
 
     #[test]

@@ -109,6 +109,53 @@ defmodule Sub.IOTest do
     assert {:ok, %ReadResult{eof?: true, data: <<>>}} = Sub.read(h, :stdout, 2)
   end
 
+  test "root cancellation resolves writes and drains when a descendant retains pipes" do
+    dir = F.state_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    lock = Path.join(dir, "hold.lock")
+    holder = F.session(["lock-hold", lock])
+    F.read_until(holder, :stdout, "READY")
+
+    h =
+      F.session(["inherit-pipes", lock],
+        containment: :root,
+        cancel_plan: [kill: 0],
+        drain_timeout_ms: 250
+      )
+
+    try do
+      F.read_until(h, :stdout, "INHERITED_READY")
+      chunk = :binary.copy(<<0>>, 65_536)
+
+      receipts =
+        for _ <- 1..8 do
+          assert {:ok, receipt} = Sub.write(h, chunk)
+          receipt
+        end
+
+      last = List.last(receipts)
+      assert {:ok, %{state: :accepted}} = Sub.write_status(h, last.op_id)
+      assert {:ok, _} = Sub.kill(h, scope: :root)
+      assert {:ok, result} = Sub.wait(h, timeout: 10_000)
+      assert result.cleanup == {:confirmed, :root}
+      refute result.output_complete?
+
+      written =
+        Enum.map(receipts, fn receipt ->
+          assert {:ok, status} = Sub.await_write(h, receipt.op_id, 5_000)
+          assert status.state in [:written, :partial]
+          assert status.written_bytes in 0..byte_size(chunk)
+          status.written_bytes
+        end)
+
+      assert Enum.sum(written) < 8 * byte_size(chunk)
+    after
+      # Release the descendant's lock even if an assertion fails.
+      Sub.close_stdin(holder)
+      Sub.wait(holder, timeout: 10_000)
+    end
+  end
+
   defp await_full_spool(h, deadline) do
     assert System.monotonic_time(:millisecond) < deadline, "spool never saturated"
 

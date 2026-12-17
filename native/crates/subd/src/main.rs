@@ -105,6 +105,9 @@ struct Engine {
     final_retry: Instant,
     vm: Option<Box<dyn VmWatch>>,
     stop_workers: Arc<AtomicBool>,
+    stop_input: Arc<AtomicBool>,
+    input_worker: Option<thread::JoinHandle<()>>,
+    output_workers: Vec<thread::JoinHandle<()>>,
     transport_lost: bool,
     terminate: bool,
     controls_history: std::collections::VecDeque<(String, String, Value)>,
@@ -224,6 +227,9 @@ impl Engine {
             final_retry: now,
             vm,
             stop_workers: Arc::new(AtomicBool::new(false)),
+            stop_input: Arc::new(AtomicBool::new(false)),
+            input_worker: None,
+            output_workers: Vec::new(),
             transport_lost: false,
             terminate: false,
             controls_history: std::collections::VecDeque::new(),
@@ -298,15 +304,16 @@ impl Engine {
         self.epoch = epoch;
         self.attached = true;
         self.life.sequence += 1;
-        one(
-            r,
-            Frame::json(
-                ATTACHED,
-                request,
-                epoch,
-                json!({"attachment_epoch":epoch.to_string(),"capabilities":sub_platform::capabilities(),"guardian_build":env!("CARGO_PKG_VERSION"),"state_summary":self.snapshot()}),
-            ),
-        );
+        if r.try_send(vec![Frame::json(
+            ATTACHED,
+            request,
+            epoch,
+            json!({"attachment_epoch":epoch.to_string(),"capabilities":sub_platform::capabilities(),"guardian_build":env!("CARGO_PKG_VERSION"),"state_summary":self.snapshot()}),
+        )]).is_err() {
+            self.attached = false;
+            self.life.sequence += 1;
+            if !self.recover { self.transport_lost = true; }
+        }
     }
     fn start_command(&mut self, f: Frame, r: Reply) {
         if self.life.phase != Phase::Prepared || self.start.is_some() {
@@ -428,8 +435,8 @@ impl Engine {
         let (tx, rx) = mpsc::sync_channel(65);
         self.writer = Some(tx);
         let et = self.io_tx.clone();
-        let stop = self.stop_workers.clone();
-        thread::spawn(move || {
+        let stop = self.stop_input.clone();
+        self.input_worker = Some(thread::spawn(move || {
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     InputCommand::Close => {
@@ -443,7 +450,14 @@ impl Engine {
                             match w.write(&data[n..]) {
                                 Ok(0) => break,
                                 Ok(m) => n += m,
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                                    ) =>
+                                {
+                                    continue;
+                                }
                                 Err(_) => break,
                             }
                         }
@@ -455,6 +469,7 @@ impl Engine {
                             while let Ok(InputCommand::Bytes(id, _)) = rx.try_recv() {
                                 let _ = et.send(IoEvent::Written(id, 0, false));
                             }
+                            drop(w);
                             let _ = et.send(IoEvent::Closed);
                             return;
                         }
@@ -463,12 +478,12 @@ impl Engine {
             }
             drop(w);
             let _ = et.send(IoEvent::Closed);
-        });
+        }));
     }
-    fn spawn_reader(&self, ch: u8, mut r: sub_platform::Reader, chunk: usize) {
+    fn spawn_reader(&mut self, ch: u8, mut r: sub_platform::Reader, chunk: usize) {
         let et = self.io_tx.clone();
         let stop = self.stop_workers.clone();
-        thread::spawn(move || {
+        self.output_workers.push(thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
                 let mut b = vec![0; chunk];
                 let (data, error) = match r.read(&mut b) {
@@ -477,7 +492,14 @@ impl Engine {
                         b.truncate(n);
                         (Some(b), false)
                     }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
                     Err(_) => (None, true),
                 };
                 let end = data.is_none();
@@ -497,7 +519,21 @@ impl Engine {
                     return;
                 }
             }
-        });
+        }));
+    }
+    fn abort_input(&mut self) {
+        self.stop_input.store(true, Ordering::Release);
+        self.input.close();
+        drop(self.writer.take());
+        if let Some(worker) = &self.input_worker {
+            sub_platform::interrupt_worker(worker);
+        }
+    }
+    fn abort_output(&self) {
+        self.stop_workers.store(true, Ordering::Release);
+        for worker in &self.output_workers {
+            sub_platform::interrupt_worker(worker);
+        }
     }
     fn write(&mut self, f: Frame, r: Reply) {
         if self.life.phase != Phase::Running {
@@ -554,7 +590,28 @@ impl Engine {
         if self.reason == "natural" {
             self.reason = reason.into()
         }
-        if self.cancel.is_some() && !immediate {
+        // A later cancellation may broaden the scope, but must never narrow
+        // a previously accepted containment cancellation.
+        let scope = if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.scope == "containment")
+        {
+            "containment"
+        } else {
+            scope
+        };
+        if let Some(cancel) = &mut self.cancel
+            && !immediate
+        {
+            if cancel.scope == "root" && scope == "containment" {
+                cancel.scope = scope.into();
+                // Repeat the most recent stage at the stronger scope, even if
+                // the original root-only sequence already ran to completion.
+                cancel.stage = cancel.stage.saturating_sub(1);
+                cancel.when = Instant::now();
+                self.life.sequence += 1;
+            }
             return;
         }
         let plan = if immediate {
@@ -565,6 +622,7 @@ impl Engine {
                 .map(|s| s.cancel_plan.clone())
                 .unwrap_or_else(|| vec![("kill".into(), 0)])
         };
+        self.abort_input();
         self.cancel = Some(Cancel {
             scope: scope.into(),
             stage: 0,
@@ -614,8 +672,11 @@ impl Engine {
         } else {
             let p = self.child.as_mut().unwrap();
             let x = p.signal(stage, scope);
-            if x.is_ok() && stage == "kill" && self.reason == "natural" {
-                self.reason = "cancelled".into();
+            if x.is_ok() && stage == "kill" {
+                self.abort_input();
+                if self.reason == "natural" {
+                    self.reason = "cancelled".into();
+                }
             }
             x
         };
@@ -753,6 +814,16 @@ impl Engine {
     }
     fn tick(&mut self) {
         let now = Instant::now();
+        if let Some(child) = &mut self.child {
+            child.maintain();
+        }
+        if self.stop_input.load(Ordering::Acquire) && !self.writer_done {
+            self.abort_input();
+        }
+        self.output_workers.retain(|w| !w.is_finished());
+        if self.input_worker.as_ref().is_some_and(|w| w.is_finished()) {
+            self.input_worker.take();
+        }
         if !self.recover && self.vm.as_ref().is_some_and(|w| w.dead().unwrap_or(true)) {
             self.transport_lost = true;
             self.begin_cancel("containment", "vm_down", false)
@@ -826,6 +897,8 @@ impl Engine {
                             self.cleanup = Some(json!(["confirmed", p.actual()]));
                             // No member remains to read stdin. Drop the command
                             // sender so an idle writer exits and reports closure.
+                            self.stop_input.store(true, Ordering::Release);
+                            self.input.close();
                             drop(self.writer.take());
                             let _ = p.finish();
                             self.drain = Some(now);
@@ -863,22 +936,15 @@ impl Engine {
                 if !self.streams_done {
                     let _ = self.storage.send(storage::Command::Truncate);
                 }
-                self.stop_workers.store(true, Ordering::Release);
+                self.abort_output();
+                self.abort_input();
             }
         }
         if self.life.root.is_some()
             && self.cleanup.is_some()
             && self.streams_done
-            && (self.writer_done
-                || self.drain.is_some_and(|start| {
-                    now.duration_since(start)
-                        >= Duration::from_millis(
-                            self.spec
-                                .as_ref()
-                                .map(|s| s.drain_timeout_ms)
-                                .unwrap_or(5000),
-                        )
-                }))
+            && self.writer_done
+            && self.output_workers.is_empty()
             && self.running_reply.is_none()
             && !self.final_pending
             && now >= self.final_retry
@@ -957,7 +1023,8 @@ impl Engine {
             }
             self.tick();
         }
-        self.stop_workers.store(true, Ordering::Release);
+        self.abort_input();
+        self.abort_output();
         let _ = self.storage.send(storage::Command::Stop);
         if self.life.phase != Phase::Finalized
             && let Some(p) = &mut self.child

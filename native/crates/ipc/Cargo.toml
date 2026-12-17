@@ -10,3 +10,4 @@ sub-protocol.workspace = true
 libc.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+sub-platform.workspace = true

@@ -5,7 +5,7 @@ defmodule Sub.RecoveryTest do
   @moduletag :conformance
 
   test "recoverable detach and reattach keep incarnation and replay unacknowledged bytes" do
-    dir = F.state_dir()
+    dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)
     h = F.session(["echo"], lifetime: :recover, state_dir: dir)
     bytes = <<0, 255, 1, 13, 10>>
@@ -34,7 +34,7 @@ defmodule Sub.RecoveryTest do
   end
 
   test "final publication preserves reads and explicitly acknowledged prior delivery" do
-    dir = F.state_dir()
+    dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)
     h = F.session(["echo"], lifetime: :recover, state_dir: dir)
     bytes = <<0, 255, 13, 10, 1>>
@@ -64,7 +64,7 @@ defmodule Sub.RecoveryTest do
   end
 
   test "recovery observation does not silently remove a local owner monitor" do
-    dir = F.state_dir()
+    dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)
     parent = self()
 
@@ -106,7 +106,7 @@ defmodule Sub.RecoveryTest do
   end
 
   test "stable ID collision does not launch a second process" do
-    dir = F.state_dir()
+    dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)
     id = :crypto.strong_rand_bytes(16)
     opts = [lifetime: :recover, state_dir: dir, session_id: id, owner: nil]
@@ -121,7 +121,7 @@ defmodule Sub.RecoveryTest do
   end
 
   test "corrupt records are not treated as permission to launch or kill" do
-    dir = F.state_dir()
+    dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)
     assert {:ok, _} = Sub.list(state_dir: dir)
     id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)

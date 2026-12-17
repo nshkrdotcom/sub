@@ -75,6 +75,27 @@ fn main() -> io::Result<()> {
             while io::stdin().read(&mut buf)? != 0 {}
             drop(file);
         }
+        Some("wait-lock") => {
+            let file = OpenOptions::new().read(true).write(true).open(
+                args.next()
+                    .ok_or_else(|| io::Error::other("missing lock path"))?,
+            )?;
+            println!("INHERITED_READY");
+            io::stdout().flush()?;
+            FileExt::lock_exclusive(&file)?;
+        }
+        Some("inherit-pipes") => {
+            let lock = args
+                .next()
+                .ok_or_else(|| io::Error::other("missing lock path"))?;
+            let mut child = Command::new(std::env::current_exe()?)
+                .args(["wait-lock", &lock])
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()?;
+            child.wait()?;
+        }
         Some("lock-status") => {
             let file = OpenOptions::new().read(true).write(true).open(
                 args.next()

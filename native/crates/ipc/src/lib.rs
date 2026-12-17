@@ -83,9 +83,14 @@ mod backend {
             })
         }
         pub fn accept(&mut self) -> io::Result<Stream> {
-            let (s, _) = self.inner.accept()?;
-            peer(&s)?;
-            Ok(Box::new(s))
+            loop {
+                let (s, _) = self.inner.accept()?;
+                match peer(&s) {
+                    Ok(()) => return Ok(Box::new(s)),
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => continue,
+                    Err(e) => return Err(e),
+                }
+            }
         }
     }
     impl Drop for Listener {
@@ -99,15 +104,13 @@ mod backend {
     use super::*;
     use std::{
         fs::File,
-        mem::size_of,
-        os::windows::io::FromRawHandle,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         ptr::{null, null_mut},
     };
     use windows_sys::Win32::{
         Foundation::*,
-        Security::{Authorization::*, *},
         Storage::FileSystem::*,
-        System::Pipes::*,
+        System::{Pipes::*, Threading::*},
     };
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -118,31 +121,49 @@ mod backend {
             sub_protocol::digest(format!("{}:{session}:{incarnation}", dir.display()).as_bytes())
         )
     }
-    struct Descriptor(PSECURITY_DESCRIPTOR);
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            unsafe {
-                LocalFree(self.0.cast());
-            }
-        }
-    }
-    fn descriptor() -> io::Result<Descriptor> {
-        let mut p = null_mut();
-        let s = wide("D:P(A;;GA;;;OW)(A;;GA;;;SY)");
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(s.as_ptr(), 1, &mut p, null_mut())
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Descriptor(p))
-    }
     fn file(h: HANDLE) -> io::Result<File> {
         if h == INVALID_HANDLE_VALUE || h.is_null() {
             Err(io::Error::last_os_error())
         } else {
             Ok(unsafe { File::from_raw_handle(h) })
         }
+    }
+    fn peer(pipe: &File, server: bool) -> io::Result<()> {
+        let denied = || {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pipe peer identity unavailable or mismatched",
+            )
+        };
+        let pid = || -> io::Result<u32> {
+            let mut p = 0;
+            let ok = unsafe {
+                if server {
+                    GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut p)
+                } else {
+                    GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut p)
+                }
+            };
+            if ok == 0 || p == 0 {
+                Err(denied())
+            } else {
+                Ok(p)
+            }
+        };
+        let original = pid()?;
+        let h =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, original) };
+        if h.is_null() {
+            return Err(denied());
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(h) };
+        if !sub_platform::windows_security::same_user(&process).map_err(|_| denied())?
+            || pid()? != original
+            || unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT
+        {
+            return Err(denied());
+        }
+        Ok(())
     }
     pub fn connect(e: &str) -> io::Result<Stream> {
         if !e.starts_with(r"\\.\pipe\sub-") {
@@ -166,6 +187,7 @@ mod backend {
                 null_mut(),
             )
         })?;
+        peer(&f, false)?;
         Ok(Box::new(f))
     }
     pub struct Listener {
@@ -174,12 +196,8 @@ mod backend {
     }
     impl Listener {
         fn instance(p: &[u16], first: bool) -> io::Result<File> {
-            let d = descriptor()?;
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: d.0,
-                bInheritHandle: 0,
-            };
+            let d = sub_platform::windows_security::private_descriptor(false)?;
+            let sa = d.attributes();
             file(unsafe {
                 CreateNamedPipeW(
                     p.as_ptr(),
@@ -190,7 +208,7 @@ mod backend {
                             0
                         },
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                    4,
+                    5, // Four connections plus one pending listener.
                     262144,
                     262144,
                     5000,
@@ -204,18 +222,28 @@ mod backend {
             Ok(Self { path, pending })
         }
         pub fn accept(&mut self) -> io::Result<Stream> {
-            use std::os::windows::io::AsRawHandle;
-            let f = match self.pending.take() {
-                Some(f) => f,
-                None => Self::instance(&self.path, false)?,
-            };
-            let h = f.as_raw_handle();
-            if unsafe { ConnectNamedPipe(h, null_mut()) } == 0
-                && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED
-            {
-                return Err(io::Error::last_os_error());
+            loop {
+                let f = match self.pending.take() {
+                    Some(f) => f,
+                    None => Self::instance(&self.path, false)?,
+                };
+                let h = f.as_raw_handle();
+                if unsafe { ConnectNamedPipe(h, null_mut()) } == 0
+                    && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED
+                {
+                    let e = io::Error::last_os_error();
+                    // A client may disappear before ConnectNamedPipe runs.
+                    if e.raw_os_error() == Some(ERROR_NO_DATA as i32) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                match peer(&f, true) {
+                    Ok(()) => return Ok(Box::new(f)),
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => continue,
+                    Err(e) => return Err(e),
+                }
             }
-            Ok(Box::new(f))
         }
     }
 }

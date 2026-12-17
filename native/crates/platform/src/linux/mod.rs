@@ -9,7 +9,7 @@ use std::{
     },
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 fn cv(n: libc::c_int) -> io::Result<()> {
     if n < 0 {
@@ -113,7 +113,47 @@ fn pty(t: &Terminal) -> io::Result<(File, File)> {
     cv(unsafe { libc::tcsetattr(b, libc::TCSANOW, &term) })?;
     Ok((m, s))
 }
-struct PtyReader(File);
+// Only parent-side pipe descriptions are made nonblocking. The child keeps
+// ordinary blocking stdio. A bounded readiness wait lets the worker observe its
+// cancellation flag even when another process retains the opposite pipe end.
+struct ParentPipe(File);
+impl ParentPipe {
+    fn new(file: File) -> io::Result<Self> {
+        let fd = file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        cv(flags)?;
+        cv(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+        Ok(Self(file))
+    }
+    fn ready(&self, events: i16) -> io::Result<()> {
+        let mut p = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        match unsafe { libc::poll(&mut p, 1, 25) } {
+            n if n > 0 => Ok(()),
+            0 => Err(io::ErrorKind::WouldBlock.into()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+impl Read for ParentPipe {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.ready(libc::POLLIN)?;
+        self.0.read(b)
+    }
+}
+impl Write for ParentPipe {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.ready(libc::POLLOUT)?;
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+struct PtyReader(ParentPipe);
 impl Read for PtyReader {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         match self.0.read(b) {
@@ -223,14 +263,64 @@ impl Drop for Cgroup {
 }
 struct Process {
     child: Child,
+    root_fd: OwnedFd,
     pid: u32,
     root: Option<Value>,
     actual: &'static str,
     master: Option<File>,
     cgroup: Option<Cgroup>,
     reaped: bool,
+    next_reap: Instant,
+}
+impl Process {
+    fn reap_adopted(&self) -> io::Result<()> {
+        // Keep root status/pid and the custodian's Child handle under their own
+        // ownership. WNOHANG ensures an adopted live process never stalls us.
+        let parent = std::process::id();
+        for entry in fs::read_dir("/proc")? {
+            let entry = entry?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == self.pid
+                || self
+                    .cgroup
+                    .as_ref()
+                    .is_some_and(|c| pid == c.custodian.id())
+            {
+                continue;
+            }
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, tail)) = stat.rsplit_once(") ") else {
+                continue;
+            };
+            let mut fields = tail.split_whitespace();
+            if fields.next() == Some("Z")
+                && fields.next().and_then(|s| s.parse::<u32>().ok()) == Some(parent)
+            {
+                let rc = unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
+                if rc < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ECHILD) {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 impl ManagedChild for Process {
+    fn maintain(&mut self) {
+        let now = Instant::now();
+        if now >= self.next_reap {
+            self.next_reap = now + Duration::from_millis(250);
+            let _ = self.reap_adopted();
+        }
+    }
     fn pid(&self) -> u32 {
         self.pid
     }
@@ -277,12 +367,20 @@ impl ManagedChild for Process {
             "kill" => libc::SIGKILL,
             _ => return Err(unsupported()),
         };
-        let pid = if scope == "root" || self.actual == "root" {
-            self.pid as i32
+        let r = if scope == "root" || self.actual == "root" {
+            // The descriptor remains bound to this process even if the PID is reused.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    self.root_fd.as_raw_fd(),
+                    sig,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                ) as i32
+            }
         } else {
-            -(self.pid as i32)
+            unsafe { libc::kill(-(self.pid as i32), sig) }
         };
-        let r = unsafe { libc::kill(pid, sig) };
         if r == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
             Ok(())
         } else {
@@ -290,6 +388,7 @@ impl ManagedChild for Process {
         }
     }
     fn empty(&mut self) -> io::Result<bool> {
+        self.reap_adopted()?;
         if let Some(c) = &mut self.cgroup {
             if c.custodian.try_wait()?.is_some() {
                 c.kill()?;
@@ -365,6 +464,7 @@ impl ManagedChild for Process {
             self.reaped = true;
         }
         self.master.take();
+        self.reap_adopted()?;
         Ok(())
     }
 }
@@ -379,6 +479,9 @@ impl Drop for Process {
 }
 pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Result<Launched> {
     let exe = spec.executable_path()?;
+    // Each native guardian owns exactly one workload. Adopted children must
+    // not become unreaped zombies under a long-lived direct guardian.
+    cv(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) })?;
     let mut cmd = Command::new(exe);
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
@@ -440,14 +543,14 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
         cmd.stdin(Stdio::from(s.try_clone()?))
             .stdout(Stdio::from(s.try_clone()?))
             .stderr(Stdio::from(s));
-        readers.push((3, Box::new(PtyReader(m.try_clone()?))));
-        input = Some(Box::new(m.try_clone()?));
+        readers.push((3, Box::new(PtyReader(ParentPipe::new(m.try_clone()?)?))));
+        input = Some(Box::new(ParentPipe::new(m.try_clone()?)?));
         master = Some(m);
     } else {
         if spec.stdin == "pipe" {
             let (r, w) = pipe()?;
             cmd.stdin(Stdio::from(r));
-            input = Some(Box::new(w));
+            input = Some(Box::new(ParentPipe::new(w)?));
         } else {
             cmd.stdin(Stdio::null());
         }
@@ -457,14 +560,14 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
                 cmd.stderr(Stdio::from(w.try_clone()?));
             }
             cmd.stdout(Stdio::from(w));
-            readers.push((1, Box::new(r)));
+            readers.push((1, Box::new(ParentPipe::new(r)?)));
         } else {
             cmd.stdout(Stdio::null());
         }
         if spec.stderr == "capture" {
             let (r, w) = pipe()?;
             cmd.stderr(Stdio::from(w));
-            readers.push((2, Box::new(r)));
+            readers.push((2, Box::new(ParentPipe::new(r)?)));
         } else if spec.stderr == "discard" {
             cmd.stderr(Stdio::null());
         }
@@ -501,8 +604,22 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
             Ok(())
         });
     }
-    let child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
     let pid = child.id();
+    let root_fd = match pidfd(pid) {
+        Ok(fd) => fd,
+        Err(e) => {
+            // The root is our unreaped child; its ID cannot be reused here.
+            if group {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
     let actual = match spec.containment.as_str() {
         "strong" => "strong",
         "group" => "group",
@@ -514,12 +631,14 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
     Ok(Launched {
         child: Box::new(Process {
             child,
+            root_fd,
             pid,
             root: None,
             actual,
             master,
             cgroup,
             reaped: false,
+            next_reap: Instant::now(),
         }),
         stdin: input,
     })
@@ -546,4 +665,40 @@ pub fn custodian(path: &Path, pid: u32) -> io::Result<()> {
         std::thread::sleep(Duration::from_millis(25));
     }
     Err(io::Error::other("cleanup unconfirmed"))
+}
+
+#[cfg(test)]
+mod parent_pipe_tests {
+    use super::*;
+
+    #[test]
+    fn idle_and_saturated_parent_pipes_yield_then_report_eof() {
+        let (read, write) = pipe().unwrap();
+        let mut read = ParentPipe::new(read).unwrap();
+        let mut write = ParentPipe::new(write).unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(
+            read.read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let block = [1; 4096];
+        let mut total = 0;
+        loop {
+            match write.write(&block) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    total += n;
+                    assert!(total <= 4 * 1024 * 1024);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("pipe write: {e}"),
+            }
+        }
+        assert!(total > 0);
+        drop(write);
+        let mut received = Vec::new();
+        read.read_to_end(&mut received).unwrap();
+        assert_eq!(received.len(), total);
+        assert!(received.iter().all(|&b| b == 1));
+    }
 }

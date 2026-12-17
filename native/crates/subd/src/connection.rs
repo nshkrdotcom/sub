@@ -29,6 +29,8 @@ pub fn serve<R: Read, W: Write>(
     {
         return Err(invalid());
     }
+    fixed::<32>(&v["vm_identity"])?;
+    fixed::<32>(&v["client_nonce"])?;
     let takeover = v["takeover"].as_bool().ok_or_else(invalid)?;
     let request;
     if let Some(secret) = identity.secret {
