@@ -189,20 +189,35 @@ defmodule Sub.Runtime do
   end
 
   def list(opts) do
-    with {:ok, timeout} <- timeout(opts) do
+    dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir))
+
+    with {:ok, timeout} <- timeout(opts),
+         {:ok, report} <- if(dir, do: Recover.report(dir, timeout), else: {:ok, nil}) do
+      direct = Namespace.id()
+      native = if report, do: report.namespace, else: nil
+
       local =
-        Enum.map(local_handles(), fn h ->
-          case call(h, :status, timeout) do
+        local_handles()
+        |> Enum.filter(&(&1.namespace == direct or &1.namespace == native))
+        |> Enum.map(fn h ->
+          case call(h, :list_observation, timeout) do
             {:ok, s} ->
+              outcome =
+                cond do
+                  s.phase == :finalized and s.final != nil -> :finished
+                  s.phase in [:running, :finalizing] -> :running
+                  true -> :outcome_unknown
+                end
+
               %RecoveryEntry{
                 id: h.id,
                 incarnation: h.incarnation,
-                outcome: if(s.final, do: :finished, else: :running),
+                outcome: outcome,
                 snapshot: s,
                 result: s.final,
                 cleanup: s.cleanup,
                 freshness: s.freshness,
-                attachment: :attached
+                attachment: if(s.attached?, do: :attached, else: :detached)
               }
 
             {:error, e} ->
@@ -211,19 +226,15 @@ defmodule Sub.Runtime do
                 incarnation: h.incarnation,
                 outcome: :unreachable,
                 reason: e.code,
-                freshness: :stale
+                freshness: :stale,
+                attachment: :unknown
               }
           end
         end)
 
-      dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir))
-
-      if dir do
-        with {:ok, report} <- Recover.report(dir, timeout),
-             do: {:ok, Enum.uniq_by(local ++ report.entries, &{&1.id, &1.incarnation})}
-      else
-        {:ok, local}
-      end
+      {current, stale} = Enum.split_with(local, &(&1.freshness == :authoritative))
+      entries = if report, do: report.entries, else: []
+      {:ok, Enum.uniq_by(current ++ entries ++ stale, &{&1.id, &1.incarnation})}
     end
   end
 

@@ -266,16 +266,12 @@ mod tests {
     }
     #[test]
     fn private_directory_and_inherited_file_pass_but_world_access_is_rejected() {
-        let path = Temp(
-            std::env::temp_dir().join(format!(
-                "sub-acl-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )),
-        );
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("sub-acl-{}-{stamp}", std::process::id());
+        let path = Temp(std::env::temp_dir().join(name));
         create_directory(&path.0).unwrap();
         check_directory(&path.0).unwrap();
         let file = std::fs::OpenOptions::new()

@@ -15,7 +15,7 @@ defmodule Sub.Runtime.Recover do
   def inspect(dir, id \\ nil, timeout \\ 5000)
 
   def inspect(dir, id, timeout) when is_binary(dir) do
-    args = %{state_dir: dir}
+    args = %{state_dir: dir, timeout_ms: timeout}
     args = if id, do: Map.put(args, :session_id, hex(id)), else: args
     Transport.admin("inspect", args, timeout)
   end

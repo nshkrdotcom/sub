@@ -80,7 +80,10 @@ defmodule Sub.Transport.PortClient do
 
   @impl true
   def terminate(_, s) do
-    if Port.info(s.port), do: Port.close(s.port)
+    Port.close(s.port)
     :ok
+  rescue
+    # The external process can exit between observing and closing its port.
+    ArgumentError -> :ok
   end
 end

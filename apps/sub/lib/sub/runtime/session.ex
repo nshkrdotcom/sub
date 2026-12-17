@@ -147,6 +147,22 @@ defmodule Sub.Runtime.Session do
   defp perform(:recovery_observation, _, _, s),
     do: {{:error, Error.new(:not_found, :recover)}, s, false}
 
+  # Listing is observation, not attachment. In particular a detached local
+  # session must not claim a new native epoch just because it is enumerated.
+  defp perform(:list_observation, timeout, _, %{conn: conn} = s) when not is_nil(conn) do
+    case request(s, :snapshot, %{}, timeout) do
+      {{:ok, v, _}, s} ->
+        s = remember(s, v)
+        {{:ok, s.snapshot}, s, false}
+
+      {{:error, e}, s} ->
+        {{:error, e}, s, false}
+    end
+  end
+
+  defp perform(:list_observation, _, _, s),
+    do: {{:error, Error.new(:unreachable, :recover, :safe)}, s, false}
+
   defp perform(:status, timeout, _, s), do: status(s, timeout)
 
   defp perform({:write, bytes, opts}, timeout, _, s) do

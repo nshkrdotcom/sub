@@ -29,6 +29,22 @@ without guessing a PID, automatically respawning or deleting evidence. Reconcile
 using the same protected namespace and original incarnation. Native locks, not a
 heartbeat or a PID's apparent presence, establish local writer ownership.
 
+Live inspection uses a one-shot authenticated observer exchange. It does not
+allocate a controller epoch, reset output delivery credit, detach another
+client or accept subsequent commands. The existing version-one controller
+proof and transcript remain unchanged. Observer authentication uses the same
+transcript with the separate `SP1/observer` HMAC domain and forbids takeover;
+its single `SNAPSHOT_REPLY` has epoch zero. An authenticated snapshot or a
+validated locked manifest, never a cached attachment flag, supplies recovery
+evidence. Failed observation remains uncertainty, not proof of workload loss.
+
+IPC handshakes and complete frames have finite deadlines. An otherwise idle
+live controller is not automatically displaced; explicit takeover invalidates
+its epoch and wakes its connection worker. A retained reader releases its
+session lock after 30 seconds without a valid request. Readers can reconnect
+and replay according to the persisted cursor; writes are not automatically
+reissued.
+
 Use `mix sub.doctor` to probe installed capabilities and `mix sub.recover --report
 --state-dir PATH` for recovery evidence. Avoid performing administrative mutations
 against a live controller. Preserve versioned native executables and compatible

@@ -428,13 +428,20 @@ impl Manifest {
                 self.phase.as_str(),
                 "prepared" | "starting" | "running" | "finalized"
             )
+            || !self.snapshot.is_object()
             || self.reservation > RESERVATION
             || self.streams.len() > 3
         {
             return Err(invalid());
         }
-        if self.phase == "finalized" && self.snapshot["final"].is_null() {
-            return Err(invalid());
+        if self.phase == "finalized" {
+            let result = &self.snapshot["final"];
+            if !result.is_object()
+                || result["id"] != self.session_id
+                || result["incarnation"] != self.incarnation
+            {
+                return Err(invalid());
+            }
         }
         let mut bytes = 0u64;
         for (code, r) in &self.streams {
@@ -851,6 +858,7 @@ mod tests {
     fn finalize(s: &mut Session, cleanup: Value, until: u64) {
         s.manifest.phase = "finalized".into();
         s.manifest.snapshot = json!({"phase":"finalized", "final":{
+            "id":s.manifest.session_id,"incarnation":s.manifest.incarnation,
             "root_exit":["code",0], "cleanup":cleanup,
             "finished_at_wall_ms":200
         }});
@@ -1010,6 +1018,22 @@ mod tests {
     }
 
     #[test]
+    fn malformed_snapshot_is_not_valid_recovery_evidence() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let s = create(&ns, 100).unwrap();
+        let id = s.manifest.session_id.clone();
+        let mut m = s.manifest.clone();
+        m.snapshot = json!("not a snapshot");
+        assert!(m.validate(&id, &ns.id).is_err());
+        m.phase = "finalized".into();
+        m.snapshot = json!({"final":"not a result"});
+        assert!(m.validate(&id, &ns.id).is_err());
+        m.snapshot = json!({"final":{"id":id,"incarnation":hex_string(&random::<16>())}});
+        assert!(m.validate(&id, &ns.id).is_err());
+    }
+
+    #[test]
     fn memory_replay() {
         let mut c = Channel::new(1, None);
         c.append(b"abc\0def").unwrap();
@@ -1041,7 +1065,7 @@ mod tests {
         channel.flush().unwrap();
         let summary = json!({"stdout":channel.index.state.value()});
         s.manifest.phase = "finalized".into();
-        s.manifest.snapshot = json!({"streams":summary,"retained_bytes":5,"final":{"root_exit":["code",0],"cleanup":["confirmed","group"],"stream_summaries":summary}});
+        s.manifest.snapshot = json!({"streams":summary,"retained_bytes":5,"final":{"id":s.manifest.session_id,"incarnation":s.manifest.incarnation,"root_exit":["code",0],"cleanup":["confirmed","group"],"stream_summaries":summary}});
         s.manifest.streams.insert(1, channel.index.clone());
         s.publish().unwrap();
         let final_result = s.manifest.snapshot["final"].clone();

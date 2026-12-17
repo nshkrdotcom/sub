@@ -45,6 +45,11 @@ enum Control {
         takeover: bool,
         request: u64,
         reply: Reply,
+        active: Arc<AtomicBool>,
+    },
+    Inspect {
+        request: u64,
+        reply: Reply,
     },
     Request(Frame, Reply),
     Disconnected(u64),
@@ -77,6 +82,8 @@ struct Engine {
     life: Lifecycle,
     epoch: u64,
     attached: bool,
+    attachment_active: Option<Arc<AtomicBool>>,
+    last_request: Instant,
     storage: Worker,
     controls: Receiver<Control>,
     io_rx: Receiver<IoEvent>,
@@ -199,6 +206,8 @@ impl Engine {
             life,
             epoch: 0,
             attached: false,
+            attachment_active: None,
+            last_request: now,
             storage,
             controls,
             io_rx,
@@ -264,7 +273,38 @@ impl Engine {
         v["cleanup"] = self.cleanup.clone().unwrap_or(Value::Null);
         v
     }
-    fn attach(&mut self, takeover: bool, request: u64, r: Reply) {
+    fn disconnect_epoch(&mut self, epoch: u64) {
+        if epoch != self.epoch && !(self.retained && self.epoch == 0) {
+            return;
+        }
+        if let Some(active) = self.attachment_active.take() {
+            active.store(false, Ordering::Release);
+        }
+        if self.attached {
+            self.attached = false;
+            self.life.sequence += 1;
+        }
+        if !self.recover {
+            self.transport_lost = true;
+            self.begin_cancel("containment", "vm_down", false);
+        } else if self.retained {
+            self.terminate = true;
+        }
+    }
+    fn refresh_attachment(&mut self) {
+        if self
+            .attachment_active
+            .as_ref()
+            .is_some_and(|active| !active.load(Ordering::Acquire))
+        {
+            self.disconnect_epoch(self.epoch);
+        }
+    }
+    fn attach(&mut self, takeover: bool, request: u64, r: Reply, active: Arc<AtomicBool>) {
+        self.refresh_attachment();
+        if self.terminate || !active.load(Ordering::Acquire) {
+            return;
+        }
         if self.attached && !takeover || !self.recover && self.epoch != 0 {
             one(
                 r,
@@ -301,8 +341,12 @@ impl Engine {
             );
             return;
         }
+        if let Some(old) = self.attachment_active.replace(active) {
+            old.store(false, Ordering::Release);
+        }
         self.epoch = epoch;
         self.attached = true;
+        self.last_request = Instant::now();
         self.life.sequence += 1;
         if r.try_send(vec![Frame::json(
             ATTACHED,
@@ -310,9 +354,7 @@ impl Engine {
             epoch,
             json!({"attachment_epoch":epoch.to_string(),"capabilities":sub_platform::capabilities(),"guardian_build":env!("CARGO_PKG_VERSION"),"state_summary":self.snapshot()}),
         )]).is_err() {
-            self.attached = false;
-            self.life.sequence += 1;
-            if !self.recover { self.transport_lost = true; }
+            self.disconnect_epoch(epoch);
         }
     }
     fn start_command(&mut self, f: Frame, r: Reply) {
@@ -693,10 +735,12 @@ impl Engine {
         }
     }
     fn request(&mut self, f: Frame, r: Reply) {
+        self.refresh_attachment();
         if f.epoch != self.epoch || !self.attached {
             one(r, f.error("stale_attachment", "request", "never"));
             return;
         }
+        self.last_request = Instant::now();
         match f.kind {
             SNAPSHOT => one(
                 r,
@@ -835,11 +879,10 @@ impl Engine {
             self.terminate = true;
             return;
         }
+        self.refresh_attachment();
         if self.life.phase == Phase::Finalized {
             if self.transport_lost
-                || self.retained
-                    && !self.attached
-                    && now.duration_since(self.created) > Duration::from_secs(30)
+                || self.retained && now.duration_since(self.last_request) >= Duration::from_secs(30)
             {
                 self.terminate = true;
             }
@@ -969,20 +1012,17 @@ impl Engine {
                     takeover,
                     request,
                     reply,
-                }) => self.attach(takeover, request, reply),
-                Ok(Control::Request(f, r)) => self.request(f, r),
-                Ok(Control::Disconnected(epoch)) => {
-                    if epoch == self.epoch || self.retained && self.epoch == 0 {
-                        self.attached = false;
-                        self.life.sequence += 1;
-                        if !self.recover {
-                            self.transport_lost = true;
-                            self.begin_cancel("containment", "vm_down", false)
-                        } else if self.retained {
-                            self.terminate = true;
-                        }
-                    }
+                    active,
+                }) => self.attach(takeover, request, reply, active),
+                Ok(Control::Inspect { request, reply }) => {
+                    self.refresh_attachment();
+                    one(
+                        reply,
+                        Frame::json(SNAPSHOT_REPLY, request, 0, self.snapshot()),
+                    );
                 }
+                Ok(Control::Request(f, r)) => self.request(f, r),
+                Ok(Control::Disconnected(epoch)) => self.disconnect_epoch(epoch),
                 Err(_) => {}
             }
             for _ in 0..16 {
@@ -1143,29 +1183,58 @@ fn inspect() -> io::Result<()> {
         } else {
             ns.entries()?
         };
+        let budget = v["timeout_ms"].as_u64().unwrap_or(5000).clamp(1, 60_000);
+        let scan_deadline =
+            Instant::now() + Duration::from_millis(budget.saturating_sub(100).max(1));
         let mut entries = vec![];
         for id in ids {
             match ns.inspect(&id) {
-                Ok((m, mut outcome)) => {
-                    let mut snapshot = m.observation();
-                    if outcome == "unreachable"
-                        && let Ok(live) = connection::inspect_live(&Identity::from_manifest(&m)?, &m.endpoint)
-                    {
-                        outcome = match live["phase"].as_str() {
-                            Some("running" | "finalizing") => "running",
-                            Some("finalized") => "finished",
-                            _ => "outcome_unknown",
-                        };
-                        snapshot = live;
+                Ok((mut m, mut outcome)) => {
+                    let mut observed = None;
+                    if outcome == "unreachable" {
+                        let deadline = scan_deadline.min(Instant::now() + Duration::from_secs(1));
+                        if let Ok(live) = connection::inspect_live(&Identity::from_manifest(&m)?, &m.endpoint, deadline) {
+                            outcome = match live["phase"].as_str() {
+                                Some("running" | "finalizing") => "running",
+                                Some("finalized") if !live["final"].is_null() => "finished",
+                                _ => "outcome_unknown",
+                            };
+                            observed = Some(live);
+                        } else if let Ok((latest, classification)) = ns.inspect(&id)
+                            && latest.incarnation == m.incarnation && classification != "unreachable"
+                        {
+                            // A guardian may publish final and release its lock
+                            // during the handshake. Reread locked evidence; never
+                            // merge two different incarnations or revisions.
+                            m = latest;
+                            outcome = classification;
+                        }
+                    }
+                    let live_observed = observed.is_some();
+                    let mut snapshot = observed.unwrap_or_else(|| m.observation());
+                    if !snapshot.is_null() && !live_observed && matches!(outcome, "lost" | "unreachable" | "outcome_unknown") {
+                        snapshot["freshness"] = json!("stale");
+                        snapshot["attached"] = Value::Null;
+                    } else if !live_observed && !snapshot.is_null() {
+                        snapshot["freshness"] = json!("authoritative");
+                        snapshot["attached"] = json!(false);
                     }
                     let mut e = m.public();
                     e["outcome"] = json!(outcome);
+                    e["reason"] = match outcome {
+                        "unreachable" => json!("inspection_unavailable"),
+                        "lost" => json!("guardian_lost"),
+                        "outcome_unknown" if snapshot["phase"] == "prepared" => json!("preparing"),
+                        "outcome_unknown" if snapshot["phase"] == "starting" => json!("starting"),
+                        _ => Value::Null,
+                    };
                     e["snapshot"] = snapshot;
                     e["endpoint"] = json!(m.endpoint);
                     e["secret"] = json!(m.secret);
                     entries.push(e);
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound && v["session_id"].is_string() => return Err(e),
+                Err(e) if sub_spool::is_contention(&e) || e.kind() == io::ErrorKind::PermissionDenied => entries.push(json!({"session_id":id,"outcome":"unreachable","reason":"inspection_unavailable"})),
                 Err(_) => entries.push(json!({"session_id":id,"outcome":"outcome_unknown","reason":"manifest_corrupt"})),
             }
         }

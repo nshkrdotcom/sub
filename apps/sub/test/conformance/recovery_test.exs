@@ -105,6 +105,37 @@ defmodule Sub.RecoveryTest do
              Sub.wait(h, timeout: 10_000)
   end
 
+  test "listing detached recovery sessions does not acquire a controller epoch" do
+    dir = F.recovery_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    h = F.session(["hold"], lifetime: :recover, state_dir: dir)
+    F.read_until(h, :stdout, "READY")
+    assert {:ok, before} = Sub.status(h)
+    assert :ok = Sub.detach(h)
+
+    entry = await_detached(h, dir, System.monotonic_time(:millisecond) + 10_000)
+    assert entry.outcome == :running
+    assert entry.freshness == :authoritative
+    assert entry.snapshot["attachment_epoch"] == Integer.to_string(before.attachment_epoch)
+
+    assert {:ok, entries} = Sub.list(state_dir: dir)
+    assert %{outcome: :running, attachment: :detached} = Enum.find(entries, &(&1.id == h.id))
+    assert {:ok, after_attach} = Sub.attach(h, state_dir: dir, owner: nil)
+    assert after_attach.attachment_epoch == before.attachment_epoch + 1
+    assert {:ok, _} = Sub.kill(h)
+    assert {:ok, _} = Sub.wait(h, timeout: 10_000)
+  end
+
+  defp await_detached(h, dir, deadline) do
+    assert System.monotonic_time(:millisecond) < deadline, "guardian did not observe detach"
+    assert {:ok, entries} = Sub.list(state_dir: dir)
+
+    case Enum.find(entries, &(&1.id == h.id)) do
+      %{attachment: :detached, freshness: :authoritative} = entry -> entry
+      _ -> await_detached(h, dir, deadline)
+    end
+  end
+
   test "stable ID collision does not launch a second process" do
     dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)

@@ -24,6 +24,28 @@ defmodule Sub.VMLossTest do
     {port, h} = external_beam(lock, lifetime: :recover, state_dir: state, owner_death: :detach)
     on_exit(fn -> F.cleanup(h, state_dir: state) end)
     assert lock_status(lock) == "held"
+
+    # This controller belongs to a different BEAM. Listing must authenticate
+    # to the guardian without claiming an attachment or fencing that client.
+    assert {:ok, entries} = Sub.list(state_dir: state)
+
+    assert %{
+             outcome: :running,
+             attachment: :attached,
+             freshness: :authoritative,
+             snapshot: %{"attachment_epoch" => epoch}
+           } = Enum.find(entries, &(&1.id == h.id))
+
+    assert {:error, %Sub.Contract.Error{code: :attachment_busy}} =
+             Sub.attach(h, state_dir: state, owner: nil)
+
+    assert {:ok, entries} = Sub.list(state_dir: state)
+
+    assert %{outcome: :running, snapshot: %{"attachment_epoch" => ^epoch}} =
+             Enum.find(entries, &(&1.id == h.id))
+
+    assert lock_status(lock) == "held"
+
     halt_vm(port)
     assert lock_status(lock) == "held"
     assert {:ok, _} = Sub.attach(h, state_dir: state, takeover: true, owner: nil)

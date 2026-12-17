@@ -2,15 +2,21 @@
 use std::{
     io::{self, Read, Write},
     path::Path,
+    time::Duration,
 };
-pub trait Connection: Read + Write + Send {}
-impl<T: Read + Write + Send> Connection for T {}
+pub trait Connection: Read + Write + Send {
+    fn read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()>;
+    fn write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()>;
+}
 pub type Stream = Box<dyn Connection>;
 pub fn endpoint(dir: &Path, session: &str, incarnation: &str) -> String {
     backend::endpoint(dir, session, incarnation)
 }
 pub fn connect(endpoint: &str) -> io::Result<Stream> {
-    backend::connect(endpoint)
+    connect_for(endpoint, Duration::from_secs(5))
+}
+pub fn connect_for(endpoint: &str, timeout: Duration) -> io::Result<Stream> {
+    backend::connect(endpoint, timeout)
 }
 pub struct Listener(backend::Listener);
 impl Listener {
@@ -28,10 +34,9 @@ mod backend {
         fs,
         os::unix::{
             fs::PermissionsExt,
-            io::AsRawFd,
+            io::{AsRawFd, FromRawFd, OwnedFd},
             net::{UnixListener, UnixStream},
         },
-        time::Duration,
     };
     pub fn endpoint(dir: &Path, session: &str, incarnation: &str) -> String {
         let name =
@@ -64,8 +69,84 @@ mod backend {
         s.set_write_timeout(Some(Duration::from_secs(5)))?;
         Ok(())
     }
-    pub fn connect(e: &str) -> io::Result<Stream> {
-        let s = UnixStream::connect(e)?;
+    impl Connection for UnixStream {
+        fn read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            self.set_read_timeout(timeout)
+        }
+        fn write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            self.set_write_timeout(timeout)
+        }
+    }
+    pub fn connect(e: &str, timeout: Duration) -> io::Result<Stream> {
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        if e.is_empty() || e.as_bytes().contains(&0) || e.len() >= addr.sun_path.len() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (dst, src) in addr.sun_path.iter_mut().zip(e.bytes()) {
+            *dst = src as libc::c_char;
+        }
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is a fresh socket; sockaddr_un is initialized and
+        // remains alive throughout connect. No descriptor is inherited.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let s = UnixStream::from(fd);
+        let rc = unsafe {
+            libc::connect(
+                s.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast(),
+                std::mem::size_of_val(&addr) as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            // AF_UNIX returns EAGAIN for a full listen backlog; do not wait
+            // indefinitely for admission to a saturated endpoint.
+            if e.raw_os_error() != Some(libc::EINPROGRESS) {
+                return Err(e);
+            }
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return Err(io::ErrorKind::TimedOut.into());
+                };
+                let mut p = libc::pollfd {
+                    fd: s.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let n = unsafe {
+                    libc::poll(
+                        &mut p,
+                        1,
+                        wait.as_millis().clamp(1, i32::MAX as u128) as i32,
+                    )
+                };
+                if n > 0 {
+                    if let Some(e) = s.take_error()? {
+                        return Err(e);
+                    }
+                    break;
+                }
+                if n == 0 {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+        s.set_nonblocking(false)?;
         peer(&s)?;
         Ok(Box::new(s))
     }
@@ -110,7 +191,7 @@ mod backend {
     use windows_sys::Win32::{
         Foundation::*,
         Storage::FileSystem::*,
-        System::{Pipes::*, Threading::*},
+        System::{IO::*, Pipes::*, Threading::*},
     };
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -165,7 +246,117 @@ mod backend {
         }
         Ok(())
     }
-    pub fn connect(e: &str) -> io::Result<Stream> {
+    fn event() -> io::Result<OwnedHandle> {
+        let h = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(h) })
+    }
+
+    // Each operation has its own manual-reset event and stays on this thread
+    // until completion. In particular, CancelIoEx is not itself completion:
+    // the subsequent wait is essential before releasing the stack/buffer.
+    fn operation(
+        pipe: &File,
+        timeout: Option<Duration>,
+        begin: impl FnOnce(HANDLE, *mut OVERLAPPED, *mut u32) -> i32,
+    ) -> io::Result<usize> {
+        let event = event()?;
+        let h = pipe.as_raw_handle();
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event.as_raw_handle();
+        let mut n = 0;
+        if begin(h, &mut ov, &mut n) != 0 {
+            return Ok(n as usize);
+        }
+        let error = unsafe { GetLastError() };
+        if error != ERROR_IO_PENDING {
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        let ms = timeout.map_or(INFINITE, |d| {
+            d.as_millis().clamp(1, u128::from(INFINITE - 1)) as u32
+        });
+        let result = unsafe { WaitForSingleObject(event.as_raw_handle(), ms) };
+        if result == WAIT_OBJECT_0 {
+            if unsafe { GetOverlappedResult(h, &mut ov, &mut n, 0) } != 0 {
+                return Ok(n as usize);
+            }
+            return Err(io::Error::last_os_error());
+        }
+        let wait_error = io::Error::last_os_error();
+        unsafe {
+            CancelIoEx(h, &ov);
+            // Completion may win the cancellation race. Report actual bytes
+            // in that case, rather than allowing the caller to duplicate I/O.
+            if GetOverlappedResult(h, &mut ov, &mut n, 1) != 0 {
+                return Ok(n as usize);
+            }
+        }
+        if result == WAIT_TIMEOUT {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            Err(wait_error)
+        }
+    }
+
+    struct PipeStream {
+        file: File,
+        read: Option<Duration>,
+        write: Option<Duration>,
+    }
+    impl PipeStream {
+        fn new(file: File) -> Self {
+            Self {
+                file,
+                read: None,
+                write: Some(Duration::from_secs(5)),
+            }
+        }
+    }
+    impl Connection for PipeStream {
+        fn read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            self.read = timeout;
+            Ok(())
+        }
+        fn write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            self.write = timeout;
+            Ok(())
+        }
+    }
+    impl Read for PipeStream {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            if b.is_empty() {
+                return Ok(0);
+            }
+            let len = b.len().min(u32::MAX as usize) as u32;
+            match operation(&self.file, self.read, |h, ov, n| unsafe {
+                ReadFile(h, b.as_mut_ptr(), len, n, ov)
+            }) {
+                Err(e) if matches!(e.raw_os_error(), Some(n) if n == ERROR_BROKEN_PIPE as i32 || n == ERROR_NO_DATA as i32 || n == ERROR_PIPE_NOT_CONNECTED as i32) => {
+                    Ok(0)
+                }
+                result => result,
+            }
+        }
+    }
+    impl Write for PipeStream {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if b.is_empty() {
+                return Ok(0);
+            }
+            let len = b.len().min(u32::MAX as usize) as u32;
+            operation(&self.file, self.write, |h, ov, n| unsafe {
+                WriteFile(h, b.as_ptr(), len, n, ov)
+            })
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            // Completed writes are already in the pipe. FlushFileBuffers
+            // would wait indefinitely for a non-reading peer.
+            Ok(())
+        }
+    }
+    pub fn connect(e: &str, timeout: Duration) -> io::Result<Stream> {
         if !e.starts_with(r"\\.\pipe\sub-") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -173,7 +364,8 @@ mod backend {
             ));
         }
         let e = wide(e);
-        if unsafe { WaitNamedPipeW(e.as_ptr(), 5000) } == 0 {
+        let ms = timeout.as_millis().clamp(1, u128::from(INFINITE - 1)) as u32;
+        if unsafe { WaitNamedPipeW(e.as_ptr(), ms) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let f = file(unsafe {
@@ -183,12 +375,12 @@ mod backend {
                 0,
                 null(),
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_OVERLAPPED,
                 null_mut(),
             )
         })?;
         peer(&f, false)?;
-        Ok(Box::new(f))
+        Ok(Box::new(PipeStream::new(f)))
     }
     pub struct Listener {
         path: Vec<u16>,
@@ -202,6 +394,7 @@ mod backend {
                 CreateNamedPipeW(
                     p.as_ptr(),
                     PIPE_ACCESS_DUPLEX
+                        | FILE_FLAG_OVERLAPPED
                         | if first {
                             FILE_FLAG_FIRST_PIPE_INSTANCE
                         } else {
@@ -227,19 +420,17 @@ mod backend {
                     Some(f) => f,
                     None => Self::instance(&self.path, false)?,
                 };
-                let h = f.as_raw_handle();
-                if unsafe { ConnectNamedPipe(h, null_mut()) } == 0
-                    && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED
-                {
-                    let e = io::Error::last_os_error();
-                    // A client may disappear before ConnectNamedPipe runs.
-                    if e.raw_os_error() == Some(ERROR_NO_DATA as i32) {
-                        continue;
+                if let Err(e) = operation(&f, None, |h, ov, _| unsafe { ConnectNamedPipe(h, ov) }) {
+                    match e.raw_os_error() {
+                        Some(n) if n == ERROR_PIPE_CONNECTED as i32 => {}
+                        Some(n) if n == ERROR_NO_DATA as i32 || n == ERROR_BROKEN_PIPE as i32 => {
+                            continue;
+                        }
+                        _ => return Err(e),
                     }
-                    return Err(e);
                 }
                 match peer(&f, true) {
-                    Ok(()) => return Ok(Box::new(f)),
+                    Ok(()) => return Ok(Box::new(PipeStream::new(f))),
                     Err(e) if e.kind() == io::ErrorKind::PermissionDenied => continue,
                     Err(e) => return Err(e),
                 }
@@ -256,7 +447,7 @@ mod backend {
     pub fn endpoint(_: &Path, _: &str, _: &str) -> String {
         String::new()
     }
-    pub fn connect(_: &str) -> io::Result<Stream> {
+    pub fn connect(_: &str, _: Duration) -> io::Result<Stream> {
         Err(err())
     }
     pub struct Listener;
@@ -267,5 +458,92 @@ mod backend {
         pub fn accept(&mut self) -> io::Result<Stream> {
             Err(err())
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf, sync::mpsc, thread};
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "sub-ipc-{}",
+                &sub_protocol::digest(&sub_protocol::random::<32>())[..16]
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn timed_out(e: &io::Error) -> bool {
+        matches!(
+            e.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        )
+    }
+    #[test]
+    fn timed_out_read_leaves_no_pending_io_and_stream_can_be_reused() {
+        let temp = Temp::new();
+        let addr = endpoint(&temp.0, "read", "timeout");
+        let mut listener = Listener::bind(&addr).unwrap();
+        let (ready, wait) = mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            let mut stream = listener.accept().unwrap();
+            let mut bytes = [0; 5];
+            stream
+                .read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            assert!(timed_out(&stream.read(&mut bytes).unwrap_err()));
+            ready.send(()).unwrap();
+            stream.read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"hello");
+            stream.write_all(b"world").unwrap();
+            // Do not close the server handle until the client has consumed
+            // the reply, so the assertion covers I/O, not teardown semantics.
+            stream.read_exact(&mut bytes[..1]).unwrap();
+            assert_eq!(bytes[0], 1);
+        });
+        let mut client = connect(&addr).unwrap();
+        client.read_timeout(Some(Duration::from_secs(5))).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        client.write_all(b"he").unwrap();
+        client.write_all(b"llo").unwrap();
+        let mut response = [0; 5];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"world");
+        client.write_all(&[1]).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn non_reading_peer_cannot_block_a_write_forever() {
+        let temp = Temp::new();
+        let addr = endpoint(&temp.0, "write", "timeout");
+        let mut listener = Listener::bind(&addr).unwrap();
+        let (ready, wait) = mpsc::sync_channel(1);
+        let (release, done) = mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            let _stream = listener.accept().unwrap();
+            ready.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        let mut client = connect(&addr).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        client
+            .write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let block = vec![7u8; 262_144];
+        let result = (0..64).find_map(|_| client.write_all(&block).err());
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert!(result.is_some_and(|e| timed_out(&e)));
     }
 }

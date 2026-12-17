@@ -6,6 +6,19 @@ defmodule Sub.Core.Recovery do
     outcome = Enum.find(@outcomes, :outcome_unknown, &(Atom.to_string(&1) == m["outcome"]))
     snapshot = m["snapshot"]
 
+    freshness =
+      if outcome in [:finished, :never_started] or
+           (outcome in [:running, :outcome_unknown] and snapshot["freshness"] == "authoritative"),
+         do: :authoritative,
+         else: :stale
+
+    attachment =
+      case {freshness, snapshot["attached"]} do
+        {:authoritative, true} -> :attached
+        {:authoritative, false} -> :detached
+        _ -> :unknown
+      end
+
     %RecoveryEntry{
       id: decode(m["session_id"]),
       incarnation: decode(m["incarnation"]),
@@ -13,9 +26,9 @@ defmodule Sub.Core.Recovery do
       reason: m["reason"],
       snapshot: snapshot,
       result: if(outcome == :finished, do: Result.from_wire(snapshot["final"])),
-      freshness: if(outcome in [:running, :finished], do: :authoritative, else: :stale),
+      freshness: freshness,
       cleanup: Result.cleanup(get_in(snapshot || %{}, ["cleanup"])),
-      attachment: :detached
+      attachment: attachment
     }
   end
 
