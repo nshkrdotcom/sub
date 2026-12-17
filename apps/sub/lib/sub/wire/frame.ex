@@ -65,13 +65,7 @@ defmodule Sub.Wire.Frame do
   end
 
   def decode(_), do: {:error, :invalid_frame}
-  def channel(:stdout), do: 1
-  def channel(:stderr), do: 2
-  def channel(:terminal), do: 3
-  def channel(1), do: :stdout
-  def channel(2), do: :stderr
-  def channel(3), do: :terminal
-  def channel(_), do: nil
+  defdelegate channel(channel), to: Sub.Contract.Channel, as: :code
   defp payload(kind, data) when kind in @raw, do: decode_payload(kind, data)
   defp payload(_, data), do: Codec.encode(data)
 

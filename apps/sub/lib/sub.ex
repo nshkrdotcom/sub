@@ -92,14 +92,8 @@ defmodule Sub do
   def write_status(handle, id), do: Runtime.call(handle, {:op_status, id})
   @doc "Wait for kernel write completion, a partial write or a typed failure."
   @spec await_write(handle(), op_id(), timeout()) :: outcome(WriteStatus.t())
-  def await_write(handle, id, timeout) do
-    retry(timeout, :write, fn t ->
-      case Runtime.call(handle, {:op_status, id}, t) do
-        {:ok, %WriteStatus{state: :accepted}} -> :pending
-        result -> result
-      end
-    end)
-  end
+  def await_write(handle, id, timeout),
+    do: wait_request(handle, {:await_write, id}, timeout, :write)
 
   @doc "Queue an ordered stdin close barrier after accepted writes."
   @spec close_stdin(handle(), keyword()) :: outcome(map())
@@ -107,16 +101,12 @@ defmodule Sub do
   @doc "Demand the next bounded bytes, a gap, or EOF at a channel cursor."
   @spec read(handle(), channel(), cursor(), keyword()) :: outcome(ReadResult.t())
   def read(handle, channel, cursor, opts \\ []) do
-    retry(Keyword.get(opts, :timeout, 5000), :read, fn t ->
-      case Runtime.call(
-             handle,
-             {:read, channel, cursor, Keyword.get(opts, :max_bytes, 65_536)},
-             t
-           ) do
-        {:error, %Error{code: :busy, retry: :safe}} -> :pending
-        result -> result
-      end
-    end)
+    wait_request(
+      handle,
+      {:read, channel, cursor, Keyword.get(opts, :max_bytes, 65_536)},
+      Keyword.get(opts, :timeout, 5000),
+      :read
+    )
   end
 
   @doc "Acknowledge a delivered contiguous cursor. Durable ACK precedes reclaim."
@@ -167,18 +157,9 @@ defmodule Sub do
   def wait(handle, opts \\ []) do
     scope = Keyword.get(opts, :scope, :final)
 
-    if scope in [:root, :final] do
-      retry(Keyword.get(opts, :timeout, 5000), :wait, fn t ->
-        case Runtime.call(handle, :status, t) do
-          {:ok, %Status{root_exit: exit}} when scope == :root and not is_nil(exit) -> {:ok, exit}
-          {:ok, %Status{final: final}} when scope == :final and not is_nil(final) -> {:ok, final}
-          {:ok, _} -> :pending
-          result -> result
-        end
-      end)
-    else
-      {:error, Error.new(:invalid_spec, :wait)}
-    end
+    if scope in [:root, :final],
+      do: wait_request(handle, {:wait, scope}, Keyword.get(opts, :timeout, 5000), :wait),
+      else: {:error, Error.new(:invalid_spec, :wait)}
   end
 
   @doc "Request the supported graceful interrupt primitive."
@@ -249,7 +230,11 @@ defmodule Sub do
         Enum.reduce_while(states, {:ok, states, out, count, false}, fn {channel, {cursor, chunks}},
                                                                        {:ok, current, finished, n,
                                                                         progress} ->
-          case Runtime.call(h, {:read, channel, cursor, 65_536}, min(5000, finite_remaining(d))) do
+          case Runtime.call(
+                 h,
+                 {:read_once, channel, cursor, 65_536},
+                 min(5000, finite_remaining(d))
+               ) do
             {:ok, %ReadResult{eof?: true}} ->
               {:cont,
                {:ok, Map.delete(current, channel),
@@ -309,6 +294,16 @@ defmodule Sub do
 
   defp invoke(h, op, opts) do
     with {:ok, t} <- Runtime.timeout(opts), do: Runtime.call(h, op, t)
+  end
+
+  defp wait_request(handle, operation, timeout, stage) do
+    retry(timeout, stage, fn remaining ->
+      case Runtime.call(handle, operation, remaining) do
+        {:error, %Error{code: :busy, retry: :safe}} -> :pending
+        {:error, %Error{code: :timeout, stage: :request}} -> :pending
+        result -> result
+      end
+    end)
   end
 
   defp retry(t, stage, fun) do

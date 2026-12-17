@@ -133,6 +133,36 @@ defmodule Sub.LifecycleTest do
     assert F.read_all(h, :stderr) == "actual"
   end
 
+  test "a stalled transport cannot block caller deadlines or send a write after expiry" do
+    h = F.session(["echo"])
+    [{pid, {^h, slots}}] = Registry.lookup(Sub.Runtime.Registry, {h.namespace, h.id})
+    worker = :sys.get_state(pid).worker
+    assert :erlang.suspend_process(worker)
+
+    try do
+      caller = Task.async(fn -> Sub.write(h, "expired", timeout: 1000) end)
+      assert {:error, %Error{code: :timeout}} = Task.await(caller, 5000)
+      client = :sys.get_state(pid).client
+      refute Enum.any?(client.queue, &match?({:write, _, _}, &1.op))
+
+      if client.active && match?({:write, _, _}, client.active.op) do
+        assert client.active.abandoned?
+        assert :atomics.get(slots, 1) == 1
+      else
+        assert :atomics.get(slots, 1) == 0
+      end
+    after
+      :erlang.resume_process(worker)
+    end
+
+    assert :ok = await_capacity(slots, System.monotonic_time(:millisecond) + 5000)
+    assert {:ok, %{phase: :running, accepted_input: 0}} = Sub.status(h)
+    F.send_bytes(h, "actual")
+    assert {:ok, _} = Sub.close_stdin(h)
+    assert F.read_all(h, :stdout) == "actual"
+    assert F.read_all(h, :stderr) == "actual"
+  end
+
   test "completed direct handles do not occupy live admission slots" do
     for _ <- 1..40 do
       assert {:ok, result, %{stdout: <<>>, stderr: <<>>}} = Sub.run(F.path(), ["exit", "0"])

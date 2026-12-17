@@ -11,6 +11,7 @@ defmodule Sub.Contract do
       Event,
       Result,
       Cursor,
+      Channel,
       Transport,
       Bootstrap,
       Clock,

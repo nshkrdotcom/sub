@@ -52,7 +52,7 @@ jobs:
         run: mix deps.get
       - name: Native and ExUnit conformance
         working-directory: apps/sub
-        run: mix test
+        run: mix test --warnings-as-errors
       - name: Elixir format
         working-directory: apps/sub
         run: mix format --check-formatted
@@ -67,7 +67,7 @@ jobs:
         run: mix deps.get
       - name: Independent consumer tests
         working-directory: integration/port_only
-        run: mix test
+        run: mix test --warnings-as-errors
       - name: Build consumer release
         working-directory: integration/port_only
         env:
@@ -78,4 +78,4 @@ jobs:
         run: mix deps.get
       - name: Companion inert contract
         working-directory: apps/sub_nif
-        run: mix test
+        run: mix test --warnings-as-errors

@@ -104,13 +104,20 @@ defmodule Sub.Transport do
     |> IO.iodata_to_binary()
   end
 
-  def request(conn, kind, payload, timeout) do
+  def request(conn, kind, payload, timeout, event_target \\ nil) do
     req = conn.request + 1
     conn = %{conn | request: req}
 
     with {:ok, frame} <- Wire.encode(kind, req, conn.epoch, payload),
          :ok <- PortClient.send_frame(conn.ref, frame) do
-      receive_response(conn, req, System.monotonic_time(:millisecond) + timeout, [], 0)
+      receive_response(
+        conn,
+        req,
+        System.monotonic_time(:millisecond) + timeout,
+        [],
+        0,
+        event_target
+      )
     else
       {:error, :busy} -> {:error, Error.new(:busy, :transport, :safe), conn}
       {:error, :closed} -> {:error, Error.new(:guardian_lost, :transport, :reconcile), conn}
@@ -118,7 +125,7 @@ defmodule Sub.Transport do
     end
   end
 
-  defp receive_response(conn, req, deadline, frames, bytes) do
+  defp receive_response(conn, req, deadline, frames, bytes, event_target) do
     ref = conn.ref
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
@@ -129,13 +136,20 @@ defmodule Sub.Transport do
           when epoch == conn.epoch and epoch > 0 ->
             # Keep lifecycle frames out of request-correlated read results.
             # The native event window permits at most one outstanding frame.
-            send(self(), {:sub_native_event, ref, epoch, event})
-            receive_response(conn, req, deadline, frames, bytes)
+            forward_event(event_target, ref, epoch, event)
+            receive_response(conn, req, deadline, frames, bytes, event_target)
 
           {:ok, %{request: 0, epoch: epoch, kind: kind} = f}
           when epoch == conn.epoch and kind in [:output, :gap, :stream_end] and
                  bytes + byte_size(frame) <= 262_144 and length(frames) < 8 ->
-            receive_response(conn, req, deadline, [f | frames], bytes + byte_size(frame))
+            receive_response(
+              conn,
+              req,
+              deadline,
+              [f | frames],
+              bytes + byte_size(frame),
+              event_target
+            )
 
           {:ok,
            %{
@@ -147,10 +161,18 @@ defmodule Sub.Transport do
           when epoch == conn.epoch ->
             {:ok, result, Enum.reverse([f | frames]), conn}
 
-          {:ok, %{request: ^req, kind: :reply, payload: %{"status" => "error", "error" => error}}} ->
+          {:ok,
+           %{
+             request: ^req,
+             kind: :reply,
+             epoch: epoch,
+             payload: %{"status" => "error", "error" => error}
+           }}
+          when epoch == conn.epoch ->
             {:error, Error.from_wire(error), conn}
 
-          {:ok, %{request: ^req, kind: :error, payload: error}} ->
+          {:ok, %{request: ^req, kind: :error, epoch: epoch, payload: error}}
+          when epoch == conn.epoch ->
             {:error, Error.from_wire(error), conn}
 
           {:ok, %{request: ^req, kind: kind, payload: result} = f}
@@ -162,7 +184,7 @@ defmodule Sub.Transport do
             {:ok, result, Enum.reverse([f | frames]), conn}
 
           {:ok, %{request: old}} when old > 0 and old < req ->
-            receive_response(conn, req, deadline, frames, bytes)
+            receive_response(conn, req, deadline, frames, bytes, event_target)
 
           _ ->
             close(conn)
@@ -175,4 +197,10 @@ defmodule Sub.Transport do
       remaining -> {:error, Error.new(:timeout, :transport, :reconcile), conn}
     end
   end
+
+  defp forward_event({owner, generation}, _ref, epoch, event),
+    do: send(owner, {:io_event, self(), generation, epoch, event})
+
+  defp forward_event(nil, ref, epoch, event),
+    do: send(self(), {:sub_native_event, ref, epoch, event})
 end
