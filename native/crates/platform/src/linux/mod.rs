@@ -94,9 +94,11 @@ pub fn capabilities() -> Value {
     json!({"platform":"linux","supported":true,"pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,"terminal":"unix_pty","terminal_resize":true,"containment_available":["root","group"],"cleanup_on_guardian_death":"best_effort","vm_death_watch":pidfd(std::process::id()).is_ok(),"recoverable":true,"interrupt_modes":["sigint"],"terminate_modes":["sigterm"],"resource_limits":["memory_bytes","cpu_seconds","pids"],"accounting_fields":["pid","root_cpu_ticks","root_cpu_tick_hz","root_resident_bytes"],"credentials":if unsafe{libc::geteuid()}==0 && !configured_credentials().is_empty(){vec!["current","unix"]}else{vec!["current"]},"limitations":["process_group_escape","strong_requires_delegation","resource_limits_require_delegation"]})
 }
 fn pipe() -> io::Result<(File, File)> {
-    let mut f = [-1; 2];
-    cv(unsafe { libc::pipe2(f.as_mut_ptr(), libc::O_CLOEXEC) })?;
-    Ok(unsafe { (File::from_raw_fd(f[0]), File::from_raw_fd(f[1])) })
+    let (reader, writer) = io::pipe()?;
+    Ok((
+        File::from(OwnedFd::from(reader)),
+        File::from(OwnedFd::from(writer)),
+    ))
 }
 fn pty(t: &Terminal) -> io::Result<(File, File)> {
     let (mut a, mut b) = (-1, -1);
@@ -1048,6 +1050,47 @@ mod parent_pipe_tests {
         for malformed in ["", "frozen 0", "populated 2", "populated unknown"] {
             assert!(populated(malformed).is_err());
         }
+    }
+
+    #[test]
+    fn ordinary_pipe_preserves_cloexec_blocking_and_shared_writer_eof() {
+        fn flags(file: &File, command: libc::c_int) -> libc::c_int {
+            // SAFETY: the File owns a live descriptor and these commands read flags.
+            let value = unsafe { libc::fcntl(file.as_raw_fd(), command) };
+            cv(value).unwrap();
+            value
+        }
+
+        let (read, mut write) = pipe().unwrap();
+        for file in [&read, &write] {
+            assert_ne!(flags(file, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
+            assert_eq!(flags(file, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+        }
+        let mut merged = write.try_clone().unwrap();
+        assert_ne!(flags(&merged, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
+        let mut parent = ParentPipe::new(read).unwrap();
+        assert_ne!(flags(&parent.0, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+        for file in [&write, &merged] {
+            assert_eq!(flags(file, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+        }
+        write.write_all(b"out").unwrap();
+        merged.write_all(b"err").unwrap();
+        drop(write);
+        let mut bytes = [0; 6];
+        parent.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"outerr");
+        assert_eq!(
+            parent.read(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(merged);
+        assert_eq!(parent.read(&mut bytes).unwrap(), 0);
+
+        let (child, write) = pipe().unwrap();
+        let parent = ParentPipe::new(write).unwrap();
+        assert_ne!(flags(&parent.0, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+        assert_eq!(flags(&child, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+        assert_ne!(flags(&child, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
     }
 
     #[test]

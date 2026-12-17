@@ -32,6 +32,29 @@ defmodule Sub.IOTest do
     assert {:ok, ^final} = Sub.wait(h)
   end
 
+  test "simultaneous merged pipe sessions preserve bytes, isolation and EOF" do
+    sessions =
+      for n <- 1..4 do
+        {F.session(["echo"], stderr: :merge), :binary.copy(<<n>>, 256)}
+      end
+
+    for {h, bytes} <- sessions, do: F.send_bytes(h, bytes)
+
+    for {h, _bytes} <- sessions do
+      assert {:ok, _} = Sub.close_stdin(h)
+    end
+
+    for {h, bytes} <- sessions do
+      assert F.read_all(h, :stdout) == bytes <> bytes
+      assert {:ok, result} = Sub.wait(h, timeout: 10_000)
+      assert result.root_exit in [{:code, 0}, {:windows_code, 0}]
+      assert {:confirmed, _} = result.cleanup
+      assert result.output_complete?
+      assert Map.keys(result.stream_summaries) == ["stdout"]
+      assert :ok = Sub.forget(h)
+    end
+  end
+
   test "argument vector retains empty, quotes, whitespace and shell metacharacters" do
     args = ["", " ", "a b", "x\\\"y", "&|;<>$()", "snowman \u2603", "tail\\"]
     assert {:ok, _, %{stdout: out, stderr: <<>>}} = Sub.run(F.path(), ["args" | args])
