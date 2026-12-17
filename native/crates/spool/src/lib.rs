@@ -1039,6 +1039,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_identity: Option<String>,
     pub retention_until: Option<u64>,
+    pub metadata: BTreeMap<String, Value>,
 }
 fn valid_boot_identity(value: &str) -> bool {
     match value.split_once(':') {
@@ -1067,6 +1068,13 @@ impl Manifest {
         safe_id(&self.incarnation)?;
         fixed::<32>(&Value::String(self.secret.clone()))?;
         self.artifact.validate()?;
+        if serde_json::to_vec(&self.metadata)
+            .map_err(|_| invalid())?
+            .len()
+            > sub_platform::MAX_METADATA_BYTES
+        {
+            return Err(invalid());
+        }
         if self.schema != 1
             || self.lifetime != "recover"
             || self.session_id != id
@@ -1387,6 +1395,7 @@ impl Namespace {
                 .ok()
                 .filter(|id| valid_boot_identity(id)),
             retention_until: None,
+            metadata: BTreeMap::new(),
         };
         let mut session = Session {
             dir: p,
@@ -2068,11 +2077,19 @@ mod tests {
         let mut bad = original.clone();
         bad["artifact"]["path"] = json!("not-an-executable-selector");
         assert!(serde_json::from_value::<Manifest>(bad).is_err());
-        for required in ["artifact", "lifetime"] {
+        for required in ["artifact", "lifetime", "metadata"] {
             let mut bad = original.clone();
             bad.as_object_mut().unwrap().remove(required);
             assert!(serde_json::from_value::<Manifest>(bad).is_err());
         }
+        let mut bad = original.clone();
+        bad["metadata"] = json!({"tag": "x".repeat(sub_platform::MAX_METADATA_BYTES)});
+        assert!(
+            serde_json::from_value::<Manifest>(bad)
+                .unwrap()
+                .validate(&id, &ns.id)
+                .is_err()
+        );
         let mut bad = original;
         bad["artifact"] = Value::Null;
         assert!(serde_json::from_value::<Manifest>(bad).is_err());

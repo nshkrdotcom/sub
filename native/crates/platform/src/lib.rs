@@ -6,6 +6,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+pub const MAX_METADATA_BYTES: usize = 4096;
 pub const DEFAULT_RETENTION_MS: u64 = 86_400_000;
 pub const MAX_RETENTION_MS: u64 = 2_592_000_000;
 fn default_retention_ms() -> u64 {
@@ -117,7 +118,7 @@ impl Spec {
         if serde_json::to_vec(&self.metadata)
             .map_err(io::Error::other)?
             .len()
-            > 4096
+            > MAX_METADATA_BYTES
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

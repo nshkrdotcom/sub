@@ -13,6 +13,7 @@ const ROOT: &str = "SUBD_TEST_CRASH_ROOT";
 const ID: &str = "SUBD_TEST_CRASH_ID";
 const TEST: &str = "crash_tests::guardian_death_at_publication_barriers";
 const WITNESS: &[u8] = b"sub-native-workload-executed";
+const TAG: &str = "sub-crash-fixture";
 
 pub(super) fn gate(stage: &str, pid: Option<u32>) {
     if matches!(std::env::var(ROLE).as_deref(), Ok("guardian"))
@@ -108,7 +109,7 @@ fn guardian_worker() {
         "stderr":"capture","terminal":null,"deadline_ms":null,"idle_timeout_ms":null,
         "drain_timeout_ms":5000,"on_root_exit":"terminate_containment","limits":{},
         "credentials":"current","cgroup_dir":null,"overflow":"terminate",
-        "output_bytes":1048576,"cancel_plan":[["kill",0]]});
+        "output_bytes":1048576,"cancel_plan":[["kill",0]],"metadata":{"tag":TAG}});
     let request = Frame::json(
         START,
         1,
@@ -190,6 +191,12 @@ fn guardian_death_at_publication_barriers() {
         let (before, locked) = ns.inspect(&id).unwrap();
         assert_eq!(locked, "unreachable", "{stage}");
         assert_eq!(before.phase, phase, "{stage}");
+        let expected_tags = if phase == "prepared" {
+            std::collections::BTreeMap::new()
+        } else {
+            std::collections::BTreeMap::from([("tag".to_owned(), json!(TAG))])
+        };
+        assert_eq!(before.metadata, expected_tags, "{stage}");
         assert_eq!(
             ns.create(
                 &id,
@@ -241,6 +248,7 @@ fn guardian_death_at_publication_barriers() {
         assert_eq!(after.phase, before.phase);
         assert_eq!(after.revision, before.revision);
         assert_eq!(after.snapshot, before.snapshot);
+        assert_eq!(after.metadata, expected_tags, "{stage}");
         if stage == "final_published" {
             assert_eq!(
                 after.snapshot["final"]["root_exit"],
