@@ -38,7 +38,6 @@ defmodule Sub.Runtime do
     result =
       with {:ok, timeout} <- timeout(opts),
            {:ok, spec} <- Core.validate(exe, args, opts, context()),
-           :ok <- check_capabilities(spec.required_capabilities, opts),
            {:ok, config} <- config(spec, timeout),
            {:ok, _pid} <- start_session(config) do
         call(config.handle, :start, timeout)
@@ -67,25 +66,9 @@ defmodule Sub.Runtime do
       env: System.get_env(),
       windows: match?({:win32, _}, :os.type()),
       state_dir: Application.get_env(:sub, :state_dir),
+      unix_credentials: Application.get_env(:sub, :unix_credentials, []),
       transport: Application.get_env(:sub, :transport, :port)
     }
-  end
-
-  defp check_capabilities([], _), do: :ok
-
-  defp check_capabilities(reqs, opts) do
-    with {:ok, c} <- capabilities(opts) do
-      if Enum.all?(reqs, fn
-           {k, v} when is_atom(k) ->
-             Map.get(c, k) == v or (is_list(Map.get(c, k)) and v in Map.get(c, k))
-
-           k when is_atom(k) ->
-             Map.get(c, k) == true
-
-           _ ->
-             false
-         end), do: :ok, else: {:error, Error.new(:unsupported_capability, :validation)}
-    end
   end
 
   defp config(%{lifetime: :terminate_on_vm_exit} = spec, _) do

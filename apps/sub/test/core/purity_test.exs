@@ -83,7 +83,7 @@ defmodule Sub.PurityTest do
   test "purity checker rejects direct and aliased effects" do
     ast =
       @root
-      |> Path.join("test/fixtures/purity/impure.exs")
+      |> Path.join("test_fixtures/purity/impure.exs")
       |> File.read!()
       |> Code.string_to_quoted!()
 
@@ -94,7 +94,7 @@ defmodule Sub.PurityTest do
   @tag :tmp_dir
   test "Boundary compilation rejects a dependency from core to shell", %{tmp_dir: dir} do
     fixture = Path.join(dir, "boundary")
-    File.cp_r!(Path.join(@root, "test/fixtures/boundary"), fixture)
+    File.cp_r!(Path.join(@root, "test_fixtures/boundary"), fixture)
     erl = System.find_executable("erl") || raise "erl missing"
     paths = Enum.flat_map(:code.get_path(), fn path -> ["-pa", List.to_string(path)] end)
 

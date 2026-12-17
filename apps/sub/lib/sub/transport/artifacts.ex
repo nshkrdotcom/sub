@@ -101,6 +101,32 @@ defmodule Sub.Transport.Artifacts do
     end
   end
 
+  # This policy is for the native helper, not the child's environment. Only
+  # configured identities may be selected by a spawn request.
+  def helper_env do
+    policy =
+      case Application.get_env(:sub, :unix_credentials, []) do
+        entries when is_list(entries) ->
+          Enum.flat_map(entries, fn
+            {:unix, %{uid: uid, gid: gid}, groups}
+            when is_integer(uid) and is_integer(gid) and is_list(groups) ->
+              [%{uid: uid, gid: gid, groups: groups}]
+
+            _ ->
+              []
+          end)
+
+        _ ->
+          []
+      end
+
+    encoded = JSON.encode!(policy)
+    value = if byte_size(encoded) <= 16_384, do: encoded, else: "[]"
+    [{~c"SUB_UNIX_CREDENTIAL_POLICY", String.to_charlist(value)}]
+  rescue
+    _ -> [{~c"SUB_UNIX_CREDENTIAL_POLICY", ~c"[]"}]
+  end
+
   defp command(path, args) do
     port =
       Port.open({:spawn_executable, String.to_charlist(path)}, [
@@ -108,6 +134,7 @@ defmodule Sub.Transport.Artifacts do
         :exit_status,
         :use_stdio,
         :hide,
+        env: helper_env(),
         args: args
       ])
 

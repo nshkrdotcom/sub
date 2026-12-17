@@ -57,12 +57,26 @@ enum Control {
 }
 enum InputCommand {
     Bytes(String, Vec<u8>),
+    Interrupt,
     Close,
 }
 enum IoEvent {
     Output(Output),
     Written(String, usize, bool),
+    Interrupted(bool),
     Closed,
+}
+enum PendingInterrupt {
+    Request {
+        frame: Frame,
+        reply: Reply,
+        op: String,
+        digest: String,
+    },
+    Cancellation {
+        scope: String,
+        started: Instant,
+    },
 }
 struct Start {
     spec: Spec,
@@ -82,6 +96,7 @@ struct Engine {
     retained: bool,
     retained_snapshot: Option<Value>,
     final_stats: Option<Value>,
+    session_capabilities: Option<Value>,
     life: Lifecycle,
     epoch: u64,
     attached: bool,
@@ -97,6 +112,7 @@ struct Engine {
     io_tx: SyncSender<IoEvent>,
     input: Input,
     writer: Option<SyncSender<InputCommand>>,
+    pending_interrupt: Option<PendingInterrupt>,
     writer_done: bool,
     child: Option<Box<dyn ManagedChild>>,
     spec: Option<Spec>,
@@ -163,7 +179,7 @@ fn native_error(f: &Frame, e: &io::Error, stage: &str) -> Frame {
         REPLY,
         f.request,
         f.epoch,
-        json!({"status":"error","error":{"code":code,"stage":stage,"retry":if stage=="spawn"{"reconcile"}else{"never"},"native":{"code":e.raw_os_error()},"detail":{}}}),
+        json!({"status":"error","error":{"code":code,"stage":stage,"retry":if stage=="spawn" && !matches!(code,"unsupported_capability"|"containment_unavailable"|"invalid_spec"){"reconcile"}else{"never"},"native":{"code":e.raw_os_error()},"detail":{}}}),
     )
 }
 impl Engine {
@@ -217,6 +233,7 @@ impl Engine {
             retained,
             retained_snapshot,
             final_stats,
+            session_capabilities: None,
             life,
             epoch: 0,
             attached: false,
@@ -232,6 +249,7 @@ impl Engine {
             io_tx,
             input: Input::default(),
             writer: None,
+            pending_interrupt: None,
             writer_done: retained,
             child: None,
             spec: None,
@@ -288,6 +306,9 @@ impl Engine {
         v["retained_bytes"] = json!(self.physical);
         v["pid"] = json!(self.child.as_ref().map(|c| c.pid()));
         v["containment_actual"] = json!(self.child.as_ref().map(|c| c.actual()));
+        if let Some(capabilities) = &self.session_capabilities {
+            v["capabilities"] = capabilities.clone();
+        }
         v["cleanup"] = self.cleanup.clone().unwrap_or(Value::Null);
         v["pending_controls"] = json!({"cancel":self.cancel.as_ref().map(|c|json!({"scope":c.scope,"next_stage":c.stage,"plan":c.plan})),"outcomes":self.cancel_outcomes});
         v
@@ -479,6 +500,8 @@ impl Engine {
                 self.started = Some(Instant::now());
                 self.started_wall = wall_ms();
                 self.last_activity = Instant::now();
+                self.session_capabilities =
+                    Some(sub_platform::session_capabilities(&spec, p.child.actual()));
                 self.child = Some(p.child);
                 self.spec = Some(spec);
                 self.input.closed = p.stdin.is_none();
@@ -537,6 +560,34 @@ impl Engine {
                         drop(w);
                         let _ = et.send(IoEvent::Closed);
                         return;
+                    }
+                    InputCommand::Interrupt => {
+                        let mut delivered = false;
+                        while !stop.load(Ordering::Acquire) {
+                            match w.write(&[3]) {
+                                Ok(1) => {
+                                    delivered = true;
+                                    break;
+                                }
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if et.send(IoEvent::Interrupted(delivered)).is_err() {
+                            return;
+                        }
+                        if !delivered {
+                            drop(w);
+                            let _ = et.send(IoEvent::Closed);
+                            return;
+                        }
                     }
                     InputCommand::Bytes(id, data) => {
                         let mut n = 0;
@@ -681,6 +732,68 @@ impl Engine {
             f.reply(json!({"accepted":true,"closed":self.input.closed})),
         );
     }
+    fn terminal_control_byte(&self) -> bool {
+        cfg!(windows) && self.spec.as_ref().is_some_and(|s| s.terminal.is_some())
+    }
+    fn queue_interrupt(&mut self, pending: PendingInterrupt) -> bool {
+        if self.pending_interrupt.is_some()
+            || self
+                .writer
+                .as_ref()
+                .is_none_or(|w| w.try_send(InputCommand::Interrupt).is_err())
+        {
+            return false;
+        }
+        self.pending_interrupt = Some(pending);
+        true
+    }
+    fn record_cancel_stage(
+        &mut self,
+        stage: &str,
+        scope: &str,
+        outcome: &str,
+        native: Option<i32>,
+        started: Instant,
+    ) {
+        let record = json!({"stage":stage,"scope":scope,"outcome":outcome,"native_code":native,"elapsed_ms":started.elapsed().as_millis() as u64});
+        if self.cancel_outcomes.len() == 8 {
+            self.cancel_outcomes.pop_front();
+        }
+        self.cancel_outcomes.push_back(record.clone());
+        self.life.sequence += 1;
+        self.events.offer("cancellation_stage", record);
+    }
+    fn finish_interrupt(&mut self, delivered: bool) {
+        match self.pending_interrupt.take() {
+            Some(PendingInterrupt::Request {
+                frame,
+                reply,
+                op,
+                digest,
+            }) => {
+                if delivered {
+                    let val = json!({"op_id":op,"scope":"containment","stage":"interrupt","accepted":true,"mode":"terminal_control_byte"});
+                    if self.controls_history.len() >= 4096 {
+                        self.controls_history.pop_front();
+                    }
+                    self.controls_history.push_back((op, digest, val.clone()));
+                    one(reply, frame.reply(val));
+                } else {
+                    one(reply, frame.error("stdin_closed", "interrupt", "never"));
+                }
+            }
+            Some(PendingInterrupt::Cancellation { scope, started }) => {
+                self.record_cancel_stage(
+                    "interrupt",
+                    &scope,
+                    if delivered { "delivered" } else { "failed" },
+                    None,
+                    started,
+                );
+            }
+            None => {}
+        }
+    }
     fn begin_cancel(&mut self, scope: &str, reason: &str, immediate: bool) {
         if self.life.phase == Phase::Finalized {
             return;
@@ -720,7 +833,17 @@ impl Engine {
                 .map(|s| s.cancel_plan.clone())
                 .unwrap_or_else(|| vec![("kill".into(), 0)])
         };
-        self.abort_input();
+        // ConPTY interrupts use the ordered input worker. Stop admitting user
+        // writes now, but let the first interrupt stage attempt delivery. The
+        // escalation deadline never depends on the worker completing.
+        if self.terminal_control_byte()
+            && scope == "containment"
+            && plan.first().is_some_and(|(stage, _)| stage == "interrupt")
+        {
+            self.input.close();
+        } else {
+            self.abort_input();
+        }
         self.cancel = Some(Cancel {
             scope: scope.into(),
             stage: 0,
@@ -757,6 +880,29 @@ impl Engine {
             KILL => "kill",
             _ => "cancel",
         };
+        if stage == "interrupt" && self.terminal_control_byte() {
+            if scope != "containment" {
+                one(r, f.error("unsupported_capability", "interrupt", "never"));
+            } else if self.input.closing || self.writer.is_none() {
+                one(r, f.error("stdin_closed", "interrupt", "never"));
+            } else if self.pending_interrupt.is_some() {
+                one(r, f.error("busy", "interrupt", "reconcile"));
+            } else if self
+                .writer
+                .as_ref()
+                .is_some_and(|w| w.try_send(InputCommand::Interrupt).is_ok())
+            {
+                self.pending_interrupt = Some(PendingInterrupt::Request {
+                    frame: f,
+                    reply: r,
+                    op,
+                    digest: sig,
+                });
+            } else {
+                one(r, f.error("busy", "interrupt", "safe"));
+            }
+            return;
+        }
         let result = if stage == "cancel" {
             self.begin_cancel(
                 scope,
@@ -1011,32 +1157,56 @@ impl Engine {
         if self.cancel.is_some() && !self.unblock_requested {
             self.unblock_requested = self.storage.send(storage::Command::Unblock).is_ok();
         }
-        if let Some(c) = &mut self.cancel
-            && self.cleanup.is_none()
-            && c.stage < c.plan.len()
-            && now >= c.when
-        {
-            let (stage, delay) = &c.plan[c.stage];
-            let result = self.child.as_mut().map(|p| p.signal(stage, &c.scope));
-            let outcome = match &result {
-                Some(Ok(())) => "delivered",
-                Some(Err(e)) if e.kind() == io::ErrorKind::Unsupported => "unsupported",
-                Some(Err(_)) => "failed",
-                None => "no_process",
+        let due = self
+            .cancel
+            .as_ref()
+            .filter(|c| self.cleanup.is_none() && c.stage < c.plan.len() && now >= c.when)
+            .map(|c| {
+                let (stage, delay) = &c.plan[c.stage];
+                (stage.clone(), *delay, c.scope.clone(), c.started)
+            });
+        if let Some((stage, delay, scope, started)) = due {
+            let deferred =
+                stage == "interrupt" && scope == "containment" && self.terminal_control_byte();
+            let grace = if deferred {
+                if self.queue_interrupt(PendingInterrupt::Cancellation {
+                    scope: scope.clone(),
+                    started,
+                }) {
+                    // Even a blocked input pipe cannot postpone the next stage.
+                    delay
+                } else {
+                    self.record_cancel_stage(&stage, &scope, "failed", None, started);
+                    0
+                }
+            } else {
+                if self.terminal_control_byte() {
+                    if matches!(
+                        self.pending_interrupt,
+                        Some(PendingInterrupt::Cancellation { .. })
+                    ) {
+                        self.finish_interrupt(false);
+                    }
+                    self.abort_input();
+                }
+                let result = self.child.as_mut().map(|p| p.signal(&stage, &scope));
+                let outcome = match &result {
+                    Some(Ok(())) => "delivered",
+                    Some(Err(e)) if e.kind() == io::ErrorKind::Unsupported => "unsupported",
+                    Some(Err(_)) => "failed",
+                    None => "no_process",
+                };
+                let native = result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().err())
+                    .and_then(io::Error::raw_os_error);
+                self.record_cancel_stage(&stage, &scope, outcome, native, started);
+                if outcome == "delivered" { delay } else { 0 }
             };
-            let native = result
-                .as_ref()
-                .and_then(|r| r.as_ref().err())
-                .and_then(io::Error::raw_os_error);
-            let record = json!({"stage":stage,"scope":c.scope,"outcome":outcome,"native_code":native,"elapsed_ms":c.started.elapsed().as_millis() as u64});
-            if self.cancel_outcomes.len() == 8 {
-                self.cancel_outcomes.pop_front();
+            if let Some(c) = &mut self.cancel {
+                c.stage += 1;
+                c.when = now + Duration::from_millis(grace);
             }
-            self.cancel_outcomes.push_back(record.clone());
-            c.stage += 1;
-            c.when = now + Duration::from_millis(if outcome == "delivered" { *delay } else { 0 });
-            self.life.sequence += 1;
-            self.events.offer("cancellation_stage", record);
         }
         if let Some(p) = &mut self.child {
             match p.root_exit() {
@@ -1190,7 +1360,14 @@ impl Engine {
                         }
                         self.input.complete(&id, n, ok);
                     }
+                    Ok(IoEvent::Interrupted(delivered)) => {
+                        if delivered {
+                            self.last_activity = Instant::now();
+                        }
+                        self.finish_interrupt(delivered);
+                    }
                     Ok(IoEvent::Closed) => {
+                        self.finish_interrupt(false);
                         self.input.writer_closed();
                         self.writer_done = true;
                         self.writer = None;
@@ -1489,6 +1666,12 @@ fn main() {
         Some("inspect") => inspect(),
         Some("forget") => forget(),
         Some("bridge") => bridge(&args[1..]),
+        #[cfg(windows)]
+        Some("console-echo") => match args.get(1).map(String::as_str) {
+            Some("on") => sub_platform::console_echo(true),
+            Some("off") => sub_platform::console_echo(false),
+            _ => Err(invalid()),
+        },
         #[cfg(target_os = "linux")]
         Some("custodian") => {
             let p = args.get(1).map(Path::new);

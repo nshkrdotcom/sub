@@ -104,6 +104,36 @@ exit is not necessarily final cleanup or EOF. Check the final result's `cleanup`
 `termination_reason` and `output_complete?` fields. Local `wait` timeouts do not
 stop native execution.
 
+### Capability and resource controls
+
+`Sub.status/1` includes the negotiated session capabilities. Use
+`required_capabilities: [:independent_stderr]` to require a boolean capability,
+or `required_capabilities: [containment_actual: :strong]` to require a specific
+value. The native helper checks the selected mode before launching the workload.
+
+`limits: %{memory_bytes: n, cpu_seconds: n, pids: n}` selects explicit OS limits.
+On Linux, ordinary containment uses per-process address-space and CPU limits;
+a process-count limit requires delegated cgroup v2 containment. On Windows the
+limits apply to the Job Object. Resource samples are OS-specific; check the
+available accounting fields rather than assuming the same scope or units.
+
+On Linux, credential switching requires a privileged native helper and explicit
+application configuration, for example:
+
+```elixir
+config :sub, unix_credentials: [{:unix, %{uid: 65_534, gid: 65_534}, []}]
+```
+
+Pass the exact configured tuple as `credentials:`. This does not grant privileges
+or elevate the helper. An unauthorized request fails before the workload starts.
+The default remains `credentials: :current` on both platforms.
+
+Terminal dimensions and echo are configured before workload execution. On
+Windows, initialization uses a short-lived native console client in the same
+Job Object; its resource use contributes to job-wide accounting. The terminal
+interrupt sends a console control byte, not a POSIX signal or an ordinary user
+input write. Delivery of the byte does not guarantee that the workload exits.
+
 ## Retention and security
 
 Default output retention is bounded. `output: %{bytes: n, overflow: policy}` selects

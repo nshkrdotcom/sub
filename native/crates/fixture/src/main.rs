@@ -4,6 +4,46 @@ use std::fs::OpenOptions;
 use std::io::{self, BufRead, Read, Write};
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
+fn terminal_mode() -> io::Result<(bool, u16, u16)> {
+    let mut term: libc::termios = unsafe { std::mem::zeroed() };
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(0, &mut term) } != 0
+        || unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut size) } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((term.c_lflag & libc::ECHO != 0, size.ws_row, size.ws_col))
+}
+#[cfg(windows)]
+fn terminal_mode() -> io::Result<(bool, u16, u16)> {
+    use windows_sys::Win32::System::Console::*;
+    let mut mode = 0;
+    let mut size: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+    if unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut mode) } == 0
+        || unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut size) } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let rows = size.srWindow.Bottom - size.srWindow.Top + 1;
+    let columns = size.srWindow.Right - size.srWindow.Left + 1;
+    Ok((mode & ENABLE_ECHO_INPUT != 0, rows as u16, columns as u16))
+}
+#[cfg(not(any(target_os = "linux", windows)))]
+fn terminal_mode() -> io::Result<(bool, u16, u16)> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+fn report_terminal() -> io::Result<()> {
+    let (echo, rows, columns) = terminal_mode()?;
+    println!(
+        "MODE echo={} rows={} columns={}",
+        u8::from(echo),
+        rows,
+        columns
+    );
+    io::stdout().flush()
+}
+
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
@@ -138,6 +178,46 @@ fn main() -> io::Result<()> {
             } else {
                 drop(child.stdin.take());
                 child.wait()?;
+            }
+        }
+        Some("memory-limit") => {
+            let mut bytes = Vec::<u8>::new();
+            match bytes.try_reserve_exact(256 * 1024 * 1024) {
+                Ok(()) => println!("allocation_allowed"),
+                Err(_) => println!("allocation_denied"),
+            }
+        }
+        Some("process-limit") => {
+            match Command::new(std::env::current_exe()?)
+                .args(["exit", "0"])
+                .spawn()
+            {
+                Ok(mut child) => {
+                    child.wait()?;
+                    println!("process_allowed");
+                }
+                Err(_) => println!("process_denied"),
+            }
+        }
+        Some("cpu-limit") => {
+            println!("READY");
+            io::stdout().flush()?;
+            let mut n = 1u64;
+            loop {
+                n = std::hint::black_box(n.wrapping_mul(6364136223846793005).wrapping_add(1));
+            }
+        }
+        Some("terminal-mode") => {
+            report_terminal()?;
+            for line in io::stdin().lock().lines() {
+                match line?.as_str() {
+                    "exit" => break,
+                    "report" => report_terminal()?,
+                    _ => {
+                        println!("RECEIVED");
+                        io::stdout().flush()?;
+                    }
+                }
             }
         }
         Some("terminal") => {

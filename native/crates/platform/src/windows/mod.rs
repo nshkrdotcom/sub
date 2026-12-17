@@ -170,7 +170,7 @@ pub fn detach(c: &mut Command) {
     c.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
 }
 pub fn capabilities() -> Value {
-    json!({"platform":"windows","supported":true,"pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,"terminal":"conpty","terminal_resize":true,"containment_available":["root","group","strong"],"cleanup_on_guardian_death":"kernel_job","vm_death_watch":true,"recoverable":true,"interrupt_modes":["terminal_control_byte"],"terminate_modes":[],"resource_limits":["memory_bytes","pids","cpu_seconds"],"accounting_fields":["pid","cpu_100ns","working_set_bytes","job_processes"],"credentials":["current"],"limitations":["headless_graceful_unsupported","outer_job_policy"]})
+    json!({"platform":"windows","supported":true,"pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,"terminal":"conpty","terminal_resize":true,"containment_available":["root","group","strong"],"cleanup_on_guardian_death":"kernel_job","vm_death_watch":true,"recoverable":true,"interrupt_modes":["terminal_control_byte"],"terminate_modes":[],"resource_limits":["memory_bytes","pids","cpu_seconds"],"accounting_fields":["pid","root_cpu_100ns","cpu_100ns","working_set_bytes","job_processes"],"credentials":["current"],"limitations":["headless_graceful_unsupported","outer_job_policy"]})
 }
 struct Process {
     pid: u32,
@@ -268,6 +268,26 @@ impl ManagedChild for Process {
             v["cpu_100ns"] = json!(a.TotalKernelTime + a.TotalUserTime);
             v["job_processes"] = json!(a.ActiveProcesses)
         }
+        let (mut created, mut exited, mut kernel, mut user): (
+            FILETIME,
+            FILETIME,
+            FILETIME,
+            FILETIME,
+        ) = unsafe { zeroed() };
+        if unsafe {
+            GetProcessTimes(
+                raw(&self.root),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        } != 0
+        {
+            let ticks =
+                |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+            v["root_cpu_100ns"] = json!(ticks(kernel).saturating_add(ticks(user)));
+        }
         let mut m: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
         m.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         if unsafe {
@@ -325,6 +345,29 @@ fn job(spec: &Spec) -> io::Result<OwnedHandle> {
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         )
     })?;
+    let mut observed: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    win(unsafe {
+        QueryInformationJobObject(
+            raw(&j),
+            JobObjectExtendedLimitInformation,
+            (&mut observed as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            null_mut(),
+        )
+    })?;
+    let flags = observed.BasicLimitInformation.LimitFlags;
+    if flags & i.BasicLimitInformation.LimitFlags != i.BasicLimitInformation.LimitFlags
+        || flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0
+        || flags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0 && observed.JobMemoryLimit != i.JobMemoryLimit
+        || flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS != 0
+            && observed.BasicLimitInformation.ActiveProcessLimit
+                != i.BasicLimitInformation.ActiveProcessLimit
+        || flags & JOB_OBJECT_LIMIT_JOB_TIME != 0
+            && observed.BasicLimitInformation.PerJobUserTimeLimit
+                != i.BasicLimitInformation.PerJobUserTimeLimit
+    {
+        return Err(unsupported());
+    }
     Ok(j)
 }
 // Diagnostic output is never written to the framed stdout transport.
@@ -333,6 +376,91 @@ fn terminal_trace(stage: &str) {
         let _ = writeln!(io::stderr().lock(), "sub: ConPTY {stage}");
     }
 }
+// ConPTY's host handle is not a console input-buffer handle. A short-lived
+// trusted console client configures the shared input mode before the requested
+// executable can run. It uses the same creation-time job attribute and exits
+// before the workload is created. No process attaches to the BEAM's console.
+fn configure_echo(startup: &STARTUPINFOEXW, job: &OwnedHandle, echo: bool) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let exe = exe.to_str().ok_or_else(unsupported)?;
+    let app = wide(exe);
+    let mut cmd = wide(&format!(
+        "{} console-echo {}",
+        quote(exe),
+        if echo { "on" } else { "off" }
+    ));
+    let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+    win(unsafe {
+        CreateProcessW(
+            app.as_ptr(),
+            cmd.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+            null(),
+            null(),
+            &startup.StartupInfo,
+            &mut pi,
+        )
+    })?;
+    let process = owned(pi.hProcess)?;
+    let primary = owned(pi.hThread)?;
+    let mut assigned = 0;
+    if unsafe { IsProcessInJob(raw(&process), raw(job), &mut assigned) } == 0 || assigned == 0 {
+        unsafe { TerminateProcess(raw(&process), 1) };
+        return Err(io::Error::other("containment_unavailable"));
+    }
+    if unsafe { ResumeThread(raw(&primary)) } != 1 {
+        let error = io::Error::last_os_error();
+        unsafe { TerminateJobObject(raw(job), 1) };
+        return Err(error);
+    }
+    let mut code = 1;
+    if unsafe { WaitForSingleObject(raw(&process), 5000) } != WAIT_OBJECT_0 {
+        unsafe { TerminateJobObject(raw(job), 1) };
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "terminal initialization",
+        ));
+    }
+    win(unsafe { GetExitCodeProcess(raw(&process), &mut code) })?;
+    if code != 0 {
+        return Err(io::Error::other("terminal input mode unavailable"));
+    }
+    Ok(())
+}
+
+// Only used by the fixed native console initialization entry point. The
+// client is connected to the newly created private pseudoconsole by Win32.
+pub fn console_echo(echo: bool) -> io::Result<()> {
+    let input = wide("CONIN$");
+    let handle = owned(unsafe {
+        CreateFileW(
+            input.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    })?;
+    let mut mode = 0;
+    win(unsafe { GetConsoleMode(raw(&handle), &mut mode) })?;
+    let requested = if echo {
+        mode | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT
+    } else {
+        mode & !ENABLE_ECHO_INPUT
+    };
+    win(unsafe { SetConsoleMode(raw(&handle), requested) })?;
+    win(unsafe { GetConsoleMode(raw(&handle), &mut mode) })?;
+    if (mode & ENABLE_ECHO_INPUT != 0) != echo {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
 pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Result<Launched> {
     if spec.credentials != json!("current") {
         return Err(unsupported());
@@ -415,6 +543,9 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
         terminal_trace("CreatePseudoConsole: returned");
         console = Some(Console(h));
         attrs.set(0x00020016, h as *const c_void, size_of::<HPCON>())?;
+        terminal_trace("configure echo: begin");
+        configure_echo(&startup, &job, t.echo)?;
+        terminal_trace("configure echo: returned");
         // Keep the console-side handles alive through CreateProcessW, then
         // close our redundant copies, as required by the ConPTY API.
         child_handles.push(rin);

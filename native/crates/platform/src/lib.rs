@@ -30,6 +30,8 @@ pub struct Spec {
     pub on_root_exit: String,
     pub limits: BTreeMap<String, u64>,
     pub credentials: Value,
+    #[serde(default)]
+    pub required_capabilities: Vec<(String, Value)>,
     pub cgroup_dir: Option<String>,
     pub overflow: String,
     pub output_bytes: u64,
@@ -93,6 +95,37 @@ impl Spec {
                 io::ErrorKind::InvalidInput,
                 "metadata too large",
             ));
+        }
+        if self.required_capabilities.len() > 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many capability predicates",
+            ));
+        }
+        if self
+            .limits
+            .values()
+            .any(|n| *n == 0 || *n > 9_007_199_254_740_991)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid resource limit",
+            ));
+        }
+        if self.credentials != json!("current") {
+            let valid_id = |v: &Value| v.as_u64().is_some_and(|n| n < u32::MAX as u64);
+            if self.credentials.as_object().is_none_or(|m| m.len() != 3)
+                || !valid_id(&self.credentials["uid"])
+                || !valid_id(&self.credentials["gid"])
+                || self.credentials["groups"].as_array().is_none_or(|groups| {
+                    groups.len() > 65_536 || groups.iter().any(|v| !valid_id(v))
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid credentials",
+                ));
+            }
         }
         if let Some(t) = &self.terminal
             && (t.rows == 0
@@ -185,9 +218,6 @@ pub trait ManagedChild: Send {
     fn resize(&mut self, rows: u16, columns: u16) -> io::Result<()>;
     fn stats(&mut self) -> Value;
     fn finish(&mut self) -> io::Result<()>;
-    fn terminal_interrupt(&mut self) -> io::Result<()> {
-        Err(unsupported())
-    }
 }
 pub struct Launched {
     pub child: Box<dyn ManagedChild>,
@@ -206,8 +236,66 @@ pub fn capabilities() -> Value {
     v["transport"] = json!("port");
     v
 }
+/// Capabilities of a successfully created session, distinct from the runtime probe.
+pub fn session_capabilities(spec: &Spec, actual: &str) -> Value {
+    let mut value = capabilities();
+    value["containment_actual"] = json!(actual);
+    if cfg!(target_os = "linux") {
+        if actual == "strong" {
+            value["cleanup_on_guardian_death"] = json!("custodian");
+            value["containment_available"] = json!(["root", "group", "strong"]);
+            value["accounting_fields"] = json!([
+                "pid",
+                "root_cpu_ticks",
+                "root_cpu_tick_hz",
+                "root_resident_bytes",
+                "cpu_usec",
+                "memory_bytes",
+                "memory_peak_bytes",
+                "pids_current"
+            ]);
+        } else {
+            value["resource_limits"] = json!(["memory_bytes", "cpu_seconds"]);
+        }
+    }
+    if spec.terminal.is_some() {
+        value["pipe_binary"] = json!(false);
+        value["independent_stderr"] = json!(false);
+        value["stdin_half_close"] = json!(false);
+    } else {
+        value["independent_stderr"] = json!(spec.stderr == "capture");
+        value["stdin_half_close"] = json!(spec.stdin == "pipe");
+        value["terminal"] = json!("none");
+        value["terminal_resize"] = json!(false);
+    }
+    if cfg!(windows) && spec.terminal.is_none() {
+        value["interrupt_modes"] = json!([]);
+    }
+    value["credentials"] = if spec.credentials == json!("current") {
+        json!(["current"])
+    } else {
+        json!(["unix"])
+    };
+    value
+}
 pub fn spawn(spec: &Spec, start_reader: impl FnMut(u8, Reader)) -> io::Result<Launched> {
     spec.validate()?;
+    let actual = if cfg!(windows) && spec.containment != "root" {
+        "strong"
+    } else {
+        spec.containment.as_str()
+    };
+    let proposed = session_capabilities(spec, actual);
+    if !spec.required_capabilities.iter().all(|(key, required)| {
+        proposed.get(key).is_some_and(|value| {
+            value == required
+                || value
+                    .as_array()
+                    .is_some_and(|values| values.contains(required))
+        })
+    }) {
+        return Err(unsupported());
+    }
     backend::spawn(spec, start_reader)
 }
 pub fn watch(pid: u32) -> io::Result<Box<dyn VmWatch>> {
@@ -255,3 +343,6 @@ pub use backend::custodian;
 #[cfg(windows)]
 #[path = "windows/security.rs"]
 pub mod windows_security;
+
+#[cfg(windows)]
+pub use backend::console_echo;

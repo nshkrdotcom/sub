@@ -75,8 +75,15 @@ pub fn detach(c: &mut Command) {
         });
     }
 }
+fn configured_credentials() -> Vec<Value> {
+    std::env::var("SUB_UNIX_CREDENTIAL_POLICY")
+        .ok()
+        .filter(|s| s.len() <= 16_384)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
 pub fn capabilities() -> Value {
-    json!({"platform":"linux","supported":true,"pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,"terminal":"unix_pty","terminal_resize":true,"containment_available":["root","group"],"cleanup_on_guardian_death":"best_effort","vm_death_watch":pidfd(std::process::id()).is_ok(),"recoverable":true,"interrupt_modes":["sigint"],"terminate_modes":["sigterm"],"resource_limits":["memory_bytes","cpu_seconds","pids"],"accounting_fields":["pid","cgroup_cpu","cgroup_memory"],"credentials":if unsafe{libc::geteuid()}==0{vec!["current","unix"]}else{vec!["current"]},"limitations":["process_group_escape","strong_requires_delegation"]})
+    json!({"platform":"linux","supported":true,"pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,"terminal":"unix_pty","terminal_resize":true,"containment_available":["root","group"],"cleanup_on_guardian_death":"best_effort","vm_death_watch":pidfd(std::process::id()).is_ok(),"recoverable":true,"interrupt_modes":["sigint"],"terminate_modes":["sigterm"],"resource_limits":["memory_bytes","cpu_seconds","pids"],"accounting_fields":["pid","root_cpu_ticks","root_cpu_tick_hz","root_resident_bytes"],"credentials":if unsafe{libc::geteuid()}==0 && !configured_credentials().is_empty(){vec!["current","unix"]}else{vec!["current"]},"limitations":["process_group_escape","strong_requires_delegation","resource_limits_require_delegation"]})
 }
 fn pipe() -> io::Result<(File, File)> {
     let mut f = [-1; 2];
@@ -664,6 +671,16 @@ impl ManagedChild for Process {
             {
                 v["memory_bytes"] = json!(n)
             }
+            for (file, field) in [
+                (c"memory.peak", "memory_peak_bytes"),
+                (c"pids.current", "pids_current"),
+            ] {
+                if let Ok(s) = read_control(&c.leaf, file)
+                    && let Ok(n) = s.trim().parse::<u64>()
+                {
+                    v[field] = json!(n);
+                }
+            }
             if let Ok(s) = read_control(&c.leaf, c"cpu.stat") {
                 for line in s.lines() {
                     if let Some(n) = line
@@ -733,7 +750,8 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
     let credentials = if spec.credentials == json!("current") {
         None
     } else {
-        if unsafe { libc::geteuid() } != 0 {
+        if unsafe { libc::geteuid() } != 0 || !configured_credentials().contains(&spec.credentials)
+        {
             return Err(unsupported());
         }
         let uid = spec.credentials["uid"]
@@ -830,11 +848,23 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
                     rlim_max: *n,
                 };
                 cv(libc::setrlimit(*r, &l))?;
+                let mut observed: libc::rlimit = std::mem::zeroed();
+                cv(libc::getrlimit(*r, &mut observed))?;
+                if observed.rlim_cur != l.rlim_cur || observed.rlim_max != l.rlim_max {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                }
             }
             if let Some((uid, gid, groups)) = &credentials {
                 cv(libc::setgroups(groups.len(), groups.as_ptr()))?;
                 cv(libc::setgid(*gid))?;
                 cv(libc::setuid(*uid))?;
+                if libc::getuid() != *uid
+                    || libc::geteuid() != *uid
+                    || libc::getgid() != *gid
+                    || libc::getegid() != *gid
+                {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                }
             }
             // Credential changes may clear PDEATHSIG. Restore it and verify
             // that the exact parent still owns the pre-exec authorization.

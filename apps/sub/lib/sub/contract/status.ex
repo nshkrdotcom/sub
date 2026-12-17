@@ -1,6 +1,6 @@
 defmodule Sub.Contract.Status do
   @moduledoc "An observed native snapshot. A stale observation is never evidence of liveness."
-  alias Sub.Contract.Result
+  alias Sub.Contract.{Capabilities, Result}
 
   defstruct [
     :id,
@@ -19,6 +19,7 @@ defmodule Sub.Contract.Status do
     :retained_bytes,
     :pid,
     :containment_actual,
+    :capabilities,
     :cleanup,
     :pending_controls
   ]
@@ -47,6 +48,7 @@ defmodule Sub.Contract.Status do
       retained_bytes: m["retained_bytes"],
       pid: m["pid"],
       containment_actual: Result.atom(m["containment_actual"]),
+      capabilities: if(is_map(m["capabilities"]), do: Capabilities.from_wire(m["capabilities"])),
       cleanup: Result.cleanup(m["cleanup"]),
       pending_controls: m["pending_controls"]
     }

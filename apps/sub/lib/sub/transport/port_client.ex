@@ -39,6 +39,7 @@ defmodule Sub.Transport.PortClient do
         {:packet, 4},
         :use_stdio,
         :hide,
+        env: Sub.Transport.Artifacts.helper_env(),
         args: Enum.map(args, &String.to_charlist/1)
       ])
 

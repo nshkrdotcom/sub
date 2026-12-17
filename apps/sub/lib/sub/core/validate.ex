@@ -49,7 +49,7 @@ defmodule Sub.Core.Validate do
          {:ok, plan} <-
            cancel_plan(Keyword.get(opts, :cancel_plan, interrupt: 2000, terminate: 5000, kill: 0)),
          {:ok, output} <- output(Keyword.get(opts, :output, %{})),
-         {:ok, credentials} <- credentials(Keyword.get(opts, :credentials, :current)),
+         {:ok, credentials} <- credentials(Keyword.get(opts, :credentials, :current), ctx),
          {:ok, limits} <- limits(Keyword.get(opts, :limits, %{})),
          true <-
            is_nil(Keyword.get(opts, :session_id)) or
@@ -57,7 +57,7 @@ defmodule Sub.Core.Validate do
          true <-
            is_pid(Keyword.get(opts, :owner, ctx.owner)) or
              is_nil(Keyword.get(opts, :owner, ctx.owner)),
-         true <- is_list(Keyword.get(opts, :required_capabilities, [])),
+         {:ok, required} <- required_capabilities(Keyword.get(opts, :required_capabilities, [])),
          true <- metadata?(Keyword.get(opts, :metadata, %{})),
          true <-
            is_nil(Keyword.get(opts, :cgroup_dir)) or
@@ -77,6 +77,7 @@ defmodule Sub.Core.Validate do
           output_bytes: output.bytes,
           overflow: output.overflow,
           credentials: credentials,
+          required_capabilities: required,
           limits: limits,
           cgroup_dir: Keyword.get(opts, :cgroup_dir),
           metadata: Keyword.get(opts, :metadata, %{})
@@ -235,21 +236,47 @@ defmodule Sub.Core.Validate do
   end
 
   defp output(_), do: :error
-  defp credentials(:current), do: {:ok, :current}
+  defp credentials(:current, _ctx), do: {:ok, :current}
 
-  defp credentials({:unix, %{uid: uid, gid: gid}, groups})
-       when is_integer(uid) and uid >= 0 and is_integer(gid) and gid >= 0 and is_list(groups) do
-    if Enum.all?(groups, &(is_integer(&1) and &1 >= 0 and &1 <= 4_294_967_295)),
-      do: {:ok, %{uid: uid, gid: gid, groups: groups}},
-      else: :error
+  defp credentials({:unix, %{uid: uid, gid: gid}, groups} = request, ctx)
+       when is_integer(uid) and uid in 0..4_294_967_294 and is_integer(gid) and
+              gid in 0..4_294_967_294 and is_list(groups) and length(groups) <= 65_536 do
+    cond do
+      not Enum.all?(groups, &(is_integer(&1) and &1 in 0..4_294_967_294)) ->
+        :error
+
+      ctx.windows or not is_list(Map.get(ctx, :unix_credentials, [])) or
+          request not in Map.get(ctx, :unix_credentials, []) ->
+        {:error, Error.new(:unsupported_capability, :validation, :never, %{field: :credentials})}
+
+      true ->
+        {:ok, %{uid: uid, gid: gid, groups: groups}}
+    end
   end
 
-  defp credentials(_),
+  defp credentials(_, _ctx),
     do: {:error, Error.new(:unsupported_capability, :validation, :never, %{field: :credentials})}
+
+  defp required_capabilities(entries) when is_list(entries) and length(entries) <= 32 do
+    Enum.reduce_while(entries, {:ok, []}, fn
+      {key, value}, {:ok, acc}
+      when is_atom(key) and (is_atom(value) or is_binary(value) or is_integer(value)) ->
+        {:cont, {:ok, [[key, value] | acc]}}
+
+      key, {:ok, acc} when is_atom(key) ->
+        {:cont, {:ok, [[key, true] | acc]}}
+
+      _, _ ->
+        {:halt, :error}
+    end)
+  end
+
+  defp required_capabilities(_), do: :error
 
   defp limits(m) when is_map(m) do
     if Enum.all?(m, fn {k, v} ->
-         k in [:memory_bytes, :cpu_seconds, :pids] and is_integer(v) and v > 0
+         k in [:memory_bytes, :cpu_seconds, :pids] and is_integer(v) and
+           v in 1..9_007_199_254_740_991
        end) do
       {:ok, m}
     else
