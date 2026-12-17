@@ -80,6 +80,7 @@ defmodule Sub.Runtime do
       env: System.get_env(),
       windows: match?({:win32, _}, :os.type()),
       state_dir: Application.get_env(:sub, :state_dir),
+      recovery_capacity: Application.get_env(:sub, :recovery_capacity),
       unix_credentials: Application.get_env(:sub, :unix_credentials, []),
       windows_credentials: Application.get_env(:sub, :windows_credentials, []),
       transport: Application.get_env(:sub, :transport, :port)
@@ -104,7 +105,8 @@ defmodule Sub.Runtime do
   end
 
   defp config(%{lifetime: :recover} = spec, timeout) do
-    with {:ok, h, secret} <- Recover.launch(spec.state_dir, spec.session_id, timeout) do
+    with {:ok, h, secret} <-
+           Recover.launch(spec.state_dir, spec.session_id, timeout, spec.namespace_capacity) do
       {:ok,
        %{
          handle: h,
@@ -156,14 +158,19 @@ defmodule Sub.Runtime do
 
   def lookup(<<_::128>> = id) do
     local = Enum.find(local_handles(), &(&1.id == id))
+    dir = Application.get_env(:sub, :state_dir)
 
-    if local do
-      {:ok, local}
-    else
-      with {:ok, %{"entries" => [e]}} <-
-             Recover.inspect(Application.get_env(:sub, :state_dir), id),
-           {:ok, h, _secret} <- Recover.identity(e),
-           do: {:ok, h}
+    cond do
+      local ->
+        {:ok, local}
+
+      is_binary(dir) ->
+        with {:ok, %{"entries" => [e]}} <- Recover.inspect(dir, id),
+             {:ok, h, _secret} <- Recover.identity(e),
+             do: {:ok, h}
+
+      true ->
+        {:error, Error.new(:not_found, :recover)}
     end
   end
 
@@ -206,14 +213,17 @@ defmodule Sub.Runtime do
   def list(opts) do
     dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir))
 
+    read_only = Keyword.get(opts, :read_only, false)
+
     with {:ok, timeout} <- timeout(opts),
-         {:ok, report} <- if(dir, do: Recover.report(dir, timeout), else: {:ok, nil}) do
+         true <- is_boolean(read_only) || {:error, Error.new(:invalid_spec, :validation)},
+         {:ok, report} <- if(dir, do: Recover.report(dir, timeout, read_only), else: {:ok, nil}) do
       direct = Namespace.id()
       native = if report, do: report.namespace, else: nil
 
       local =
         local_handles()
-        |> Enum.filter(&(&1.namespace == direct or &1.namespace == native))
+        |> Enum.filter(&(not read_only and (&1.namespace == direct or &1.namespace == native)))
         |> Enum.map(fn h ->
           case call(h, :list_observation, timeout) do
             {:ok, s} ->
@@ -249,7 +259,11 @@ defmodule Sub.Runtime do
 
       {current, stale} = Enum.split_with(local, &(&1.freshness == :authoritative))
       entries = if report, do: report.entries, else: []
-      {:ok, Enum.uniq_by(current ++ entries ++ stale, &{&1.id, &1.incarnation})}
+
+      {:ok,
+       Enum.uniq_by(current ++ entries ++ stale, fn entry ->
+         if entry.id, do: {entry.id, entry.incarnation}, else: entry.record_key
+       end)}
     end
   end
 

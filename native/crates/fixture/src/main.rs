@@ -115,7 +115,7 @@ fn main() -> io::Result<()> {
                 io::stdout().flush()?;
                 let mut byte = [0];
                 io::stdin().read_exact(&mut byte)?;
-                if byte != [b'K'] {
+                if byte != *b"K" {
                     return Err(io::Error::other("invalid crash command"));
                 }
                 Ok(())

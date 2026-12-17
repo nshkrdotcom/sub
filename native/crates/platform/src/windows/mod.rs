@@ -987,6 +987,7 @@ mod tests {
             cgroup_dir: None,
             overflow: "terminate".into(),
             output_bytes: 65_536,
+            retention_ms: crate::DEFAULT_RETENTION_MS,
             cancel_plan: vec![("kill".into(), 0)],
             metadata: BTreeMap::new(),
         };

@@ -64,7 +64,11 @@ if the guardian exits before sending its last notification. Cancellation snapsho
 include stage delivery outcomes, including unsupported or failed native signals.
 
 Use `mix sub.doctor` to probe installed capabilities and `mix sub.recover --report
---state-dir PATH` for recovery evidence. Avoid performing administrative mutations
+--state-dir PATH` for read-only recovery evidence. Native inspection uses bounded, key-ordered pages;
+unknown names and deletion remnants are represented by opaque keys. A report
+spans multiple observations rather than an atomic namespace snapshot. See the
+package recovery guide for capacity agreement and terminal retention settings.
+Avoid performing administrative mutations
 against a live controller. Preserve versioned native executables and compatible
 state readers across upgrades, and stop or drain sessions before deleting an old
 release. Do not treat an incompatible record as permission to re-execute commands.

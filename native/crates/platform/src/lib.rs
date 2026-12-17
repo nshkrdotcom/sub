@@ -6,6 +6,11 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+pub const DEFAULT_RETENTION_MS: u64 = 86_400_000;
+pub const MAX_RETENTION_MS: u64 = 2_592_000_000;
+fn default_retention_ms() -> u64 {
+    DEFAULT_RETENTION_MS
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Terminal {
     pub rows: u16,
@@ -35,6 +40,8 @@ pub struct Spec {
     pub cgroup_dir: Option<String>,
     pub overflow: String,
     pub output_bytes: u64,
+    #[serde(default = "default_retention_ms")]
+    pub retention_ms: u64,
     pub cancel_plan: Vec<(String, u64)>,
     #[serde(default)]
     pub metadata: BTreeMap<String, Value>,
@@ -74,6 +81,7 @@ impl Spec {
             )
             || self.output_bytes == 0
             || self.output_bytes > 64 * 1024 * 1024
+            || !(1..=MAX_RETENTION_MS).contains(&self.retention_ms)
             || self.drain_timeout_ms == 0
             || self.drain_timeout_ms > 60_000
             || self.deadline_ms == Some(0)

@@ -4,9 +4,13 @@ defmodule Sub.Runtime.Recover do
   alias Sub.Contract.{Error, Handle, RecoveryReport}
   alias Sub.{Core, Transport}
 
-  def launch(state_dir, id, timeout) do
+  def launch(state_dir, id, timeout, capacity) do
     with {:ok, entry} <-
-           Transport.admin("launch", %{state_dir: state_dir, session_id: hex(id)}, timeout),
+           Transport.admin(
+             "launch",
+             %{state_dir: state_dir, session_id: hex(id), capacity: capacity},
+             timeout
+           ),
          {:ok, handle, secret} <- identity(entry) do
       {:ok, handle, secret}
     end
@@ -16,7 +20,7 @@ defmodule Sub.Runtime.Recover do
 
   def inspect(dir, id, timeout) when is_binary(dir) do
     args = %{state_dir: dir, timeout_ms: timeout}
-    args = if id, do: Map.put(args, :session_id, hex(id)), else: args
+    args = if id, do: Map.merge(args, %{session_id: hex(id), read_only: true}), else: args
     Transport.admin("inspect", args, timeout)
   end
 
@@ -36,9 +40,10 @@ defmodule Sub.Runtime.Recover do
     end
   end
 
-  def report(dir, timeout) do
-    with {:ok, m} <- inspect(dir, nil, timeout), {:ok, ns} <- decode(m["namespace_id"]) do
-      entries = Enum.map(m["entries"], &Core.classify/1)
+  def report(dir, timeout, read_only \\ false) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    with {:ok, ns, entries} <- pages(dir, deadline, read_only, nil, nil, [], 0) do
       counts = Enum.frequencies_by(entries, & &1.outcome)
       outcomes = [:running, :finished, :never_started, :outcome_unknown, :lost, :unreachable]
 
@@ -50,6 +55,57 @@ defmodule Sub.Runtime.Recover do
 
       {:ok, %RecoveryReport{namespace: ns, entries: entries}}
     end
+  end
+
+  # Native pages are lexically ordered by opaque record key, including
+  # quarantine evidence. A single caller deadline covers the whole scan.
+  # Never return a successful truncated report on timeout or malformed progress.
+  defp pages(dir, deadline, read_only, namespace, continuation, acc, count) when is_binary(dir) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {:error, Error.new(:timeout, :recover, :safe)}
+    else
+      args = %{
+        state_dir: dir,
+        timeout_ms: remaining,
+        read_only: read_only,
+        continuation: continuation
+      }
+
+      with {:ok, page} <- Transport.admin("inspect", args, remaining),
+           {:ok, <<_::128>> = ns} <- decode(page["namespace_id"]),
+           true <- is_nil(namespace) or ns == namespace,
+           entries when is_list(entries) <- page["entries"],
+           true <- length(entries) <= 16,
+           true <- count + length(entries) <= 2048,
+           true <- valid_page?(entries, continuation, page["continuation"], page["namespace_id"]) do
+        acc = Enum.reduce(entries, acc, fn entry, prior -> [Core.classify(entry) | prior] end)
+
+        case page["continuation"] do
+          nil -> {:ok, ns, Enum.reverse(acc)}
+          next -> pages(dir, deadline, read_only, ns, next, acc, count + length(entries))
+        end
+      else
+        {:error, _} = error -> error
+        _ -> {:error, Error.new(:protocol_mismatch, :recover, :never)}
+      end
+    end
+  end
+
+  defp pages(_, _, _, _, _, _, _),
+    do:
+      {:error,
+       Error.new(:invalid_spec, :recover, :never, %{field: :state_dir, reason: :required})}
+
+  defp valid_page?(entries, previous, next, namespace) do
+    keys = Enum.map(entries, fn entry -> if is_map(entry), do: entry["record_key"] end)
+    prior = if previous, do: previous["after"], else: ""
+
+    Enum.all?(keys, &(is_binary(&1) and &1 > prior)) and
+      keys == Enum.sort(Enum.uniq(keys)) and
+      (is_nil(next) or
+         (keys != [] and next == %{"namespace_id" => namespace, "after" => List.last(keys)}))
   end
 
   def forget(h, dir, timeout) do
@@ -84,7 +140,7 @@ defmodule Sub.Runtime.Recover do
     end
   end
 
-  defp decode(nil), do: :error
-  defp decode(s), do: Base.decode16(s, case: :lower)
+  defp decode(s) when is_binary(s), do: Base.decode16(s, case: :lower)
+  defp decode(_), do: :error
   defp hex(b), do: Base.encode16(b, case: :lower)
 end

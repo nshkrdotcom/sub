@@ -15,7 +15,7 @@ defmodule Mix.Tasks.Sub.Recover do
   end
 
   def report(dir) do
-    case Sub.list(state_dir: dir) do
+    case Sub.list(state_dir: dir, read_only: true) do
       {:ok, entries} ->
         Mix.shell().info(
           "Recovery evidence: #{inspect(Enum.frequencies_by(entries, & &1.outcome))}"
@@ -23,7 +23,7 @@ defmodule Mix.Tasks.Sub.Recover do
 
         Enum.each(entries, fn e ->
           Mix.shell().info(
-            "#{if is_binary(e.id), do: Base.encode16(e.id, case: :lower), else: "unknown"} #{e.outcome} #{inspect(e.reason)}"
+            "#{if is_binary(e.id), do: Base.encode16(e.id, case: :lower), else: e.record_key || "unknown"} #{e.outcome} #{inspect(e.reason)}"
           )
         end)
 

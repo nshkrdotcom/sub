@@ -43,6 +43,7 @@ defmodule Sub.Core.Client do
       native_events?: false,
       event_ack: nil,
       cleanup_reported?: false,
+      retention_scheduled?: false,
       detached?: false,
       stopping?: false
     }
@@ -185,7 +186,17 @@ defmodule Sub.Core.Client do
 
   defp reduce(s, {:retry, _}, _f), do: {s, []}
 
-  defp reduce(%{connection: %{generation: gen}} = s, {:down, gen}, _f), do: {stale(s), []}
+  defp reduce(%{connection: %{generation: gen}} = s, {:down, gen}, _f),
+    do: direct_retention(stale(s))
+
+  defp reduce(
+         %{lifetime: :terminate_on_vm_exit, retention_scheduled?: true} = s,
+         :expire_direct,
+         _f
+       ),
+       do: {%{s | stopping?: true}, [:stop]}
+
+  defp reduce(s, :expire_direct, _f), do: {s, []}
   defp reduce(s, {:down, _}, _f), do: {s, []}
 
   defp reduce(
@@ -843,7 +854,8 @@ defmodule Sub.Core.Client do
               if s.lifetime == :terminate_on_vm_exit and snap.phase == :finalized and
                    cleanup_confirmed?(snap), do: [{:shrink, snap.retained_bytes || 0}], else: []
 
-            {:ok, s, telemetry ++ notices ++ shrink}
+            {s, expiry} = if snap.phase == :finalized, do: direct_retention(s), else: {s, []}
+            {:ok, s, telemetry ++ notices ++ shrink ++ expiry}
         end
 
       :error ->
@@ -901,6 +913,20 @@ defmodule Sub.Core.Client do
     {%{s | serial: token, owner: if(owner, do: %{pid: owner, token: token})},
      [{:watch_owner, owner, token}]}
   end
+
+  # Expiry is local retention policy, not a process lifecycle transition. The
+  # direct guardian also enforces a native monotonic expiry after finalization.
+  defp direct_retention(%{lifetime: :terminate_on_vm_exit, retention_scheduled?: false} = s) do
+    delay =
+      case s.spec do
+        %{native: %{retention_ms: ms}} -> ms
+        _ -> 86_400_000
+      end
+
+    {%{s | retention_scheduled?: true}, [{:schedule, :expire_direct, delay}]}
+  end
+
+  defp direct_retention(s), do: {s, []}
 
   defp stale(s) do
     snapshot = if s.snapshot, do: %{s.snapshot | freshness: :stale}, else: nil

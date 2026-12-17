@@ -18,7 +18,7 @@ use storage::{Output, Reply, Worker};
 use sub_guardian_core::{EventWindow, Input, Lifecycle, Phase, Transition};
 use sub_platform::{ManagedChild, Spec, VmWatch};
 use sub_protocol::*;
-use sub_spool::{Manifest, Namespace, Session};
+use sub_spool::{Capacity, Manifest, Namespace, Session};
 
 #[derive(Clone)]
 struct Identity {
@@ -134,6 +134,7 @@ struct Engine {
     drain: Option<Instant>,
     final_pending: bool,
     final_retry: Instant,
+    direct_expiry: Option<Instant>,
     vm: Option<Box<dyn VmWatch>>,
     stop_workers: Arc<AtomicBool>,
     stop_input: Arc<AtomicBool>,
@@ -295,6 +296,7 @@ impl Engine {
             drain: None,
             final_pending: false,
             final_retry: now,
+            direct_expiry: None,
             vm,
             stop_workers: Arc::new(AtomicBool::new(false)),
             stop_input: Arc::new(AtomicBool::new(false)),
@@ -1133,6 +1135,13 @@ impl Engine {
                     self.events.offer("finalized", json!({}));
                     if self.recover && !self.retained {
                         self.terminate = true;
+                    } else if !self.recover {
+                        let retention_ms = self
+                            .spec
+                            .as_ref()
+                            .map_or(sub_platform::DEFAULT_RETENTION_MS, |spec| spec.retention_ms);
+                        self.direct_expiry =
+                            Some(Instant::now() + Duration::from_millis(retention_ms));
                     }
                 } else {
                     self.final_retry = Instant::now() + Duration::from_secs(1);
@@ -1174,6 +1183,7 @@ impl Engine {
         self.refresh_attachment();
         if self.life.phase == Phase::Finalized {
             if self.transport_lost
+                || self.direct_expiry.is_some_and(|expiry| now >= expiry)
                 || self.retained && now.duration_since(self.last_request) >= Duration::from_secs(30)
             {
                 self.terminate = true;
@@ -1487,6 +1497,10 @@ fn admin_error(f: &Frame, e: &io::Error) -> Frame {
         "quota_exceeded" => "quota_exceeded",
         "not_finalized" => "not_finalized",
         "namespace_unverifiable" => "namespace_unverifiable",
+        "capacity_conflict" => "capacity_conflict",
+        "invalid_capacity" => "invalid_spec",
+        "inspection_entry_too_large" => "protocol_mismatch",
+        "invalid_inspection" => "invalid_spec",
         _ if e.kind() == io::ErrorKind::NotFound => "not_found",
         _ if sub_spool::is_contention(e) => "namespace_busy",
         _ => "persistence_unavailable",
@@ -1497,7 +1511,16 @@ fn guardian() -> io::Result<()> {
     let f = bootstrap()?;
     let v = f.value()?;
     let result = (|| {
-        let ns = Namespace::open(Path::new(v["state_dir"].as_str().ok_or_else(invalid)?))?;
+        let capacity = if v["capacity"].is_null() {
+            Capacity::default()
+        } else {
+            serde_json::from_value(v["capacity"].clone())
+                .map_err(|_| io::Error::other("invalid_capacity"))?
+        };
+        let ns = Namespace::open_with_capacity(
+            Path::new(v["state_dir"].as_str().ok_or_else(invalid)?),
+            Some(capacity),
+        )?;
         let id = v["session_id"].as_str().ok_or_else(invalid)?;
         fixed::<16>(&v["session_id"])?;
         let incarnation = hex::encode(random::<16>());
@@ -1542,79 +1565,184 @@ fn launch() -> io::Result<()> {
     reply.write(io::stdout().lock())?;
     Ok(())
 }
+const INSPECT_PAGE: usize = 16;
+
+fn inspect_entry(ns: &Namespace, id: &str, targeted: bool, deadline: Instant) -> io::Result<Value> {
+    match ns.inspect(id) {
+        Ok((mut m, mut outcome)) => {
+            if m.endpoint != sub_ipc::endpoint(&ns.root, id, &m.incarnation) {
+                return Ok(
+                    json!({"session_id":id,"outcome":"outcome_unknown","reason":"manifest_corrupt"}),
+                );
+            }
+            let mut observed = None;
+            if outcome == "unreachable" && Instant::now() < deadline {
+                let deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+                if let Ok(live) =
+                    connection::inspect_live(&Identity::from_manifest(&m)?, &m.endpoint, deadline)
+                {
+                    outcome = match live["phase"].as_str() {
+                        Some("running" | "finalizing") => "running",
+                        Some("finalized") if !live["final"].is_null() => "finished",
+                        _ => "outcome_unknown",
+                    };
+                    observed = Some(live);
+                } else if let Ok((latest, classification)) = ns.inspect(id)
+                    && latest.incarnation == m.incarnation
+                    && classification != "unreachable"
+                {
+                    // Final publication may race the handshake. Never merge incarnations.
+                    m = latest;
+                    outcome = classification;
+                }
+            }
+            let live_observed = observed.is_some();
+            let mut snapshot = observed.unwrap_or_else(|| m.observation());
+            if !live_observed {
+                if matches!(outcome, "lost" | "unreachable" | "outcome_unknown") {
+                    snapshot["freshness"] = json!("stale");
+                    snapshot["attached"] = Value::Null;
+                } else {
+                    snapshot["freshness"] = json!("authoritative");
+                    snapshot["attached"] = json!(false);
+                }
+            }
+            let mut e = m.public();
+            e["outcome"] = json!(outcome);
+            e["reason"] = match outcome {
+                "unreachable" => json!("inspection_unavailable"),
+                "lost" => json!("guardian_lost"),
+                "outcome_unknown" if snapshot["phase"] == "prepared" => json!("preparing"),
+                "outcome_unknown" if snapshot["phase"] == "starting" => json!("starting"),
+                _ => Value::Null,
+            };
+            e["snapshot"] = snapshot;
+            // Only an exact targeted lookup supplies the bootstrap credential.
+            if targeted {
+                e["secret"] = json!(m.secret);
+            }
+            Ok(e)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound && targeted => Err(e),
+        Err(e) if sub_spool::is_contention(&e) || e.kind() == io::ErrorKind::PermissionDenied => {
+            Ok(json!({"session_id":id,"outcome":"unreachable","reason":"inspection_unavailable"}))
+        }
+        Err(_) => {
+            Ok(json!({"session_id":id,"outcome":"outcome_unknown","reason":"manifest_corrupt"}))
+        }
+    }
+}
+
+fn valid_record_key(key: &str) -> bool {
+    match key.as_bytes().first() {
+        Some(b'0') => fixed::<16>(&json!(&key[1..])).is_ok(),
+        Some(b'1' | b'2') => fixed::<32>(&json!(&key[1..])).is_ok(),
+        _ => false,
+    }
+}
+
+fn inspection_page(ns: &Namespace, f: &Frame, v: &Value, deadline: Instant) -> io::Result<Value> {
+    let targeted = v["session_id"].is_string();
+    if (!v["session_id"].is_null() && !targeted) || (targeted && !v["continuation"].is_null()) {
+        return Err(io::Error::other("invalid_inspection"));
+    }
+    let records = if targeted {
+        fixed::<16>(&v["session_id"]).map_err(|_| io::Error::other("invalid_inspection"))?;
+        let id = v["session_id"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("invalid_inspection"))?;
+        vec![(format!("0{id}"), Some(id.to_owned()))]
+    } else {
+        let after = if v["continuation"].is_null() {
+            ""
+        } else {
+            let c = &v["continuation"];
+            let key = c["after"]
+                .as_str()
+                .filter(|k| valid_record_key(k))
+                .ok_or_else(|| io::Error::other("invalid_inspection"))?;
+            if c["namespace_id"] != ns.id || c.as_object().is_none_or(|m| m.len() != 2) {
+                return Err(io::Error::other("invalid_inspection"));
+            }
+            key
+        };
+        ns.inspection_records()?
+            .into_iter()
+            .filter(|(key, _)| key.as_str() > after)
+            .collect()
+    };
+    let limit = match v.get("page_size") {
+        None => INSPECT_PAGE,
+        Some(n) => n
+            .as_u64()
+            .filter(|n| (1..=INSPECT_PAGE as u64).contains(n))
+            .ok_or_else(|| io::Error::other("invalid_inspection"))? as usize,
+    };
+    let mut entries = Vec::new();
+    let mut continuation = Value::Null;
+    let mut iter = records.into_iter().peekable();
+    while let Some((key, id)) = iter.next() {
+        // Stop on the common deadline before starting another observation. A
+        // continuation is a key, not an offset into a mutable directory list.
+        if !entries.is_empty() && Instant::now() >= deadline {
+            break;
+        }
+        let mut entry = if let Some(id) = &id {
+            inspect_entry(ns, id, targeted, deadline)?
+        } else {
+            let reason = if key.starts_with('2') {
+                "deletion_pending"
+            } else {
+                "invalid_record_name"
+            };
+            json!({"outcome":"outcome_unknown","reason":reason})
+        };
+        entry["record_key"] = json!(key);
+        let next = json!({"namespace_id":ns.id,"after":key});
+        entries.push(entry);
+        // Use the actual encoded reply, including the envelope and continuation,
+        // to enforce the smaller JSON control cap, not merely the frame cap.
+        let candidate = json!({"namespace_id":ns.id,"entries":entries,"continuation":next});
+        let payload = f.reply(candidate).payload;
+        if payload.len() > MAX_CONTROL || parse_json(&payload).is_err() {
+            let oversized = entries.pop().unwrap();
+            if !entries.is_empty() {
+                break;
+            }
+            if targeted {
+                return Err(io::Error::other("inspection_entry_too_large"));
+            }
+            // Never skip an unrepresentable record or claim it is absent.
+            entries.push(
+                json!({"session_id":oversized["session_id"],"incarnation":oversized["incarnation"],
+                "record_key":key,"outcome":"unreachable","reason":"inspection_entry_too_large"}),
+            );
+        }
+        continuation = next;
+        if iter.peek().is_none() {
+            continuation = Value::Null;
+            break;
+        }
+        if entries.len() >= limit {
+            break;
+        }
+    }
+    Ok(json!({"namespace_id":ns.id,"entries":entries,"continuation":continuation}))
+}
+
 fn inspect() -> io::Result<()> {
     let f = bootstrap()?;
     let v = f.value()?;
     let result = (|| {
-        let ns = Namespace::open(Path::new(v["state_dir"].as_str().ok_or_else(invalid)?))?;
-        let ids = if let Some(id) = v["session_id"].as_str() {
-            vec![id.into()]
-        } else {
-            ns.entries()?
-        };
         let budget = v["timeout_ms"].as_u64().unwrap_or(5000).clamp(1, 60_000);
-        let scan_deadline =
-            Instant::now() + Duration::from_millis(budget.saturating_sub(100).max(1));
-        let mut entries = vec![];
-        for id in ids {
-            match ns.inspect(&id) {
-                Ok((mut m, mut outcome)) => {
-                    if m.endpoint != sub_ipc::endpoint(&ns.root, &id, &m.incarnation) {
-                        entries.push(json!({"session_id":id,"outcome":"outcome_unknown","reason":"manifest_corrupt"}));
-                        continue;
-                    }
-                    let mut observed = None;
-                    if outcome == "unreachable" {
-                        let deadline = scan_deadline.min(Instant::now() + Duration::from_secs(1));
-                        if let Ok(live) = connection::inspect_live(&Identity::from_manifest(&m)?, &m.endpoint, deadline) {
-                            outcome = match live["phase"].as_str() {
-                                Some("running" | "finalizing") => "running",
-                                Some("finalized") if !live["final"].is_null() => "finished",
-                                _ => "outcome_unknown",
-                            };
-                            observed = Some(live);
-                        } else if let Ok((latest, classification)) = ns.inspect(&id)
-                            && latest.incarnation == m.incarnation && classification != "unreachable"
-                        {
-                            // A guardian may publish final and release its lock
-                            // during the handshake. Reread locked evidence; never
-                            // merge two different incarnations or revisions.
-                            m = latest;
-                            outcome = classification;
-                        }
-                    }
-                    let live_observed = observed.is_some();
-                    let mut snapshot = observed.unwrap_or_else(|| m.observation());
-                    if !snapshot.is_null() && !live_observed && matches!(outcome, "lost" | "unreachable" | "outcome_unknown") {
-                        snapshot["freshness"] = json!("stale");
-                        snapshot["attached"] = Value::Null;
-                    } else if !live_observed && !snapshot.is_null() {
-                        snapshot["freshness"] = json!("authoritative");
-                        snapshot["attached"] = json!(false);
-                    }
-                    let mut e = m.public();
-                    e["outcome"] = json!(outcome);
-                    e["reason"] = match outcome {
-                        "unreachable" => json!("inspection_unavailable"),
-                        "lost" => json!("guardian_lost"),
-                        "outcome_unknown" if snapshot["phase"] == "prepared" => json!("preparing"),
-                        "outcome_unknown" if snapshot["phase"] == "starting" => json!("starting"),
-                        _ => Value::Null,
-                    };
-                    e["snapshot"] = snapshot;
-                    // Only an exact, targeted identity lookup supplies the
-                    // bootstrap credential. Bulk discovery never exports it.
-                    if v["session_id"].is_string() {
-                        e["secret"] = json!(m.secret);
-                    }
-                    entries.push(e);
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound && v["session_id"].is_string() => return Err(e),
-                Err(e) if sub_spool::is_contention(&e) || e.kind() == io::ErrorKind::PermissionDenied => entries.push(json!({"session_id":id,"outcome":"unreachable","reason":"inspection_unavailable"})),
-                Err(_) => entries.push(json!({"session_id":id,"outcome":"outcome_unknown","reason":"manifest_corrupt"})),
-            }
-        }
-        Ok::<_, io::Error>(json!({"entries":entries,"namespace_id":ns.id}))
+        let deadline = Instant::now() + Duration::from_millis(budget.saturating_sub(100).max(1));
+        let path = Path::new(v["state_dir"].as_str().ok_or_else(invalid)?);
+        let ns = match v.get("read_only") {
+            None | Some(Value::Bool(false)) => Namespace::open(path)?,
+            Some(Value::Bool(true)) => Namespace::open_existing(path)?,
+            _ => return Err(io::Error::other("invalid_inspection")),
+        };
+        inspection_page(&ns, &f, &v, deadline)
     })();
     match result {
         Ok(v) => f.reply(v).write(io::stdout().lock()),
@@ -1625,7 +1753,7 @@ fn forget() -> io::Result<()> {
     let f = bootstrap()?;
     let v = f.value()?;
     let result = (|| {
-        let ns = Namespace::open(Path::new(v["state_dir"].as_str().ok_or_else(invalid)?))?;
+        let ns = Namespace::open_existing(Path::new(v["state_dir"].as_str().ok_or_else(invalid)?))?;
         ns.forget(
             v["session_id"].as_str().ok_or_else(invalid)?,
             v["incarnation"].as_str().ok_or_else(invalid)?,
@@ -1640,7 +1768,7 @@ fn bridge(args: &[String]) -> io::Result<()> {
     let state = PathBuf::from(args.first().ok_or_else(invalid)?);
     let id = args.get(1).ok_or_else(invalid)?;
     let inc = args.get(2).ok_or_else(invalid)?;
-    let ns = Namespace::open(&state)?;
+    let ns = Namespace::open_existing(&state)?;
     let m = ns.load(id)?;
     if m.incarnation != *inc || m.endpoint != sub_ipc::endpoint(&ns.root, id, inc) {
         return Err(invalid());
@@ -1736,5 +1864,55 @@ fn main() {
     };
     if result.is_err() {
         std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::*;
+
+    struct TestRoot(PathBuf);
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn inspection_respects_encoded_control_budget_and_does_not_skip_rows() {
+        let root = TestRoot(
+            std::env::temp_dir().join(format!("sub-inspect-{}", hex::encode(random::<16>()))),
+        );
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut ids = Vec::new();
+        for n in 1..=3u128 {
+            let id = hex::encode(n.to_be_bytes());
+            let inc = hex::encode(random::<16>());
+            let endpoint = sub_ipc::endpoint(&ns.root, &id, &inc);
+            let mut s = ns
+                .create(&id, inc, hex::encode(random::<32>()), endpoint, 100)
+                .unwrap();
+            // Two of these individually valid observations cannot fit in one
+            // control reply. The page size limit alone is insufficient.
+            s.manifest.snapshot = json!({"phase":"prepared", "padding":"x".repeat(130_000)});
+            s.publish().unwrap();
+            ids.push(id);
+        }
+        let frame = Frame::json(HELLO, 1, 0, json!({}));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut cursor = Value::Null;
+        for (i, id) in ids.iter().enumerate() {
+            let page =
+                inspection_page(&ns, &frame, &json!({"continuation":cursor}), deadline).unwrap();
+            let payload = frame.reply(page.clone()).payload;
+            assert!(payload.len() <= MAX_CONTROL);
+            assert!(parse_json(&payload).is_ok());
+            let entries = page["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["session_id"], id.as_str());
+            assert!(entries[0].get("secret").is_none());
+            cursor = page["continuation"].clone();
+            assert_eq!(cursor.is_null(), i == ids.len() - 1);
+        }
     }
 }

@@ -2,15 +2,22 @@ defmodule Sub.Runtime.Namespace do
   @moduledoc false
   use GenServer
   alias Sub.Contract.Error
-  @budget 2 * 1024 * 1024 * 1024
-  @slots 32
-  @records 256
+  alias Sub.Core
   def start_link(_), do: GenServer.start_link(__MODULE__, [], name: __MODULE__)
   def id, do: GenServer.call(__MODULE__, :id)
   def reserve(pid, bytes), do: GenServer.call(__MODULE__, {:reserve, pid, bytes})
   def shrink(pid, bytes), do: GenServer.call(__MODULE__, {:shrink, pid, bytes})
   @impl true
-  def init(_), do: {:ok, %{id: :crypto.strong_rand_bytes(16), slots: %{}}}
+  def init(_) do
+    case Core.capacity(Application.get_env(:sub, :direct_capacity)) do
+      {:ok, capacity} ->
+        {:ok, %{id: :crypto.strong_rand_bytes(16), slots: %{}, capacity: capacity}}
+
+      {:error, error} ->
+        {:stop, %{error | detail: %{field: :direct_capacity}}}
+    end
+  end
+
   @impl true
   def handle_call(:id, _from, s), do: {:reply, s.id, s}
 
@@ -18,7 +25,8 @@ defmodule Sub.Runtime.Namespace do
     charged = Enum.sum(for {_pid, {_ref, n, _active}} <- s.slots, do: n)
     active = Enum.count(s.slots, fn {_pid, {_ref, _n, active}} -> active end)
 
-    if active < @slots and map_size(s.slots) < @records and charged + bytes <= @budget and
+    if active < s.capacity.max_active and map_size(s.slots) < s.capacity.max_records and
+         charged + bytes <= s.capacity.bytes and
          not Map.has_key?(s.slots, pid) do
       {:reply, :ok, put_in(s.slots[pid], {Process.monitor(pid), bytes, true})}
     else

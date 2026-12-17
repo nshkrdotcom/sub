@@ -21,6 +21,7 @@ defmodule Sub.Core.Recovery do
 
     %RecoveryEntry{
       id: decode(m["session_id"]),
+      record_key: m["record_key"],
       incarnation: decode(m["incarnation"]),
       outcome: outcome,
       reason: m["reason"],
@@ -32,12 +33,12 @@ defmodule Sub.Core.Recovery do
     }
   end
 
-  defp decode(nil), do: nil
-
-  defp decode(v) do
+  defp decode(v) when is_binary(v) do
     case Base.decode16(v, case: :lower) do
-      {:ok, b} -> b
-      :error -> nil
+      {:ok, <<_::128>> = b} -> b
+      _ -> nil
     end
   end
+
+  defp decode(_), do: nil
 end

@@ -73,6 +73,7 @@ struct Store {
     session: Option<Session>,
     channels: BTreeMap<u8, Channel>,
     budget: u64,
+    retention_ms: u64,
     overflow: String,
     pending: VecDeque<Output>,
     event: SyncSender<Event>,
@@ -100,6 +101,7 @@ impl Store {
             session,
             channels,
             budget: 64 * 1024 * 1024,
+            retention_ms: sub_platform::DEFAULT_RETENTION_MS,
             overflow: "terminate".into(),
             pending: VecDeque::new(),
             event,
@@ -141,6 +143,7 @@ impl Store {
     }
     fn prepare(&mut self, op: String, digest: String, spec: Spec) -> bool {
         self.budget = spec.output_bytes;
+        self.retention_ms = spec.retention_ms;
         self.overflow = spec.overflow;
         let dir = self.session.as_ref().map(Session::output);
         if spec.terminal.is_some() {
@@ -229,7 +232,9 @@ impl Store {
                 if let Some(s) = &mut self.session {
                     s.manifest.phase = "finalized".into();
                     s.manifest.snapshot = snapshot.clone();
-                    s.manifest.retention_until = Some(crate::wall_ms() + 86_400_000);
+                    s.manifest.retention_until = snapshot["final"]["finished_at_wall_ms"]
+                        .as_u64()
+                        .and_then(|finished| finished.checked_add(self.retention_ms));
                 }
                 let ok = ok && self.publish();
                 let _ = self.event.send(Event::Final(ok, snapshot));

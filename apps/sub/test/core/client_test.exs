@@ -227,6 +227,18 @@ defmodule Sub.ClientTest do
              command(s, :wait, {:wait, :final})
   end
 
+  test "direct retention expiry is local and generation-fenced" do
+    s = %{connected() | lifetime: :terminate_on_vm_exit, spec: %{native: %{retention_ms: 1200}}}
+    gen = s.connection.generation
+    assert {^s, []} = step(s, {:down, gen + 1})
+    assert {next, [{:schedule, :expire_direct, 1200}]} = step(s, {:down, gen})
+    assert next.snapshot.freshness == :stale
+    assert {^next, []} = step(next, {:down, gen})
+    assert {expired, [:stop]} = step(next, :expire_direct)
+    assert expired.stopping?
+    assert expired.snapshot == next.snapshot
+  end
+
   test "owner generations fence stale DOWN messages and select native cancellation" do
     s = %{connected() | owner_death: :terminate}
     {s, effects} = command(s, :attach, {:attach, [owner: self()]})

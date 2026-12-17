@@ -251,6 +251,80 @@ defmodule Sub.RecoveryTest do
     assert File.read!(Path.join(record, "manifest.json")) == "{broken"
   end
 
+  test "native inspection paginates corrupt records and preserves quarantine evidence" do
+    dir = F.recovery_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    assert {:error, %Error{}} = Sub.list(state_dir: dir, read_only: true)
+    refute File.exists?(dir)
+    assert {:ok, _} = Sub.list(state_dir: dir)
+
+    names = Enum.map(1..17, fn n -> Base.encode16(<<n::128>>, case: :lower) end)
+
+    for name <- names ++ ["invalid-one", "invalid-two"] do
+      path = Path.join([dir, "sessions", name])
+      File.mkdir!(path)
+      if not match?({:win32, _}, :os.type()), do: File.chmod!(path, 0o700)
+    end
+
+    assert {:ok, %{"entries" => [first], "continuation" => cursor} = page} =
+             Transport.admin("inspect", %{state_dir: dir, page_size: 1}, 5000)
+
+    assert cursor == %{"namespace_id" => page["namespace_id"], "after" => first["record_key"]}
+    refute Map.has_key?(first, "secret")
+
+    assert {:ok, %{"entries" => [second]}} =
+             Transport.admin(
+               "inspect",
+               %{state_dir: dir, page_size: 1, continuation: cursor},
+               5000
+             )
+
+    assert second["record_key"] > first["record_key"]
+
+    assert {:error, %Error{code: :invalid_spec}} =
+             Transport.admin(
+               "inspect",
+               %{
+                 state_dir: dir,
+                 continuation: %{cursor | "namespace_id" => String.duplicate("0", 32)}
+               },
+               5000
+             )
+
+    assert {:ok, entries} = Sub.list(state_dir: dir, read_only: true, timeout: 15_000)
+    assert length(entries) == 19
+    assert Enum.all?(entries, &(&1.outcome in [:outcome_unknown, :unreachable]))
+    assert length(Enum.uniq_by(entries, & &1.record_key)) == 19
+    assert Enum.count(entries, &is_nil(&1.id)) == 2
+
+    assert Enum.sort(File.ls!(Path.join(dir, "sessions"))) ==
+             Enum.sort(names ++ ["invalid-one", "invalid-two"])
+  end
+
+  test "configured recovery capacity is native and conflicting admission is rejected" do
+    dir = F.recovery_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    capacity = %{bytes: 64 * 1024 * 1024, max_active: 1, max_records: 2}
+    opts = [lifetime: :recover, state_dir: dir, namespace_capacity: capacity, owner: nil]
+    h = F.session(["hold"], opts)
+    F.read_until(h, :stdout, "READY")
+    assert {:error, %Error{code: :quota_exceeded}} = Sub.spawn(F.path(), ["exit", "0"], opts)
+
+    assert {:error, %Error{code: :capacity_conflict}} =
+             Sub.spawn(
+               F.path(),
+               ["exit", "0"],
+               Keyword.put(opts, :namespace_capacity, %{capacity | max_records: 3})
+             )
+
+    assert {:ok, entries} = Sub.list(state_dir: dir, read_only: true)
+    assert [%{id: id, outcome: :running}] = entries
+    assert id == h.id
+    assert {:ok, _} = Sub.kill(h)
+    assert {:ok, _} = Sub.wait(h, timeout: 10_000)
+    assert :ok = Sub.forget(h)
+  end
+
   # Pipe writes and reads have no shared message boundaries. Collect the expected
   # prefix without acknowledging it, so replay and post-finalization ACK remain
   # under test even when the operating system splits a write across reads.

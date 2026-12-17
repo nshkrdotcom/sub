@@ -2,7 +2,7 @@ defmodule Sub.Core.Validate do
   @moduledoc false
   alias Sub.Contract.{Error, SpawnSpec}
 
-  @options ~w(session_id cwd env env_mode launcher io stdin stdout stderr lifetime state_dir owner owner_death containment on_root_exit deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms limits credentials output transport required_capabilities metadata cgroup_dir timeout input collection_limit cancel_on_timeout)a
+  @options ~w(session_id cwd env env_mode launcher io stdin stdout stderr lifetime state_dir namespace_capacity owner owner_death containment on_root_exit deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms limits credentials output transport required_capabilities metadata cgroup_dir timeout)a
   def validate(executable, args, opts, ctx) do
     with true <- Keyword.keyword?(opts),
          true <- Enum.all?(Keyword.keys(opts), &(&1 in @options)),
@@ -16,6 +16,7 @@ defmodule Sub.Core.Validate do
              :recover
            ]),
          {:ok, dir} <- state_dir(lifetime, Keyword.get(opts, :state_dir, ctx.state_dir)),
+         {:ok, capacity} <- namespace_capacity(lifetime, opts, ctx),
          {:ok, env} <-
            environment(
              Keyword.get(opts, :env_mode, :overlay),
@@ -76,6 +77,7 @@ defmodule Sub.Core.Validate do
           drain_timeout_ms: drain,
           cancel_plan: plan,
           output_bytes: output.bytes,
+          retention_ms: output.retention_ms,
           overflow: output.overflow,
           credentials: credentials,
           required_capabilities: required,
@@ -93,6 +95,7 @@ defmodule Sub.Core.Validate do
          session_id: Keyword.get(opts, :session_id, ctx.id) || ctx.id,
          lifetime: lifetime,
          state_dir: dir,
+         namespace_capacity: capacity,
          transport: transport,
          owner: Keyword.get(opts, :owner, ctx.owner),
          owner_death: owner_death,
@@ -226,13 +229,46 @@ defmodule Sub.Core.Validate do
 
   defp cancel_plan(_), do: :error
 
-  defp output(m) when is_map(m) do
-    bytes = Map.get(m, :bytes, 64 * 1024 * 1024)
-    overflow = Map.get(m, :overflow, :terminate)
+  @default_capacity %{bytes: 2 * 1024 * 1024 * 1024, max_active: 32, max_records: 256}
+  @reservation 64 * 1024 * 1024
 
-    if is_integer(bytes) and bytes in 1..(64 * 1024 * 1024) and
-         overflow in [:terminate, :block, :drop_oldest],
-       do: {:ok, %{bytes: bytes, overflow: overflow}},
+  def capacity(nil), do: {:ok, @default_capacity}
+
+  def capacity(m) when is_map(m) do
+    with true <- Enum.all?(Map.keys(m), &(&1 in [:bytes, :max_active, :max_records])),
+         %{bytes: bytes, max_active: active, max_records: records} = policy <-
+           Map.merge(@default_capacity, m),
+         true <- is_integer(active) and is_integer(records) and is_integer(bytes),
+         true <- active >= 1 and active <= records and records <= 1024,
+         true <- bytes >= active * @reservation and bytes <= records * @reservation do
+      {:ok, policy}
+    else
+      _ -> {:error, Error.new(:invalid_spec, :validation, :never, %{field: :namespace_capacity})}
+    end
+  end
+
+  def capacity(_),
+    do: {:error, Error.new(:invalid_spec, :validation, :never, %{field: :namespace_capacity})}
+
+  defp namespace_capacity(:terminate_on_vm_exit, opts, _ctx) do
+    if Keyword.has_key?(opts, :namespace_capacity),
+      do: {:error, Error.new(:invalid_spec, :validation, :never, %{field: :namespace_capacity})},
+      else: {:ok, nil}
+  end
+
+  defp namespace_capacity(:recover, opts, ctx),
+    do: capacity(Keyword.get(opts, :namespace_capacity, Map.get(ctx, :recovery_capacity)))
+
+  defp output(m) when is_map(m) do
+    bytes = Map.get(m, :bytes, @reservation)
+    overflow = Map.get(m, :overflow, :terminate)
+    retention_ms = Map.get(m, :retention_ms, 86_400_000)
+
+    if Enum.all?(Map.keys(m), &(&1 in [:bytes, :overflow, :retention_ms])) and
+         is_integer(bytes) and bytes in 1..@reservation and
+         overflow in [:terminate, :block, :drop_oldest] and
+         is_integer(retention_ms) and retention_ms in 1..2_592_000_000,
+       do: {:ok, %{bytes: bytes, overflow: overflow, retention_ms: retention_ms}},
        else: :error
   end
 

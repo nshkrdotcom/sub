@@ -15,6 +15,84 @@ pub const RESERVATION: u64 = 64 * 1024 * 1024;
 pub const DISK_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_SESSIONS: usize = 256;
 const MAX_ACTIVE: usize = (DISK_QUOTA / RESERVATION) as usize;
+// Hard safety ceiling for directory enumeration, independent of configured quotas.
+pub const MAX_RECORDS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capacity {
+    pub bytes: u64,
+    pub max_active: usize,
+    pub max_records: usize,
+}
+impl Default for Capacity {
+    fn default() -> Self {
+        Self {
+            bytes: DISK_QUOTA,
+            max_active: MAX_ACTIVE,
+            max_records: MAX_SESSIONS,
+        }
+    }
+}
+impl Capacity {
+    fn validate(self) -> io::Result<Self> {
+        if self.max_active == 0
+            || self.max_active > self.max_records
+            || self.max_records > MAX_RECORDS
+            || self.bytes < RESERVATION * self.max_active as u64
+            || self.bytes > RESERVATION * self.max_records as u64
+        {
+            return Err(err("invalid_capacity"));
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NamespaceIdentity {
+    schema: u32,
+    id: String,
+    capacity: Capacity,
+}
+
+fn read_identity(path: &Path) -> io::Result<NamespaceIdentity> {
+    let mut bytes = Vec::new();
+    disk::record(path, false, false)?
+        .take(1025)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() == 32 {
+        // Existing version-one namespaces used a bare ID and the default policy.
+        let id = String::from_utf8(bytes).map_err(|_| invalid())?;
+        safe_id(&id)?;
+        return Ok(NamespaceIdentity {
+            schema: 1,
+            id,
+            capacity: Capacity::default(),
+        });
+    }
+    if bytes.len() > 1024 {
+        return Err(invalid());
+    }
+    let record: NamespaceIdentity =
+        serde_json::from_value(parse_json(&bytes)?).map_err(|_| invalid())?;
+    safe_id(&record.id)?;
+    record.capacity.validate()?;
+    if record.schema != 1 {
+        return Err(invalid());
+    }
+    Ok(record)
+}
+
+fn publish_identity(path: &Path, record: &NamespaceIdentity) -> io::Result<()> {
+    // Keep the legacy default namespace envelope readable by existing helpers.
+    // A nondefault policy cannot be silently ignored by a legacy helper.
+    if record.capacity == Capacity::default() {
+        atomic(path, record.id.as_bytes())
+    } else {
+        atomic(path, &serde_json::to_vec(record).map_err(io::Error::other)?)
+    }
+}
 const MAX_SEGMENT_FILES: usize = 780;
 const MAX_TEMP_FILES: usize = 4;
 const MAX_MANIFEST_BYTES: u64 = 245_760;
@@ -974,42 +1052,84 @@ impl Manifest {
 pub struct Namespace {
     pub root: PathBuf,
     pub id: String,
+    pub capacity: Capacity,
 }
 impl Namespace {
+    /// Discovery uses the persisted policy; admission supplies an explicit policy.
     pub fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with_capacity(root, None)
+    }
+    /// Read existing namespace identity without creating any storage objects.
+    pub fn open_existing(root: &Path) -> io::Result<Self> {
+        check_ancestry(root)?;
+        check_private_dir(root)?;
+        let _a = locked(&root.join("admission.lock"), false)?;
+        check_private_dir(&root.join("sessions"))?;
+        check_private_dir(&root.join(".deleting"))?;
+        let record = read_identity(&root.join("namespace.id"))?;
+        Ok(Self {
+            root: root.to_owned(),
+            id: record.id,
+            capacity: record.capacity,
+        })
+    }
+    pub fn open_with_capacity(root: &Path, requested: Option<Capacity>) -> io::Result<Self> {
+        let requested = requested.map(Capacity::validate).transpose()?;
         check_ancestry(root)?;
         private_dir(root, false)?;
-        let _admission = locked(&root.join("admission.lock"), true)?;
+        let existing = disk::exists(&root.join("namespace.id"))?;
+        let _admission = locked(&root.join("admission.lock"), !existing)?;
         let sessions = root.join("sessions");
         let deleting = root.join(".deleting");
         let p = root.join("namespace.id");
-        let id = if disk::exists(&p)? {
+        let empty = || -> io::Result<bool> {
+            Ok(disk::entries(&sessions, MAX_RECORDS)?.is_empty()
+                && disk::entries(&deleting, MAX_RECORDS)?.is_empty())
+        };
+        let record = if disk::exists(&p)? {
             // A previously initialized namespace must not silently replace
             // missing directories or its identity.
             check_private_dir(&sessions)?;
             check_private_dir(&deleting)?;
-            let mut id = String::new();
-            disk::record(&p, false, false)?
-                .take(33)
-                .read_to_string(&mut id)?;
-            safe_id(&id)?;
-            id
+            let mut record = read_identity(&p)?;
+            if let Some(capacity) = requested
+                && capacity != record.capacity
+            {
+                if !empty()? {
+                    return Err(err("capacity_conflict"));
+                }
+                record.capacity = capacity;
+                publish_identity(&p, &record)?;
+            }
+            record
         } else {
             private_dir(&sessions, false)?;
             private_dir(&deleting, false)?;
-            if !disk::entries(&sessions, MAX_SESSIONS)?.is_empty()
-                || !disk::entries(&deleting, MAX_SESSIONS)?.is_empty()
-            {
+            if !empty()? {
                 return Err(err("namespace_unverifiable"));
             }
-            let id = hex_string(&random::<16>());
-            atomic(&p, id.as_bytes())?;
-            id
+            let record = NamespaceIdentity {
+                schema: 1,
+                id: hex_string(&random::<16>()),
+                capacity: requested.unwrap_or_default(),
+            };
+            publish_identity(&p, &record)?;
+            record
         };
         Ok(Self {
             root: root.to_owned(),
-            id,
+            id: record.id,
+            capacity: record.capacity,
         })
+    }
+    // A helper may have opened an empty namespace just before another helper
+    // changed its policy. Recheck under admission before making any reservation.
+    fn check_identity(&self) -> io::Result<()> {
+        let record = read_identity(&self.root.join("namespace.id"))?;
+        if record.id != self.id || record.capacity != self.capacity {
+            return Err(err("capacity_conflict"));
+        }
+        Ok(())
     }
     pub fn session(&self, id: &str) -> io::Result<PathBuf> {
         safe_id(id)?;
@@ -1017,13 +1137,38 @@ impl Namespace {
     }
     pub fn entries(&self) -> io::Result<Vec<String>> {
         let mut v = vec![];
-        for name in disk::entries(&self.root.join("sessions"), MAX_SESSIONS)? {
+        for name in disk::entries(&self.root.join("sessions"), MAX_RECORDS)? {
             let id = name.into_string().map_err(|_| invalid())?;
             safe_id(&id)?;
             v.push(id);
         }
         v.sort();
         Ok(v)
+    }
+    /// Stable opaque keys for discovery, including evidence that cannot be
+    /// interpreted as a session. Never open or expose arbitrary entry names.
+    pub fn inspection_records(&self) -> io::Result<Vec<(String, Option<String>)>> {
+        let _a = locked(&self.root.join("admission.lock"), false)?;
+        self.check_identity()?;
+        let mut records = Vec::new();
+        for name in disk::entries(&self.root.join("sessions"), MAX_RECORDS)? {
+            if let Some(id) = name.to_str().filter(|s| safe_id(s).is_ok()) {
+                records.push((format!("0{id}"), Some(id.to_owned())));
+            } else {
+                records.push((
+                    format!("1{}", sub_protocol::digest(name.as_encoded_bytes())),
+                    None,
+                ));
+            }
+        }
+        for name in disk::entries(&self.root.join(".deleting"), MAX_RECORDS)? {
+            records.push((
+                format!("2{}", sub_protocol::digest(name.as_encoded_bytes())),
+                None,
+            ));
+        }
+        records.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(records)
     }
     pub fn load(&self, id: &str) -> io::Result<Manifest> {
         let p = self.session(id)?;
@@ -1043,7 +1188,8 @@ impl Namespace {
         endpoint: String,
         created_ms: u64,
     ) -> io::Result<Session> {
-        let _a = locked(&self.root.join("admission.lock"), true)?;
+        let _a = locked(&self.root.join("admission.lock"), false)?;
+        self.check_identity()?;
         let p = self.session(id)?;
         if disk::exists(&p)? {
             return Err(err("session_exists"));
@@ -1053,12 +1199,12 @@ impl Namespace {
         let overhead = physical_overhead(volume.allocation_granularity())?;
         let live = RESERVATION.checked_add(overhead).ok_or_else(invalid)?;
         let physical_limit = overhead
-            .checked_mul(MAX_SESSIONS as u64)
-            .and_then(|n| n.checked_add(DISK_QUOTA))
+            .checked_mul(self.capacity.max_records as u64)
+            .and_then(|n| n.checked_add(self.capacity.bytes))
             .ok_or_else(invalid)?;
-        if charge.records >= MAX_SESSIONS
-            || charge.active >= MAX_ACTIVE
-            || charge.logical > DISK_QUOTA - RESERVATION
+        if charge.records >= self.capacity.max_records
+            || charge.active >= self.capacity.max_active
+            || charge.logical > self.capacity.bytes - RESERVATION
             || charge.physical > physical_limit - live
             || volume.available_space() < live
         {
@@ -1098,11 +1244,11 @@ impl Namespace {
         let overhead = physical_overhead(unit)?;
         // A failed deletion can contain an unknown amount of storage. Preserve
         // evidence and refuse admission rather than silently release its charge.
-        if !disk::entries(&self.root.join(".deleting"), MAX_SESSIONS)?.is_empty() {
+        if !disk::entries(&self.root.join(".deleting"), MAX_RECORDS)?.is_empty() {
             return Err(err("quota_exceeded"));
         }
         let mut charge = Accounting::default();
-        for id in self.entries()? {
+        for id in self.entries().map_err(|_| err("quota_exceeded"))? {
             let path = self.session(&id)?;
             check_private_dir(&path)?;
             match locked(&path.join("lock"), false) {
@@ -1133,12 +1279,22 @@ impl Namespace {
         Ok(charge)
     }
     pub fn inspect(&self, id: &str) -> io::Result<(Manifest, &'static str)> {
-        let _a = locked(&self.root.join("admission.lock"), true)?;
+        let _a = locked(&self.root.join("admission.lock"), false)?;
+        self.check_identity()?;
         let p = self.session(id)?;
+        if !disk::exists(&p)? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         check_private_dir(&p)?;
         match locked(&p.join("lock"), false) {
             Ok(_l) => {
-                let m = self.load(id)?;
+                let m = self.load(id).map_err(|e| {
+                    if e.kind() == io::ErrorKind::NotFound {
+                        invalid()
+                    } else {
+                        e
+                    }
+                })?;
                 let outcome = match m.phase.as_str() {
                     "prepared" => "never_started",
                     "starting" => "outcome_unknown",
@@ -1155,12 +1311,23 @@ impl Namespace {
                 };
                 Ok((m, outcome))
             }
-            Err(e) if is_contention(&e) => Ok((self.load(id)?, "unreachable")),
+            Err(e) if is_contention(&e) => {
+                let m = self.load(id).map_err(|e| {
+                    if e.kind() == io::ErrorKind::NotFound {
+                        invalid()
+                    } else {
+                        e
+                    }
+                })?;
+                Ok((m, "unreachable"))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(invalid()),
             Err(e) => Err(e),
         }
     }
     pub fn retained(&self, id: &str) -> io::Result<Session> {
-        let _a = locked(&self.root.join("admission.lock"), true)?;
+        let _a = locked(&self.root.join("admission.lock"), false)?;
+        self.check_identity()?;
         let p = self.session(id)?;
         check_private_dir(&p)?;
         let lock = locked(&p.join("lock"), false)?;
@@ -1176,7 +1343,8 @@ impl Namespace {
         })
     }
     pub fn forget(&self, id: &str, incarnation: &str) -> io::Result<()> {
-        let _a = locked(&self.root.join("admission.lock"), true)?;
+        let _a = locked(&self.root.join("admission.lock"), false)?;
+        self.check_identity()?;
         let p = self.session(id)?;
         check_private_dir(&p)?;
         let lock = locked(&p.join("lock"), false)?;
@@ -1337,6 +1505,103 @@ mod tests {
         }});
         s.manifest.retention_until = Some(until);
         s.publish().unwrap();
+    }
+
+    #[test]
+    fn configured_capacity_is_persisted_and_cannot_change_with_records() {
+        let root = TestRoot::new();
+        let small = Capacity {
+            bytes: RESERVATION,
+            max_active: 1,
+            max_records: 2,
+        };
+        let larger = Capacity {
+            bytes: 2 * RESERVATION,
+            max_active: 2,
+            max_records: 2,
+        };
+        assert!(
+            Namespace::open_with_capacity(&root.0, Some(Capacity { bytes: 1, ..small })).is_err()
+        );
+        assert!(!root.0.exists());
+        let ns = Namespace::open_with_capacity(&root.0, Some(small)).unwrap();
+        assert_eq!(Namespace::open_existing(&root.0).unwrap().capacity, small);
+        let mut first = create(&ns, 100).unwrap();
+        assert_eq!(
+            create(&ns, 101).err().unwrap().to_string(),
+            "quota_exceeded"
+        );
+        assert_eq!(
+            Namespace::open_with_capacity(&root.0, Some(larger))
+                .err()
+                .unwrap()
+                .to_string(),
+            "capacity_conflict"
+        );
+        let id = first.manifest.session_id.clone();
+        let inc = first.manifest.incarnation.clone();
+        finalize(&mut first, json!(["confirmed", "group"]), 1000);
+        drop(first);
+        let mut second = create(&ns, 300).unwrap();
+        let id2 = second.manifest.session_id.clone();
+        let inc2 = second.manifest.incarnation.clone();
+        finalize(&mut second, json!(["confirmed", "group"]), 1000);
+        drop(second);
+        assert_eq!(
+            create(&ns, 301).err().unwrap().to_string(),
+            "quota_exceeded"
+        );
+        assert_eq!(
+            Namespace::open_with_capacity(&root.0, Some(larger))
+                .err()
+                .unwrap()
+                .to_string(),
+            "capacity_conflict"
+        );
+        ns.forget(&id, &inc).unwrap();
+        ns.forget(&id2, &inc2).unwrap();
+        let changed = Namespace::open_with_capacity(&root.0, Some(larger)).unwrap();
+        assert_eq!(changed.id, ns.id);
+        assert_eq!(
+            create(&ns, 400).err().unwrap().to_string(),
+            "capacity_conflict"
+        );
+        let _first = create(&changed, 400).unwrap();
+        let _second = create(&changed, 400).unwrap();
+        assert_eq!(
+            create(&changed, 401).err().unwrap().to_string(),
+            "quota_exceeded"
+        );
+    }
+
+    #[test]
+    fn read_only_namespace_and_opaque_quarantine_keys_preserve_evidence() {
+        let root = TestRoot::new();
+        assert!(Namespace::open_existing(&root.0).is_err());
+        assert!(!root.0.exists());
+        let ns = Namespace::open(&root.0).unwrap();
+        let s = create(&ns, 100).unwrap();
+        let invalid = ns.root.join("sessions").join("invalid-name");
+        let remnant = ns.root.join(".deleting").join("failed-deletion");
+        private_dir(&invalid, false).unwrap();
+        private_dir(&remnant, false).unwrap();
+        let keys = Namespace::open_existing(&root.0)
+            .unwrap()
+            .inspection_records()
+            .unwrap();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(
+            keys[0],
+            (
+                format!("0{}", s.manifest.session_id),
+                Some(s.manifest.session_id.clone())
+            )
+        );
+        assert!(keys[1].0.starts_with('1') && keys[1].1.is_none());
+        assert!(keys[2].0.starts_with('2') && keys[2].1.is_none());
+        assert_eq!(keys, ns.inspection_records().unwrap());
+        assert!(invalid.exists() && remnant.exists());
+        assert!(create(&ns, 101).is_err());
     }
 
     #[test]

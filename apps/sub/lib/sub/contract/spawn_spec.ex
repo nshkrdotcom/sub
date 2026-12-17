@@ -8,6 +8,7 @@ defmodule Sub.Contract.SpawnSpec do
     :session_id,
     :lifetime,
     :state_dir,
+    :namespace_capacity,
     :transport,
     :owner,
     :owner_death,
