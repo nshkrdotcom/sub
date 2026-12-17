@@ -6,11 +6,15 @@ defmodule Sub.ResourcesTest do
   @moduletag :conformance
 
   test "required capabilities are checked against the session before the executable runs" do
-    assert {:error, %Error{code: :unsupported_capability, retry: :never}} =
+    assert {:error, %Error{code: :unsupported_capability, retry: :never, session_id: id}} =
              Sub.spawn(F.path(), ["hold"],
                io: {:terminal, %{rows: 24, columns: 80, echo: true}},
                required_capabilities: [:independent_stderr]
              )
+
+    assert {:ok, failed} = Sub.lookup(id)
+    on_exit(fn -> F.cleanup(failed) end)
+    assert {:ok, %{termination_reason: :spawn_error}} = Sub.wait(failed, timeout: 10_000)
 
     actual = if match?({:win32, _}, :os.type()), do: :strong, else: :group
     h = F.session(["hold"], required_capabilities: [containment_actual: actual])
@@ -54,8 +58,12 @@ defmodule Sub.ResourcesTest do
       assert String.trim(output) == "process_denied"
       assert result.root_exit == {:windows_code, 0}
     else
-      assert {:error, %Error{code: :unsupported_capability}} =
+      assert {:error, %Error{code: :unsupported_capability, session_id: id}} =
                Sub.spawn(F.path(), ["process-limit"], limits: %{pids: 1})
+
+      assert {:ok, failed} = Sub.lookup(id)
+      on_exit(fn -> F.cleanup(failed) end)
+      assert {:ok, %{termination_reason: :spawn_error}} = Sub.wait(failed, timeout: 10_000)
     end
   end
 
@@ -72,6 +80,44 @@ defmodule Sub.ResourcesTest do
     assert {:ok, result} = Sub.wait(h, timeout: 10_000)
     assert result.termination_reason == :spawn_error
     assert result.cleanup == :not_requested
+  end
+
+  test "Windows token requests require an exact configured identity and headless environment" do
+    identity = %{pid: 43, creation_time: "133000000000000000", sid: "S-1-5-21-123-456-789-1001"}
+    request = {:windows, identity}
+
+    context = %{
+      owner: self(),
+      id: <<0::128>>,
+      cwd: "C:/test",
+      env: %{"LEAK" => "parent"},
+      windows: true,
+      state_dir: nil,
+      transport: :port,
+      windows_credentials: []
+    }
+
+    opts = [credentials: request, env_mode: :replace, env: %{"SystemRoot" => "C:/Windows"}]
+
+    assert {:error, %Error{code: :unsupported_capability}} =
+             Sub.Core.validate("fixture.exe", [], opts, context)
+
+    authorized = %{context | windows_credentials: [request]}
+    assert {:ok, spec} = Sub.Core.validate("fixture.exe", [], opts, authorized)
+    assert spec.native.credentials == identity
+    assert spec.native.env == %{"SystemRoot" => "C:/Windows"}
+
+    for invalid <- [
+          Keyword.put(opts, :credentials, {:windows, %{identity | creation_time: "1"}}),
+          Keyword.delete(opts, :env_mode),
+          Keyword.put(opts, :io, {:terminal, %{rows: 25, columns: 80, echo: true}})
+        ] do
+      assert {:error, %Error{code: :unsupported_capability}} =
+               Sub.Core.validate("fixture.exe", [], invalid, authorized)
+    end
+
+    assert {:error, %Error{code: :unsupported_capability}} =
+             Sub.Core.validate("fixture.exe", [], opts, %{authorized | windows: false})
   end
 
   test "Unix credential requests require an exact configured identity" do

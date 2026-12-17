@@ -128,11 +128,38 @@ Pass the exact configured tuple as `credentials:`. This does not grant privilege
 or elevate the helper. An unauthorized request fails before the workload starts.
 The default remains `credentials: :current` on both platforms.
 
+On Windows, headless credential switching can use an existing primary access
+token in the guardian's Windows session. An operator must explicitly allow
+the source process identity (PID, decimal creation FILETIME, and user SID):
+
+```elixir
+request = {:windows, %{pid: source_pid, creation_time: source_filetime, sid: user_sid}}
+Application.put_env(:sub, :windows_credentials, [request])
+Sub.spawn(executable, args,
+  credentials: request,
+  env_mode: :replace,
+  env: workload_environment)
+```
+
+The source process must still be alive, and the caller must have the OS access
+rights and privileges needed to duplicate its token and call `CreateProcessAsUserW`.
+No elevation, password handling, profile loading, desktop ACL modification or
+cross-session handle inheritance is attempted. The caller supplies the complete
+workload environment. Interactive desktop and terminal launches with an alternate
+token are not supported. The suspended workload's actual token and Job Object
+membership are checked before execution. Missing privileges or a different source
+identity fail closed. Spawn telemetry reports the credential mode and outcome,
+not the source PID, SID, token or environment. The runtime probe describes the available token mechanism;
+the actual launch must also succeed with the selected token and privileges.
+
 Terminal dimensions and echo are configured before workload execution. On
-Windows, initialization uses a short-lived native console client in the same
-Job Object; its resource use contributes to job-wide accounting. The terminal
-interrupt sends a console control byte, not a POSIX signal or an ordinary user
-input write. Delivery of the byte does not guarantee that the workload exits.
+Windows, echo initialization uses a short-lived native console client outside
+the workload's Job Object, so workload process-count limits still apply only
+to the workload. A resize request may reach the console host asynchronously;
+the child can observe the previous dimensions until the request is processed.
+The terminal interrupt sends a console control byte, not a POSIX signal or an
+ordinary user input write. Delivery of the byte does not guarantee that the
+workload exits.
 
 ## Retention and security
 

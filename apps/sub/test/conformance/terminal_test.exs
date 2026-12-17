@@ -27,9 +27,7 @@ defmodule Sub.TerminalTest do
       {mode, cursor} = F.read_until(h, :terminal, " END")
       assert [_, ^flag, "25", "90"] = terminal_mode(mode)
       assert :ok = Sub.resize(h, 30, 100)
-      F.send_bytes(h, "report\r")
-      {mode, cursor} = F.read_until(h, :terminal, " END", cursor)
-      assert [_, ^flag, "30", "100"] = terminal_mode(mode)
+      cursor = await_dimensions(h, cursor, flag, System.monotonic_time(:millisecond) + 5_000)
       assert cursor > 0
       F.send_bytes(h, "exit\r")
       assert {:ok, result} = Sub.wait(h, timeout: 15_000)
@@ -45,6 +43,28 @@ defmodule Sub.TerminalTest do
     assert {:ok, result} = Sub.wait(h, timeout: 15_000)
     refute result.root_exit in [{:code, 0}, {:windows_code, 0}]
     assert {:ok, %{accepted_input: 0}} = Sub.status(h)
+  end
+
+  # ConPTY signals its host on a separate channel from the terminal input.
+  # A successful resize does not order the child's first subsequent query.
+  # Each query observes actual console state; fail on a wrong final size.
+  defp await_dimensions(h, cursor, flag, deadline) do
+    F.send_bytes(h, "report\r")
+    {mode, next} = F.read_until(h, :terminal, " END", cursor)
+    assert [_, ^flag, rows, columns] = terminal_mode(mode)
+    assert next > cursor
+    assert :ok = Sub.ack(h, :terminal, next)
+
+    cond do
+      {rows, columns} == {"30", "100"} ->
+        next
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        flunk("terminal resize not observed: #{columns}x#{rows}, expected 100x30")
+
+      true ->
+        await_dimensions(h, next, flag, deadline)
+    end
   end
 
   defp terminal_mode(data) do

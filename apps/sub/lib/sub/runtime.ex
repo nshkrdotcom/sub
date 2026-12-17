@@ -52,10 +52,24 @@ defmodule Sub.Runtime do
     :telemetry.execute([:sub, :spawn, :stop], %{duration: System.monotonic_time() - started}, %{
       platform: if(match?({:win32, _}, :os.type()), do: :windows, else: :linux),
       outcome: outcome,
-      stage: stage
+      stage: stage,
+      credential_mode: credential_mode(opts)
     })
 
     result
+  end
+
+  defp credential_mode(opts) do
+    if Keyword.keyword?(opts) do
+      case Keyword.get(opts, :credentials, :current) do
+        :current -> :current
+        {:unix, _, _} -> :unix
+        {:windows, _} -> :windows_token
+        _ -> :invalid
+      end
+    else
+      :invalid
+    end
   end
 
   defp context do
@@ -67,6 +81,7 @@ defmodule Sub.Runtime do
       windows: match?({:win32, _}, :os.type()),
       state_dir: Application.get_env(:sub, :state_dir),
       unix_credentials: Application.get_env(:sub, :unix_credentials, []),
+      windows_credentials: Application.get_env(:sub, :windows_credentials, []),
       transport: Application.get_env(:sub, :transport, :port)
     }
   end

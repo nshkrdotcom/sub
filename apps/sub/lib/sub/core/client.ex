@@ -948,9 +948,17 @@ defmodule Sub.Core.Client do
   defp finish(s, result, f, stop? \\ false) do
     call = s.active
 
+    # A native launch rejection with cleanup evidence belongs to an existing
+    # guardian. Keep its connection until it publishes the immutable result.
+    # Pre-START or ambiguous transport failures cannot be treated as that result.
+    retain_launch_failure? =
+      call.sent_start? and s.connection != nil and
+        match?({:error, %Error{stage: :spawn, detail: %{"cleanup" => _}}}, result)
+
     stop? =
       stop? or
-        (call.op == :start and s.lifetime == :terminate_on_vm_exit and match?({:error, _}, result))
+        (call.op == :start and s.lifetime == :terminate_on_vm_exit and
+           match?({:error, _}, result) and not retain_launch_failure?)
 
     effects =
       cond do

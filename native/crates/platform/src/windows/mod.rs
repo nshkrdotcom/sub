@@ -169,8 +169,49 @@ pub fn watch_identity(pid: u32, expected: &str) -> io::Result<Box<dyn VmWatch>> 
 pub fn detach(c: &mut Command) {
     c.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
 }
+fn configured_credentials() -> Vec<Value> {
+    std::env::var("SUB_WINDOWS_CREDENTIAL_POLICY")
+        .ok()
+        .filter(|s| s.len() <= 16_384)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+fn credential_token(request: &Value, policy: &[Value]) -> io::Result<OwnedHandle> {
+    if !policy.contains(request) {
+        return Err(unsupported());
+    }
+    let pid = request["pid"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n != 0)
+        .ok_or_else(unsupported)?;
+    let creation = request["creation_time"].as_str().ok_or_else(unsupported)?;
+    let sid = request["sid"].as_str().ok_or_else(unsupported)?;
+    let open = || {
+        let process =
+            owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) })?;
+        if process_identity(raw(&process))? != creation
+            || unsafe { WaitForSingleObject(raw(&process), 0) } != WAIT_TIMEOUT
+        {
+            return Err(unsupported());
+        }
+        // The source process is pinned by its handle across the identity and
+        // token checks. PID reuse cannot redirect the credential request.
+        super::windows_security::primary_token(&process, sid)
+    };
+    open().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))
+}
 pub fn capabilities() -> Value {
-    json!({"platform":"windows","supported":true,"pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,"terminal":"conpty","terminal_resize":true,"containment_available":["root","group","strong"],"cleanup_on_guardian_death":"kernel_job","vm_death_watch":true,"recoverable":true,"interrupt_modes":["terminal_control_byte"],"terminate_modes":[],"resource_limits":["memory_bytes","pids","cpu_seconds"],"accounting_fields":["pid","root_cpu_100ns","cpu_100ns","working_set_bytes","job_processes"],"credentials":["current"],"limitations":["headless_graceful_unsupported","outer_job_policy"]})
+    let policy = configured_credentials();
+    let credentials = if policy
+        .iter()
+        .any(|request| credential_token(request, &policy).is_ok())
+    {
+        vec!["current", "windows_token"]
+    } else {
+        vec!["current"]
+    };
+    json!({"platform":"windows","supported":true,"pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,"terminal":"conpty","terminal_resize":true,"containment_available":["root","group","strong"],"cleanup_on_guardian_death":"kernel_job","vm_death_watch":true,"recoverable":true,"interrupt_modes":["terminal_control_byte"],"terminate_modes":[],"resource_limits":["memory_bytes","pids","cpu_seconds"],"accounting_fields":["pid","root_cpu_100ns","cpu_100ns","working_set_bytes","job_processes"],"credentials":credentials,"limitations":["headless_graceful_unsupported","outer_job_policy","windows_token_requires_pipes_and_explicit_environment","windows_token_privilege_required"]})
 }
 struct Process {
     pid: u32,
@@ -545,10 +586,25 @@ pub fn console_echo(echo: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Result<Launched> {
-    if spec.credentials != json!("current") {
-        return Err(unsupported());
-    }
+pub fn spawn(spec: &Spec, start_reader: impl FnMut(u8, Reader)) -> io::Result<Launched> {
+    let token = if spec.credentials == json!("current") {
+        None
+    } else {
+        if spec.terminal.is_some() {
+            return Err(unsupported());
+        }
+        Some(credential_token(
+            &spec.credentials,
+            &configured_credentials(),
+        )?)
+    };
+    spawn_with_token(spec, token.as_ref(), start_reader)
+}
+fn spawn_with_token(
+    spec: &Spec,
+    token: Option<&OwnedHandle>,
+    mut start_reader: impl FnMut(u8, Reader),
+) -> io::Result<Launched> {
     let exe = spec.executable_path()?;
     let exe = exe.to_str().ok_or_else(unsupported)?;
     let app = wide(exe);
@@ -688,20 +744,45 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
         terminal_trace("CreateProcessW: begin");
     }
     // SAFETY: argument buffers and attribute storage remain live until CreateProcessW returns.
-    win(unsafe {
-        CreateProcessW(
-            app.as_ptr(),
-            cmd.as_mut_ptr(),
-            null(),
-            null(),
-            i32::from(console.is_none()),
-            flags,
-            block.as_ptr().cast(),
-            cwd.as_ptr(),
-            &startup.StartupInfo,
-            &mut pi,
-        )
-    })?;
+    let created = unsafe {
+        if let Some(token) = token {
+            // Same-session, headless token launch. The same atomic job-list
+            // and handle-list attributes apply before the workload can run.
+            CreateProcessAsUserW(
+                raw(token),
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                flags,
+                block.as_ptr().cast(),
+                cwd.as_ptr(),
+                &startup.StartupInfo,
+                &mut pi,
+            )
+        } else {
+            CreateProcessW(
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                null(),
+                null(),
+                i32::from(console.is_none()),
+                flags,
+                block.as_ptr().cast(),
+                cwd.as_ptr(),
+                &startup.StartupInfo,
+                &mut pi,
+            )
+        }
+    };
+    if created == 0 {
+        let error = io::Error::last_os_error();
+        if token.is_some() && matches!(error.raw_os_error(), Some(5 | 1314)) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, error));
+        }
+        return Err(error);
+    }
     if console.is_some() {
         terminal_trace("CreateProcessW: returned");
     }
@@ -711,6 +792,10 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
         "strong"
     };
     let (root, thread) = suspended_handles(&job, pi, actual)?;
+    if let Some(token) = token {
+        super::windows_security::verify_process_token(&root, token)
+            .map_err(|error| rollback_launch(&job, &root, error, Some(actual)))?;
+    }
     drop(child_handles);
     for (channel, reader) in readers {
         start_reader(channel, reader);
@@ -791,6 +876,92 @@ mod tests {
         assert_eq!(failure.cleanup, json!(["confirmed", "strong"]));
         assert_eq!(unsafe { WaitForSingleObject(raw(&root), 0) }, WAIT_OBJECT_0);
         assert!(job_empty(&job).unwrap());
+    }
+    #[test]
+    fn authorized_token_pins_source_identity_and_checks_real_launch() {
+        use std::time::{Duration, Instant};
+        let pid = std::process::id();
+        let request = json!({
+            "pid": pid,
+            "creation_time": identity(pid).unwrap(),
+            "sid": super::super::windows_security::current_sid().unwrap(),
+        });
+        assert!(credential_token(&request, &[]).is_err());
+        let mut stale = request.clone();
+        stale["creation_time"] = json!("1");
+        assert!(credential_token(&stale, std::slice::from_ref(&stale)).is_err());
+        let mut wrong_user = request.clone();
+        wrong_user["sid"] = json!("S-1-5-18");
+        if wrong_user["sid"] == request["sid"] {
+            wrong_user["sid"] = json!("S-1-5-19");
+        }
+        assert!(credential_token(&wrong_user, std::slice::from_ref(&wrong_user)).is_err());
+        let token = credential_token(&request, std::slice::from_ref(&request)).unwrap();
+        let spec = Spec {
+            executable: std::env::current_exe()
+                .unwrap()
+                .into_os_string()
+                .into_string()
+                .unwrap(),
+            args: vec!["--list".into()],
+            cwd: std::env::current_dir()
+                .unwrap()
+                .into_os_string()
+                .into_string()
+                .unwrap(),
+            env: BTreeMap::from([("SystemRoot".into(), std::env::var("SystemRoot").unwrap())]),
+            containment: "strong".into(),
+            stdin: "closed".into(),
+            stdout: "discard".into(),
+            stderr: "discard".into(),
+            terminal: None,
+            deadline_ms: None,
+            idle_timeout_ms: None,
+            drain_timeout_ms: 5000,
+            on_root_exit: "terminate_containment".into(),
+            limits: BTreeMap::new(),
+            credentials: request,
+            required_capabilities: vec![],
+            cgroup_dir: None,
+            overflow: "terminate".into(),
+            output_bytes: 65_536,
+            cancel_plan: vec![("kill".into(), 0)],
+            metadata: BTreeMap::new(),
+        };
+        spec.validate().unwrap();
+        match spawn_with_token(&spec, Some(&token), |_, _| {
+            panic!("unexpected output reader")
+        }) {
+            Ok(mut launched) => {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Some(exit) = launched.child.root_exit().unwrap() {
+                        assert_eq!(exit, json!(["windows_code", 0]));
+                        if launched.child.empty().unwrap() {
+                            break;
+                        }
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "authorized workload did not finish"
+                    );
+                    std::thread::yield_now();
+                }
+                launched.child.finish().unwrap();
+            }
+            Err(error) => {
+                // A real unprivileged host may refuse CreateProcessAsUserW.
+                // Require the actual native privilege/access result, not an
+                // arbitrary failure or an unconditional test skip.
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error:?}");
+                let code = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<io::Error>())
+                    .and_then(io::Error::raw_os_error);
+                assert!(matches!(code, Some(5 | 1314)), "{error:?}");
+                eprintln!("CreateProcessAsUserW denied by Windows: {code:?}");
+            }
+        }
     }
     #[test]
     fn quote_rules() {

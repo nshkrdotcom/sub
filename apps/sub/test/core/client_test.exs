@@ -200,6 +200,33 @@ defmodule Sub.ClientTest do
     assert s.active == nil
   end
 
+  test "an acknowledged direct launch failure keeps native final evidence accessible" do
+    s =
+      Core.client(%{
+        handle: @handle,
+        lifetime: :terminate_on_vm_exit,
+        spec: %SpawnSpec{native: %{}, owner: nil}
+      })
+
+    {s, [{:watch_owner, nil, _}, {:io, gen, {:connect, gen, false}, 100}]} =
+      command(s, :spawn, :start)
+
+    {s, [{:io, token, {:request, ^gen, :start, _}, 100}]} =
+      step(s, {:completed, gen, {:ok, snapshot(1, 1, %{"phase" => "prepared"}), 1}, :connected})
+
+    error = Error.new(:spawn_failed, :spawn, :reconcile, %{"cleanup" => ["not_requested"]})
+
+    {s, [{:finish, :spawn, {:error, %Error{code: :spawn_failed, session_id: id}}}]} =
+      step(s, {:completed, token, {:error, error}, :connected})
+
+    assert id == @handle.id
+    refute s.stopping?
+    assert s.spec == nil
+
+    assert {_, [{:io, _, {:request, ^gen, :snapshot, %{}}, 100}]} =
+             command(s, :wait, {:wait, :final})
+  end
+
   test "owner generations fence stale DOWN messages and select native cancellation" do
     s = %{connected() | owner_death: :terminate}
     {s, effects} = command(s, :attach, {:attach, [owner: self()]})

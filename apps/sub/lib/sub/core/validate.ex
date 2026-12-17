@@ -50,6 +50,7 @@ defmodule Sub.Core.Validate do
            cancel_plan(Keyword.get(opts, :cancel_plan, interrupt: 2000, terminate: 5000, kill: 0)),
          {:ok, output} <- output(Keyword.get(opts, :output, %{})),
          {:ok, credentials} <- credentials(Keyword.get(opts, :credentials, :current), ctx),
+         :ok <- credential_io(credentials, io, opts),
          {:ok, limits} <- limits(Keyword.get(opts, :limits, %{})),
          true <-
            is_nil(Keyword.get(opts, :session_id)) or
@@ -254,8 +255,47 @@ defmodule Sub.Core.Validate do
     end
   end
 
+  defp credentials(
+         {:windows, %{pid: pid, creation_time: created, sid: sid} = identity} = request,
+         ctx
+       )
+       when map_size(identity) == 3 and is_integer(pid) and pid in 1..4_294_967_295 and
+              is_binary(created) and byte_size(created) in 1..20 and is_binary(sid) do
+    valid_creation =
+      case Integer.parse(created) do
+        {n, ""} when n in 1..18_446_744_073_709_551_615 -> Integer.to_string(n) == created
+        _ -> false
+      end
+
+    cond do
+      not valid_creation or byte_size(sid) > 184 or not String.valid?(sid) or
+          not Regex.match?(~r/\AS-1-[0-9]+(?:-[0-9]+){1,15}\z/, sid) ->
+        :error
+
+      not ctx.windows or not is_list(Map.get(ctx, :windows_credentials, [])) or
+          request not in Map.get(ctx, :windows_credentials, []) ->
+        {:error, Error.new(:unsupported_capability, :validation, :never, %{field: :credentials})}
+
+      true ->
+        {:ok, identity}
+    end
+  end
+
   defp credentials(_, _ctx),
     do: {:error, Error.new(:unsupported_capability, :validation, :never, %{field: :credentials})}
+
+  defp credential_io(%{pid: _}, io, opts) do
+    if is_nil(io.terminal) and Keyword.get(opts, :env_mode) == :replace,
+      do: :ok,
+      else:
+        {:error,
+         Error.new(:unsupported_capability, :validation, :never, %{
+           field: :credentials,
+           reason: :windows_token_requires_pipes_and_explicit_environment
+         })}
+  end
+
+  defp credential_io(_, _, _), do: :ok
 
   defp required_capabilities(entries) when is_list(entries) and length(entries) <= 32 do
     Enum.reduce_while(entries, {:ok, []}, fn

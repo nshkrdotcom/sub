@@ -145,12 +145,14 @@ defmodule Sub.Mix.Native do
         "status" => "qualified",
         "guardian" => %{"name" => name, "sha256" => hash, "size" => size, "url" => url} = asset
       } ->
-        suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
-        expected = "subd-#{version()}-#{target}#{suffix}"
+        expected = asset_name(target)
 
-        unless name == expected and is_integer(size) and size in 1..@max_bytes and is_binary(hash) and
-                 Regex.match?(~r/^[a-f0-9]{64}$/, hash) and is_binary(url) and
-                 String.starts_with?(url, "https://github.com/nshkrdotcom/sub/releases/download/"),
+        expected_url =
+          "https://github.com/nshkrdotcom/sub/releases/download/v#{version()}/#{expected}"
+
+        unless target in @targets and name == expected and is_integer(size) and
+                 size in 1..@max_bytes and is_binary(hash) and
+                 Regex.match?(~r/^[a-f0-9]{64}$/, hash) and url == expected_url,
                do: Mix.raise("invalid artifact descriptor for #{target}")
 
         asset
@@ -158,6 +160,11 @@ defmodule Sub.Mix.Native do
       _ ->
         Mix.raise("no qualified executable for #{target}")
     end
+  end
+
+  def asset_name(target) do
+    suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
+    "subd-#{version()}-#{target}#{suffix}"
   end
 
   def fetch!(target) do

@@ -81,13 +81,25 @@ uses the base as a path dependency with `SUB_NATIVE_MODE=source` for checkout te
 The release pipeline consumes actual target-built and signed assets. Manifest
 identity includes package version, source commit, protocol major, target, exact
 size and SHA-256; a qualified release must be backed by target conformance evidence.
-Do not publish a placeholder manifest. Generate a dependency SBOM and review
-third-party licenses before publication. `mix sub.stage --output DIR --manifest FILE
---assets DIR` stages only executable source crates, the regenerated real lockfile,
-package docs and verified assets. Then run `mix hex.build` in the staged directory,
-inspect the archive, and test it as a fresh dependency (precompiled without Rust,
-explicit source mode, offline cache, and actual release runtime). The base package
-must never include NIF code, test fixtures, companion or integration projects.
+Do not publish a placeholder manifest. Dispatch `release.yml` on the qualified
+`v<package-version>` tag. Its protected signing environment requires a trusted
+Windows code-signing certificate (`SUB_WINDOWS_SIGNING_PFX` and
+`SUB_WINDOWS_SIGNING_PASSWORD`); missing credentials or invalid signature and
+timestamp stop staging. The workflow signs provenance for the exact final bytes
+and verifies source-bound attestations before manifest generation. No repository
+or Hex publication is performed by the staging workflow.
+
+`mix sub.manifest --assets DIR --output FILE --tag TAG` records the real sizes,
+digests, release URLs and checked-out commit of the two qualified binaries.
+`mix sub.stage --output DIR --manifest FILE --assets DIR` stages only executable
+source crates, the regenerated real lockfile, package docs and verified assets.
+Use `--no-bundle` when a real Hex size check requires distribution by manifest and
+cache instead. The workflow builds and inspects the actual Hex archive, produces
+an SPDX SBOM, and tests its extracted contents in an independent consumer on both
+native targets in source and precompiled modes, including an offline bundled
+installation and `mix release` execution. Review SBOM completeness and third-party
+licenses before publication. The base package must never include NIF code, test
+fixtures, companion or integration projects.
 
 An initial source tree needs genuine Cargo and Mix lockfile generation; commit them
 before qualification. Never claim format, lint, test, platform or distribution

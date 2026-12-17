@@ -231,7 +231,8 @@ defmodule Sub.LifecycleTest do
     assert is_integer(duration) and duration >= 0
     assert metadata.outcome == :ok
     assert metadata.stage == :spawn
-    assert Map.keys(metadata) |> Enum.sort() == [:outcome, :platform, :stage]
+    assert metadata.credential_mode == :current
+    assert Map.keys(metadata) |> Enum.sort() == [:credential_mode, :outcome, :platform, :stage]
     refute inspect(metadata) =~ marker
     assert {:ok, _} = Sub.wait(h, timeout: 10_000)
   end

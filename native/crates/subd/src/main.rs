@@ -185,7 +185,18 @@ fn native_error(f: &Frame, e: &io::Error, stage: &str) -> Frame {
         json!({})
     };
     let native = rollback.map_or_else(
-        || e.raw_os_error(),
+        || {
+            let mut cause = Some(e);
+            while let Some(error) = cause {
+                if let Some(code) = error.raw_os_error() {
+                    return Some(code);
+                }
+                cause = error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<io::Error>());
+            }
+            None
+        },
         sub_platform::LaunchFailure::native_code,
     );
     Frame::json(

@@ -114,13 +114,30 @@ impl Spec {
         }
         if self.credentials != json!("current") {
             let valid_id = |v: &Value| v.as_u64().is_some_and(|n| n < u32::MAX as u64);
-            if self.credentials.as_object().is_none_or(|m| m.len() != 3)
-                || !valid_id(&self.credentials["uid"])
-                || !valid_id(&self.credentials["gid"])
-                || self.credentials["groups"].as_array().is_none_or(|groups| {
-                    groups.len() > 65_536 || groups.iter().any(|v| !valid_id(v))
-                })
-            {
+            let valid = self.credentials.as_object().is_some_and(|m| m.len() == 3)
+                && if cfg!(windows) {
+                    self.terminal.is_none()
+                        && self.credentials["pid"]
+                            .as_u64()
+                            .is_some_and(|n| n > 0 && n <= u32::MAX as u64)
+                        && self.credentials["creation_time"].as_str().is_some_and(|s| {
+                            s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s)
+                        })
+                        && self.credentials["sid"].as_str().is_some_and(|s| {
+                            s.len() <= 184
+                                && s.starts_with("S-1-")
+                                && s[4..].split('-').all(|part| {
+                                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                                })
+                        })
+                } else {
+                    valid_id(&self.credentials["uid"])
+                        && valid_id(&self.credentials["gid"])
+                        && self.credentials["groups"].as_array().is_some_and(|groups| {
+                            groups.len() <= 65_536 && groups.iter().all(valid_id)
+                        })
+                };
+            if !valid {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "invalid credentials",
@@ -320,6 +337,8 @@ pub fn session_capabilities(spec: &Spec, actual: &str) -> Value {
     }
     value["credentials"] = if spec.credentials == json!("current") {
         json!(["current"])
+    } else if cfg!(windows) {
+        json!(["windows_token"])
     } else {
         json!(["unix"])
     };

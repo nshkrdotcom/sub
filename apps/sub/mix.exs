@@ -17,7 +17,7 @@ defmodule Sub.MixProject do
         licenses: ["MIT"],
         links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"},
         files:
-          ~w(lib scripts/prerequisites.exs native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml .tool-versions native/crates/protocol native/crates/guardian-core native/crates/platform native/crates/ipc native/crates/spool native/crates/subd priv/native-manifest.json priv/artifacts mix.exs README.md LICENSE CHANGELOG.md guides NOTICE)
+          ~w(lib scripts/prerequisites.exs native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml .tool-versions native/crates/protocol native/crates/guardian-core native/crates/platform native/crates/ipc native/crates/spool native/crates/subd priv/native-manifest.json priv/artifacts .formatter.exs mix.exs README.md LICENSE CHANGELOG.md guides NOTICE)
       ],
       boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],
       docs: [

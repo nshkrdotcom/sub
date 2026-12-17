@@ -120,11 +120,34 @@ defmodule Sub.Transport.Artifacts do
           []
       end
 
-    encoded = JSON.encode!(policy)
-    value = if byte_size(encoded) <= 16_384, do: encoded, else: "[]"
-    [{~c"SUB_UNIX_CREDENTIAL_POLICY", String.to_charlist(value)}]
+    windows_policy =
+      case Application.get_env(:sub, :windows_credentials, []) do
+        entries when is_list(entries) ->
+          Enum.flat_map(entries, fn
+            {:windows, %{pid: pid, creation_time: created, sid: sid} = identity}
+            when map_size(identity) == 3 and is_integer(pid) and is_binary(created) and
+                   is_binary(sid) ->
+              [identity]
+
+            _ ->
+              []
+          end)
+
+        _ ->
+          []
+      end
+
+    [
+      {~c"SUB_UNIX_CREDENTIAL_POLICY", encode_policy(policy)},
+      {~c"SUB_WINDOWS_CREDENTIAL_POLICY", encode_policy(windows_policy)}
+    ]
   rescue
-    _ -> [{~c"SUB_UNIX_CREDENTIAL_POLICY", ~c"[]"}]
+    _ -> [{~c"SUB_UNIX_CREDENTIAL_POLICY", ~c"[]"}, {~c"SUB_WINDOWS_CREDENTIAL_POLICY", ~c"[]"}]
+  end
+
+  defp encode_policy(policy) do
+    encoded = JSON.encode!(policy)
+    String.to_charlist(if(byte_size(encoded) <= 16_384, do: encoded, else: "[]"))
   end
 
   defp command(path, args) do

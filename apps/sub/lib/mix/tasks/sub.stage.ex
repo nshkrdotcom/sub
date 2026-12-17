@@ -8,7 +8,9 @@ defmodule Mix.Tasks.Sub.Stage do
   @impl true
   def run(args) do
     {opts, [], []} =
-      OptionParser.parse(args, strict: [output: :string, manifest: :string, assets: :string])
+      OptionParser.parse(args,
+        strict: [output: :string, manifest: :string, assets: :string, bundle: :boolean]
+      )
 
     source = Native.root()
     workspace = Path.expand("../../native", source)
@@ -70,14 +72,16 @@ defmodule Mix.Tasks.Sub.Stage do
       File.mkdir_p!(Path.join(out, "priv/artifacts"))
       File.cp!(manifest_path, Path.join(out, "priv/native-manifest.json"))
 
-      Enum.each(Native.targets(), fn t ->
-        asset = Native.entry!(manifest, t)
+      if Keyword.get(opts, :bundle, true) do
+        Enum.each(Native.targets(), fn t ->
+          asset = Native.entry!(manifest, t)
 
-        File.cp!(
-          Path.join(assets, asset["name"]),
-          Path.join([out, "priv/artifacts", asset["name"]])
-        )
-      end)
+          File.cp!(
+            Path.join(assets, asset["name"]),
+            Path.join([out, "priv/artifacts", asset["name"]])
+          )
+        end)
+      end
 
       Mix.shell().info(
         "Staged #{out}. Run mix hex.build in this directory and verify the extracted package on both native targets."

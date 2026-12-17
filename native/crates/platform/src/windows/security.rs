@@ -28,8 +28,11 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 fn token(process: HANDLE) -> io::Result<OwnedHandle> {
+    token_with_access(process, TOKEN_QUERY)
+}
+fn token_with_access(process: HANDLE, access: u32) -> io::Result<OwnedHandle> {
     let mut handle = null_mut();
-    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } == 0 {
+    if unsafe { OpenProcessToken(process, access, &mut handle) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
@@ -94,6 +97,107 @@ pub fn same_user(process: &OwnedHandle) -> io::Result<bool> {
     let theirs = User::for_process(process.as_raw_handle())?;
     Ok(unsafe { EqualSid(ours.sid(), theirs.sid()) } != 0)
 }
+// Access-token information has fixed-size, pointer-free representations here.
+// The token remains open for the entire query.
+fn token_session(token: &OwnedHandle) -> io::Result<u32> {
+    let mut session = 0u32;
+    let mut len = 0;
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenSessionId,
+            (&mut session as *mut u32).cast(),
+            size_of::<u32>() as u32,
+            &mut len,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if len != size_of::<u32>() as u32 {
+        return Err(denied());
+    }
+    Ok(session)
+}
+fn token_statistics(token: &OwnedHandle) -> io::Result<TOKEN_STATISTICS> {
+    let mut stats: TOKEN_STATISTICS = unsafe { std::mem::zeroed() };
+    let mut len = 0;
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenStatistics,
+            (&mut stats as *mut TOKEN_STATISTICS).cast(),
+            size_of::<TOKEN_STATISTICS>() as u32,
+            &mut len,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if len != size_of::<TOKEN_STATISTICS>() as u32 {
+        return Err(denied());
+    }
+    Ok(stats)
+}
+/// Duplicate an existing, explicitly authorized primary token. Pipe inheritance
+/// is only valid within the current Windows session. We do not adjust privileges,
+/// open an interactive desktop, or persist a password or token.
+pub(super) fn primary_token(process: &OwnedHandle, expected_sid: &str) -> io::Result<OwnedHandle> {
+    let source = token_with_access(process.as_raw_handle(), TOKEN_QUERY | TOKEN_DUPLICATE)?;
+    let current = token(unsafe { GetCurrentProcess() })?;
+    if User(token_user(&source)?).string()? != expected_sid
+        || token_session(&source)? != token_session(&current)?
+        || token_statistics(&source)?.TokenType != TokenPrimary
+    {
+        return Err(denied());
+    }
+    let mut duplicate = null_mut();
+    if unsafe {
+        DuplicateTokenEx(
+            source.as_raw_handle(),
+            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+            null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut duplicate,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let duplicate = unsafe { OwnedHandle::from_raw_handle(duplicate) };
+    verify_token(&source, &duplicate)?;
+    Ok(duplicate)
+}
+fn verify_token(expected: &OwnedHandle, observed: &OwnedHandle) -> io::Result<()> {
+    let expected_user = User(token_user(expected)?);
+    let observed_user = User(token_user(observed)?);
+    let a = token_statistics(expected)?;
+    let b = token_statistics(observed)?;
+    if unsafe { EqualSid(expected_user.sid(), observed_user.sid()) } == 0
+        || token_session(expected)? != token_session(observed)?
+        || a.AuthenticationId.LowPart != b.AuthenticationId.LowPart
+        || a.AuthenticationId.HighPart != b.AuthenticationId.HighPart
+        || b.TokenType != TokenPrimary
+        || (unsafe { IsTokenRestricted(expected.as_raw_handle()) } != 0)
+            != (unsafe { IsTokenRestricted(observed.as_raw_handle()) } != 0)
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+/// Verify the suspended workload's actual token before releasing its thread.
+pub(super) fn verify_process_token(
+    process: &OwnedHandle,
+    expected: &OwnedHandle,
+) -> io::Result<()> {
+    verify_token(expected, &token(process.as_raw_handle())?)
+}
+#[cfg(test)]
+pub(super) fn current_sid() -> io::Result<String> {
+    User::current()?.string()
+}
+
 struct LocalAllocation(*mut c_void);
 impl Drop for LocalAllocation {
     fn drop(&mut self) {
