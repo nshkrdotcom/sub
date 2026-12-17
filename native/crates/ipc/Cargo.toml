@@ -7,7 +7,9 @@ repository.workspace = true
 [dependencies]
 sub-protocol.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true
+rustix = { workspace = true, features = ["event", "net"] }
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["fs"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 sub-platform.workspace = true

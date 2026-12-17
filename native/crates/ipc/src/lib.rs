@@ -30,11 +30,16 @@ impl Listener {
 #[cfg(target_os = "linux")]
 mod backend {
     use super::*;
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        io::Errno,
+        net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, socket_with, sockopt},
+        process::geteuid,
+    };
     use std::{
         fs,
         os::unix::{
             fs::{FileTypeExt, MetadataExt, PermissionsExt},
-            io::{AsRawFd, FromRawFd, OwnedFd},
             net::{UnixListener, UnixStream},
         },
     };
@@ -46,21 +51,7 @@ mod backend {
             .into_owned()
     }
     fn peer(s: &UnixStream) -> io::Result<()> {
-        let mut cred = unsafe { std::mem::zeroed::<libc::ucred>() };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t; // SAFETY: buffer is correctly sized for SO_PEERCRED.
-        if unsafe {
-            libc::getsockopt(
-                s.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut cred as *mut libc::ucred).cast(),
-                &mut len,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if cred.uid != unsafe { libc::geteuid() } {
+        if sockopt::socket_peercred(s)?.uid != geteuid() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "peer owner mismatch",
@@ -78,77 +69,50 @@ mod backend {
         }
     }
     pub fn connect(e: &str, timeout: Duration) -> io::Result<Stream> {
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        if e.is_empty() || e.as_bytes().contains(&0) || e.len() >= addr.sun_path.len() {
+        Ok(Box::new(connect_stream(e, timeout)?))
+    }
+    pub(super) fn connect_stream(e: &str, timeout: Duration) -> io::Result<UnixStream> {
+        // The Linux filesystem socket address must fit with its NUL terminator.
+        // Do not admit unnamed, abstract, or unterminated addresses.
+        if e.is_empty() || e.as_bytes().contains(&0) || e.len() >= 108 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        for (dst, src) in addr.sun_path.iter_mut().zip(e.bytes()) {
-            *dst = src as libc::c_char;
-        }
-        let fd = unsafe {
-            libc::socket(
-                libc::AF_UNIX,
-                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: fd is a fresh socket; sockaddr_un is initialized and
-        // remains alive throughout connect. No descriptor is inherited.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let s = UnixStream::from(fd);
-        let rc = unsafe {
-            libc::connect(
-                s.as_raw_fd(),
-                (&addr as *const libc::sockaddr_un).cast(),
-                std::mem::size_of_val(&addr) as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            let e = io::Error::last_os_error();
+        let addr = SocketAddrUnix::new(e)?;
+        let s = UnixStream::from(socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )?);
+        if let Err(error) = rustix::net::connect(&s, &addr) {
             // AF_UNIX returns EAGAIN for a full listen backlog; do not wait
             // indefinitely for admission to a saturated endpoint.
-            if e.raw_os_error() != Some(libc::EINPROGRESS) {
-                return Err(e);
+            if error != Errno::INPROGRESS {
+                return Err(error.into());
             }
-            let deadline = std::time::Instant::now() + timeout;
+            let start = std::time::Instant::now();
             loop {
-                let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) else {
-                    return Err(io::ErrorKind::TimedOut.into());
-                };
-                let mut p = libc::pollfd {
-                    fd: s.as_raw_fd(),
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                let n = unsafe {
-                    libc::poll(
-                        &mut p,
-                        1,
-                        wait.as_millis().clamp(1, i32::MAX as u128) as i32,
-                    )
-                };
-                if n > 0 {
-                    if let Some(e) = s.take_error()? {
-                        return Err(e);
+                let wait = timeout
+                    .checked_sub(start.elapsed())
+                    .ok_or(io::ErrorKind::TimedOut)?;
+                let wait = Timespec::try_from(wait.min(Duration::from_millis(i32::MAX as u64)))
+                    .map_err(|_| io::ErrorKind::InvalidInput)?;
+                match poll(&mut [PollFd::new(&s, PollFlags::OUT)], Some(&wait)) {
+                    Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                    Ok(_) => {
+                        if let Some(error) = s.take_error()? {
+                            return Err(error);
+                        }
+                        break;
                     }
-                    break;
-                }
-                if n == 0 {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::Interrupted {
-                    return Err(e);
+                    Err(Errno::INTR) => continue,
+                    Err(error) => return Err(error.into()),
                 }
             }
         }
         s.set_nonblocking(false)?;
         peer(&s)?;
-        Ok(Box::new(s))
+        Ok(s)
     }
     pub struct Listener {
         inner: UnixListener,
@@ -159,7 +123,7 @@ mod backend {
         pub fn bind(e: &str) -> io::Result<Self> {
             let inner = UnixListener::bind(e)?;
             let m = fs::symlink_metadata(e)?;
-            if !m.file_type().is_socket() || m.uid() != unsafe { libc::geteuid() } {
+            if !m.file_type().is_socket() || m.uid() != geteuid().as_raw() {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             let listener = Self {
@@ -509,6 +473,95 @@ mod tests {
         fs::write(&addr, b"preserve").unwrap();
         drop(listener);
         assert_eq!(fs::read(&addr).unwrap(), b"preserve");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_connect_rejects_invalid_paths_and_preserves_native_errors() {
+        use rustix::io::Errno;
+        let temp = Temp::new();
+        let missing = endpoint(&temp.0, "missing", "socket");
+        let long = "x".repeat(108);
+        for path in ["", "a\0b", long.as_str()] {
+            let error = connect_for(path, Duration::from_millis(100)).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let error = connect_for(&missing, Duration::from_millis(100))
+            .err()
+            .unwrap();
+        assert_eq!(error.raw_os_error(), Some(Errno::NOENT.raw_os_error()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_socket_keeps_private_flags_and_peer_identity() {
+        use rustix::{
+            fs::{OFlags, fcntl_getfl},
+            io::{FdFlags, fcntl_getfd},
+            net::sockopt::socket_peercred,
+            process::geteuid,
+        };
+        use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+        let temp = Temp::new();
+        let addr = endpoint(&temp.0, "flags", "socket");
+        let mut listener = Listener::bind(&addr).unwrap();
+        assert_eq!(
+            fs::metadata(&addr).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut client = backend::connect_stream(&addr, Duration::from_secs(1)).unwrap();
+        assert!(fcntl_getfd(&client).unwrap().contains(FdFlags::CLOEXEC));
+        assert!(!fcntl_getfl(&client).unwrap().contains(OFlags::NONBLOCK));
+        assert_eq!(socket_peercred(&client).unwrap().uid, geteuid());
+        assert_eq!(
+            UnixStream::write_timeout(&client).unwrap(),
+            Some(Duration::from_secs(5))
+        );
+        let mut server = listener.accept().unwrap();
+        server.read_timeout(Some(Duration::from_secs(1))).unwrap();
+        client.write_all(b"owned").unwrap();
+        let mut received = [0; 5];
+        server.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"owned");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_saturated_listener_rejects_connect_without_waiting_for_accept() {
+        use rustix::{
+            io::Errno,
+            net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType},
+        };
+        let temp = Temp::new();
+        let addr = endpoint(&temp.0, "backlog", "socket");
+        let listener = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        net::bind(&listener, &SocketAddrUnix::new(addr.as_str()).unwrap()).unwrap();
+        // Linux permits backlog + 1 pending connections. Never accept here.
+        net::listen(&listener, 0).unwrap();
+        // A watchdog owns the listener so a regression to blocking connect
+        // fails the assertion instead of hanging the native test indefinitely.
+        let (release, done) = mpsc::sync_channel::<()>(1);
+        let owner = thread::spawn(move || {
+            let _listener = listener;
+            let _ = done.recv_timeout(Duration::from_secs(5));
+        });
+        let _pending = connect_for(&addr, Duration::from_millis(100)).unwrap();
+        let start = std::time::Instant::now();
+        let outcome = connect_for(&addr, Duration::from_millis(100));
+        let elapsed = start.elapsed();
+        let _ = release.send(());
+        owner.join().unwrap();
+        assert_eq!(
+            outcome.err().unwrap().raw_os_error(),
+            Some(Errno::AGAIN.raw_os_error())
+        );
+        assert!(elapsed < Duration::from_secs(2));
     }
 
     #[test]

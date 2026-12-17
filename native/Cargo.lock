@@ -281,7 +281,7 @@ dependencies = [
 name = "sub-ipc"
 version = "0.1.0"
 dependencies = [
- "libc",
+ "rustix",
  "sub-platform",
  "sub-protocol",
  "windows-sys 0.59.0",
