@@ -20,12 +20,13 @@ fn cv(n: libc::c_int) -> io::Result<()> {
     }
 }
 fn pidfd(pid: u32) -> io::Result<OwnedFd> {
-    // SAFETY: syscall returns a new owned descriptor or -1.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    // A zero or out-of-range unsigned ID must not become a signed PID.
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    pidfd_open(pid, PidfdFlags::empty()).map_err(io::Error::from)
 }
 struct Watch(OwnedFd);
 impl VmWatch for Watch {
@@ -1008,6 +1009,72 @@ pub fn custodian(
         kill.seek(SeekFrom::Start(0))?;
         kill.write_all(b"1")?;
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod pidfd_tests {
+    use super::*;
+
+    #[test]
+    fn pidfd_rejects_invalid_ids_and_preserves_native_error() {
+        for pid in [0, i32::MAX as u32 + 1, u32::MAX] {
+            assert_eq!(pidfd(pid).unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        }
+        // Linux's maximum PID is below i32::MAX. Preserve the kernel's ESRCH
+        // rather than classifying an absent process as an invalid argument.
+        assert_eq!(
+            pidfd(i32::MAX as u32).unwrap_err().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[test]
+    fn pidfd_watch_retains_exact_identity_through_exit_and_reap() {
+        struct OwnedChild(Child);
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                drop(self.0.stdin.take());
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        // Keep the fixture alive with an owned stdin pipe, not a timing guess.
+        let mut child = OwnedChild(
+            Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
+        let expected = identity(pid).unwrap();
+        let fd = pidfd(pid).unwrap();
+        // SAFETY: fcntl reads flags on the live owned descriptor.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        cv(flags).unwrap();
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        let direct = Watch(fd);
+        let pinned = watch_identity(pid, &expected).unwrap();
+        assert!(!direct.dead().unwrap());
+        assert!(!pinned.dead().unwrap());
+        assert!(watch_identity(pid, &format!("{expected}-mismatch")).is_err());
+
+        drop(child.0.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(Instant::now() < deadline, "fixture did not exit after EOF");
+            std::thread::yield_now();
+        }
+        // The same descriptors remain authoritative after the child is reaped.
+        assert!(direct.dead().unwrap());
+        assert!(pinned.dead().unwrap());
     }
 }
 

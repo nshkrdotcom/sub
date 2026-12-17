@@ -17,6 +17,7 @@ hmac = "0.12.1"
 rand = "0.8.5"
 hex = "0.4.3"
 libc = "0.2.172"
+rustix = { version = "=1.1.4", default-features = false, features = ["std", "process"] }
 fs2 = "0.4.3"
 windows-sys = { version = "0.59.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Console", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_System_SystemServices", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader"] }
 sub-protocol = { path = "crates/protocol" }
