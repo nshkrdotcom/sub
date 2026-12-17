@@ -393,9 +393,6 @@ pub fn spawn(spec: &Spec, start_reader: impl FnMut(u8, Reader)) -> io::Result<La
     }
     backend::spawn(spec, start_reader)
 }
-pub fn watch(pid: u32) -> io::Result<Box<dyn VmWatch>> {
-    backend::watch(pid)
-}
 pub fn identity(pid: u32) -> io::Result<String> {
     backend::identity(pid)
 }

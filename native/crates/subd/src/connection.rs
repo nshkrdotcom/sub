@@ -32,21 +32,17 @@ fn timeout(e: &io::Error) -> bool {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
     )
 }
-struct TimedRead<'a> {
+struct TimedIo<'a> {
     stream: &'a mut dyn Connection,
     deadline: Instant,
 }
-impl Read for TimedRead<'_> {
+impl Read for TimedIo<'_> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         self.stream.read_timeout(Some(remaining(self.deadline)?))?;
         self.stream.read(b)
     }
 }
-struct TimedWrite<'a> {
-    stream: &'a mut dyn Connection,
-    deadline: Instant,
-}
-impl Write for TimedWrite<'_> {
+impl Write for TimedIo<'_> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         self.stream.write_timeout(Some(remaining(self.deadline)?))?;
         self.stream.write(b)
@@ -58,10 +54,10 @@ impl Write for TimedWrite<'_> {
 // A single absolute deadline covers a complete handshake frame, including
 // its first byte. The post-authentication path polls for unsolicited events.
 fn read_local(stream: &mut dyn Connection, deadline: Instant) -> io::Result<Frame> {
-    Frame::read(TimedRead { stream, deadline })
+    Frame::read(TimedIo { stream, deadline })
 }
 fn write_local(stream: &mut dyn Connection, frame: &Frame, deadline: Instant) -> io::Result<()> {
-    frame.write(TimedWrite { stream, deadline })
+    frame.write(TimedIo { stream, deadline })
 }
 // The stdio reader owns its blocking OS handle. Only one decoded inbound
 // frame can wait for the connection loop; it cannot block outbound events.
@@ -90,7 +86,7 @@ fn poll_local(stream: &mut dyn Connection, wait: Duration) -> io::Result<Option<
     let mut first = [0u8; 1];
     stream.read_timeout(Some(wait))?;
     match stream.read(&mut first) {
-        Ok(1) => Frame::read(io::Cursor::new(first).chain(TimedRead {
+        Ok(1) => Frame::read(io::Cursor::new(first).chain(TimedIo {
             stream,
             deadline: Instant::now() + FRAME_TIMEOUT,
         }))

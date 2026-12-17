@@ -271,7 +271,6 @@ dependencies = [
 name = "sub-guardian-core"
 version = "0.1.0"
 dependencies = [
- "hex",
  "serde",
  "serde_json",
  "sha2",
@@ -331,8 +330,6 @@ name = "subd"
 version = "0.1.0"
 dependencies = [
  "hex",
- "libc",
- "serde",
  "serde_json",
  "sub-guardian-core",
  "sub-ipc",

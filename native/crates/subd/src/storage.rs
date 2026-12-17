@@ -179,6 +179,12 @@ fn name(c: u8) -> &'static str {
         _ => "terminal",
     }
 }
+fn stream_indexes(channels: &BTreeMap<u8, Channel>) -> BTreeMap<u8, Retained> {
+    channels
+        .iter()
+        .map(|(k, c)| (*k, c.index.clone()))
+        .collect()
+}
 impl Store {
     fn new(
         session: Option<Session>,
@@ -263,11 +269,7 @@ impl Store {
             return false;
         }
         if let Some(s) = &mut self.session {
-            s.manifest.streams = self
-                .channels
-                .iter()
-                .map(|(k, c)| (*k, c.index.clone()))
-                .collect();
+            s.manifest.streams = stream_indexes(&self.channels);
             s.publish().is_ok()
         } else {
             true
@@ -400,8 +402,9 @@ impl Store {
                     self.update_metrics();
                     snapshot["final"]["native_stats"]["final_guardian_output"] =
                         self.metrics.value();
-                    snapshot["streams"] = self.state();
-                    snapshot["final"]["stream_summaries"] = self.state();
+                    let streams = self.state();
+                    snapshot["streams"] = streams.clone();
+                    snapshot["final"]["stream_summaries"] = streams;
                     snapshot["final"]["output_complete"] = json!(
                         self.channels
                             .values()
@@ -462,11 +465,7 @@ impl Store {
             planned.segments.pop_front();
         }
         if let Some(s) = &mut self.session {
-            let mut streams: BTreeMap<_, _> = self
-                .channels
-                .iter()
-                .map(|(k, c)| (*k, c.index.clone()))
-                .collect();
+            let mut streams = stream_indexes(&self.channels);
             streams.insert(intent.channel, planned.clone());
             let started = Instant::now();
             let outcome = if self.channels.values().all(|c| c.flush().is_ok()) {

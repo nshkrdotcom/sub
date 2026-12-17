@@ -56,9 +56,6 @@ impl VmWatch for Watch {
         Ok(poll(&mut [PollFd::new(&self.0, PollFlags::IN)], Some(&timeout))? > 0)
     }
 }
-pub fn watch(pid: u32) -> io::Result<Box<dyn VmWatch>> {
-    Ok(Box::new(Watch(pidfd(pid)?)))
-}
 pub fn boot_identity() -> io::Result<String> {
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     let id = boot.trim().replace('-', "");
@@ -81,11 +78,11 @@ pub fn identity(pid: u32) -> io::Result<String> {
     Ok(format!("{}:{}", boot.trim(), start))
 }
 pub fn watch_identity(pid: u32, expected: &str) -> io::Result<Box<dyn VmWatch>> {
-    let w = watch(pid)?;
+    let w = Watch(pidfd(pid)?);
     if identity(pid)? != expected || w.dead()? {
         return Err(io::Error::other("VM identity mismatch"));
     }
-    Ok(w)
+    Ok(Box::new(w))
 }
 pub fn detach(c: &mut Command) {
     // SAFETY: setsid is async-signal-safe and no Rust resources are touched in child.

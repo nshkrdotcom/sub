@@ -10,10 +10,7 @@ sub-guardian-core.workspace = true
 sub-platform.workspace = true
 sub-ipc.workspace = true
 sub-spool.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true
-[target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 windows-sys.workspace = true

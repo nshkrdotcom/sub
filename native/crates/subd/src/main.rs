@@ -216,6 +216,22 @@ fn native_error(f: &Frame, e: &io::Error, stage: &str) -> Frame {
         json!({"status":"error","error":{"code":code,"stage":stage,"retry":if uncertain || stage=="spawn" && !matches!(code,"unsupported_capability"|"containment_unavailable"|"invalid_spec"){"reconcile"}else{"never"},"native":{"code":native},"detail":detail}}),
     )
 }
+fn write_input(w: &mut dyn Write, stop: &AtomicBool, data: &[u8]) -> (usize, Option<i32>) {
+    let mut n = 0;
+    while n < data.len() && !stop.load(Ordering::Acquire) {
+        match w.write(&data[n..]) {
+            Ok(0) => break,
+            Ok(m) => n += m,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(e) => return (n, e.raw_os_error()),
+        }
+    }
+    (n, None)
+}
 impl Engine {
     fn new(
         identity: Identity,
@@ -324,48 +340,44 @@ impl Engine {
         }
     }
     fn snapshot(&self) -> Value {
-        if let Some(original) = &self.retained_snapshot {
-            let mut v = original.clone();
-            v["event_seq"] = json!(self.life.sequence);
-            v["attachment_epoch"] = json!(self.epoch.to_string());
-            v["attached"] = json!(self.attached);
-            v["freshness"] = json!("authoritative");
-            v["streams"] = self.stream_snapshot.clone();
-            v["retained_bytes"] = json!(self.physical);
-            v["durability_pending"] = json!(self.trim_pending);
-            return v;
-        }
-        let mut v = self.identity.public();
-        v["phase"] = json!(self.life.phase);
-        v["root_exit"] = self.life.root.clone().unwrap_or(Value::Null);
-        v["final"] = self.life.result.clone().unwrap_or(Value::Null);
+        let mut v = if let Some(original) = &self.retained_snapshot {
+            original.clone()
+        } else {
+            let mut v = self.identity.public();
+            v["phase"] = json!(self.life.phase);
+            v["root_exit"] = self.life.root.clone().unwrap_or(Value::Null);
+            v["final"] = self.life.result.clone().unwrap_or(Value::Null);
+            v["accepted_input"] = json!(self.input.accepted.to_string());
+            v["written_input"] = json!(self.input.written.to_string());
+            v["stdin_closed"] = json!(self.input.closed);
+            v["pid"] = json!(self.child.as_ref().map(|c| c.pid()));
+            v["containment_actual"] = json!(
+                self.child
+                    .as_ref()
+                    .map(|c| c.actual())
+                    .or(self.failed_containment)
+            );
+            if let Some(capabilities) = &self.session_capabilities {
+                v["capabilities"] = capabilities.clone();
+            }
+            v["cleanup"] = self.cleanup.clone().unwrap_or(Value::Null);
+            v["pending_controls"] = json!({"cancel":self.cancel.as_ref().map(|c|json!({"scope":c.scope,"next_stage":c.stage,"plan":c.plan})),"outcomes":self.cancel_outcomes});
+            v
+        };
         v["event_seq"] = json!(self.life.sequence);
         v["attachment_epoch"] = json!(self.epoch.to_string());
         v["attached"] = json!(self.attached);
         v["freshness"] = json!("authoritative");
-        v["accepted_input"] = json!(self.input.accepted.to_string());
-        v["written_input"] = json!(self.input.written.to_string());
-        v["stdin_closed"] = json!(self.input.closed);
         v["streams"] = self.stream_snapshot.clone();
         v["retained_bytes"] = json!(self.physical);
-        v["pid"] = json!(self.child.as_ref().map(|c| c.pid()));
-        v["containment_actual"] = json!(
-            self.child
-                .as_ref()
-                .map(|c| c.actual())
-                .or(self.failed_containment)
-        );
-        if let Some(capabilities) = &self.session_capabilities {
-            v["capabilities"] = capabilities.clone();
-        }
-        v["cleanup"] = self.cleanup.clone().unwrap_or(Value::Null);
-        v["durability_pending"] = json!(
+        v["durability_pending"] = json!(if self.retained_snapshot.is_some() {
+            self.trim_pending
+        } else {
             self.recover
                 && (self.trim_pending
                     || self.running_snapshot.is_some()
                     || self.life.phase == Phase::Finalizing)
-        );
-        v["pending_controls"] = json!({"cancel":self.cancel.as_ref().map(|c|json!({"scope":c.scope,"next_stage":c.stage,"plan":c.plan})),"outcomes":self.cancel_outcomes});
+        });
         v
     }
     fn flush_event(&mut self) {
@@ -658,60 +670,18 @@ impl Engine {
         self.input_worker = Some(thread::spawn(move || {
             while let Ok(cmd) = rx.recv() {
                 match cmd {
-                    InputCommand::Close => {
-                        drop(w);
-                        let _ = et.send(IoEvent::Closed);
-                        return;
-                    }
+                    InputCommand::Close => break,
                     InputCommand::Interrupt => {
-                        let mut delivered = false;
-                        while !stop.load(Ordering::Acquire) {
-                            match w.write(&[3]) {
-                                Ok(1) => {
-                                    delivered = true;
-                                    break;
-                                }
-                                Err(e)
-                                    if matches!(
-                                        e.kind(),
-                                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                                    ) =>
-                                {
-                                    continue;
-                                }
-                                _ => break,
-                            }
-                        }
+                        let delivered = write_input(&mut *w, &stop, &[3]).0 == 1;
                         if et.send(IoEvent::Interrupted(delivered)).is_err() {
                             return;
                         }
                         if !delivered {
-                            drop(w);
-                            let _ = et.send(IoEvent::Closed);
-                            return;
+                            break;
                         }
                     }
                     InputCommand::Bytes(id, data) => {
-                        let mut n = 0;
-                        let mut failure = None;
-                        while n < data.len() && !stop.load(Ordering::Acquire) {
-                            match w.write(&data[n..]) {
-                                Ok(0) => break,
-                                Ok(m) => n += m,
-                                Err(e)
-                                    if matches!(
-                                        e.kind(),
-                                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                                    ) =>
-                                {
-                                    continue;
-                                }
-                                Err(error) => {
-                                    failure = error.raw_os_error();
-                                    break;
-                                }
-                            }
-                        }
+                        let (n, failure) = write_input(&mut *w, &stop, &data);
                         let ok = n == data.len();
                         if et.send(IoEvent::Written(id, n, ok, failure)).is_err() {
                             return;
@@ -720,9 +690,7 @@ impl Engine {
                             while let Ok(InputCommand::Bytes(id, _)) = rx.try_recv() {
                                 let _ = et.send(IoEvent::Written(id, 0, false, None));
                             }
-                            drop(w);
-                            let _ = et.send(IoEvent::Closed);
-                            return;
+                            break;
                         }
                     }
                 }
@@ -869,6 +837,12 @@ impl Engine {
         self.life.sequence += 1;
         self.events.offer("cancellation_stage", record);
     }
+    fn remember_control(&mut self, op: String, digest: String, value: &Value) {
+        if self.controls_history.len() >= sub_guardian_core::HISTORY {
+            self.controls_history.pop_front();
+        }
+        self.controls_history.push_back((op, digest, value.clone()));
+    }
     fn finish_interrupt(&mut self, delivered: bool) {
         match self.pending_interrupt.take() {
             Some(PendingInterrupt::Request {
@@ -879,10 +853,7 @@ impl Engine {
             }) => {
                 if delivered {
                     let val = json!({"op_id":op,"scope":"containment","stage":"interrupt","accepted":true,"mode":"terminal_control_byte"});
-                    if self.controls_history.len() >= 4096 {
-                        self.controls_history.pop_front();
-                    }
-                    self.controls_history.push_back((op, digest, val.clone()));
+                    self.remember_control(op, digest, &val);
                     one(reply, frame.reply(val));
                 } else {
                     one(reply, frame.error("stdin_closed", "interrupt", "never"));
@@ -1037,10 +1008,7 @@ impl Engine {
         match result {
             Ok(()) => {
                 let val = json!({"op_id":op,"scope":scope,"stage":stage,"accepted":true});
-                if self.controls_history.len() >= 4096 {
-                    self.controls_history.pop_front();
-                }
-                self.controls_history.push_back((op, sig, val.clone()));
+                self.remember_control(op, sig, &val);
                 one(r, f.reply(val));
             }
             Err(e) => one(r, native_error(&f, &e, stage)),
@@ -1450,11 +1418,7 @@ impl Engine {
                 self.final_stats = Some(stats);
             }
             let mut v = self.snapshot();
-            let actual = self
-                .child
-                .as_ref()
-                .map(|p| p.actual())
-                .or(self.failed_containment);
+            let actual = v["containment_actual"].clone();
             v["phase"] = json!("finalized");
             v["durability_pending"] = json!(false);
             v["final"] = json!({"id":self.identity.id,"incarnation":self.identity.incarnation,"root_exit":self.life.root,"termination_reason":self.reason,"started_at_wall_ms":self.started_wall,"finished_at_wall_ms":wall_ms(),"elapsed_ms":self.started.map(|t|t.elapsed().as_millis()as u64).unwrap_or(0),"containment_requested":self.spec.as_ref().map(|s|&s.containment),"containment_actual":actual,"cleanup":self.cleanup,"final_event_seq":self.life.sequence+1,"stream_summaries":self.stream_snapshot,"output_complete":false});
@@ -1576,15 +1540,19 @@ fn direct(args: &[String]) -> io::Result<()> {
         .parse::<u32>()
         .map_err(|_| invalid())?;
     let watch = sub_platform::watch_identity(pid, args.get(4).ok_or_else(invalid)?)?;
+    run_stdio(id, None, Some(watch));
+    Ok(())
+}
+fn run_stdio(identity: Identity, session: Option<Session>, vm: Option<Box<dyn VmWatch>>) {
+    let retained = session.is_some();
     let (tx, rx) = mpsc::sync_channel(64);
     let itx = tx.clone();
-    let iid = id.clone();
+    let iid = identity.clone();
     thread::spawn(move || {
         let _ = connection::serve(iid, itx.clone());
         let _ = itx.send(Control::Disconnected(1));
     });
-    Engine::new(id, None, false, rx, Some(watch)).run();
-    Ok(())
+    Engine::new(identity, session, retained, rx, vm).run();
 }
 fn bootstrap() -> io::Result<Frame> {
     let f = Frame::read(io::stdin().lock())?;
@@ -1899,61 +1867,59 @@ fn inspection_page(ns: &Namespace, f: &Frame, v: &Value, deadline: Instant) -> i
     Ok(json!({"namespace_id":ns.id,"entries":entries,"continuation":continuation}))
 }
 
-fn inspect() -> io::Result<()> {
+fn admin_command(operation: impl FnOnce(&Frame, &Value) -> io::Result<Value>) -> io::Result<()> {
     let f = bootstrap()?;
     let v = f.value()?;
-    let result = (|| {
-        let budget = v["timeout_ms"].as_u64().unwrap_or(5000).clamp(1, 60_000);
-        let deadline = Instant::now() + Duration::from_millis(budget.saturating_sub(100).max(1));
+    match operation(&f, &v) {
+        Ok(v) => f.reply(v).write(io::stdout().lock()),
+        Err(e) => admin_error(&f, &e).write(io::stdout().lock()),
+    }
+}
+fn admin_deadline(v: &Value) -> Instant {
+    let budget = v["timeout_ms"].as_u64().unwrap_or(5000).clamp(1, 60_000);
+    Instant::now() + Duration::from_millis(budget.saturating_sub(100).max(1))
+}
+fn admin_namespace(path: &Path, read_only: bool) -> io::Result<Namespace> {
+    if read_only {
+        Namespace::open_existing(path)
+    } else {
+        Namespace::open(path)
+    }
+}
+fn inspect() -> io::Result<()> {
+    admin_command(|f, v| {
+        let deadline = admin_deadline(v);
         let path = Path::new(v["state_dir"].as_str().ok_or_else(invalid)?);
-        let ns = match v.get("read_only") {
-            None | Some(Value::Bool(false)) => Namespace::open(path)?,
-            Some(Value::Bool(true)) => Namespace::open_existing(path)?,
+        let read_only = match v.get("read_only") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) => true,
             _ => return Err(io::Error::other("invalid_inspection")),
         };
-        inspection_page(&ns, &f, &v, deadline)
-    })();
-    match result {
-        Ok(v) => f.reply(v).write(io::stdout().lock()),
-        Err(e) => admin_error(&f, &e).write(io::stdout().lock()),
-    }
+        inspection_page(&admin_namespace(path, read_only)?, f, v, deadline)
+    })
 }
 fn maintenance() -> io::Result<()> {
-    let f = bootstrap()?;
-    let v = f.value()?;
-    let result = (|| {
-        let budget = v["timeout_ms"].as_u64().unwrap_or(5000).clamp(1, 60_000);
-        let deadline = Instant::now() + Duration::from_millis(budget.saturating_sub(100).max(1));
+    admin_command(|_, v| {
+        let deadline = admin_deadline(v);
         let path = Path::new(v["state_dir"].as_str().ok_or_else(invalid)?);
         let read_only = v["read_only"].as_bool().ok_or_else(invalid)?;
-        let ns = if read_only {
-            Namespace::open_existing(path)?
-        } else {
-            Namespace::open(path)?
-        };
-        ns.maintenance(wall_ms(), deadline, read_only)
-    })();
-    match result {
-        Ok(v) => f.reply(v).write(io::stdout().lock()),
-        Err(e) => admin_error(&f, &e).write(io::stdout().lock()),
-    }
+        admin_namespace(path, read_only)?.maintenance(wall_ms(), deadline, read_only)
+    })
 }
 fn forget() -> io::Result<()> {
-    let f = bootstrap()?;
-    let v = f.value()?;
-    let result = (|| {
-        let ns = Namespace::open_existing(Path::new(v["state_dir"].as_str().ok_or_else(invalid)?))?;
+    admin_command(|_, v| {
+        let ns = admin_namespace(
+            Path::new(v["state_dir"].as_str().ok_or_else(invalid)?),
+            true,
+        )?;
         let id = v["session_id"].as_str().ok_or_else(invalid)?;
         let inc = v["incarnation"].as_str().ok_or_else(invalid)?;
         if !v["namespace_id"].is_null() && v["namespace_id"] != ns.id {
             return Err(invalid());
         }
-        ns.forget(id, inc)
-    })();
-    match result {
-        Ok(()) => f.reply(json!({})).write(io::stdout().lock()),
-        Err(e) => admin_error(&f, &e).write(io::stdout().lock()),
-    }
+        ns.forget(id, inc)?;
+        Ok(json!({}))
+    })
 }
 
 enum BridgeRoute {
@@ -2015,20 +1981,11 @@ fn bridge(args: &[String]) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    if session.manifest.incarnation != *inc {
-        return Err(invalid());
-    }
     let identity = Identity::from_manifest(&session.manifest)?;
-    let (tx, rx) = mpsc::sync_channel(64);
-    let itx = tx.clone();
-    let iid = identity.clone();
-    thread::spawn(move || {
-        let _ = connection::serve(iid, itx.clone());
-        let _ = itx.send(Control::Disconnected(1));
-    });
-    Engine::new(identity, Some(session), true, rx, None).run();
+    run_stdio(identity, Some(session), None);
     Ok(())
 }
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let receipt = matches!(
@@ -2108,6 +2065,60 @@ fn main() {
             );
         }
         std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod input_worker_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct ScriptedWriter {
+        steps: VecDeque<io::Result<usize>>,
+        bytes: Vec<u8>,
+    }
+    impl Write for ScriptedWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let count = self.steps.pop_front().expect("unexpected write")?;
+            self.bytes.extend_from_slice(&data[..count]);
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shared_input_writer_preserves_partial_progress_and_native_error() {
+        let mut writer = ScriptedWriter {
+            steps: VecDeque::from([
+                Ok(2),
+                Err(io::ErrorKind::Interrupted.into()),
+                Err(io::ErrorKind::WouldBlock.into()),
+                Ok(1),
+                Err(io::Error::from_raw_os_error(5)),
+            ]),
+            bytes: Vec::new(),
+        };
+        let stop = AtomicBool::new(false);
+        assert_eq!(write_input(&mut writer, &stop, b"abcde"), (3, Some(5)));
+        assert_eq!(writer.bytes.as_slice(), b"abc");
+        assert!(writer.steps.is_empty());
+    }
+
+    #[test]
+    fn shared_input_writer_handles_interrupt_zero_and_stopped_input() {
+        let stop = AtomicBool::new(false);
+        let mut writer = ScriptedWriter {
+            steps: VecDeque::from([Err(io::ErrorKind::Interrupted.into()), Ok(1), Ok(0)]),
+            bytes: Vec::new(),
+        };
+        assert_eq!(write_input(&mut writer, &stop, &[3]), (1, None));
+        assert_eq!(write_input(&mut writer, &stop, b"data"), (0, None));
+        assert_eq!(writer.bytes.as_slice(), &[3]);
+        stop.store(true, Ordering::Release);
+        assert_eq!(write_input(&mut writer, &stop, b"ignored"), (0, None));
+        assert!(writer.steps.is_empty());
     }
 }
 
@@ -2193,6 +2204,34 @@ mod inspection_tests {
             Ok(BridgeRoute::Retained(_))
         ));
         assert!(bridge_route(&ns.root, &id, &hex::encode(random::<16>()), Instant::now()).is_err());
+    }
+
+    #[test]
+    fn attachment_snapshot_preserves_retained_final_facts() {
+        let (_root, _ns, session) = test_session("snapshot-projection");
+        let identity = Identity::from_manifest(&session.manifest).unwrap();
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let mut engine = Engine::new(identity, Some(session), false, rx, None);
+        let mut original = engine.snapshot();
+        original["phase"] = json!("finalized");
+        original["final"] = json!({"root_exit":["code",7],"final_event_seq":12});
+        original["accepted_input"] = json!("19");
+        original["written_input"] = json!("17");
+        engine.retained_snapshot = Some(original.clone());
+        engine.life.sequence = 15;
+        engine.epoch = 2;
+        engine.attached = true;
+        engine.physical = 8;
+        engine.stream_snapshot = json!({"stdout":{"ack":"4"}});
+        engine.trim_pending = true;
+        original["event_seq"] = json!(15);
+        original["attachment_epoch"] = json!("2");
+        original["attached"] = json!(true);
+        original["retained_bytes"] = json!(8);
+        original["streams"] = engine.stream_snapshot.clone();
+        original["durability_pending"] = json!(true);
+        assert_eq!(engine.snapshot(), original);
+        stop_storage(&engine);
     }
 
     #[test]

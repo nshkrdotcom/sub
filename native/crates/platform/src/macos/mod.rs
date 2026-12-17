@@ -9,9 +9,6 @@ pub fn spawn(_: &Spec, _: impl FnMut(u8, Reader)) -> io::Result<Launched> {
         "unsupported_platform",
     ))
 }
-pub fn watch(_: u32) -> io::Result<Box<dyn VmWatch>> {
-    Err(unsupported())
-}
 pub fn detach(_: &mut std::process::Command) {}
 
 pub fn boot_identity() -> io::Result<String> {

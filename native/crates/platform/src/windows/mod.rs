@@ -196,11 +196,6 @@ pub fn identity(pid: u32) -> io::Result<String> {
     let h = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
     process_identity(raw(&h))
 }
-pub fn watch(pid: u32) -> io::Result<Box<dyn VmWatch>> {
-    Ok(Box::new(Watch(owned(unsafe {
-        OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-    })?)))
-}
 pub fn watch_identity(pid: u32, expected: &str) -> io::Result<Box<dyn VmWatch>> {
     let h = owned(unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
     if process_identity(raw(&h))? != expected {
