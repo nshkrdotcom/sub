@@ -2022,7 +2022,13 @@ mod tests {
         // The old implementation is an independent oracle, not a dependency
         // of the runtime. Include leading zeroes and every possible byte.
         let bytes: Vec<u8> = (0..=255).collect();
-        for input in [&bytes[..0], &bytes[..1], &bytes[..16], &bytes[..32], &bytes[..]] {
+        for input in [
+            &bytes[..0],
+            &bytes[..1],
+            &bytes[..16],
+            &bytes[..32],
+            &bytes[..],
+        ] {
             let expected: String = input.iter().map(|x| format!("{x:02x}")).collect();
             assert_eq!(hex_string(input), expected);
             assert_eq!(hex_string(input).len(), input.len() * 2);
