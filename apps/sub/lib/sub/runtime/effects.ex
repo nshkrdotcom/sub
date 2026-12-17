@@ -86,7 +86,7 @@ defmodule Sub.Runtime.Effects do
         loop(owner, config, nil, nil)
 
       {:transport, ref, {:frame, frame}} when not is_nil(conn) and ref == conn.ref ->
-        case Transport.event(frame, conn.epoch) do
+        case Transport.event(frame, conn.epoch, Map.get(conn, :maintenance_only, false)) do
           {:ok, value} ->
             send(owner, {:io_event, self(), generation, conn.epoch, value})
             loop(owner, config, conn, generation)

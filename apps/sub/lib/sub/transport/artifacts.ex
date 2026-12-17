@@ -61,11 +61,14 @@ defmodule Sub.Transport.Artifacts do
             "sha256" => hash,
             "protocol_major" => 1
           }} <- JSON.decode(raw),
-         true <- name == Path.basename(name) and String.starts_with?(name, "subd-"),
+         true <-
+           is_binary(name) and name == Path.basename(name) and String.starts_with?(name, "subd-"),
+         true <- is_integer(size) and size in 1..(64 * 1024 * 1024),
+         true <- is_binary(hash) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash),
          path = Path.join([dir, "native", name]),
          {:ok, %File.Stat{type: :regular, size: ^size}} <- File.lstat(path),
-         true <- size > 0 and size <= 64 * 1024 * 1024,
          {:ok, binary} <- File.read(path),
+         true <- byte_size(binary) == size,
          true <- Base.encode16(:crypto.hash(:sha256, binary), case: :lower) == hash do
       {:ok, path}
     else
@@ -74,6 +77,75 @@ defmodule Sub.Transport.Artifacts do
       _ -> {:error, Error.new(:artifact_integrity, :artifact)}
     end
   end
+
+  # A native record supplies only a build selector. The deployment owns the
+  # trusted allowlist, including the absolute path and independently pinned
+  # digest. Never discover executable paths by walking recovery storage.
+  def retained_executable(pin, timeout) do
+    retained_executable(pin, Application.get_env(:sub, :retained_native_helpers, []), timeout)
+  end
+
+  def retained_executable(pin, descriptors, timeout)
+      when is_list(descriptors) and length(descriptors) <= 128 and is_integer(timeout) and
+             timeout > 0 do
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    with {:ok, target} <- target(),
+         true <- valid_pin?(pin, target),
+         [descriptor] <- Enum.filter(descriptors, &matches_pin?(&1, pin)),
+         path when is_binary(path) <- descriptor["path"],
+         true <- Path.type(path) == :absolute,
+         {:ok, %File.Stat{type: :regular, size: size}} <- File.lstat(path),
+         true <- size == pin["size"],
+         {:ok, binary} <- File.read(path),
+         true <- byte_size(binary) == size,
+         true <- Base.encode16(:crypto.hash(:sha256, binary), case: :lower) == pin["sha256"],
+         remaining when remaining > 0 <- deadline - System.monotonic_time(:millisecond),
+         {:ok, raw} <- command(path, ["version"], min(remaining, 5000)),
+         true <- String.trim(raw) == "subd #{pin["version"]} protocol 1.0" do
+      {:ok, path}
+    else
+      [] ->
+        {:error, Error.new(:artifact_missing, :artifact, :never, %{reason: :retained_helper})}
+
+      {:error, :enoent} ->
+        {:error, Error.new(:artifact_missing, :artifact, :never, %{reason: :retained_helper})}
+
+      {:error, %Error{} = error} ->
+        {:error, error}
+
+      _ ->
+        {:error, Error.new(:artifact_integrity, :artifact, :never, %{reason: :retained_helper})}
+    end
+  end
+
+  def retained_executable(_, _, _),
+    do: {:error, Error.new(:artifact_integrity, :artifact, :never, %{reason: :retained_helper})}
+
+  defp matches_pin?(descriptor, pin) when is_map(descriptor),
+    do: Map.delete(descriptor, "path") === pin
+
+  defp matches_pin?(_, _), do: false
+
+  defp valid_pin?(
+         %{
+           "version" => version,
+           "target" => pin_target,
+           "sha256" => hash,
+           "size" => size,
+           "wire_major" => 1,
+           "wire_minor" => 0
+         } = pin,
+         target
+       )
+       when pin_target == target and map_size(pin) == 6 and is_binary(version) and
+              byte_size(version) in 1..64 and
+              is_binary(hash) and byte_size(hash) == 64 and is_integer(size) and
+              size in 1..(64 * 1024 * 1024) do
+    Regex.match?(~r/\A[A-Za-z0-9.+-]+\z/, version) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash)
+  end
+
+  defp valid_pin?(_, _), do: false
 
   def vm_identity do
     with {:ok, path} <- executable(),
@@ -150,7 +222,7 @@ defmodule Sub.Transport.Artifacts do
     String.to_charlist(if(byte_size(encoded) <= 16_384, do: encoded, else: "[]"))
   end
 
-  defp command(path, args) do
+  defp command(path, args, timeout \\ 5000) do
     port =
       Port.open({:spawn_executable, String.to_charlist(path)}, [
         :binary,
@@ -162,7 +234,7 @@ defmodule Sub.Transport.Artifacts do
       ])
 
     try do
-      read_port(port, <<>>, System.monotonic_time(:millisecond) + 5000)
+      read_port(port, <<>>, System.monotonic_time(:millisecond) + timeout)
     after
       if Port.info(port), do: Port.close(port)
     end

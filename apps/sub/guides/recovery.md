@@ -123,3 +123,37 @@ verified terminal allocation and a newly confirmed manifest barrier. It does
 not remove unreferenced tails or unknown files. The report includes
 `ack_reclaimed_bytes` and `ack_reclamation_failures`; read-only inspection never
 performs this reclamation.
+
+## Native build retention and upgrades
+
+New recoverable records pin the exact native executable SHA-256, byte size,
+package version, target and maintenance wire version. `Sub.list/1` and recovery
+reports expose this nonsecret identity as `artifact`; older version-one records
+without a build pin remain readable by the version-one decoder. The protected
+secret is not included in public entries.
+
+Before replacing a deployed native executable, retain its verified installed
+bytes with `mix sub.artifacts --retain DIRECTORY`. The directory must be an
+administrator-controlled location outside recovery storage. The task creates a
+version/target/digest-specific executable and emits a JSON descriptor. Supply
+these descriptors from trusted deployment configuration as a list under the
+`:sub` application's `:retained_native_helpers` key. Each descriptor must have
+exactly the emitted string-key fields, including its absolute `path`. Retain
+these files and descriptors until all active guardians and retained records that
+need them are gone. The selector verifies size, SHA-256, target and the native
+version response before opening a helper; missing, altered and ambiguous
+artifacts fail closed. Recovery never searches for executable paths in records,
+uses a record-supplied URL or downloads an executable at runtime.
+
+The stable discovery fields are interpreted separately from the full record
+schema. For an incompatible live schema, only the authenticated maintenance
+floor is available: status, read/replay, explicit ACK, lifecycle event ACK,
+health and forceful kill. Status marks the restricted connection with
+`maintenance_only?`. Full mutation commands are rejected. If terminal
+storage needs a different decoder, the current native executable requests its
+pinned verified helper before authentication or mutation; that helper alone may
+interpret and update its storage. Without the helper, the outcome remains
+unavailable, bytes stay charged, and no current-decoder reclamation or relaunch
+is attempted. Keep the helper directory and its parent directories protected
+against modification by untrusted users. This is an operational trust boundary,
+not a mechanism for trusting arbitrary executable content from a manifest.

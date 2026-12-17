@@ -23,6 +23,7 @@ defmodule Sub.Core.Recovery do
       id: decode(m["session_id"]),
       record_key: m["record_key"],
       incarnation: decode(m["incarnation"]),
+      artifact: m["artifact"],
       outcome: outcome,
       reason: m["reason"],
       snapshot: snapshot,

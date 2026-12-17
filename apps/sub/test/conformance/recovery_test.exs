@@ -283,6 +283,80 @@ defmodule Sub.RecoveryTest do
     assert status.streams["stdout"]["ack"] == "1"
   end
 
+  test "retained helpers use exact trusted build descriptors, not paths from records" do
+    dir = F.state_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    assert {:ok, target} = Transport.target()
+    assert {:ok, executable} = Transport.artifact()
+    binary = File.read!(executable)
+
+    pin = %{
+      "target" => target,
+      "version" => "0.1.0",
+      "sha256" => Base.encode16(:crypto.hash(:sha256, binary), case: :lower),
+      "size" => byte_size(binary),
+      "wire_major" => 1,
+      "wire_minor" => 0
+    }
+
+    retained = Path.join(dir, Path.basename(executable))
+    File.cp!(executable, retained)
+    if not match?({:win32, _}, :os.type()), do: File.chmod!(retained, 0o700)
+    descriptor = Map.put(pin, "path", retained)
+    assert {:ok, ^retained} = Sub.Transport.Artifacts.retained_executable(pin, [descriptor], 5000)
+
+    assert {:error, %Error{code: :artifact_missing}} =
+             Sub.Transport.Artifacts.retained_executable(pin, [], 5000)
+
+    assert {:error, %Error{code: :artifact_integrity}} =
+             Sub.Transport.Artifacts.retained_executable(pin, [descriptor, descriptor], 5000)
+
+    assert {:error, %Error{code: :artifact_integrity}} =
+             Sub.Transport.Artifacts.retained_executable(
+               Map.put(pin, "path", retained),
+               [descriptor],
+               5000
+             )
+
+    # A matching file length is not evidence of a matching build. The altered
+    # executable must be rejected without launching it for a version probe.
+    corrupt = Path.join(dir, "corrupt-" <> Path.basename(executable))
+    <<first, rest::binary>> = binary
+    File.write!(corrupt, <<Bitwise.bxor(first, 1), rest::binary>>)
+
+    assert {:error, %Error{code: :artifact_integrity}} =
+             Sub.Transport.Artifacts.retained_executable(
+               pin,
+               [Map.put(descriptor, "path", corrupt)],
+               5000
+             )
+  end
+
+  test "recoverable records expose build provenance without exposing credentials" do
+    dir = F.recovery_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    h = F.session(["hold"], lifetime: :recover, state_dir: dir)
+    F.read_until(h, :stdout, "READY")
+    assert {:ok, path} = Transport.artifact()
+    assert {:ok, target} = Transport.target()
+
+    assert {:ok, [%{artifact: artifact, outcome: :running}]} =
+             Sub.list(state_dir: dir, read_only: true)
+
+    assert artifact["sha256"] ==
+             Base.encode16(:crypto.hash(:sha256, File.read!(path)), case: :lower)
+
+    assert artifact["size"] == File.stat!(path).size
+    assert artifact["target"] == target
+    assert artifact["wire_major"] == 1 and artifact["wire_minor"] == 0
+
+    assert Map.keys(artifact) |> Enum.sort() ==
+             ~w(sha256 size target version wire_major wire_minor)
+
+    assert {:ok, _} = Sub.kill(h)
+    assert {:ok, %{cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 10_000)
+  end
+
   test "stable ID collision does not launch a second process" do
     dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)

@@ -10,31 +10,51 @@ defmodule Sub.Transport do
   defdelegate target(), to: Artifacts
   defdelegate channel(c), to: Wire
 
-  def event(frame, epoch) do
+  def event(frame, epoch, maintenance_only \\ false) do
     case Wire.decode(frame) do
-      {:ok, %{kind: :event, request: 0, epoch: ^epoch, payload: value}} -> {:ok, value}
-      _ -> :error
+      {:ok, %{kind: :event, request: 0, epoch: ^epoch, payload: value}} ->
+        {:ok, mark_event(value, maintenance_only)}
+
+      _ ->
+        :error
     end
   end
 
   def open(mode, args, hello, secret, timeout) do
     deadline = System.monotonic_time(:millisecond) + timeout
-    open_until(mode, args, hello, secret, deadline, 0)
+    open_until(mode, args, hello, secret, deadline, 0, nil)
   end
 
   # A live guardian can publish final and exit during HELLO/AUTH. A new
   # bridge resolves the same incarnation again, including its retained reader.
   # This is attachment-only: no START, input or control request is replayed.
   # Never retry authentication rejection, protocol errors or attachment_busy.
-  defp open_until(mode, args, hello, secret, deadline, attempts) do
-    with {:ok, path} <- artifact(),
+  defp open_until(mode, args, hello, secret, deadline, attempts, pin) do
+    with {:ok, timeout} <- remaining(deadline),
+         {:ok, path} <- helper_path(pin, timeout),
          {:ok, _} <- remaining(deadline),
          {:ok, ref} <- PortClient.connect(self(), %{path: path, args: [mode | args]}) do
       conn = %{ref: ref, request: 0, epoch: 0}
 
       case handshake(conn, hello, secret, deadline) do
-        {:ok, _snapshot, _conn} = ok ->
-          ok
+        {:ok, snapshot, attached} ->
+          maintenance_only = not is_nil(pin) or snapshot["maintenance_only"] == true
+
+          {:ok, mark_snapshot(snapshot, maintenance_only),
+           Map.put(attached, :maintenance_only, maintenance_only)}
+
+        {:error, %Error{code: :compatible_helper_required, detail: %{"artifact" => required}}, _}
+        when mode == "bridge" and is_nil(pin) and is_map(required) ->
+          PortClient.close(ref)
+          # The current native decoder declined before authentication or any
+          # mutation. Select a separately trusted decoder once, never a path
+          # supplied by recovery storage, and never replay an operation.
+          hello = %{
+            hello
+            | client_nonce: Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
+          }
+
+          open_until(mode, args, hello, secret, deadline, attempts, required)
 
         {:error, %Error{code: :guardian_lost} = error, _conn}
         when mode == "bridge" and attempts < 2 ->
@@ -46,7 +66,7 @@ defmodule Sub.Transport do
               | client_nonce: Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
             }
 
-            open_until(mode, args, hello, secret, deadline, attempts + 1)
+            open_until(mode, args, hello, secret, deadline, attempts + 1, pin)
           else
             {:error, error}
           end
@@ -58,6 +78,9 @@ defmodule Sub.Transport do
     end
   end
 
+  defp helper_path(nil, _timeout), do: artifact()
+  defp helper_path(pin, timeout), do: Artifacts.retained_executable(pin, timeout)
+
   defp remaining(deadline) do
     case deadline - System.monotonic_time(:millisecond) do
       n when n > 0 -> {:ok, n}
@@ -66,12 +89,29 @@ defmodule Sub.Transport do
   end
 
   def admin(mode, data, timeout \\ 5000) do
-    with {:ok, path} <- artifact(),
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    case admin_at(mode, data, deadline, nil) do
+      {:error, %Error{code: :compatible_helper_required, detail: %{"artifact" => pin}}}
+      when mode == "forget" and is_map(pin) ->
+        admin_at(mode, data, deadline, pin)
+
+      result ->
+        result
+    end
+  end
+
+  defp admin_at(mode, data, deadline, pin) do
+    with {:ok, timeout} <- remaining(deadline),
+         {:ok, path} <- helper_path(pin, timeout),
+         {:ok, _} <- remaining(deadline),
          {:ok, ref} <- PortClient.connect(self(), %{path: path, args: [mode]}) do
       try do
-        case request(%{ref: ref, request: 0, epoch: 0}, :hello, data, timeout) do
-          {:ok, value, _frames, _} -> {:ok, value}
-          {:error, error, _} -> {:error, error}
+        with {:ok, remaining} <- remaining(deadline) do
+          case request(%{ref: ref, request: 0, epoch: 0}, :hello, data, remaining) do
+            {:ok, value, _frames, _} -> {:ok, value}
+            {:error, error, _} -> {:error, error}
+          end
         end
       after
         PortClient.close(ref)
@@ -139,7 +179,15 @@ defmodule Sub.Transport do
     end
   end
 
-  def request(conn, kind, payload, timeout, event_target \\ nil) do
+  def request(conn, kind, payload, timeout, event_target \\ nil)
+
+  def request(%{maintenance_only: true} = conn, kind, _, _, _)
+      when kind not in [:snapshot, :ping, :credit, :ack, :event_ack, :kill] do
+    {:error, Error.new(:unsupported_capability, :request, :never, %{reason: :maintenance_only}),
+     conn}
+  end
+
+  def request(conn, kind, payload, timeout, event_target) do
     req = conn.request + 1
     conn = %{conn | request: req}
 
@@ -171,7 +219,13 @@ defmodule Sub.Transport do
           when epoch == conn.epoch and epoch > 0 ->
             # Keep lifecycle frames out of request-correlated read results.
             # The native event window permits at most one outstanding frame.
-            forward_event(event_target, ref, epoch, event)
+            forward_event(
+              event_target,
+              ref,
+              epoch,
+              mark_event(event, Map.get(conn, :maintenance_only, false))
+            )
+
             receive_response(conn, req, deadline, frames, bytes, event_target)
 
           {:ok, %{request: 0, epoch: epoch, kind: kind} = f}
@@ -216,6 +270,12 @@ defmodule Sub.Transport do
 
           {:ok, %{request: ^req, epoch: epoch, kind: kind, payload: result} = f}
           when epoch == conn.epoch and kind in [:snapshot_reply, :pong] ->
+            result =
+              mark_snapshot(
+                result,
+                kind == :snapshot_reply and Map.get(conn, :maintenance_only, false)
+              )
+
             {:ok, result, Enum.reverse([f | frames]), conn}
 
           {:ok, %{request: old}} when old > 0 and old < req ->
@@ -232,6 +292,16 @@ defmodule Sub.Transport do
       remaining -> {:error, Error.new(:timeout, :transport, :reconcile), conn}
     end
   end
+
+  defp mark_snapshot(snapshot, true) when is_map(snapshot),
+    do: Map.put(snapshot, "maintenance_only", true)
+
+  defp mark_snapshot(snapshot, _), do: snapshot
+
+  defp mark_event(%{"snapshot" => snapshot} = event, true) when is_map(snapshot),
+    do: Map.put(event, "snapshot", mark_snapshot(snapshot, true))
+
+  defp mark_event(event, _), do: event
 
   defp forward_event({owner, generation}, _ref, epoch, event),
     do: send(owner, {:io_event, self(), generation, epoch, event})

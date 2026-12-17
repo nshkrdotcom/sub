@@ -114,7 +114,7 @@ or Hex publication is performed by the staging workflow.
 `mix sub.manifest --assets DIR --output FILE --tag TAG` records the real sizes,
 digests, release URLs and checked-out commit of the two qualified binaries.
 `mix sub.stage --output DIR --manifest FILE --assets DIR` stages only executable
-source crates, the regenerated real lockfile, package docs and verified assets.
+source crates, the selectively staged resolved lockfile, package docs and verified assets.
 Use `--no-bundle` when a real Hex size check requires distribution by manifest and
 cache instead. The workflow builds and inspects the actual Hex archive, produces
 an SPDX SBOM, and tests its extracted contents in an independent consumer on both
@@ -128,3 +128,29 @@ before qualification. Never claim format, lint, test, platform or distribution
 success without actual results. Maintain separate build output and state directories
 on each native filesystem. Release only after both native CI targets, crash and
 containment checks, and clean consumer tests are successful.
+
+## Runtime measurement workload
+
+Run the standalone measurement workload after the ordinary native test build,
+from `apps/sub`, using `MIX_ENV=test mix run --no-compile scripts/profile.exs
+--iterations 4 --bytes 262144`. On Windows set `MIX_ENV` only for that invocation.
+The workload emits newline-delimited JSON to standard output: environment and
+exact build identity, individual direct/recoverable samples, separate write
+acceptance/completion observations, first observed byte after input submission,
+per-stream read/ACK rates, live and final native statistics, live reconnect and
+replay, retained-reader attachment, cancellation under saturated output, batch
+percentiles and BEAM resource/scheduler counters. The echo fixtures check
+independent output hashes and monotonic cursors, and terminal cleanup must
+release the native namespace charges. The first-byte measurement includes the
+first write completion observation; it is not an isolated kernel latency.
+
+The small default batch is a correctness-checked baseline, not a latency SLO,
+resource-leak certification or soak result. A longer run accepts `--seconds`
+(up to 259200) and repeats finite batches until the monotonic duration has
+elapsed, recording raw results and bounded per-batch percentile summaries.
+Redirect output to a native local file outside the checkout for long runs.
+Measure on the intended deployment filesystem and hardware, retain raw data,
+and review quiescent counters and native OS process/handle/thread observations
+before qualifying memory budgets, tail latencies or soak duration. The workload
+uses no fixed-delay readiness assumptions and never removes unresolved native
+recovery evidence.

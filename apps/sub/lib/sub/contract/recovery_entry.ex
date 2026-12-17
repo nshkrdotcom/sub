@@ -4,6 +4,7 @@ defmodule Sub.Contract.RecoveryEntry do
     :id,
     :record_key,
     :incarnation,
+    :artifact,
     :outcome,
     :reason,
     :snapshot,

@@ -705,6 +705,7 @@ mod tests {
                 hex_string(&random::<32>()),
                 "private".into(),
                 100,
+                None,
             )
             .unwrap();
         let mut channel = Channel::new(1, Some(session.output()));

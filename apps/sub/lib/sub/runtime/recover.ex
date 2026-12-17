@@ -136,7 +136,12 @@ defmodule Sub.Runtime.Recover do
     else
       case Transport.admin(
              "forget",
-             %{state_dir: dir, session_id: hex(h.id), incarnation: hex(h.incarnation)},
+             %{
+               state_dir: dir,
+               namespace_id: hex(h.namespace),
+               session_id: hex(h.id),
+               incarnation: hex(h.incarnation)
+             },
              remaining
            ) do
         {:ok, _} ->

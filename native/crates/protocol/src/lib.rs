@@ -226,6 +226,24 @@ pub fn random<const N: usize>() -> [u8; N] {
 pub fn digest(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
 }
+/// Hash a bounded input without allocating its entire contents.
+pub fn digest_reader(mut reader: impl Read, limit: u64) -> io::Result<(String, u64)> {
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size = size
+            .checked_add(n as u64)
+            .filter(|n| *n <= limit)
+            .ok_or_else(invalid)?;
+        hash.update(&buf[..n]);
+    }
+    Ok((hex::encode(hash.finalize()), size))
+}
 pub fn fixed<const N: usize>(v: &Value) -> io::Result<[u8; N]> {
     let s = v.as_str().ok_or_else(invalid)?;
     if s.len() != 2 * N || s.bytes().any(|c| !matches!(c,b'0'..=b'9'|b'a'..=b'f')) {

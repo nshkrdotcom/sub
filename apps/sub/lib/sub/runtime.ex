@@ -387,7 +387,8 @@ defmodule Sub.Runtime do
       {:ok, status} ->
         recover_observed(entry, status)
 
-      {:error, _} when outcome in [:running, :finished] ->
+      {:error, _}
+      when outcome in [:running, :finished] or entry.reason == "compatible_helper_required" ->
         if entry.attachment == :attached and not Keyword.get(opts, :takeover, false) do
           %{entry | reason: :attachment_busy}
         else
@@ -421,7 +422,7 @@ defmodule Sub.Runtime do
     %{
       entry
       | outcome: outcome,
-        reason: reason,
+        reason: if(status.maintenance_only?, do: :maintenance_only, else: reason),
         snapshot: status,
         result: status.final,
         freshness: status.freshness,
