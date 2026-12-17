@@ -36,6 +36,14 @@ distribution must be qualified on actual target hosts before any production rele
 The supported developer runtime floor is Elixir 1.20 and OTP 29. The checked-in
 pins select Elixir 1.20.5, OTP 29.1.2, and Rust 1.98.0 on the native host.
 
+Windows developers whose existing App Control policy requires local Authenticode
+signatures can enter the optional signed development environment with
+`.\scripts\dev.ps1` (from the repository root). See
+[Windows development signing](docs/windows-signing.md) for onboarding,
+certificate configuration, ordinary unsigned development, and policy diagnostics.
+No Windows policy changes are required by Sub. Local signing is separate from
+the protected future public-release/Hex workflow.
+
 From `apps/sub`:
 
 ```sh

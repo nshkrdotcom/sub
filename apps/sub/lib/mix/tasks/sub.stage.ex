@@ -7,6 +7,9 @@ defmodule Mix.Tasks.Sub.Stage do
   @files ~w(lib scripts mix.exs README.md LICENSE CHANGELOG.md guides NOTICE .formatter.exs)
   @impl true
   def run(args) do
+    if System.get_env("SUB_DEV_SIGNING") == "required",
+      do: Mix.raise("release staging must run outside the personal development signing session")
+
     {opts, [], []} =
       OptionParser.parse(args,
         strict: [output: :string, manifest: :string, assets: :string, bundle: :boolean]

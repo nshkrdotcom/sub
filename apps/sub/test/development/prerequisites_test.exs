@@ -112,4 +112,108 @@ defmodule Sub.PrerequisitesTest do
                Map.merge(@base, %{find: fn _ -> "/unused/rustup" end, run: run})
              )
   end
+
+  defp signed_context(sign) do
+    config = %{
+      script: "sign.ps1",
+      powershell: "powershell.exe",
+      wrapper: "rustc-sign-wrapper.exe",
+      thumbprint: String.duplicate("A", 40)
+    }
+
+    parent = self()
+
+    run = fn exe, args, _ ->
+      case args do
+        ["toolchain", "list"] ->
+          {:ok, "1.98.0-x86_64-pc-windows-msvc\n"}
+
+        ["run", _, "rustc", "-vV"] ->
+          {:ok, "host: x86_64-pc-windows-msvc\nrelease: 1.98.0\n"}
+
+        ["run", _, "cargo", "--version"] ->
+          {:ok, "cargo 1.98.0 (test)"}
+
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-File",
+          "sign.ps1",
+          "-Path",
+          "rustc-sign-wrapper.exe",
+          "-Thumbprint",
+          _,
+          "-VerifyOnly"
+        ] ->
+          send(parent, :wrapper_verified)
+          {:ok, "verified"}
+
+        ["run", _, "rustc", "--edition=2024", _, "-o", path] ->
+          send(parent, {:compiled, path})
+          {:ok, ""}
+
+        [] ->
+          send(parent, {:executed, exe})
+          {:ok, "sub-link-ok"}
+
+        _ ->
+          flunk("unexpected prerequisite command: #{inspect(args)}")
+      end
+    end
+
+    Map.merge(@base, %{
+      os: {:win32, :nt},
+      arch: "x86_64-pc-windows-msvc",
+      signing: {:ok, config},
+      sign: sign,
+      find: fn _ -> "rustup.exe" end,
+      run: run
+    })
+  end
+
+  test "signed Windows probe is signed after linking and before execution" do
+    context =
+      signed_context(fn config, path ->
+        assert config.script == "sign.ps1"
+        assert_received :wrapper_verified
+        assert_received {:compiled, ^path}
+        refute_received {:executed, _}
+        send(self(), {:signed, path})
+        :ok
+      end)
+
+    assert {:ok, %{signing: %{script: "sign.ps1"}}} = P.check(:source_build, context)
+    assert_received {:signed, path}
+    assert_received {:executed, ^path}
+    refute File.exists?(Path.dirname(path))
+  end
+
+  test "failed probe signing prevents native execution and cleans scratch directory" do
+    context =
+      signed_context(fn _, path ->
+        assert_received :wrapper_verified
+        assert_received {:compiled, ^path}
+        send(self(), {:failed, path})
+        {:error, "signature refused"}
+      end)
+
+    assert {:error, "signature refused"} = P.check(:source_build, context)
+    refute_received {:executed, _}
+    assert_received {:failed, path}
+    refute File.exists?(Path.dirname(path))
+  end
+
+  test "ordinary Windows prerequisite probe does not request development signing" do
+    context =
+      signed_context(fn config, _ ->
+        assert is_nil(config)
+        :ok
+      end)
+
+    context = %{context | signing: {:ok, nil}}
+    assert {:ok, %{signing: nil}} = P.check(:source_build, context)
+    refute_received :wrapper_verified
+    assert_received {:compiled, path}
+    assert_received {:executed, ^path}
+  end
 end

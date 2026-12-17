@@ -110,6 +110,26 @@ contract. On an existing developer checkout, `MIX_DEPS_PATH` can select the alre
 fetched base dependency sources; the consumer's own lock and build directory
 remain independent. Do not re-resolve dependencies just to run this check.
 
+Local Windows development signing is opt-in and documented in
+[Windows native development signing](windows-signing.md). The development
+compiler wrapper signs only emitted PE files before Cargo uses them. Mix verifies
+these signatures before reading the final bytes, installs by exact SHA-256 and
+checks the installed file before publishing the local manifest. Signed caches
+are separate from unsigned caches and identified by certificate, compiler and
+signing-tool sources. Do not mutate an installed guardian or its recovery pin.
+Neither the personal development signer nor its narrow local trust exception is
+accepted as release qualification. Local signing remains a build concern, never
+a runtime concern.
+
+**Future public publication gate:** the protected release workflow is the
+reserved place for trusted, timestamped distribution signing and final-byte
+provenance. Configure its release signing identity and approved provider when
+preparing the first public release, complete qualification, and explicitly
+authorize publication of the corresponding GitHub assets and Hex archive. The
+current workflow stages qualified artifacts but does not publish them. Release
+manifest/staging commands reject an active personal signing session. No personal
+certificate, development wrapper or signing cache belongs in the package.
+
 The release pipeline consumes actual target-built and signed assets. Manifest
 identity includes package version, source commit, protocol major, target, exact
 size and SHA-256; a qualified release must be backed by target conformance evidence.

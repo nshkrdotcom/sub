@@ -473,13 +473,27 @@ defmodule Sub.Dev.Profile do
   defp write(h, bytes) do
     {{:ok, receipt}, accepted} = timed(fn -> Sub.write(h, bytes, timeout: 10_000) end)
 
-    {{:ok, %{state: :written, written_bytes: n}}, written} =
-      timed(fn ->
-        Sub.await_write(h, receipt.op_id, 10_000)
-      end)
+    {completion, written} = timed(fn -> Sub.await_write(h, receipt.op_id, 10_000) end)
 
-    true = n == byte_size(bytes)
-    {accepted, written}
+    case completion do
+      {:ok, %{state: :written, written_bytes: n}} when n == byte_size(bytes) ->
+        {accepted, written}
+
+      other ->
+        # Never replay an accepted partial write. Capture native terminal evidence
+        # before fixture cleanup can change the failure reason.
+        status = Sub.status(h)
+        final = Sub.wait(h, timeout: 5_000)
+
+        emit(%{
+          event: :write_failure,
+          completion: inspect(other),
+          status: inspect(status),
+          final: inspect(final, limit: :infinity)
+        })
+
+        raise "native write did not complete: #{inspect(other)}"
+    end
   end
 
   defp consume(h, channel, cursor, hash, deadline) do

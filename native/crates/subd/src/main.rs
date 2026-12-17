@@ -72,7 +72,7 @@ enum InputCommand {
 }
 enum IoEvent {
     Output(Output),
-    Written(String, usize, bool),
+    Written(String, usize, bool, Option<i32>),
     Interrupted(bool),
     Closed,
 }
@@ -122,6 +122,7 @@ struct Engine {
     io_rx: Receiver<IoEvent>,
     io_tx: SyncSender<IoEvent>,
     input: Input,
+    input_failure_os_error: Option<i32>,
     writer: Option<SyncSender<InputCommand>>,
     pending_interrupt: Option<PendingInterrupt>,
     writer_done: bool,
@@ -290,6 +291,7 @@ impl Engine {
             io_rx,
             io_tx,
             input: Input::default(),
+            input_failure_os_error: None,
             writer: None,
             pending_interrupt: None,
             writer_done: retained,
@@ -699,6 +701,7 @@ impl Engine {
                     }
                     InputCommand::Bytes(id, data) => {
                         let mut n = 0;
+                        let mut failure = None;
                         while n < data.len() && !stop.load(Ordering::Acquire) {
                             match w.write(&data[n..]) {
                                 Ok(0) => break,
@@ -711,16 +714,19 @@ impl Engine {
                                 {
                                     continue;
                                 }
-                                Err(_) => break,
+                                Err(error) => {
+                                    failure = error.raw_os_error();
+                                    break;
+                                }
                             }
                         }
                         let ok = n == data.len();
-                        if et.send(IoEvent::Written(id, n, ok)).is_err() {
+                        if et.send(IoEvent::Written(id, n, ok, failure)).is_err() {
                             return;
                         }
                         if !ok {
                             while let Ok(InputCommand::Bytes(id, _)) = rx.try_recv() {
-                                let _ = et.send(IoEvent::Written(id, 0, false));
+                                let _ = et.send(IoEvent::Written(id, 0, false, None));
                             }
                             drop(w);
                             let _ = et.send(IoEvent::Closed);
@@ -1135,6 +1141,7 @@ impl Engine {
                 v["input_queue_bytes"] = json!(self.input.queued_bytes());
                 if !self.retained {
                     v["input_busy_count"] = json!(self.input.busy_count);
+                    v["input_failure_os_error"] = json!(self.input_failure_os_error);
                 }
                 v["output_metrics"] = self.storage.metrics();
                 if let Some(spec) = &self.spec {
@@ -1467,7 +1474,8 @@ impl Engine {
                 "accepted_bytes":self.input.accepted,
                 "written_bytes":self.input.written,
                 "queue_bytes":self.input.queued_bytes(),
-                "busy_count":self.input.busy_count
+                "busy_count":self.input.busy_count,
+                "failure_os_error":self.input_failure_os_error
             });
             if self.storage.send(storage::Command::Final(v)).is_ok() {
                 self.final_pending = true;
@@ -1510,7 +1518,8 @@ impl Engine {
                         }
                         pending.push_back(o);
                     }
-                    Ok(IoEvent::Written(id, n, ok)) => {
+                    Ok(IoEvent::Written(id, n, ok, failure)) => {
+                        self.input_failure_os_error = self.input_failure_os_error.or(failure);
                         if n > 0 {
                             self.last_activity = Instant::now()
                         }

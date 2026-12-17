@@ -518,6 +518,60 @@ mod disk {
         let _pins = pin_parent(p)?;
         checked_file(options().create(create).create_new(exclusive).open(p)?)
     }
+    // Windows file scanners can briefly deny a sharing mode. Retry only the
+    // pre-write open, never a write, rollback, deletion or ambiguous mutation.
+    #[cfg(windows)]
+    fn retry_sharing<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut delay = Duration::from_millis(2);
+        loop {
+            match operation() {
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(32 | 33))
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(
+                        delay.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                    delay = (delay * 2).min(Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(all(windows, test))]
+    #[test]
+    fn prewrite_retry_is_limited_to_explicit_sharing_errors() {
+        let mut calls = 0;
+        assert_eq!(
+            retry_sharing(|| {
+                calls += 1;
+                if calls == 1 {
+                    Err(io::Error::from_raw_os_error(32))
+                } else {
+                    Ok(7)
+                }
+            })
+            .unwrap(),
+            7
+        );
+        assert_eq!(calls, 2);
+        let mut denied = 0;
+        let error = retry_sharing(|| -> io::Result<()> {
+            denied += 1;
+            Err(io::Error::from_raw_os_error(5))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert_eq!(denied, 1);
+    }
+    #[cfg(windows)]
+    pub fn append_record(p: &Path, new: bool) -> io::Result<File> {
+        let _pins = retry_sharing(|| pin_parent(p))?;
+        let file = retry_sharing(|| options().create(new).create_new(new).open(p))?;
+        checked_file(file)
+    }
     pub fn exists(p: &Path) -> io::Result<bool> {
         #[cfg(windows)]
         let _pins = pin_parent(p)?;
@@ -855,6 +909,9 @@ impl Channel {
             };
             let n = data.len().min(SEGMENT - len as usize);
             let p = self.file(segment_start);
+            #[cfg(windows)]
+            let mut f = disk::append_record(&p, new)?;
+            #[cfg(not(windows))]
             let mut f = disk::record(&p, new, new)?;
             f.seek(SeekFrom::Start(len))?;
             if let Err(e) = f.write_all(&data[..n]) {

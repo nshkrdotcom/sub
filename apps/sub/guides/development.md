@@ -25,6 +25,14 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
+Windows contributors whose existing application-control policy requires local
+signatures should use the checkout's `scripts/dev.ps1` entrypoint; see the root
+`docs/windows-signing.md` for certificate setup and troubleshooting. Ordinary
+Windows and Linux builds require no personal signing credentials. This optional
+checkout workflow signs build-time executables and DLLs before they execute or
+load, and keeps its native build cache separate. It is not a public distribution
+signing process and is not used by precompiled package consumers.
+
 Reuse the checked-in lockfiles and local build caches. The ordinary test task
 checks prerequisites and builds native fixtures; missing prerequisites fail
 rather than skipping coverage. Tests use isolated state directories and explicit

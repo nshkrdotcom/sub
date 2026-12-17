@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI32, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread,
@@ -80,6 +80,8 @@ struct Metrics {
     reported_gap_bytes: AtomicU64,
     acknowledged_bytes: AtomicU64,
     logical_retained_bytes: AtomicU64,
+    append_failures: AtomicU64,
+    append_failure_os_error: AtomicI32,
     barriers: [BarrierMetrics; 5],
 }
 const BARRIER_KINDS: [&str; 5] = ["starting", "running", "final", "ack", "overflow"];
@@ -90,11 +92,14 @@ impl Metrics {
             .zip(&self.barriers)
             .map(|(kind, metric)| (kind.to_string(), metric.value()))
             .collect();
+        let append_error = self.append_failure_os_error.load(Ordering::Relaxed);
         json!({"credit_bytes":self.credit_bytes.load(Ordering::Relaxed),
             "delivered_bytes":self.delivered_bytes.load(Ordering::Relaxed),
             "reported_gap_bytes":self.reported_gap_bytes.load(Ordering::Relaxed),
             "acknowledged_bytes":self.acknowledged_bytes.load(Ordering::Relaxed),
             "logical_retained_bytes":self.logical_retained_bytes.load(Ordering::Relaxed),
+            "append_failures":self.append_failures.load(Ordering::Relaxed),
+            "append_failure_os_error":(append_error != 0).then_some(append_error),
             "manifest":barriers})
     }
 }
@@ -584,7 +589,11 @@ impl Store {
             let c = self.channels.get_mut(&ch).unwrap();
             if retain {
                 let before = c.index.state.next;
-                if c.append(data).is_err() {
+                if let Err(error) = c.append(data) {
+                    self.metrics
+                        .append_failure_os_error
+                        .store(error.raw_os_error().unwrap_or(0), Ordering::Relaxed);
+                    self.metrics.append_failures.fetch_add(1, Ordering::Relaxed);
                     self.discarding = true;
                     let committed = (c.index.state.next - before) as usize;
                     c.discard(data.len() - committed, "spool_failure");
@@ -784,6 +793,37 @@ mod tests {
         assert_eq!(reply["ack"], "8");
         assert_eq!(reply["terminal_retained_bytes"], 0);
         assert_eq!(store.physical(), 0);
+    }
+
+    #[test]
+    fn failed_append_records_sanitized_native_error_and_preserves_prefix() {
+        let (root, _ns, mut store, events) = store();
+        let segment = store
+            .session
+            .as_ref()
+            .unwrap()
+            .output()
+            .join("1-00000000000000000000.bin");
+        let backup = root.0.join("test-segment-backup");
+        std::fs::rename(&segment, &backup).unwrap();
+        let (permit, acknowledged) = mpsc::sync_channel(1);
+        store.data(Output {
+            channel: 1,
+            data: Some(b"tail".to_vec()),
+            error: false,
+            permit,
+        });
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::Overflow("spool_failure")
+        ));
+        acknowledged.try_recv().unwrap();
+        let metric = store.metrics.value();
+        assert_eq!(metric["append_failures"], 1);
+        assert!(metric["append_failure_os_error"].is_number());
+        assert_eq!(store.channels[&1].retained_end(), 8);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"abcdefgh");
+        std::fs::rename(&backup, &segment).unwrap();
     }
 
     #[test]

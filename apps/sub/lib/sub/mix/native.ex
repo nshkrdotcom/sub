@@ -79,20 +79,42 @@ defmodule Sub.Mix.Native do
              do: ["-p", "subd", "-p", "sub-fixture"],
              else: ["-p", "subd"]
 
-        cargo.(["build", "--release", "--locked", "--target", target] ++ packages)
-        base = Path.join([workspace, "target", target, "release"])
+        signing = report.signing
+        target_dir = if signing, do: signing.target_dir, else: Path.join(workspace, "target")
+        target_args = if signing, do: ["--target-dir", target_dir], else: []
+        cargo.(["build", "--release", "--locked", "--target", target] ++ target_args ++ packages)
+        base = Path.join([target_dir, target, "release"])
         suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
-        install!(File.read!(Path.join(base, "subd" <> suffix)), target, "source")
+        guardian = Path.join(base, "subd" <> suffix)
+        fixture_source = Path.join(base, "sub-fixture" <> suffix)
+        verify_development_artifact!(signing, guardian)
+        if length(packages) == 4, do: verify_development_artifact!(signing, fixture_source)
+        provenance = if signing, do: "source-development-signed", else: "source"
+        install!(File.read!(guardian), target, provenance, signing)
 
         if length(packages) == 4 do
           fixture = Path.join([priv(), "test-fixtures", "sub-fixture" <> suffix])
           File.mkdir_p!(Path.dirname(fixture))
-          File.cp!(Path.join(base, "sub-fixture" <> suffix), fixture)
+          File.cp!(fixture_source, fixture)
+
+          if File.read!(fixture) != File.read!(fixture_source),
+            do: Mix.raise("native fixture copy mismatch")
+
+          verify_development_artifact!(signing, fixture)
           executable!(fixture)
         end
 
       {:error, reason} ->
         Mix.raise("sub source prerequisites: #{reason}")
+    end
+  end
+
+  defp verify_development_artifact!(nil, _), do: :ok
+
+  defp verify_development_artifact!(signing, path) do
+    case apply(Sub.Dev.Prerequisites, :verify_artifact, [signing, path]) do
+      :ok -> :ok
+      {:error, reason} -> Mix.raise(reason)
     end
   end
 
@@ -368,7 +390,8 @@ defmodule Sub.Mix.Native do
     end
   end
 
-  def install!(binary, target, provenance) when byte_size(binary) in 1..@max_bytes do
+  def install!(binary, target, provenance, signing \\ nil)
+      when byte_size(binary) in 1..@max_bytes do
     hash = digest(binary)
     suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
     name = "subd-#{version()}-#{target}-#{hash}#{suffix}"
@@ -378,6 +401,7 @@ defmodule Sub.Mix.Native do
     asset = %{"sha256" => hash, "size" => byte_size(binary)}
     unless File.exists?(path), do: atomic!(path, binary)
     verify!(path, asset)
+    verify_development_artifact!(signing, path)
     executable!(path)
 
     case System.cmd(path, ["version"], stderr_to_stdout: true) do

@@ -37,6 +37,7 @@ defmodule Sub.Dev.Prerequisites do
     root = Map.get(context, :workspace, workspace())
     run = Map.get(context, :run, &command/3)
     find = Map.get(context, :find, &System.find_executable/1)
+    sign = Map.get(context, :sign, &sign_probe(&1, &2, run))
 
     with {:ok, target} <- target(os, arch, wordsize),
          true <-
@@ -64,7 +65,9 @@ defmodule Sub.Dev.Prerequisites do
            String.starts_with?(cargo, "cargo #{pin} ") or
              {:error, "pinned Cargo version mismatch"},
          :ok <- components(profile, rustup, toolchain, run),
-         :ok <- probe(rustup, toolchain, run, os) do
+         {:ok, signing} <- Map.get_lazy(context, :signing, fn -> signing_context(os, root) end),
+         :ok <- verify_wrapper(signing, run),
+         :ok <- probe(rustup, toolchain, run, os, signing, sign) do
       {:ok,
        %{
          target: target,
@@ -75,7 +78,8 @@ defmodule Sub.Dev.Prerequisites do
          rust: pin,
          toolchain: toolchain,
          rustup: rustup,
-         workspace: root
+         workspace: root,
+         signing: signing
        }}
     else
       {:error, reason} -> {:error, reason}
@@ -161,7 +165,93 @@ defmodule Sub.Dev.Prerequisites do
          do: :ok
   end
 
-  defp probe(rustup, toolchain, run, os) do
+  # This configuration exists only during an explicitly enabled Windows checkout
+  # build. Packaged/precompiled runtime consumers do not invoke the signer.
+  defp signing_context({:win32, _}, root) do
+    case System.get_env("SUB_DEV_SIGNING") do
+      nil ->
+        {:ok, nil}
+
+      "required" ->
+        script = Path.expand("../scripts/sign.ps1", root)
+        signed_root = Path.join(root, "target/dev-signed")
+        target = System.get_env("CARGO_TARGET_DIR")
+        wrapper = System.get_env("RUSTC_WRAPPER")
+        thumb = System.get_env("SUB_DEV_SIGN_THUMBPRINT")
+
+        powershell =
+          Path.join(
+            System.get_env("SystemRoot", ""),
+            "System32/WindowsPowerShell/v1.0/powershell.exe"
+          )
+
+        if File.regular?(Path.join(root, "crates/fixture/Cargo.toml")) and
+             File.regular?(script) and Path.type(powershell) == :absolute and
+             File.regular?(powershell) and
+             same_path?(System.get_env("SUB_DEV_SIGN_SCRIPT"), script) and
+             is_binary(target) and Path.type(target) == :absolute and
+             same_path?(Path.dirname(target), signed_root) and
+             Regex.match?(~r/^[a-f0-9]{32}$/, Path.basename(target)) and
+             same_path?(System.get_env("CARGO_BUILD_TARGET_DIR"), target) and
+             same_path?(System.get_env("CARGO_BUILD_BUILD_DIR"), target) and
+             same_path?(wrapper, Path.join(target, "rustc-sign-wrapper.exe")) and
+             File.regular?(wrapper) and is_binary(thumb) and
+             Regex.match?(~r/^[0-9A-F]{40}$/, thumb) do
+          {:ok,
+           %{
+             script: script,
+             powershell: powershell,
+             target_dir: Path.expand(target),
+             wrapper: wrapper,
+             thumbprint: thumb
+           }}
+        else
+          {:error,
+           "invalid signed development session; run scripts/dev.ps1 from a Windows checkout"}
+        end
+
+      _ ->
+        {:error, "SUB_DEV_SIGNING must be unset or required"}
+    end
+  end
+
+  defp signing_context(_, _), do: {:ok, nil}
+
+  defp same_path?(a, b) when is_binary(a) and is_binary(b),
+    do: String.downcase(Path.expand(a)) == String.downcase(Path.expand(b))
+
+  defp same_path?(_, _), do: false
+
+  defp verify_wrapper(nil, _), do: :ok
+  defp verify_wrapper(config, run), do: signing_command(config, config.wrapper, true, run)
+
+  defp sign_probe(nil, _, _), do: :ok
+  defp sign_probe(config, path, run), do: signing_command(config, path, false, run)
+
+  def verify_artifact(nil, _), do: :ok
+  def verify_artifact(config, path), do: signing_command(config, path, true, &command/3)
+
+  defp signing_command(config, path, verify?, run) do
+    args = [
+      "-NoProfile",
+      "-NonInteractive",
+      "-File",
+      config.script,
+      "-Path",
+      path,
+      "-Thumbprint",
+      config.thumbprint
+    ]
+
+    args = if verify?, do: args ++ ["-VerifyOnly"], else: args
+
+    case run.(config.powershell, args, 60_000) do
+      {:ok, _} -> :ok
+      {:error, reason} -> {:error, "development artifact signing/verification failed: #{reason}"}
+    end
+  end
+
+  defp probe(rustup, toolchain, run, os, signing, sign) do
     path =
       Path.join(
         System.tmp_dir!(),
@@ -181,6 +271,7 @@ defmodule Sub.Dev.Prerequisites do
                ["run", toolchain, "rustc", "--edition=2024", source, "-o", exe],
                60_000
              ),
+           :ok <- sign.(signing, exe),
            {:ok, output} <- run.(exe, [], 5000),
            true <-
              String.trim(output) == "sub-link-ok" or
