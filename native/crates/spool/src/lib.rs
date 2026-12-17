@@ -513,10 +513,17 @@ mod disk {
     fn pin_parent(p: &Path) -> io::Result<Vec<File>> {
         sub_platform::windows_security::pin_directory(p.parent().ok_or_else(super::invalid)?, true)
     }
+    fn open_record(p: &Path, create: bool, exclusive: bool) -> io::Result<File> {
+        #[cfg(windows)]
+        if create || exclusive {
+            return sub_platform::windows_security::create_record(p, exclusive);
+        }
+        options().create(create).create_new(exclusive).open(p)
+    }
     pub fn record(p: &Path, create: bool, exclusive: bool) -> io::Result<File> {
         #[cfg(windows)]
         let _pins = pin_parent(p)?;
-        checked_file(options().create(create).create_new(exclusive).open(p)?)
+        checked_file(open_record(p, create, exclusive)?)
     }
     // Windows file scanners can briefly deny a sharing mode. Retry only the
     // pre-write open, never a write, rollback, deletion or ambiguous mutation.
@@ -569,7 +576,7 @@ mod disk {
     #[cfg(windows)]
     pub fn append_record(p: &Path, new: bool) -> io::Result<File> {
         let _pins = retry_sharing(|| pin_parent(p))?;
-        let file = retry_sharing(|| options().create(new).create_new(new).open(p))?;
+        let file = retry_sharing(|| open_record(p, new, new))?;
         checked_file(file)
     }
     pub fn exists(p: &Path) -> io::Result<bool> {

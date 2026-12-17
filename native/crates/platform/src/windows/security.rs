@@ -222,9 +222,12 @@ impl Descriptor {
 pub fn private_descriptor(directory: bool) -> io::Result<Descriptor> {
     let user = User::current()?.string()?;
     let flags = if directory { "OICI" } else { "" };
-    let sddl = wide(&format!(
+    descriptor_from_sddl(&format!(
         "O:{user}D:P(A;{flags};GA;;;{user})(A;{flags};GA;;;SY)"
-    ));
+    ))
+}
+fn descriptor_from_sddl(sddl: &str) -> io::Result<Descriptor> {
+    let sddl = wide(sddl);
     let mut p = null_mut();
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut p, null_mut())
@@ -243,6 +246,41 @@ pub fn create_directory(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+/// Create a record with an explicit user owner and protected DACL. An
+/// elevated process's default owner can be the Administrators group even
+/// inside a private, user-owned directory. Inheritance alone is insufficient.
+/// OPEN_ALWAYS never changes an existing object's security descriptor; the
+/// caller must still validate the opened object before reading or writing it.
+/// Callers also retain their existing parent-directory ancestry pins.
+pub fn create_record(path: &Path, exclusive: bool) -> io::Result<File> {
+    let descriptor = private_descriptor(false)?;
+    create_record_with_descriptor(path, exclusive, &descriptor)
+}
+
+fn create_record_with_descriptor(
+    path: &Path,
+    exclusive: bool,
+    descriptor: &Descriptor,
+) -> io::Result<File> {
+    let attributes = descriptor.attributes();
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &attributes,
+            if exclusive { CREATE_NEW } else { OPEN_ALWAYS },
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
 /// Reject null DACLs, foreign owners, and grants to any untrusted SID. Local
 /// administrators are already outside the library's trust boundary; existing
 /// user-owned directories may have inherited SYSTEM/Administrators ACEs.
@@ -393,7 +431,10 @@ pub fn check_record(file: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        io::{Read, Write},
+        time::{SystemTime, UNIX_EPOCH},
+    };
     struct Temp(std::path::PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {
@@ -422,7 +463,7 @@ mod tests {
         assert!(moved.join("child").is_dir());
     }
     #[test]
-    fn private_directory_and_inherited_file_pass_but_world_access_is_rejected() {
+    fn private_records_have_explicit_owners_and_reject_world_access() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -431,29 +472,74 @@ mod tests {
         let path = Temp(std::env::temp_dir().join(name));
         create_directory(&path.0).unwrap();
         check_directory(&path.0).unwrap();
-        let file = std::fs::OpenOptions::new()
+        let record = path.0.join("record");
+        let mut file = create_record(&record, true).unwrap();
+        check_record(&file).unwrap();
+        file.write_all(b"existing bytes").unwrap();
+        drop(file);
+        assert_eq!(
+            create_record(&record, true).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let mut file = create_record(&record, false).unwrap();
+        check_record(&file).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"existing bytes");
+        drop(file);
+
+        // An inherited DACL does not imply an inherited owner. Independently
+        // observe the owner of a plain file, and require the same strict owner
+        // check under both elevated and ordinary Windows tokens.
+        let inherited_path = path.0.join("inherited");
+        let inherited = std::fs::OpenOptions::new()
             .create_new(true)
             .read(true)
             .write(true)
-            .open(path.0.join("record"))
+            .open(&inherited_path)
             .unwrap();
-        check_record(&file).unwrap();
-        drop(file);
-        let child = path.0.join("public");
-        let descriptor = wide("D:P(A;OICI;GA;;;WD)");
-        let mut p = null_mut();
-        assert_ne!(
+        let (mut owner, mut raw_descriptor) = (null_mut(), null_mut());
+        assert_eq!(
             unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    descriptor.as_ptr(),
-                    1,
-                    &mut p,
+                GetSecurityInfo(
+                    inherited.as_raw_handle(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    &mut owner,
                     null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    &mut raw_descriptor,
                 )
             },
-            0
+            ERROR_SUCCESS
         );
-        let d = Descriptor(LocalAllocation(p.cast()));
+        let _descriptor = LocalAllocation(raw_descriptor.cast());
+        assert!(!owner.is_null());
+        let user = User::current().unwrap();
+        let user_owned = unsafe { EqualSid(owner, user.sid()) } != 0;
+        let assert_owner_check = |file: &File| {
+            if user_owned {
+                check_record(file).unwrap();
+            } else {
+                assert_eq!(
+                    check_record(file).unwrap_err().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+            }
+        };
+        assert_owner_check(&inherited);
+        drop(inherited);
+        let reopened = create_record(&inherited_path, false).unwrap();
+        assert_owner_check(&reopened);
+        drop(reopened);
+
+        let child = path.0.join("public");
+        // Pin the owner to the current user so the negative test exercises
+        // the world grant, independently of the token's default owner.
+        let sid = user.string().unwrap();
+        let d = descriptor_from_sddl(&format!("O:{sid}D:P(A;OICI;GA;;;{sid})(A;OICI;GA;;;WD)"))
+            .unwrap();
         let name: Vec<u16> = child.as_os_str().encode_wide().chain(Some(0)).collect();
         assert_ne!(
             unsafe { CreateDirectoryW(name.as_ptr(), &d.attributes()) },
@@ -461,6 +547,19 @@ mod tests {
         );
         assert_eq!(
             check_directory(&child).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let public_record = path.0.join("public-record");
+        let d = descriptor_from_sddl(&format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;WD)")).unwrap();
+        let file = create_record_with_descriptor(&public_record, true, &d).unwrap();
+        assert_eq!(
+            check_record(&file).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        drop(file);
+        let file = create_record(&public_record, false).unwrap();
+        assert_eq!(
+            check_record(&file).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
     }

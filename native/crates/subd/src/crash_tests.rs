@@ -92,8 +92,16 @@ fn guardian_worker() {
     let identity = Identity::from_manifest(&session.manifest).unwrap();
     let (control_tx, control_rx) = mpsc::sync_channel(1);
     let mut engine = Engine::new(identity, Some(session), false, control_rx, None);
-    let mut env = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
-    env.insert(ROLE.into(), "workload".into());
+    // The fixture does not use the ambient Cargo/CI environment. Passing it
+    // wholesale can exceed the v1 object-key budget before START is accepted.
+    let mut env = std::collections::BTreeMap::from([
+        (ROLE.to_owned(), "workload".to_owned()),
+        (ROOT.to_owned(), root.to_str().unwrap().to_owned()),
+        (STAGE.to_owned(), std::env::var(STAGE).unwrap()),
+    ]);
+    if cfg!(windows) {
+        env.insert("SystemRoot".into(), std::env::var("SystemRoot").unwrap());
+    }
     let spec = json!({"executable":std::env::current_exe().unwrap(),
         "args":["--exact",TEST,"--nocapture"],"cwd":std::env::current_dir().unwrap(),
         "env":env,"containment":"group","stdin":"closed","stdout":"capture",
@@ -112,6 +120,10 @@ fn guardian_worker() {
     );
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     engine.start_command(request, reply_tx);
+    if engine.start.is_none() {
+        let frames = reply_rx.try_recv().expect("rejected START must reply");
+        panic!("crash guardian START rejected: {:?}", frames[0].value());
+    }
     engine.run();
     drop((control_tx, reply_rx));
     panic!("guardian exited without reaching the selected crash gate");
@@ -149,6 +161,9 @@ fn guardian_death_at_publication_barriers() {
                 .env(STAGE, stage)
                 .env(ROOT, &root.0)
                 .env(ID, &id)
+                // Reproduce a large ambient build environment without altering
+                // the parent test process or the actual workload environment.
+                .envs((0..129).map(|n| (format!("SUBD_TEST_AMBIENT_{n}"), "unused")))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
@@ -163,6 +178,7 @@ fn guardian_death_at_publication_barriers() {
                     let _ = tx.send(marker.to_owned());
                     break;
                 }
+                eprintln!("crash guardian: {line}");
             }
         });
         let marker = rx

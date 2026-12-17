@@ -21,20 +21,25 @@ jobs:
       SUB_NATIVE_MODE: source
       RUSTUP_AUTO_INSTALL: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: erlef/setup-beam@v1
         with:
           otp-version: '29.1.2'
           elixir-version: '1.20.5'
       - name: Install native toolchain on CI runner
         run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             native/target
           key: cargo-${{ matrix.target }}-1.98.0-${{ hashFiles('native/Cargo.lock') }}
+      - name: Runner environment size
+        shell: pwsh
+        run: |
+          $count = @(Get-ChildItem Env:).Count
+          Write-Host "Ambient environment entries: $count (values omitted)"
       - name: Require committed Cargo resolution
         working-directory: native
         run: cargo metadata --locked --no-deps --format-version 1
