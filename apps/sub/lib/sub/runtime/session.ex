@@ -17,6 +17,7 @@ defmodule Sub.Runtime.Session do
          :ok <- reserve(config) do
       s = %{
         handle: handle,
+        counter: counter,
         lifetime: config.lifetime,
         state_dir: config.state_dir,
         secret: config[:secret],
@@ -45,21 +46,34 @@ defmodule Sub.Runtime.Session do
 
   defp reserve(_), do: :ok
   @impl true
-  def handle_call({operation, timeout}, from, s) do
-    started = System.monotonic_time()
-    {result, s, stop?} = perform(operation, timeout, from, s)
+  def handle_call({:admitted, operation, deadline}, from, s) do
+    try do
+      remaining = deadline - System.monotonic_time(:millisecond)
 
-    :telemetry.execute(
-      [:sub, :operation, :stop],
-      %{duration: System.monotonic_time() - started},
-      %{
-        operation: operation_name(operation),
-        status: if(match?({:error, _}, result), do: :error, else: :ok),
-        lifetime: s.lifetime
-      }
-    )
+      if remaining <= 0 do
+        {:reply, {:error, Error.new(:timeout, :request, :safe)}, s}
+      else
+        started = System.monotonic_time()
+        {result, s, stop?} = perform(operation, remaining, from, s)
 
-    if stop?, do: {:stop, :normal, result, s}, else: {:reply, result, s}
+        :telemetry.execute(
+          [:sub, :operation, :stop],
+          %{duration: System.monotonic_time() - started},
+          %{
+            operation: operation_name(operation),
+            status: if(match?({:error, _}, result), do: :error, else: :ok),
+            lifetime: s.lifetime
+          }
+        )
+
+        if stop?, do: {:stop, :normal, result, s}, else: {:reply, result, s}
+      end
+    after
+      # The actor owns the admitted slot until it has processed or rejected the
+      # request. A caller timeout must not make its queued message disappear
+      # from capacity accounting.
+      :atomics.sub(s.counter, 1, 1)
+    end
   end
 
   defp operation_name(t) when is_tuple(t), do: elem(t, 0)
@@ -127,10 +141,7 @@ defmodule Sub.Runtime.Session do
 
   defp perform(:recovery_observation, timeout, _, %{lifetime: :recover, conn: conn} = s)
        when not is_nil(conn) do
-    case status(s, timeout) do
-      {{:ok, snap}, s, false} -> {{:ok, snap}, adopt(s, nil), false}
-      other -> other
-    end
+    status(s, timeout)
   end
 
   defp perform(:recovery_observation, _, _, s),
@@ -273,7 +284,9 @@ defmodule Sub.Runtime.Session do
 
   defp perform(:forget, timeout, _, s) do
     case status(s, timeout) do
-      {{:ok, %Status{phase: :finalized}}, s, false} ->
+      {{:ok, %Status{phase: :finalized, cleanup: cleanup}}, s, false}
+      when cleanup == :not_requested or
+             (is_tuple(cleanup) and elem(cleanup, 0) == :confirmed) ->
         s = disconnect(s)
 
         if s.lifetime == :recover do
@@ -282,6 +295,9 @@ defmodule Sub.Runtime.Session do
         else
           {:ok, s, true}
         end
+
+      {{:ok, %Status{phase: :finalized}}, s, _} ->
+        {{:error, Error.new(:cleanup_unconfirmed, :forget)}, s, false}
 
       {{:ok, _}, s, _} ->
         {{:error, Error.new(:not_finalized, :forget)}, s, false}
@@ -356,8 +372,9 @@ defmodule Sub.Runtime.Session do
       {:ok, v, _} ->
         s = remember(s, v)
 
-        if s.lifetime == :terminate_on_vm_exit and s.snapshot.phase == :finalized,
-          do: Namespace.shrink(self(), s.snapshot.retained_bytes || 0)
+        if s.lifetime == :terminate_on_vm_exit and s.snapshot.phase == :finalized and
+             (s.snapshot.cleanup == :not_requested or match?({:confirmed, _}, s.snapshot.cleanup)),
+           do: Namespace.shrink(self(), s.snapshot.retained_bytes || 0)
 
         {{:ok, s.snapshot}, s, false}
 

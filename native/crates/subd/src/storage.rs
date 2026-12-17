@@ -26,6 +26,7 @@ pub enum Command {
     Read(Frame, Reply),
     Ack(Frame, Reply),
     Reset,
+    Unblock,
     Truncate,
     Final(Value),
     Stop,
@@ -36,6 +37,7 @@ pub enum Event {
     State {
         streams: Value,
         physical: u64,
+        pending: usize,
         done: bool,
         completion: Option<(Reply, Vec<Frame>)>,
     },
@@ -75,6 +77,7 @@ struct Store {
     pending: VecDeque<Output>,
     event: SyncSender<Event>,
     discarding: bool,
+    cancellation_drain: bool,
 }
 fn name(c: u8) -> &'static str {
     match c {
@@ -101,6 +104,7 @@ impl Store {
             pending: VecDeque::new(),
             event,
             discarding: false,
+            cancellation_drain: false,
         }
     }
     fn state(&self) -> Value {
@@ -118,6 +122,7 @@ impl Store {
         let _ = self.event.send(Event::State {
             streams: self.state(),
             physical: self.physical(),
+            pending: self.pending.len(),
             done: self.channels.values().all(|c| c.index.state.eof),
             completion,
         });
@@ -192,6 +197,11 @@ impl Store {
                     c.index.state.reset_attachment();
                 }
             }
+            Command::Unblock => {
+                self.cancellation_drain = true;
+                self.drain_pending();
+                self.notify(None);
+            }
             Command::Truncate => {
                 self.discarding = true;
                 for c in self.channels.values_mut() {
@@ -247,14 +257,24 @@ impl Store {
                 .map(|(k, c)| (*k, c.index.clone()))
                 .collect();
             s.manifest.streams.insert(channel, planned);
-            if s.publish().is_err() {
+            // Every still-referenced segment must reach the storage barrier
+            // before a durable ACK or dropped-prefix index is published.
+            if !self.channels.values().all(|c| c.flush().is_ok()) || s.publish().is_err() {
                 self.channels.get_mut(&channel).unwrap().index = old;
                 return false;
             }
         }
         let c = self.channels.get_mut(&channel).unwrap();
         c.index.state.earliest = old.state.earliest;
-        c.trim(through).is_ok()
+        // The index has already committed. If physical deletion fails, keep
+        // charging the remaining files and stop retention, but never roll back
+        // the published ACK or gap. Admission reconstructs this charge on disk.
+        if c.trim(through).is_err() {
+            c.index.state.earliest = through;
+            self.discarding = true;
+            let _ = self.event.send(Event::Overflow("spool_failure"));
+        }
+        true
     }
     fn make_room(&mut self, n: u64) -> bool {
         while self.physical().saturating_add(n) > self.budget {
@@ -276,7 +296,8 @@ impl Store {
                 c.index.state.truncated = true;
                 c.index.state.reason = Some("drop_oldest".into());
             }
-            if !self.trim(ch, through) {
+            let before = self.physical();
+            if !self.trim(ch, through) || self.discarding || self.physical() >= before {
                 return false;
             }
         }
@@ -295,7 +316,7 @@ impl Store {
         if let Some(data) = &o.data {
             let n = data.len() as u64;
             let exceeds = self.physical() + n > self.budget;
-            if !self.discarding && exceeds && self.overflow == "block" {
+            if !self.discarding && exceeds && self.overflow == "block" && !self.cancellation_drain {
                 self.pending.push_back(o);
                 return;
             }
@@ -303,17 +324,27 @@ impl Store {
                 && (!exceeds || self.overflow == "drop_oldest" && self.make_room(n));
             let c = self.channels.get_mut(&ch).unwrap();
             if retain {
+                let before = c.index.state.next;
                 if c.append(data).is_err() {
                     self.discarding = true;
-                    c.index.state.truncated = true;
-                    c.index.state.reason = Some("spool_failure".into());
+                    let committed = (c.index.state.next - before) as usize;
+                    c.discard(data.len() - committed, "spool_failure");
                     let _ = self.event.send(Event::Overflow("spool_failure"));
                 }
             } else {
-                c.discard(data.len(), "output_quota");
+                let reason = if c.index.state.reason.as_deref() == Some("spool_failure") {
+                    "spool_failure"
+                } else {
+                    "output_quota"
+                };
+                c.discard(data.len(), reason);
                 if !self.discarding {
                     self.discarding = true;
-                    let _ = self.event.send(Event::Overflow("output_quota"));
+                    // An already accepted cancellation may drain/discard a full
+                    // blocking spool without replacing its escalation plan.
+                    if !(self.cancellation_drain && self.overflow == "block") {
+                        let _ = self.event.send(Event::Overflow("output_quota"));
+                    }
                 }
             }
         } else {

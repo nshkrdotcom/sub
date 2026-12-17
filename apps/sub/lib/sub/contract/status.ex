@@ -38,7 +38,7 @@ defmodule Sub.Contract.Status do
       event_seq: m["event_seq"],
       attachment_epoch: Sub.Contract.Cursor.parse(m["attachment_epoch"] || "0"),
       attached?: m["attached"],
-      freshness: :authoritative,
+      freshness: if(m["freshness"] == "authoritative", do: :authoritative, else: :stale),
       accepted_input: Sub.Contract.Cursor.parse(m["accepted_input"] || "0"),
       written_input: Sub.Contract.Cursor.parse(m["written_input"] || "0"),
       stdin_closed?: m["stdin_closed"],

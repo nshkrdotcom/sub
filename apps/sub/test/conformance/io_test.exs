@@ -88,6 +88,40 @@ defmodule Sub.IOTest do
     assert result.output_complete?
   end
 
+  test "cancellation drains a saturated blocking spool without requiring ACK" do
+    h =
+      F.session(["blocked-output"],
+        output: %{bytes: 1, overflow: :block},
+        cancel_plan: [kill: 0],
+        drain_timeout_ms: 5000
+      )
+
+    assert {"R", 1} = F.read_until(h, :stdout, "R")
+    assert :ok = await_full_spool(h, System.monotonic_time(:millisecond) + 5000)
+    assert {:ok, _} = Sub.cancel(h)
+    assert {:ok, result} = Sub.wait(h, timeout: 10_000)
+    assert result.termination_reason == :cancelled
+    assert {:confirmed, _} = result.cleanup
+    refute result.output_complete?
+    assert {:ok, %ReadResult{data: prefix}} = Sub.read(h, :stdout, 0)
+    assert prefix == "R"
+    assert {:ok, %ReadResult{gap: {1, 2, _}}} = Sub.read(h, :stdout, 1)
+    assert {:ok, %ReadResult{eof?: true, data: <<>>}} = Sub.read(h, :stdout, 2)
+  end
+
+  defp await_full_spool(h, deadline) do
+    assert System.monotonic_time(:millisecond) < deadline, "spool never saturated"
+
+    case Sub.stats(h) do
+      {:ok, %{fields: %{"blocked_output_chunks" => 1, "retained_bytes" => 1}}} ->
+        :ok
+
+      {:ok, _} ->
+        :erlang.yield()
+        await_full_spool(h, deadline)
+    end
+  end
+
   test "drop-oldest reports missing prefix, does not fabricate bytes" do
     h = F.session(["flood", "262144"], output: %{bytes: 32768, overflow: :drop_oldest})
     assert {:ok, result} = Sub.wait(h, timeout: 10_000)

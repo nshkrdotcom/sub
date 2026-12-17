@@ -4,40 +4,42 @@ defmodule Sub.Runtime.Namespace do
   alias Sub.Contract.Error
   @budget 2 * 1024 * 1024 * 1024
   @slots 32
+  @records 256
   def start_link(_), do: GenServer.start_link(__MODULE__, [], name: __MODULE__)
   def id, do: GenServer.call(__MODULE__, :id)
   def reserve(pid, bytes), do: GenServer.call(__MODULE__, {:reserve, pid, bytes})
-  def shrink(pid, bytes), do: GenServer.cast(__MODULE__, {:shrink, pid, bytes})
+  def shrink(pid, bytes), do: GenServer.call(__MODULE__, {:shrink, pid, bytes})
   @impl true
   def init(_), do: {:ok, %{id: :crypto.strong_rand_bytes(16), slots: %{}}}
   @impl true
   def handle_call(:id, _from, s), do: {:reply, s.id, s}
 
   def handle_call({:reserve, pid, bytes}, _from, s) do
-    charged = Enum.sum(for {_pid, {_ref, n}} <- s.slots, do: n)
+    charged = Enum.sum(for {_pid, {_ref, n, _active}} <- s.slots, do: n)
+    active = Enum.count(s.slots, fn {_pid, {_ref, _n, active}} -> active end)
 
-    if map_size(s.slots) < @slots and charged + bytes <= @budget do
-      {:reply, :ok, put_in(s.slots[pid], {Process.monitor(pid), bytes})}
+    if active < @slots and map_size(s.slots) < @records and charged + bytes <= @budget and
+         not Map.has_key?(s.slots, pid) do
+      {:reply, :ok, put_in(s.slots[pid], {Process.monitor(pid), bytes, true})}
     else
       {:reply, {:error, Error.new(:quota_exceeded, :spawn, :safe)}, s}
     end
   end
 
-  @impl true
-  def handle_cast({:shrink, pid, bytes}, s) do
+  def handle_call({:shrink, pid, bytes}, _from, s) do
     case s.slots do
-      %{^pid => {ref, old}} when bytes >= 0 and bytes <= old ->
-        {:noreply, put_in(s.slots[pid], {ref, bytes})}
+      %{^pid => {ref, old, _active}} when bytes >= 0 and bytes <= old ->
+        {:reply, :ok, put_in(s.slots[pid], {ref, bytes, false})}
 
       _ ->
-        {:noreply, s}
+        {:reply, :ok, s}
     end
   end
 
   @impl true
   def handle_info({:DOWN, ref, :process, pid, _}, s) do
     case s.slots do
-      %{^pid => {^ref, _}} -> {:noreply, %{s | slots: Map.delete(s.slots, pid)}}
+      %{^pid => {^ref, _, _}} -> {:noreply, %{s | slots: Map.delete(s.slots, pid)}}
       _ -> {:noreply, s}
     end
   end

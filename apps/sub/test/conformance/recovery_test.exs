@@ -63,6 +63,48 @@ defmodule Sub.RecoveryTest do
     assert status.streams["stderr"]["ack"] == Integer.to_string(byte_size(bytes))
   end
 
+  test "recovery observation does not silently remove a local owner monitor" do
+    dir = F.state_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    parent = self()
+
+    owner =
+      spawn(fn ->
+        {:ok, h} =
+          Sub.spawn(F.path(), ["hold"],
+            lifetime: :recover,
+            state_dir: dir,
+            owner_death: :terminate,
+            cancel_plan: [kill: 0]
+          )
+
+        send(parent, {:owned, h})
+
+        receive do
+          :exit -> :ok
+        end
+      end)
+
+    on_exit(fn -> if Process.alive?(owner), do: Process.exit(owner, :kill) end)
+    assert_receive {:owned, h}, 10_000
+    on_exit(fn -> F.cleanup(h, state_dir: dir) end)
+    F.read_until(h, :stdout, "READY")
+    assert {:ok, before} = Sub.status(h)
+    assert {:ok, report} = Sub.recover(state_dir: dir)
+
+    assert [%{outcome: :running, attachment: :attached}] =
+             Enum.filter(report.entries, &(&1.id == h.id))
+
+    assert {:ok, after_scan} = Sub.status(h)
+    assert after_scan.attachment_epoch == before.attachment_epoch
+    ref = Process.monitor(owner)
+    send(owner, :exit)
+    assert_receive {:DOWN, ^ref, :process, ^owner, :normal}, 1000
+
+    assert {:ok, %{termination_reason: :owner_down, cleanup: {:confirmed, _}}} =
+             Sub.wait(h, timeout: 10_000)
+  end
+
   test "stable ID collision does not launch a second process" do
     dir = F.state_dir()
     on_exit(fn -> File.rm_rf!(dir) end)

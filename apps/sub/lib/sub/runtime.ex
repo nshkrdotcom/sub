@@ -128,13 +128,13 @@ defmodule Sub.Runtime do
       :atomics.sub(slots, 1, 1)
       {:error, Error.new(:busy, :request, :safe)}
     else
+      deadline = System.monotonic_time(:millisecond) + timeout
+
       try do
-        GenServer.call(pid, {op, timeout}, timeout + 1000)
+        GenServer.call(pid, {:admitted, op, deadline}, timeout + 1000)
       catch
         :exit, {:timeout, _} -> {:error, Error.new(:timeout, :request, :reconcile)}
         :exit, _ -> {:error, Error.new(:guardian_lost, :request, :reconcile)}
-      after
-        :atomics.sub(slots, 1, 1)
       end
     end
   end

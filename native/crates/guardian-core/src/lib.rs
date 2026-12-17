@@ -161,6 +161,19 @@ impl Input {
         }
         self.evict();
     }
+    /// The writer has exited after reporting every prefix it actually wrote.
+    /// Operations admitted during the failure/close race were never attempted.
+    pub fn writer_closed(&mut self) {
+        for receipt in self.records.values_mut() {
+            if receipt.state == "accepted" {
+                receipt.state = "partial";
+            }
+        }
+        self.pending = 0;
+        self.closing = true;
+        self.closed = true;
+        self.evict();
+    }
     pub fn query(&self, id: &str) -> Option<Value> {
         self.records.get(id).map(Receipt::value)
     }
@@ -231,6 +244,43 @@ mod tests {
         assert_eq!(i.admit("y".into(), 3, b"x").unwrap_err(), "stdin_closed");
         i.complete("x", 2, false);
         assert_eq!(i.written, 2);
+    }
+    #[test]
+    fn writer_closure_resolves_every_accepted_operation_without_inventing_progress() {
+        let mut input = Input::default();
+        for i in 0..PENDING {
+            assert!(
+                input
+                    .admit(i.to_string(), (i * 3) as u64, b"abc")
+                    .unwrap()
+                    .1
+            );
+        }
+        assert_eq!(
+            input
+                .admit("extra".into(), (PENDING * 3) as u64, b"x")
+                .unwrap_err(),
+            "busy"
+        );
+        input.complete("0", 3, true);
+        input.complete("1", 2, false);
+        input.writer_closed();
+        assert_eq!(input.written, 5);
+        assert_eq!(input.pending, 0);
+        assert!(input.closed);
+        assert_eq!(input.query("0").unwrap()["state"], "written");
+        assert_eq!(input.query("1").unwrap()["written_bytes"], 2);
+        for i in 2..PENDING {
+            let receipt = input.query(&i.to_string()).unwrap();
+            assert_eq!(receipt["state"], "partial");
+            assert_eq!(receipt["written_bytes"], 0);
+        }
+        assert_eq!(
+            input
+                .admit("new".into(), (PENDING * 3) as u64, b"x")
+                .unwrap_err(),
+            "stdin_closed"
+        );
     }
     #[test]
     fn cursor_never_acknowledges_undelivered_bytes() {

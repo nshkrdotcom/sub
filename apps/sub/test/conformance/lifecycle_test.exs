@@ -80,6 +80,58 @@ defmodule Sub.LifecycleTest do
     assert actual in [:group, :strong]
   end
 
+  test "expired queued calls retain capacity until processed and cannot write late" do
+    h = F.session(["echo"])
+    [{pid, {^h, counter}}] = Registry.lookup(Sub.Runtime.Registry, {h.namespace, h.id})
+    :ok = :sys.suspend(pid)
+
+    try do
+      tasks =
+        for _ <- 1..64 do
+          Task.async(fn -> Sub.write(h, "must not be sent", timeout: 1) end)
+        end
+
+      assert Enum.all?(Task.await_many(tasks, 10_000), fn result ->
+               match?({:error, %Error{code: :timeout}}, result)
+             end)
+
+      assert :atomics.get(counter, 1) == 64
+      assert {:error, %Error{code: :busy}} = Sub.write(h, "over capacity")
+    after
+      :ok = :sys.resume(pid)
+    end
+
+    assert :ok = await_capacity(counter, System.monotonic_time(:millisecond) + 5000)
+    assert {:ok, %{accepted_input: 0}} = Sub.status(h)
+    F.send_bytes(h, "actual")
+    assert {:ok, _} = Sub.close_stdin(h)
+    assert F.read_all(h, :stdout) == "actual"
+    assert F.read_all(h, :stderr) == "actual"
+  end
+
+  test "completed direct handles do not occupy live admission slots" do
+    for _ <- 1..40 do
+      assert {:ok, result, %{stdout: <<>>, stderr: <<>>}} = Sub.run(F.path(), ["exit", "0"])
+      assert {:ok, h} = Sub.lookup(result.id)
+      on_exit(fn -> F.cleanup(h) end)
+      assert {:ok, ^result} = Sub.wait(h)
+    end
+  end
+
+  defp await_capacity(counter, deadline) do
+    cond do
+      :atomics.get(counter, 1) == 0 ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        flunk("session did not release expired admissions")
+
+      true ->
+        :erlang.yield()
+        await_capacity(counter, deadline)
+    end
+  end
+
   test "parallel independent sessions preserve data and identities" do
     tasks =
       for n <- 1..8 do

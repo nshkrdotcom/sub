@@ -39,6 +39,11 @@ fn main() -> io::Result<()> {
         Some("exit") => {
             std::process::exit(args.next().unwrap_or_default().parse::<u32>().unwrap_or(1) as i32)
         }
+        Some("blocked-output") => {
+            io::stdout().write_all(b"Ro")?;
+            io::stdout().flush()?;
+            io::copy(&mut io::stdin().lock(), &mut io::sink())?;
+        }
         Some("flood") => {
             let bytes = args
                 .next()

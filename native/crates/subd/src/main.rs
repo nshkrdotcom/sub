@@ -83,12 +83,14 @@ struct Engine {
     io_tx: SyncSender<IoEvent>,
     input: Input,
     writer: Option<SyncSender<InputCommand>>,
+    writer_done: bool,
     child: Option<Box<dyn ManagedChild>>,
     spec: Option<Spec>,
     start: Option<Start>,
     running_reply: Option<(Frame, Reply)>,
     stream_snapshot: Value,
     physical: u64,
+    pending_output: usize,
     streams_done: bool,
     created: Instant,
     started: Option<Instant>,
@@ -96,6 +98,7 @@ struct Engine {
     last_activity: Instant,
     reason: String,
     cancel: Option<Cancel>,
+    unblock_requested: bool,
     cleanup: Option<Value>,
     drain: Option<Instant>,
     final_pending: bool,
@@ -199,12 +202,14 @@ impl Engine {
             io_tx,
             input: Input::default(),
             writer: None,
+            writer_done: retained,
             child: None,
             spec: None,
             start: None,
             running_reply: None,
             stream_snapshot: streams,
             physical,
+            pending_output: 0,
             streams_done: retained,
             created: now,
             started: None,
@@ -212,6 +217,7 @@ impl Engine {
             last_activity: now,
             reason: "natural".into(),
             cancel: None,
+            unblock_requested: false,
             cleanup: None,
             drain: None,
             final_pending: false,
@@ -377,6 +383,7 @@ impl Engine {
                 self.child = Some(p.child);
                 self.spec = Some(spec);
                 self.input.closed = p.stdin.is_none();
+                self.writer_done = p.stdin.is_none();
                 if let Some(writer) = p.stdin {
                     self.spawn_writer(writer);
                 }
@@ -395,6 +402,8 @@ impl Engine {
                 self.spec = Some(spec);
                 self.cleanup = Some(json!(["not_requested"]));
                 self.streams_done = true;
+                self.input.writer_closed();
+                self.writer_done = true;
                 self.life.observe_exit(json!(["unknown", "spawn_failed"]));
                 let _ = self.storage.send(storage::Command::Truncate);
                 let _ = self.life.step(Transition::BeginFinal);
@@ -452,6 +461,8 @@ impl Engine {
                     }
                 }
             }
+            drop(w);
+            let _ = et.send(IoEvent::Closed);
         });
     }
     fn spawn_reader(&self, ch: u8, mut r: sub_platform::Reader, chunk: usize) {
@@ -679,13 +690,21 @@ impl Engine {
                 v["accepted_input"] = json!(self.input.accepted.to_string());
                 v["written_input"] = json!(self.input.written.to_string());
                 v["retained_bytes"] = json!(self.physical);
+                v["blocked_output_chunks"] = json!(self.pending_output);
                 one(r, f.reply(v));
             }
             EVENT_ACK => one(r, f.reply(json!({}))),
             RELEASE => {
                 if self.life.phase == Phase::Finalized {
-                    one(r, f.reply(json!({})));
-                    self.terminate = true;
+                    let cleanup = self.life.result.as_ref().map(|v| &v["cleanup"]);
+                    if self.retained
+                        || cleanup.is_some_and(|v| v[0] == "confirmed" || v[0] == "not_requested")
+                    {
+                        one(r, f.reply(json!({})));
+                        self.terminate = true;
+                    } else {
+                        one(r, f.error("cleanup_unconfirmed", "forget", "never"));
+                    }
                 } else {
                     one(r, f.error("not_finalized", "forget", "never"));
                 }
@@ -700,6 +719,7 @@ impl Engine {
             storage::Event::State {
                 streams,
                 physical,
+                pending,
                 done,
                 completion,
             } => {
@@ -708,6 +728,7 @@ impl Engine {
                 }
                 self.stream_snapshot = streams;
                 self.physical = physical;
+                self.pending_output = pending;
                 self.streams_done = done;
                 // Report ACK completion only after the reactor observes the
                 // corresponding native state, so later status cannot lag it.
@@ -767,6 +788,9 @@ impl Engine {
                 self.begin_cancel("containment", "deadline", false)
             }
         }
+        if self.cancel.is_some() && !self.unblock_requested {
+            self.unblock_requested = self.storage.send(storage::Command::Unblock).is_ok();
+        }
         if let Some(c) = &mut self.cancel
             && c.stage < c.plan.len()
             && now >= c.when
@@ -800,6 +824,9 @@ impl Engine {
                     Ok(true) => {
                         if self.cleanup.is_none() {
                             self.cleanup = Some(json!(["confirmed", p.actual()]));
+                            // No member remains to read stdin. Drop the command
+                            // sender so an idle writer exits and reports closure.
+                            drop(self.writer.take());
                             let _ = p.finish();
                             self.drain = Some(now);
                             self.life.sequence += 1;
@@ -842,6 +869,16 @@ impl Engine {
         if self.life.root.is_some()
             && self.cleanup.is_some()
             && self.streams_done
+            && (self.writer_done
+                || self.drain.is_some_and(|start| {
+                    now.duration_since(start)
+                        >= Duration::from_millis(
+                            self.spec
+                                .as_ref()
+                                .map(|s| s.drain_timeout_ms)
+                                .unwrap_or(5000),
+                        )
+                }))
             && self.running_reply.is_none()
             && !self.final_pending
             && now >= self.final_retry
@@ -903,7 +940,8 @@ impl Engine {
                         self.input.complete(&id, n, ok);
                     }
                     Ok(IoEvent::Closed) => {
-                        self.input.closed = true;
+                        self.input.writer_closed();
+                        self.writer_done = true;
                         self.writer = None;
                         self.life.sequence += 1;
                     }

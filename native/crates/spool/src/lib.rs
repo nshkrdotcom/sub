@@ -14,6 +14,10 @@ pub const SEGMENT: usize = 256 * 1024;
 pub const RESERVATION: u64 = 64 * 1024 * 1024;
 pub const DISK_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_SESSIONS: usize = 256;
+const MAX_ACTIVE: usize = (DISK_QUOTA / RESERVATION) as usize;
+const MAX_SEGMENT_FILES: usize = 780;
+const MAX_TEMP_FILES: usize = 4;
+const MAX_MANIFEST_BYTES: u64 = 245_760;
 fn err(s: &str) -> io::Error {
     io::Error::other(s)
 }
@@ -27,6 +31,9 @@ fn private_dir(p: &Path) -> io::Result<()> {
         #[cfg(not(unix))]
         fs::create_dir(p)?;
     }
+    check_private_dir(p)
+}
+fn check_private_dir(p: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(p)?;
     if !m.is_dir() || m.file_type().is_symlink() {
         return Err(err("unsafe state directory"));
@@ -52,6 +59,12 @@ fn private_dir(p: &Path) -> io::Result<()> {
 fn options() -> OpenOptions {
     let mut o = OpenOptions::new();
     o.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Do not resolve reparse points when opening private record files.
+        o.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -62,7 +75,7 @@ fn options() -> OpenOptions {
 }
 fn open_lock(p: &Path, create: bool) -> io::Result<File> {
     let f = options().create(create).open(p)?;
-    if !f.metadata()?.is_file() {
+    if !regular(&f.metadata()?) {
         return Err(err("invalid lock file"));
     }
     Ok(f)
@@ -74,6 +87,26 @@ pub fn locked(p: &Path, create: bool) -> io::Result<File> {
 }
 pub fn is_contention(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::WouldBlock || (cfg!(windows) && e.raw_os_error() == Some(33))
+}
+fn regular(m: &fs::Metadata) -> bool {
+    if !m.is_file() || m.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.nlink() != 1 || m.mode() & 0o077 != 0 || m.uid() != unsafe { libc::geteuid() } {
+            return false;
+        }
+    }
+    true
 }
 fn safe_id(s: &str) -> io::Result<()> {
     fixed::<16>(&Value::String(s.into())).map(|_| ())
@@ -193,26 +226,48 @@ impl Channel {
                 .segments
                 .back()
                 .is_none_or(|s| s.len >= SEGMENT as u64 || s.start + s.len != start);
-            if new {
-                self.index.segments.push_back(Segment { start, len: 0 });
+            let (segment_start, len) = if new {
+                (start, 0)
+            } else {
+                let s = self.index.segments.back().unwrap();
+                (s.start, s.len)
+            };
+            let n = data.len().min(SEGMENT - len as usize);
+            let p = self.file(segment_start);
+            let mut f = options().create_new(new).open(&p)?;
+            f.seek(SeekFrom::Start(len))?;
+            if let Err(e) = f.write_all(&data[..n]) {
+                // Keep the last known prefix. A failed rollback leaves a file
+                // that admission must conservatively charge or reject.
+                let _ = f.set_len(len);
+                drop(f);
+                if new {
+                    let _ = fs::remove_file(&p);
+                }
+                return Err(e);
             }
-            let s = self.index.segments.back().unwrap();
-            let n = data.len().min(SEGMENT - s.len as usize);
-            let p = self.file(s.start);
-            let mut f = options().create(new).open(p)?;
-            f.seek(SeekFrom::Start(s.len))?;
-            f.write_all(&data[..n])?;
-            self.index.segments.back_mut().unwrap().len += n as u64;
+            if new {
+                self.index.segments.push_back(Segment {
+                    start,
+                    len: n as u64,
+                });
+            } else {
+                self.index.segments.back_mut().unwrap().len += n as u64;
+            }
             self.index.state.next += n as u64;
             data = &data[n..];
         }
         Ok(())
     }
     pub fn flush(&self) -> io::Result<()> {
-        if self.dir.is_some() {
+        if let Some(dir) = &self.dir {
             for s in &self.index.segments {
                 options().open(self.file(s.start))?.sync_all()?;
             }
+            #[cfg(unix)]
+            File::open(dir)?.sync_all()?;
+            #[cfg(not(unix))]
+            let _ = dir;
         }
         Ok(())
     }
@@ -325,6 +380,7 @@ impl Manifest {
         if self.phase == "finalized" && self.snapshot["final"].is_null() {
             return Err(invalid());
         }
+        let mut bytes = 0u64;
         for (code, r) in &self.streams {
             if !(1..=3).contains(code)
                 || r.state.earliest > r.state.next
@@ -335,22 +391,51 @@ impl Manifest {
             }
             let mut end = 0;
             for s in &r.segments {
-                if s.start < end || s.len > SEGMENT as u64 {
+                if s.start < end || s.len == 0 || s.len > SEGMENT as u64 {
                     return Err(invalid());
                 }
+                bytes = bytes.checked_add(s.len).ok_or_else(invalid)?;
                 end = s.start.checked_add(s.len).ok_or_else(invalid)?;
                 if end > r.state.next {
                     return Err(invalid());
                 }
             }
         }
+        if bytes > RESERVATION {
+            return Err(invalid());
+        }
         Ok(())
+    }
+    fn deletable(&self) -> bool {
+        self.phase == "prepared" || self.cleanup_confirmed()
+    }
+    fn cleanup_confirmed(&self) -> bool {
+        if self.phase != "finalized" {
+            return false;
+        }
+        let final_result = &self.snapshot["final"];
+        let cleanup = &final_result["cleanup"];
+        (cleanup[0] == "confirmed"
+            && matches!(cleanup[1].as_str(), Some("root" | "group" | "strong")))
+            || (cleanup[0] == "not_requested"
+                && final_result["root_exit"] == json!(["unknown", "spawn_failed"]))
+    }
+    fn expired(&self, now: u64) -> bool {
+        self.cleanup_confirmed()
+            && self.snapshot["final"]["finished_at_wall_ms"]
+                .as_u64()
+                .zip(self.retention_until)
+                .is_some_and(|(finished, until)| {
+                    self.created_ms <= finished && finished <= until && now >= until
+                })
     }
     /// A terminal result is immutable, but retained output may be acknowledged
     /// after finalization. The persisted stream indexes are the cursor authority.
     pub fn observation(&self) -> Value {
         let mut snapshot = self.snapshot.clone();
         if self.phase == "finalized" {
+            // This observation is used only after acquiring the lifetime lock.
+            snapshot["attached"] = json!(false);
             let streams = self
                 .streams
                 .iter()
@@ -429,12 +514,13 @@ impl Namespace {
         if !p.is_dir() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "session not found"));
         }
-        private_dir(&p)?;
+        check_private_dir(&p)?;
         let mut b = Vec::new();
-        options()
-            .open(p.join("manifest.json"))?
-            .take(245_761)
-            .read_to_end(&mut b)?;
+        let file = options().open(p.join("manifest.json"))?;
+        if !regular(&file.metadata()?) {
+            return Err(invalid());
+        }
+        file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut b)?;
         let m: Manifest = serde_json::from_value(parse_json(&b)?).map_err(|_| invalid())?;
         m.validate(id, &self.id)?;
         Ok(m)
@@ -448,24 +534,13 @@ impl Namespace {
         created_ms: u64,
     ) -> io::Result<Session> {
         let _a = locked(&self.root.join("admission.lock"), true)?;
-        let ids = self.entries()?;
-        if ids.len() >= MAX_SESSIONS {
-            return Err(err("quota_exceeded"));
-        }
-        let mut charge = 0u64;
-        for x in ids {
-            charge =
-                charge.saturating_add(self.load(&x).map(|m| m.reservation).unwrap_or(RESERVATION));
-        }
-        if fs::read_dir(self.root.join(".deleting"))?.next().is_some() {
-            return Err(err("quota_exceeded"));
-        }
-        if charge + RESERVATION > DISK_QUOTA {
-            return Err(err("quota_exceeded"));
-        }
         let p = self.session(id)?;
         if p.exists() {
             return Err(err("session_exists"));
+        }
+        let (records, active, charge) = self.account(created_ms)?;
+        if records >= MAX_SESSIONS || active >= MAX_ACTIVE || charge > DISK_QUOTA - RESERVATION {
+            return Err(err("quota_exceeded"));
         }
         private_dir(&p)?;
         let lock = locked(&p.join("lock"), true)?;
@@ -496,12 +571,51 @@ impl Namespace {
         session.publish()?;
         Ok(session)
     }
+    fn account(&self, now: u64) -> io::Result<(usize, usize, u64)> {
+        // A failed deletion can contain an unknown amount of storage. Preserve
+        // evidence and refuse admission rather than silently release its charge.
+        if fs::read_dir(self.root.join(".deleting"))?.next().is_some() {
+            return Err(err("quota_exceeded"));
+        }
+        let mut records = 0;
+        let mut active = 0;
+        let mut charge = 0u64;
+        for id in self.entries()? {
+            let path = self.session(&id)?;
+            check_private_dir(&path)?;
+            match locked(&path.join("lock"), false) {
+                Ok(lock) => {
+                    let m = self.load(&id).map_err(|_| err("quota_exceeded"))?;
+                    if m.cleanup_confirmed() {
+                        let bytes =
+                            retained_allocation(&path, &m).map_err(|_| err("quota_exceeded"))?;
+                        if m.expired(now) {
+                            self.delete_locked(&id, lock)?;
+                            continue;
+                        }
+                        charge = charge.saturating_add(bytes);
+                    } else {
+                        // No verified terminal cleanup: preserve the full reservation.
+                        active += 1;
+                        charge = charge.saturating_add(RESERVATION);
+                    }
+                }
+                Err(e) if is_contention(&e) => {
+                    // A writer or retained reader holds this record. Never shrink
+                    // its charge from a snapshot that could be changing.
+                    active += 1;
+                    charge = charge.saturating_add(RESERVATION);
+                }
+                Err(_) => return Err(err("quota_exceeded")),
+            }
+            records += 1;
+        }
+        Ok((records, active, charge))
+    }
     pub fn inspect(&self, id: &str) -> io::Result<(Manifest, &'static str)> {
         let _a = locked(&self.root.join("admission.lock"), true)?;
         let p = self.session(id)?;
-        if !p.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "session not found"));
-        }
+        check_private_dir(&p)?;
         match locked(&p.join("lock"), false) {
             Ok(_l) => {
                 let m = self.load(id)?;
@@ -509,6 +623,13 @@ impl Namespace {
                     "prepared" => "never_started",
                     "starting" => "outcome_unknown",
                     "running" => "lost",
+                    "finalized"
+                        if m.snapshot["final"]["cleanup"] == json!(["not_requested"])
+                            && m.snapshot["final"]["root_exit"]
+                                == json!(["unknown", "spawn_failed"]) =>
+                    {
+                        "never_started"
+                    }
                     "finalized" => "finished",
                     _ => return Err(invalid()),
                 };
@@ -521,6 +642,7 @@ impl Namespace {
     pub fn retained(&self, id: &str) -> io::Result<Session> {
         let _a = locked(&self.root.join("admission.lock"), true)?;
         let p = self.session(id)?;
+        check_private_dir(&p)?;
         let lock = locked(&p.join("lock"), false)?;
         let m = self.load(id)?;
         if m.phase != "finalized" {
@@ -535,17 +657,100 @@ impl Namespace {
     pub fn forget(&self, id: &str, incarnation: &str) -> io::Result<()> {
         let _a = locked(&self.root.join("admission.lock"), true)?;
         let p = self.session(id)?;
+        check_private_dir(&p)?;
         let lock = locked(&p.join("lock"), false)?;
         let m = self.load(id)?;
-        if m.incarnation != incarnation || !matches!(m.phase.as_str(), "finalized" | "prepared") {
+        if m.incarnation != incarnation || !m.deletable() {
             return Err(err("not_finalized"));
         }
+        self.delete_locked(id, lock)
+    }
+    // All cooperating openers take admission before resolving a session path.
+    // Windows may require closing the session lock before rename; the admission
+    // lock remains held throughout rename and removal.
+    fn delete_locked(&self, id: &str, lock: File) -> io::Result<()> {
+        let p = self.session(id)?;
         let dst = self.root.join(".deleting").join(id);
+        if dst.exists() {
+            return Err(err("quota_exceeded"));
+        }
         drop(lock);
         fs::rename(p, &dst)?;
         fs::remove_dir_all(dst)?;
         Ok(())
     }
+}
+// Reconstruct terminal charge from actual segment files, including files left
+// behind by a crash after durable ACK publication. Charge entire files, not
+// just their unacknowledged suffix. Refuse unknown allocation or file layouts.
+fn retained_allocation(path: &Path, manifest: &Manifest) -> io::Result<u64> {
+    let output = path.join("output");
+    check_private_dir(&output)?;
+    let mut expected = BTreeMap::new();
+    for (code, stream) in &manifest.streams {
+        for segment in &stream.segments {
+            expected.insert(format!("{code}-{:020}.bin", segment.start), segment.len);
+        }
+    }
+    let mut total = 0u64;
+    for (count, entry) in fs::read_dir(&output)?.enumerate() {
+        if count >= MAX_SEGMENT_FILES {
+            return Err(invalid());
+        }
+        let entry = entry?;
+        let name = entry.file_name().into_string().map_err(|_| invalid())?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if !regular(&metadata) || metadata.len() > SEGMENT as u64 {
+            return Err(invalid());
+        }
+        let name_bytes = name.as_bytes();
+        if name_bytes.len() != 26
+            || !matches!(name_bytes[0], b'1'..=b'3')
+            || name_bytes[1] != b'-'
+            || !name_bytes[2..22].iter().all(u8::is_ascii_digit)
+            || &name_bytes[22..] != b".bin"
+        {
+            return Err(invalid());
+        }
+        if let Some(len) = expected.remove(&name)
+            && metadata.len() != len
+        {
+            return Err(invalid());
+        }
+        total = total.checked_add(metadata.len()).ok_or_else(invalid)?;
+    }
+    if !expected.is_empty() || total > RESERVATION {
+        return Err(invalid());
+    }
+    // The control and publication overhead is separate from logical output.
+    // Bound it as well; unknown objects cannot release their reservation.
+    let mut temporary = 0;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name().into_string().map_err(|_| invalid())?;
+        if name == "output" {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if !regular(&metadata) {
+            return Err(invalid());
+        }
+        if name == "lock" && metadata.len() == 0
+            || name == "manifest.json" && metadata.len() <= MAX_MANIFEST_BYTES
+        {
+            continue;
+        }
+        if let Some(suffix) = name.strip_prefix(".manifest.tmp-")
+            && safe_id(suffix).is_ok()
+            && metadata.len() <= MAX_MANIFEST_BYTES
+            && temporary < MAX_TEMP_FILES
+        {
+            temporary += 1;
+            continue;
+        }
+        return Err(invalid());
+    }
+    Ok(total)
 }
 pub struct Session {
     pub dir: PathBuf,
@@ -554,9 +759,11 @@ pub struct Session {
 }
 impl Session {
     pub fn publish(&mut self) -> io::Result<()> {
-        self.manifest.revision += 1;
+        self.manifest
+            .validate(&self.manifest.session_id, &self.manifest.namespace_id)?;
+        self.manifest.revision = self.manifest.revision.checked_add(1).ok_or_else(invalid)?;
         let data = serde_json::to_vec(&self.manifest).map_err(|_| invalid())?;
-        if data.len() > 245_760 {
+        if data.len() as u64 > MAX_MANIFEST_BYTES {
             return Err(invalid());
         }
         atomic(&self.dir.join("manifest.json"), &data)
@@ -568,6 +775,167 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestRoot(PathBuf);
+    impl TestRoot {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("sub-test-{}", hex_string(&random::<16>()))))
+        }
+    }
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn create(ns: &Namespace, now: u64) -> io::Result<Session> {
+        ns.create(
+            &hex_string(&random::<16>()),
+            hex_string(&random::<16>()),
+            hex_string(&random::<32>()),
+            "private".into(),
+            now,
+        )
+    }
+    fn finalize(s: &mut Session, cleanup: Value, until: u64) {
+        s.manifest.phase = "finalized".into();
+        s.manifest.snapshot = json!({"phase":"finalized", "final":{
+            "root_exit":["code",0], "cleanup":cleanup,
+            "finished_at_wall_ms":200
+        }});
+        s.manifest.retention_until = Some(until);
+        s.publish().unwrap();
+    }
+
+    #[test]
+    fn admission_charges_live_reservations_and_entire_retained_segments() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut live: Vec<_> = (0..MAX_ACTIVE).map(|_| create(&ns, 100).unwrap()).collect();
+        assert_eq!(
+            ns.account(100).unwrap(),
+            (MAX_ACTIVE, MAX_ACTIVE, DISK_QUOTA)
+        );
+        assert_eq!(
+            create(&ns, 100).err().unwrap().to_string(),
+            "quota_exceeded"
+        );
+
+        let mut finished = live.pop().unwrap();
+        let id = finished.manifest.session_id.clone();
+        let mut c = Channel::new(1, Some(finished.output()));
+        c.append(b"hello").unwrap();
+        c.index.state.eof = true;
+        c.flush().unwrap();
+        finished.manifest.streams.insert(1, c.index.clone());
+        finalize(&mut finished, json!(["confirmed", "group"]), 1000);
+        drop(finished);
+        let expected = DISK_QUOTA - RESERVATION + 5;
+        assert_eq!(
+            ns.account(300).unwrap(),
+            (MAX_ACTIVE, MAX_ACTIVE - 1, expected)
+        );
+        // One byte retained still prevents a new full reservation.
+        assert_eq!(
+            create(&ns, 300).err().unwrap().to_string(),
+            "quota_exceeded"
+        );
+
+        let mut finished = ns.retained(&id).unwrap();
+        c.index.state.deliver(0, 5).unwrap();
+        c.index.state.acknowledge(4).unwrap();
+        c.index.state.earliest = 4;
+        finished.manifest.streams.insert(1, c.index.clone());
+        finished.publish().unwrap();
+        drop(finished);
+        assert_eq!(ns.account(300).unwrap().2, expected);
+
+        let mut finished = ns.retained(&id).unwrap();
+        c.index.state.acknowledge(5).unwrap();
+        let mut planned = c.index.clone();
+        planned.state.earliest = 5;
+        planned.segments.clear();
+        finished.manifest.streams.insert(1, planned);
+        finished.publish().unwrap();
+        // Simulate death between ACK publication and deletion: the actual file
+        // remains charged even though no current manifest descriptor names it.
+        drop(finished);
+        assert_eq!(ns.account(300).unwrap().2, expected);
+        assert!(create(&ns, 300).is_err());
+        c.trim(5).unwrap();
+        assert_eq!(ns.account(300).unwrap().2, DISK_QUOTA - RESERVATION);
+        live.push(create(&ns, 300).unwrap());
+        assert_eq!(
+            ns.account(300).unwrap(),
+            (MAX_ACTIVE + 1, MAX_ACTIVE, DISK_QUOTA)
+        );
+    }
+
+    #[test]
+    fn expiry_reclaims_only_unlocked_records_with_confirmed_cleanup() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut expired = create(&ns, 100).unwrap();
+        let expired_id = expired.manifest.session_id.clone();
+        finalize(&mut expired, json!(["confirmed", "group"]), 1000);
+        drop(expired);
+        let mut held = create(&ns, 100).unwrap();
+        let held_id = held.manifest.session_id.clone();
+        finalize(&mut held, json!(["confirmed", "group"]), 1000);
+        let mut uncertain = create(&ns, 100).unwrap();
+        let uncertain_id = uncertain.manifest.session_id.clone();
+        let uncertain_inc = uncertain.manifest.incarnation.clone();
+        finalize(
+            &mut uncertain,
+            json!(["unconfirmed", "cleanup_timeout", {}]),
+            1000,
+        );
+        drop(uncertain);
+        let mut running = create(&ns, 100).unwrap();
+        let running_id = running.manifest.session_id.clone();
+        running.manifest.phase = "running".into();
+        running.publish().unwrap();
+        drop(running);
+
+        // Backward wall time must not be treated as expiry.
+        assert_eq!(ns.account(150).unwrap().0, 4);
+        assert!(ns.forget(&uncertain_id, &uncertain_inc).is_err());
+        let fresh = create(&ns, 1000).unwrap();
+        assert!(!ns.session(&expired_id).unwrap().exists());
+        assert!(ns.session(&held_id).unwrap().exists());
+        assert!(ns.session(&uncertain_id).unwrap().exists());
+        assert_eq!(ns.inspect(&running_id).unwrap().1, "lost");
+        drop(held);
+        drop(fresh);
+        assert_eq!(ns.account(1001).unwrap().0, 3);
+        assert!(!ns.session(&held_id).unwrap().exists());
+        assert!(ns.session(&uncertain_id).unwrap().exists());
+    }
+
+    #[test]
+    fn invalid_retained_allocation_and_deletion_remnants_refuse_admission() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut finished = create(&ns, 100).unwrap();
+        let id = finished.manifest.session_id.clone();
+        let inc = finished.manifest.incarnation.clone();
+        let mut c = Channel::new(1, Some(finished.output()));
+        c.append(b"hello").unwrap();
+        c.flush().unwrap();
+        finished.manifest.streams.insert(1, c.index.clone());
+        finalize(&mut finished, json!(["confirmed", "group"]), 1000);
+        drop(finished);
+        fs::remove_file(c.file(0)).unwrap();
+        assert!(create(&ns, 300).is_err());
+        assert!(ns.session(&id).unwrap().exists());
+        // An explicit, identity-checked forget is still allowed for confirmed
+        // cleanup. It does not assert that missing output was intact.
+        ns.forget(&id, &inc).unwrap();
+        let remnant = ns.root.join(".deleting").join(hex_string(&random::<16>()));
+        private_dir(&remnant).unwrap();
+        assert!(create(&ns, 300).is_err());
+        assert!(remnant.exists());
+    }
+
     #[test]
     fn memory_replay() {
         let mut c = Channel::new(1, None);
@@ -600,7 +968,7 @@ mod tests {
         channel.flush().unwrap();
         let summary = json!({"stdout":channel.index.state.value()});
         s.manifest.phase = "finalized".into();
-        s.manifest.snapshot = json!({"streams":summary,"retained_bytes":5,"final":{"root_exit":["code",0],"stream_summaries":summary}});
+        s.manifest.snapshot = json!({"streams":summary,"retained_bytes":5,"final":{"root_exit":["code",0],"cleanup":["confirmed","group"],"stream_summaries":summary}});
         s.manifest.streams.insert(1, channel.index.clone());
         s.publish().unwrap();
         let final_result = s.manifest.snapshot["final"].clone();
