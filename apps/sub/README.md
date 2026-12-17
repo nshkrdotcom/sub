@@ -28,6 +28,35 @@ network artifact downloads and requests Cargo offline mode for source builds.
 content-addressed cache, including when the artifact is bundled.
 `SUB_NATIVE_CACHE` selects an explicit installation cache.
 
+## Initial local testing
+
+A source checkout can be used as a normal path dependency before any public
+package or signed distribution is available. Set `SUB_NATIVE_MODE=source` in
+that consuming project's build environment, compile, and start the application
+as usual. For a local `mix release` build, keep the same setting during release
+assembly; the resulting release carries its native executable and does not
+require Cargo at runtime. Do not set the recovery directory inside the release.
+
+Start with default direct pipe execution and explicit argv. The `Sub.run/3`
+return value includes the immutable result and captured streams. For repeated
+one-shot commands, release the terminal handle when its evidence is no longer
+needed:
+
+```elixir
+{:ok, result, output} = Sub.run(executable, args)
+# Inspect result.root_exit, result.cleanup, result.output_complete? and output.
+{:ok, handle} = Sub.lookup(result.id)
+:ok = Sub.forget(handle)
+```
+
+Retained results count toward the bounded local record capacity until forgotten
+or expired. `Sub.forget/1` rejects a live session or unconfirmed cleanup. Keep
+recoverable terminal records when later reconciliation or replay is needed.
+
+For initial trials use trusted executables and ordinary containment. Advanced
+containment and credential transitions require the appropriate environment and
+separate qualification; the library is not an isolation sandbox.
+
 ## Use
 
 ```elixir

@@ -195,6 +195,11 @@ defmodule Sub.Runtime.Session do
     # and the asynchronous Registry cleanup on process exit.
     h = s.client.handle
     Registry.unregister(@registry, {h.namespace, h.id})
+
+    # The namespace monitor may not have observed this actor's exit yet.
+    # Retire an already inactive direct slot before acknowledging forget.
+    if s.client.lifetime == :terminate_on_vm_exit, do: Namespace.release_terminal(self())
+
     %{s | stop?: true}
   end
 

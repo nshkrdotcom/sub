@@ -649,6 +649,20 @@ pub fn locked(p: &Path, create: bool) -> io::Result<File> {
     f.try_lock_exclusive()?;
     Ok(f)
 }
+// Admission is a short-lived critical section, not the session lifetime lock.
+// On Linux a concurrent fork can temporarily inherit the open file description
+// despite CLOEXEC. Unlock explicitly at the end of the critical section so the
+// inherited descriptor cannot extend admission past its owner's scope.
+struct AdmissionLock(File);
+impl Drop for AdmissionLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+fn admission_lock(root: &Path, create: bool) -> io::Result<AdmissionLock> {
+    locked(&root.join("admission.lock"), create).map(AdmissionLock)
+}
+
 pub fn is_contention(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::WouldBlock
         || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)))
@@ -1237,7 +1251,7 @@ impl Namespace {
     pub fn open_existing(root: &Path) -> io::Result<Self> {
         check_ancestry(root)?;
         check_private_dir(root)?;
-        let _a = locked(&root.join("admission.lock"), false)?;
+        let _a = admission_lock(root, false)?;
         check_private_dir(&root.join("sessions"))?;
         check_private_dir(&root.join(".deleting"))?;
         let record = read_identity(&root.join("namespace.id"))?;
@@ -1252,7 +1266,7 @@ impl Namespace {
         check_ancestry(root)?;
         private_dir(root, false)?;
         let existing = disk::exists(&root.join("namespace.id"))?;
-        let _admission = locked(&root.join("admission.lock"), !existing)?;
+        let _admission = admission_lock(root, !existing)?;
         let sessions = root.join("sessions");
         let deleting = root.join(".deleting");
         let p = root.join("namespace.id");
@@ -1322,7 +1336,7 @@ impl Namespace {
     /// Stable opaque keys for discovery, including evidence that cannot be
     /// interpreted as a session. Never open or expose arbitrary entry names.
     pub fn inspection_records(&self) -> io::Result<Vec<(String, Option<String>)>> {
-        let _a = locked(&self.root.join("admission.lock"), false)?;
+        let _a = admission_lock(&self.root, false)?;
         self.check_identity()?;
         let mut records = Vec::new();
         for name in disk::entries(&self.root.join("sessions"), MAX_RECORDS)? {
@@ -1373,7 +1387,7 @@ impl Namespace {
     /// Observe the stable discovery identity and lifetime-lock predicate under
     /// admission, without interpreting an incompatible storage schema.
     pub fn discover(&self, id: &str) -> io::Result<(Discovery, bool)> {
-        let _a = locked(&self.root.join("admission.lock"), false)?;
+        let _a = admission_lock(&self.root, false)?;
         self.check_identity()?;
         let path = self.session(id)?;
         check_private_dir(&path)?;
@@ -1397,7 +1411,7 @@ impl Namespace {
         if let Some(pin) = &artifact {
             pin.validate()?;
         }
-        let _a = locked(&self.root.join("admission.lock"), false)?;
+        let _a = admission_lock(&self.root, false)?;
         self.check_identity()?;
         let p = self.session(id)?;
         if disk::exists(&p)? {
@@ -1496,7 +1510,7 @@ impl Namespace {
     /// and retained-allocation rules as admission. Unknown layouts remain
     /// charged conservatively and are never deleted by expiry maintenance.
     pub fn maintenance(&self, now: u64, deadline: Instant, read_only: bool) -> io::Result<Value> {
-        let _admission = locked(&self.root.join("admission.lock"), false)?;
+        let _admission = admission_lock(&self.root, false)?;
         self.check_identity()?;
         let volume = disk::volume(&self.root)?;
         let unit = volume.allocation_granularity();
@@ -1627,7 +1641,7 @@ impl Namespace {
         }))
     }
     pub fn inspect(&self, id: &str) -> io::Result<(Manifest, &'static str)> {
-        let _a = locked(&self.root.join("admission.lock"), false)?;
+        let _a = admission_lock(&self.root, false)?;
         self.check_identity()?;
         let p = self.session(id)?;
         if !disk::exists(&p)? {
@@ -1674,7 +1688,7 @@ impl Namespace {
         }
     }
     pub fn retained(&self, id: &str) -> io::Result<Session> {
-        let _a = locked(&self.root.join("admission.lock"), false)?;
+        let _a = admission_lock(&self.root, false)?;
         self.check_identity()?;
         let p = self.session(id)?;
         check_private_dir(&p)?;
@@ -1691,7 +1705,7 @@ impl Namespace {
         })
     }
     pub fn forget(&self, id: &str, incarnation: &str) -> io::Result<()> {
-        let _a = locked(&self.root.join("admission.lock"), false)?;
+        let _a = admission_lock(&self.root, false)?;
         self.check_identity()?;
         let p = self.session(id)?;
         check_private_dir(&p)?;
@@ -1939,6 +1953,24 @@ mod tests {
             None,
         )
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn admission_scope_releases_even_if_a_fork_inherited_the_descriptor() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let admission = admission_lock(&ns.root, false).unwrap();
+        // dup shares the same open file description, as fork does. Hold it
+        // across the owner's drop without relying on process scheduling.
+        let inherited = admission.0.try_clone().unwrap();
+        assert!(matches!(admission_lock(&ns.root, false), Err(e) if is_contention(&e)));
+        drop(admission);
+        let next = admission_lock(&ns.root, false).unwrap();
+        drop(inherited);
+        assert!(matches!(admission_lock(&ns.root, false), Err(e) if is_contention(&e)));
+        drop(next);
+        assert!(admission_lock(&ns.root, false).is_ok());
+    }
+
     #[test]
     fn frozen_discovery_envelope_is_independent_of_record_schema() {
         let raw = include_bytes!("../tests/fixtures/discovery-v1.json");

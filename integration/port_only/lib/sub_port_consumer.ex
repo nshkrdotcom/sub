@@ -17,8 +17,14 @@ defmodule SubPortConsumer do
           {"/bin/echo", ["consumer"]}
       end
 
-    {:ok, %{output_complete?: true}, %{stdout: stdout}} = run(executable, args)
+    {:ok, direct, %{stdout: stdout, stderr: <<>>}} = run(executable, args)
+    true = direct.output_complete?
+    true = direct.root_exit in [{:code, 0}, {:windows_code, 0}]
+    {:confirmed, _} = direct.cleanup
     "consumer" = String.trim(stdout)
+    {:ok, direct_handle} = Sub.lookup(direct.id)
+    :ok = Sub.forget(direct_handle)
+    {:error, %{code: :not_found}} = Sub.lookup(direct.id)
 
     # An independent packaged consumer must also recover an immutable result
     # using only runtime APIs and the installed executable.
@@ -33,6 +39,8 @@ defmodule SubPortConsumer do
 
     try do
       {:ok, final} = Sub.wait(handle, timeout: 15_000)
+      true = final.output_complete?
+      {:confirmed, _} = final.cleanup
       :ok = Sub.detach(handle)
       {:ok, _} = Sub.attach(handle, state_dir: dir, owner: nil)
       {:ok, ^final} = Sub.wait(handle, timeout: 15_000)
@@ -41,6 +49,11 @@ defmodule SubPortConsumer do
       "consumer" = String.trim(stdout)
       :ok = Sub.ack(handle, :stdout, cursor)
       :ok = Sub.forget(handle)
+
+      {:ok, %{entries: [], diagnostics: diagnostics}} =
+        Sub.recover(state_dir: dir, read_only: true)
+
+      0 = diagnostics["records"]
       File.rm_rf!(dir)
     rescue
       error ->
@@ -55,6 +68,25 @@ defmodule SubPortConsumer do
         reraise(error, __STACKTRACE__)
     end
 
+    :ok
+  end
+
+  @doc "Run the same consumer checks inside an assembled OTP release."
+  def release_smoke! do
+    # The release must use its own installed bytes, not a checkout's build priv.
+    false = Code.ensure_loaded?(Mix)
+    root = System.fetch_env!("RELEASE_ROOT") |> Path.expand()
+    priv = :code.priv_dir(:sub) |> List.to_string() |> Path.expand()
+    relative = Path.relative_to(priv, root)
+    true = Path.type(relative) == :relative and not String.starts_with?(relative, "../")
+    %File.Stat{type: :directory} = File.lstat!(priv)
+    manifest = File.read!(Path.join(priv, "installed-native.json")) |> JSON.decode!()
+    name = manifest["name"]
+    true = is_binary(name) and name == Path.basename(name)
+    %File.Stat{type: :regular, size: size} = File.lstat!(Path.join([priv, "native", name]))
+    ^size = manifest["size"]
+    :ok = smoke!()
+    IO.puts("Standalone port-only consumer release passed (#{manifest["target"]})")
     :ok
   end
 

@@ -763,6 +763,8 @@ mod tests {
             }
         };
         let reply = store.ack(&ack(4))[0].value().unwrap();
+        assert_eq!(reply["status"], "ok");
+        let reply = &reply["result"];
         assert_eq!(reply["ack"], "4");
         assert!(reply.get("terminal_retained_bytes").is_none());
         assert_eq!(store.physical(), 4);
@@ -773,8 +775,12 @@ mod tests {
         })));
         assert!(matches!(rx.try_recv().unwrap(), Event::Final(true, _)));
         let reply = store.ack(&ack(4))[0].value().unwrap();
-        assert_eq!(reply["terminal_retained_bytes"], 4);
+        assert_eq!(reply["status"], "ok");
+        assert_eq!(reply["result"]["ack"], "4");
+        assert_eq!(reply["result"]["terminal_retained_bytes"], 4);
         let reply = store.ack(&ack(8))[0].value().unwrap();
+        assert_eq!(reply["status"], "ok");
+        let reply = &reply["result"];
         assert_eq!(reply["ack"], "8");
         assert_eq!(reply["terminal_retained_bytes"], 0);
         assert_eq!(store.physical(), 0);

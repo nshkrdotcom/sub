@@ -7,6 +7,7 @@ defmodule Sub.Runtime.Namespace do
   def id, do: GenServer.call(__MODULE__, :id)
   def reserve(pid, bytes), do: GenServer.call(__MODULE__, {:reserve, pid, bytes})
   def shrink(pid, bytes), do: GenServer.call(__MODULE__, {:shrink, pid, bytes})
+  def release_terminal(pid), do: GenServer.call(__MODULE__, {:release_terminal, pid})
   @impl true
   def init(_) do
     case Core.capacity(Application.get_env(:sub, :direct_capacity)) do
@@ -38,6 +39,19 @@ defmodule Sub.Runtime.Namespace do
     case s.slots do
       %{^pid => {ref, old, _active}} when bytes >= 0 and bytes <= old ->
         {:reply, :ok, put_in(s.slots[pid], {ref, bytes, false})}
+
+      _ ->
+        {:reply, :ok, s}
+    end
+  end
+
+  # A successful forget retires a confirmed terminal record synchronously.
+  # Active/uncertain sessions still rely on process-down reclamation.
+  def handle_call({:release_terminal, pid}, _from, s) do
+    case s.slots do
+      %{^pid => {ref, _, false}} ->
+        Process.demonitor(ref, [:flush])
+        {:reply, :ok, %{s | slots: Map.delete(s.slots, pid)}}
 
       _ ->
         {:reply, :ok, s}

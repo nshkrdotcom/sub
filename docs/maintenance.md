@@ -100,6 +100,16 @@ Each supported target needs real local tests. From `native`, use Cargo's formatt
 Clippy and locked workspace tests. The independent `integration/port_only` project
 uses the base as a path dependency with `SUB_NATIVE_MODE=source` for checkout tests.
 
+For initial local integration, the independent consumer can be built and tested
+without signing or publishing a package. Compile it with `SUB_NATIVE_MODE=source`,
+then assemble its production OTP release and execute `SubPortConsumer.release_smoke!()`
+through the release launcher from outside the checkout. This checks direct and
+recoverable execution, terminal replay, explicit forgetting and the release-local
+native installation. It does not establish the signed or compiler-free distribution
+contract. On an existing developer checkout, `MIX_DEPS_PATH` can select the already
+fetched base dependency sources; the consumer's own lock and build directory
+remain independent. Do not re-resolve dependencies just to run this check.
+
 The release pipeline consumes actual target-built and signed assets. Manifest
 identity includes package version, source commit, protocol major, target, exact
 size and SHA-256; a qualified release must be backed by target conformance evidence.
@@ -159,6 +169,7 @@ actual payload. This scenario runs once per invocation, not per soak batch.
 A finalized direct session reports remaining retained bytes with a successful
 native ACK, allowing its local admission charge to shrink before the caller
 receives success. An older helper without that observation remains conservative.
+A successful forget also retires an inactive direct admission slot before returning; active or uncertain sessions cannot use this release path.
 The direct memory ring releases empty allocations and compacts excess capacity
 on trimming; allocator and OS resident memory need not immediately fall by the
 same amount.

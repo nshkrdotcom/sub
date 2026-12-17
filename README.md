@@ -63,6 +63,21 @@ If a new checkout has no generated lockfile, resolve it with `cargo generate-loc
 and commit the genuine lockfile. Commit the independent Mix lockfiles after
 `mix deps.get`. Never use fabricated digests or binaries in a release manifest.
 
+For an independent source consumer, run the following from
+`integration/port_only` with `SUB_NATIVE_MODE=source` set in the build environment:
+
+```sh
+mix deps.get
+mix test --warnings-as-errors
+```
+
+In the same project, build a production `mix release` with `MIX_ENV=prod` and
+`SUB_NATIVE_MODE=source`. Run its `sub_port_consumer` launcher (the `.bat` launcher
+on Windows) with `eval 'SubPortConsumer.release_smoke!()'` to exercise the installed
+runtime without Mix. The independent project has its own dependency lock and
+build directory. These checks are for local source integration, not a signed
+release or compiler-free package acceptance.
+
 See [the package README](apps/sub/README.md) for usage and [maintainer notes](docs/maintenance.md)
 for native design, release staging, and qualification.
 
