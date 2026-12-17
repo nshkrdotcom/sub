@@ -28,7 +28,10 @@ defmodule Sub.MixProject do
     ]
   end
 
-  def application, do: [mod: {Sub.Application, []}, extra_applications: [:logger, :crypto]]
+  def application do
+    [mod: {Sub.Application, []},
+     extra_applications: [:logger, :crypto, {:public_key, :optional}, {:ssl, :optional}, {:inets, :optional}]]
+  end
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
   defp guides, do: Path.wildcard(Path.join(__DIR__, "guides/*.md")) |> Enum.map(&Path.relative_to(&1, __DIR__)) |> Enum.sort()

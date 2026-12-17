@@ -34,10 +34,10 @@ defmodule Sub.VMLossTest do
   end
 
   defp external_beam(lock, opts) do
-    payload = :erlang.term_to_binary({F.path(), lock, opts}) |> Base.encode64()
+    payload = inspect({F.path(), lock, opts}, limit: :infinity, printable_limit: :infinity)
     script = """
     {:ok, _} = Application.ensure_all_started(:sub)
-    {exe, lock, opts} = :erlang.binary_to_term(Base.decode64!(#{inspect(payload)}), [:safe])
+    {exe, lock, opts} = #{payload}
     {:ok, h} = Sub.spawn(exe, ["lock-hold", lock], opts)
     read = fn read, cursor, acc ->
       {:ok, r} = Sub.read(h, :stdout, cursor, timeout: 15000)
@@ -51,7 +51,7 @@ defmodule Sub.VMLossTest do
     """
     erl = System.find_executable("erl") || raise "erl not found"
     paths = Enum.flat_map(:code.get_path(), fn p -> ["-pa", List.to_string(p)] end)
-    port = Port.open({:spawn_executable, String.to_charlist(erl)}, [:binary, :use_stdio, :exit_status, :hide, args: ["-noshell"] ++ paths ++ ["-s", "elixir", "start_cli", "-extra", "-e", script]])
+    port = Port.open({:spawn_executable, String.to_charlist(erl)}, [:binary, :use_stdio, :exit_status, :stderr_to_stdout, :hide, args: ["-noshell"] ++ paths ++ ["-s", "elixir", "start_cli", "-extra", "-e", script]])
     on_exit(fn -> if Port.info(port), do: Port.close(port) end)
     await_ready(port, "", System.monotonic_time(:millisecond) + 30_000)
   end
@@ -61,7 +61,7 @@ defmodule Sub.VMLossTest do
       nil ->
         receive do
           {^port, {:data, data}} when byte_size(buffer) + byte_size(data) < 65536 -> await_ready(port, buffer <> data, deadline)
-          {^port, {:exit_status, code}} -> flunk("external BEAM exited before readiness: #{code}")
+          {^port, {:exit_status, code}} -> flunk("external BEAM exited before readiness: #{code}\n#{buffer}")
         after
           max(deadline - System.monotonic_time(:millisecond), 0) -> flunk("external BEAM readiness deadline")
         end

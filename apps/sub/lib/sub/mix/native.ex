@@ -102,6 +102,8 @@ defmodule Sub.Mix.Native do
     end
   end
   defp download!(asset, path) do
+    Mix.ensure_application!(:ssl)
+    Mix.ensure_application!(:inets)
     {:ok, _} = Application.ensure_all_started(:ssl)
     {:ok, _} = Application.ensure_all_started(:inets)
     File.mkdir_p!(Path.dirname(path))

@@ -3,12 +3,49 @@ defmodule Sub.PrerequisitesTest do
   @checker Path.expand("../../scripts/prerequisites.exs", __DIR__)
   Code.require_file(@checker)
   alias Sub.Dev.Prerequisites, as: P
-  @base %{os: {:unix, :linux}, arch: "x86_64-unknown-linux-gnu", wordsize: 8, elixir: "1.20.5", otp: "29", compiled_otp: "29"}
+  @base %{os: {:unix, :linux}, arch: "x86_64-unknown-linux-gnu", wordsize: 8, elixir: "1.20.5", otp: "29", otp_version: "29.1.2", compiled_otp: "29"}
 
   test "old Elixir fails before command execution" do
     assert {:error, message} = P.check(:developer, Map.merge(@base, %{elixir: "1.19.0", run: fn _, _, _ -> flunk("executed an external command") end}))
     assert message =~ "Elixir"
   end
+  test "old OTP runtime reports the observed runtime and compiled releases" do
+    context = Map.merge(@base, %{
+      otp: "28",
+      otp_version: "28.5.1",
+      run: fn _, _, _ -> flunk("executed an external command") end
+    })
+
+    assert {:error, message} = P.check(:developer, context)
+    assert message =~ "OTP runtime >= 29"
+    assert message =~ ~s(OTP runtime "28")
+    assert message =~ "28.5.1"
+    assert message =~ ~s(compiled with OTP "29")
+  end
+
+  test "older Elixir build reports its compiled OTP release" do
+    context = Map.merge(@base, %{
+      compiled_otp: "28",
+      run: fn _, _, _ -> flunk("executed an external command") end
+    })
+
+    assert {:error, message} = P.check(:developer, context)
+    assert message =~ ~s(OTP runtime "29")
+    assert message =~ "29.1.2"
+    assert message =~ ~s(compiled with OTP "28")
+  end
+
+  test "newer Elixir build than the runtime fails before tool execution" do
+    context = Map.merge(@base, %{
+      compiled_otp: "30",
+      run: fn _, _, _ -> flunk("executed an external command") end
+    })
+
+    assert {:error, message} = P.check(:developer, context)
+    assert message =~ "newer OTP major"
+    assert message =~ ~s(compiled with OTP "30")
+  end
+
   test "missing Rustup fails closed" do
     assert {:error, message} = P.check(:developer, Map.merge(@base, %{find: fn _ -> nil end, run: fn _, _, _ -> flunk("executed an external command") end}))
     assert message =~ "rustup"

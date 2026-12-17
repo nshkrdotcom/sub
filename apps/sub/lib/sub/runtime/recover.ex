@@ -1,4 +1,5 @@
 defmodule Sub.Runtime.Recover do
+  import Kernel, except: [inspect: 1, inspect: 2]
   @moduledoc false
   alias Sub.Contract.{Error, Handle, RecoveryReport}
   alias Sub.{Core, Transport}

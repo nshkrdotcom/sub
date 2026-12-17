@@ -1,5 +1,6 @@
 defmodule Sub.Test.Fixture do
   @moduledoc false
+  use Boundary, top_level?: true, type: :strict, deps: [Sub, ExUnit], exports: []
   import ExUnit.Assertions
   alias Sub.Contract.{Error, ReadResult}
   def path do

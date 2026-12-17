@@ -10,5 +10,10 @@ defmodule Sub.Core.Recovery do
       freshness: if(outcome in [:running, :finished], do: :authoritative, else: :stale), cleanup: Result.cleanup(get_in(snapshot || %{}, ["cleanup"])), attachment: :detached}
   end
   defp decode(nil), do: nil
-  defp decode(v), do: case Base.decode16(v, case: :lower) do {:ok,b} -> b; :error -> nil end
+  defp decode(v) do
+    case Base.decode16(v, case: :lower) do
+      {:ok, b} -> b
+      :error -> nil
+    end
+  end
 end

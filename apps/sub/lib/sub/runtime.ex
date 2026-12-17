@@ -1,4 +1,5 @@
 defmodule Sub.Runtime do
+  import Kernel, except: [spawn: 3]
   @moduledoc false
   use Boundary, type: :strict, deps: [Sub.Contract, Sub.Core, Sub.Transport], exports: []
   alias Sub.Contract.{Capabilities, Error, Handle, RecoveryEntry}
@@ -129,20 +130,39 @@ defmodule Sub.Runtime do
     with {:ok, timeout} <- timeout(opts),
          dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir)),
          {:ok, report} <- Recover.report(dir, timeout) do
-      entries = Enum.map(report.entries, fn entry ->
-        if entry.outcome in [:running, :finished] and entry.incarnation do
-          h = %Handle{namespace: report.namespace, id: entry.id, incarnation: entry.incarnation}
-          case attach(h, Keyword.merge(opts, state_dir: dir, owner: nil)) do
-            {:ok, status} -> %{entry | snapshot: status, attachment: :attached}
-            {:error, e} -> %{entry | outcome: :unreachable, reason: e.code, freshness: :stale}
-          end
-        else
-          entry
-        end
-      end)
+      entries = Enum.map(report.entries, &recover_entry(&1, report.namespace, dir, opts, timeout))
       {:ok, %{report | entries: entries}}
     end
   end
+  defp recover_entry(%RecoveryEntry{outcome: outcome, id: id, incarnation: inc} = entry, namespace, dir, opts, timeout)
+       when outcome in [:running, :finished, :unreachable] and is_binary(id) and is_binary(inc) do
+    h = %Handle{namespace: namespace, id: id, incarnation: inc}
+
+    # A local controller or retained reader may itself hold the session lock.
+    # Query its authenticated connection before attempting any replacement attach.
+    case call(h, :recovery_observation, timeout) do
+      {:ok, status} -> recover_observed(entry, status)
+      {:error, _} when outcome in [:running, :finished] ->
+        case attach(h, Keyword.merge(opts, state_dir: dir, owner: nil)) do
+          {:ok, status} -> recover_observed(entry, status)
+          {:error, e} -> %{entry | outcome: :unreachable, reason: e.code, freshness: :stale}
+        end
+      {:error, _} -> entry
+    end
+  end
+  defp recover_entry(entry, _namespace, _dir, _opts, _timeout), do: entry
+
+  defp recover_observed(entry, %Sub.Contract.Status{} = status) do
+    {outcome, reason} = case status do
+      %{phase: :finalized, final: %Sub.Contract.Result{}} -> {:finished, nil}
+      %{phase: phase} when phase in [:running, :finalizing] -> {:running, nil}
+      _ -> {:outcome_unknown, :preparing}
+    end
+
+    %{entry | outcome: outcome, reason: reason, snapshot: status, result: status.final,
+      freshness: status.freshness, cleanup: status.cleanup, attachment: :attached}
+  end
+
   def monitor_call(ref, op) do
     case Registry.lookup(@registry, {:monitor, ref}) do
       [{_, h}] -> call(h, op)

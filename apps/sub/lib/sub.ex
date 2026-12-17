@@ -7,7 +7,14 @@ defmodule Sub do
   capabilities. Read and acknowledge captured channels independently.
   """
   import Kernel, except: [spawn: 3]
-  use Boundary, type: :strict, deps: [Sub.Contract, Sub.Runtime], exports: []
+  use Boundary,
+    type: :strict,
+    deps: [],
+    exports: [Contract.Handle, Contract.SpawnSpec, Contract.Capabilities,
+              Contract.Error, Contract.Event, Contract.Result, Contract.Cursor,
+              Contract.Transport, Contract.ReadResult, Contract.WriteReceipt,
+              Contract.WriteStatus, Contract.Status, Contract.RecoveryEntry,
+              Contract.RecoveryReport, Contract.Stats]
   alias Sub.Contract.{Capabilities, Error, Handle, ReadResult, Result, Status, WriteReceipt, WriteStatus, Stats, RecoveryEntry, RecoveryReport}
   alias Sub.Runtime
   @type handle :: Handle.t()

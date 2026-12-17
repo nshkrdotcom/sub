@@ -21,8 +21,16 @@ defmodule Sub.RecoveryTest do
     assert F.read_all(h, :stderr) == bytes
     assert {:ok, result} = Sub.wait(h, timeout: 10_000)
     assert result.incarnation == h.incarnation
+    assert {:ok, before_recovery} = Sub.status(h)
     assert {:ok, report} = Sub.recover(state_dir: dir, takeover: true)
-    assert Enum.any?(report.entries, &(&1.id == h.id and &1.outcome == :finished))
+    assert [entry] = Enum.filter(report.entries, &(&1.id == h.id))
+    assert entry.outcome == :finished
+    assert entry.result == result
+    assert entry.freshness == :authoritative
+    assert entry.attachment == :attached
+    assert {:ok, after_recovery} = Sub.status(h)
+    assert after_recovery.attachment_epoch == before_recovery.attachment_epoch
+    assert after_recovery.cleanup == result.cleanup
   end
 
   test "stable ID collision does not launch a second process" do

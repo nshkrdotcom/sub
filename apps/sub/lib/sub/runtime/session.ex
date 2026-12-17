@@ -69,6 +69,13 @@ defmodule Sub.Runtime.Session do
     s = if s.lifetime == :recover, do: disconnect(s), else: s
     {:ok, s, false}
   end
+  defp perform(:recovery_observation, timeout, _, %{lifetime: :recover, conn: conn} = s) when not is_nil(conn) do
+    case status(s, timeout) do
+      {{:ok, snap}, s, false} -> {{:ok, snap}, adopt(s, nil), false}
+      other -> other
+    end
+  end
+  defp perform(:recovery_observation, _, _, s), do: {{:error, Error.new(:not_found, :recover)}, s, false}
   defp perform(:status, timeout, _, s), do: status(s, timeout)
   defp perform({:write, bytes, opts}, timeout, _, s) do
     op = Keyword.get(opts, :op_id, :crypto.strong_rand_bytes(16))

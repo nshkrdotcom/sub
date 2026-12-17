@@ -1,4 +1,5 @@
 defmodule Sub.Contract.Result do
+  import Kernel, except: [exit: 1]
   @moduledoc "Immutable root, cleanup and stream outcomes. A zero exit code alone does not imply complete output."
   defstruct [:id, :incarnation, :root_exit, :termination_reason, :started_at_wall_ms,
              :finished_at_wall_ms, :elapsed_ms, :stream_summaries, :containment_requested,

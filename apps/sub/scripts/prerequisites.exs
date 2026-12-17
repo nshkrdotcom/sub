@@ -5,7 +5,7 @@ defmodule Sub.Dev.Prerequisites do
   def check!(profile \\ :developer) do
     case check(profile, %{}) do
       {:ok, report} ->
-        Mix.shell().info("sub prerequisites: #{report.target}, Elixir #{report.elixir}, OTP #{report.otp}, Rust #{report.rust}")
+        Mix.shell().info("sub prerequisites: #{report.target}, Elixir #{report.elixir}, #{otp_description(report.otp, report.otp_version, report.compiled_otp)}, Rust #{report.rust}")
         :ok
       {:error, reason} -> Mix.raise("sub prerequisites failed: #{reason}")
     end
@@ -24,12 +24,13 @@ defmodule Sub.Dev.Prerequisites do
     elixir = Map.get(context, :elixir, System.version())
     otp = Map.get(context, :otp, List.to_string(:erlang.system_info(:otp_release)))
     compiled_otp = Map.get(context, :compiled_otp, System.build_info()[:otp_release])
+    otp_version = Map.get_lazy(context, :otp_version, fn -> installed_otp_version(otp) end)
     root = Map.get(context, :workspace, workspace())
     run = Map.get(context, :run, &command/3)
     find = Map.get(context, :find, &System.find_executable/1)
     with {:ok, target} <- target(os, arch, wordsize),
-         true <- Version.match?(elixir, ">= 1.20.0") or {:error, "Elixir >= 1.20.0 is required"},
-         true <- otp_major(otp) >= 29 and otp_major(compiled_otp) >= 29 and otp_major(compiled_otp) <= otp_major(otp) or {:error, "OTP >= 29 and compatible Elixir build required"},
+         true <- Version.match?(elixir, ">= 1.20.0") or {:error, "Elixir >= 1.20.0 is required; detected #{elixir}"},
+         :ok <- check_otp(otp, otp_version, compiled_otp),
          true <- is_binary(root) or {:error, "native workspace not found"},
          {:ok, pin} <- pin(root),
          rustup when is_binary(rustup) <- find.("rustup") || {:error, "rustup is missing from PATH"},
@@ -42,13 +43,48 @@ defmodule Sub.Dev.Prerequisites do
          true <- String.starts_with?(cargo, "cargo #{pin} ") or {:error, "pinned Cargo version mismatch"},
          :ok <- components(profile, rustup, toolchain, run),
          :ok <- probe(rustup, toolchain, run, os) do
-      {:ok, %{target: target, elixir: elixir, otp: otp, rust: pin, toolchain: toolchain, rustup: rustup, workspace: root}}
+      {:ok, %{target: target, elixir: elixir, otp: otp, otp_version: otp_version, compiled_otp: compiled_otp, rust: pin, toolchain: toolchain, rustup: rustup, workspace: root}}
     else
       {:error, reason} -> {:error, reason}
       _ -> {:error, "unable to verify native build environment"}
     end
   rescue
     e -> {:error, "checker could not complete (#{inspect(e.__struct__)})"}
+  end
+
+  defp installed_otp_version(otp) do
+    path = Path.join([to_string(:code.root_dir()), "releases", to_string(otp), "OTP_VERSION"])
+
+    case File.read(path) do
+      {:ok, contents} ->
+        version = String.trim(contents)
+        if version == "", do: nil, else: version
+
+      {:error, _} ->
+        nil
+    end
+  end
+
+  defp otp_description(otp, version, compiled_otp) do
+    "OTP runtime #{inspect(otp)} (installed version #{version || "unavailable"}); Elixir compiled with OTP #{inspect(compiled_otp)}"
+  end
+
+  defp check_otp(otp, version, compiled_otp) do
+    observed = otp_description(otp, version, compiled_otp)
+
+    cond do
+      otp_major(otp) < 29 ->
+        {:error, "OTP runtime >= 29 is required; #{observed}"}
+
+      otp_major(compiled_otp) < 29 ->
+        {:error, "Elixir build OTP >= 29 is required by this checker; #{observed}"}
+
+      otp_major(compiled_otp) > otp_major(otp) ->
+        {:error, "Elixir was compiled with a newer OTP major than the running VM; #{observed}"}
+
+      true ->
+        :ok
+    end
   end
 
   defp otp_major(v) do
