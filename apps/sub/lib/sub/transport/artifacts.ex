@@ -101,7 +101,10 @@ defmodule Sub.Transport.Artifacts do
          true <- byte_size(binary) == size,
          true <- Base.encode16(:crypto.hash(:sha256, binary), case: :lower) == pin["sha256"],
          remaining when remaining > 0 <- deadline - System.monotonic_time(:millisecond),
-         {:ok, raw} <- command(path, ["version"], min(remaining, 5000)),
+         {:ok, raw} <-
+           Sub.NativeCommand.run_without_receipt(path, ["version"], min(remaining, 5000),
+             env: helper_env()
+           ),
          :ok <- verify_version(raw, pin["version"]) do
       {:ok, path}
     else
