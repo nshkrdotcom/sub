@@ -153,8 +153,14 @@ fn workload() {
 }
 
 fn creator() {
-    let mut env = std::env::vars().collect::<BTreeMap<_, _>>();
+    // This fixture launches an absolute executable and needs only its role,
+    // witness and (on Windows) SystemRoot. Ambient Windows drive entries
+    // such as =C: are not valid keys in a native Spec.
+    let mut env = BTreeMap::<String, String>::new();
     env.insert(ROLE.into(), "workload".into());
+    env.insert(WITNESS.into(), std::env::var(WITNESS).unwrap());
+    #[cfg(windows)]
+    env.insert("SystemRoot".into(), std::env::var("SystemRoot").unwrap());
     let spec: Spec = serde_json::from_value(json!({
         "executable":std::env::current_exe().unwrap(),
         "args":["--exact",TEST,"--nocapture"],"cwd":std::env::current_dir().unwrap(),
