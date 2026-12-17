@@ -14,5 +14,7 @@ sub-guardian-core.workspace = true
 sub-platform.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

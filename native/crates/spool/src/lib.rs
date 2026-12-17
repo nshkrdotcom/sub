@@ -172,34 +172,36 @@ fn fault_at(stage: PublicationFault) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 mod disk {
     use super::{checked_file, err, invalid};
+    use rustix::{
+        fs::{self as rx, AtFlags, Mode, OFlags},
+        io::Errno,
+        process::geteuid,
+    };
     use std::{
-        ffi::{CString, OsStr, OsString},
+        ffi::{OsStr, OsString},
         fs::{self, File},
         io,
         os::{
-            fd::{AsRawFd, FromRawFd},
+            fd::AsRawFd,
             unix::{ffi::OsStrExt, fs::MetadataExt},
         },
         path::{Component, Path, PathBuf},
     };
 
-    fn name(n: &OsStr) -> io::Result<CString> {
-        if n.is_empty() || n.as_bytes().contains(&b'/') || n == "." || n == ".." {
+    fn name(n: &OsStr) -> io::Result<&OsStr> {
+        if n.is_empty()
+            || n.as_bytes().contains(&b'/')
+            || n.as_bytes().contains(&0)
+            || n == "."
+            || n == ".."
+        {
             return Err(invalid());
         }
-        CString::new(n.as_bytes()).map_err(|_| invalid())
-    }
-    fn owned(fd: libc::c_int) -> io::Result<File> {
-        if fd < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            // SAFETY: successful open/openat returns a unique descriptor.
-            Ok(unsafe { File::from_raw_fd(fd) })
-        }
+        Ok(n)
     }
     fn check_dir(f: &File, private: bool) -> io::Result<()> {
         let m = f.metadata()?;
-        let uid = unsafe { libc::geteuid() };
+        let uid = geteuid().as_raw();
         let mode = m.mode();
         let unsafe_permissions = if private {
             m.uid() != uid || mode & 0o077 != 0
@@ -214,14 +216,13 @@ mod disk {
         }
         Ok(())
     }
-    fn open_dir_at(parent: &File, n: &CString, private: bool) -> io::Result<File> {
-        let f = owned(unsafe {
-            libc::openat(
-                parent.as_raw_fd(),
-                n.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        })?;
+    fn open_dir_at(parent: &File, n: &OsStr, private: bool) -> io::Result<File> {
+        let f = File::from(rx::openat(
+            parent,
+            n,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
         check_dir(&f, private)?;
         Ok(f)
     }
@@ -230,16 +231,15 @@ mod disk {
         if components.next() != Some(Component::RootDir) {
             return Err(invalid());
         }
-        let mut f = owned(unsafe {
-            libc::open(
-                c"/".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        })?;
+        let mut f = File::from(rx::open(
+            "/",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
         check_dir(&f, false)?;
         for component in components {
             match component {
-                Component::Normal(n) => f = open_dir_at(&f, &name(n)?, false)?,
+                Component::Normal(n) => f = open_dir_at(&f, name(n)?, false)?,
                 _ => return Err(invalid()),
             }
         }
@@ -249,17 +249,14 @@ mod disk {
         }
         Ok(f)
     }
-    fn parent(p: &Path, private: bool) -> io::Result<(File, CString)> {
+    fn parent(p: &Path, private: bool) -> io::Result<(File, &OsStr)> {
         Ok((
             directory(p.parent().ok_or_else(invalid)?, private)?,
             name(p.file_name().ok_or_else(invalid)?)?,
         ))
     }
     fn check_local(f: &File) -> io::Result<()> {
-        let mut info: libc::statfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatfs(f.as_raw_fd(), &mut info) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let info = rx::fstatfs(f)?;
         // Local Linux filesystems with native Unix permission and locking
         // semantics. Do not accept remote mounts or arbitrary FUSE providers.
         match info.f_type as u32 {
@@ -273,7 +270,7 @@ mod disk {
     pub fn check_ancestry(p: &Path) -> io::Result<()> {
         // The last component may not exist. Resolve its parent safely first.
         let (d, n) = parent(p, false)?;
-        match open_dir_at(&d, &n, true) {
+        match open_dir_at(&d, n, true) {
             Ok(f) => check_local(&f),
             Err(e) if e.kind() == io::ErrorKind::NotFound => check_local(&d),
             Err(e) => Err(e),
@@ -282,15 +279,12 @@ mod disk {
     pub fn private_dir(p: &Path, exclusive: bool) -> io::Result<()> {
         let (d, n) = parent(p, false)?;
         check_local(&d)?;
-        if unsafe { libc::mkdirat(d.as_raw_fd(), n.as_ptr(), 0o700) } != 0 {
-            let e = io::Error::last_os_error();
-            if exclusive || e.kind() != io::ErrorKind::AlreadyExists {
-                return Err(e);
-            }
-        } else {
-            d.sync_all()?;
+        match rx::mkdirat(&d, n, Mode::RWXU) {
+            Ok(()) => d.sync_all()?,
+            Err(Errno::EXIST) if !exclusive => {}
+            Err(e) => return Err(e.into()),
         }
-        check_local(&open_dir_at(&d, &n, true)?)
+        check_local(&open_dir_at(&d, n, true)?)
     }
     pub fn check_private_dir(p: &Path) -> io::Result<()> {
         check_local(&directory(p, true)?)
@@ -299,60 +293,39 @@ mod disk {
         let d = directory(p, true)?;
         fs2::statvfs(fd_path(&d))
     }
-    fn open_file_at(d: &File, n: &CString, create: bool, exclusive: bool) -> io::Result<File> {
-        let flags = libc::O_RDWR
-            | libc::O_NOFOLLOW
-            | libc::O_CLOEXEC
-            | libc::O_NONBLOCK
-            | if create || exclusive {
-                libc::O_CREAT
-            } else {
-                0
-            }
-            | if exclusive { libc::O_EXCL } else { 0 };
-        checked_file(owned(unsafe {
-            libc::openat(d.as_raw_fd(), n.as_ptr(), flags, 0o600)
-        })?)
+    fn open_file_at(d: &File, n: &OsStr, create: bool, exclusive: bool) -> io::Result<File> {
+        let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        if create || exclusive {
+            flags |= OFlags::CREATE;
+        }
+        if exclusive {
+            flags |= OFlags::EXCL;
+        }
+        checked_file(File::from(rx::openat(
+            d,
+            n,
+            flags,
+            Mode::RUSR | Mode::WUSR,
+        )?))
     }
     pub fn record(p: &Path, create: bool, exclusive: bool) -> io::Result<File> {
         let (d, n) = parent(p, true)?;
-        open_file_at(&d, &n, create, exclusive)
+        open_file_at(&d, n, create, exclusive)
     }
-    fn exists_at(d: &File, n: &CString) -> io::Result<bool> {
-        let mut info: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe {
-            libc::fstatat(
-                d.as_raw_fd(),
-                n.as_ptr(),
-                &mut info,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } == 0
-        {
-            Ok(true)
-        } else {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::NotFound {
-                Ok(false)
-            } else {
-                Err(e)
-            }
+    fn exists_at(d: &File, n: &OsStr) -> io::Result<bool> {
+        match rx::statat(d, n, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(e) => Err(e.into()),
         }
     }
     pub fn exists(p: &Path) -> io::Result<bool> {
         let (d, n) = parent(p, true)?;
-        exists_at(&d, &n)
-    }
-    fn unlink_at(d: &File, n: &CString) -> io::Result<()> {
-        if unsafe { libc::unlinkat(d.as_raw_fd(), n.as_ptr(), 0) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        exists_at(&d, n)
     }
     pub fn remove_file(p: &Path) -> io::Result<()> {
         let (d, n) = parent(p, true)?;
-        unlink_at(&d, &n)
+        rx::unlinkat(&d, n, AtFlags::empty()).map_err(Into::into)
     }
     pub fn sync_dir(p: &Path) -> io::Result<()> {
         directory(p, true)?.sync_all()
@@ -379,14 +352,14 @@ mod disk {
     pub fn atomic(p: &Path, temp: &Path, data: &[u8]) -> io::Result<()> {
         use std::io::Write;
         let (d, target) = parent(p, true)?;
-        if exists_at(&d, &target)? {
+        if exists_at(&d, target)? {
             // Publication must not overwrite an unsafe or substituted record.
-            drop(open_file_at(&d, &target, false, false)?);
+            drop(open_file_at(&d, target, false, false)?);
         }
         let tmp = name(temp.file_name().ok_or_else(invalid)?)?;
         #[cfg(test)]
         super::fault_at(super::PublicationFault::Create)?;
-        let mut f = open_file_at(&d, &tmp, true, true)?;
+        let mut f = open_file_at(&d, tmp, true, true)?;
         let result = (|| {
             #[cfg(test)]
             super::fault_at(super::PublicationFault::Write)?;
@@ -397,18 +370,13 @@ mod disk {
             drop(f);
             #[cfg(test)]
             super::fault_at(super::PublicationFault::Replace)?;
-            if unsafe {
-                libc::renameat(d.as_raw_fd(), tmp.as_ptr(), d.as_raw_fd(), target.as_ptr())
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+            rx::renameat(&d, tmp, &d, target)?;
             #[cfg(test)]
             super::fault_at(super::PublicationFault::AfterReplace)?;
             d.sync_all()
         })();
         if result.is_err() {
-            let _ = unlink_at(&d, &tmp);
+            let _ = rx::unlinkat(&d, tmp, AtFlags::empty());
         }
         result
     }
@@ -416,21 +384,11 @@ mod disk {
         let (from, source) = parent(p, true)?;
         let (to, target) = parent(dst, true)?;
         // Open and verify the actual session directory before moving it.
-        let _session = open_dir_at(&from, &source, true)?;
-        if exists_at(&to, &target)? {
+        let _session = open_dir_at(&from, source, true)?;
+        if exists_at(&to, target)? {
             return Err(err("quota_exceeded"));
         }
-        if unsafe {
-            libc::renameat(
-                from.as_raw_fd(),
-                source.as_ptr(),
-                to.as_raw_fd(),
-                target.as_ptr(),
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        rx::renameat(&from, source, &to, target)?;
         from.sync_all()?;
         to.sync_all()?;
         // Rust's Unix remove_dir_all uses descriptor-relative, no-follow
@@ -2075,6 +2033,50 @@ mod tests {
         assert_eq!(record.secret, secret);
         reopened.forget(&id, &incarnation).unwrap();
         assert!(reopened.entries().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn descriptor_relative_records_preserve_flags_and_native_errors() {
+        use rustix::io::fcntl_getfd;
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let path = ns.root.join("record-test");
+        let file = disk::record(&path, true, true).unwrap();
+        assert!(
+            fcntl_getfd(&file)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        assert!(
+            rustix::fs::fcntl_getfl(&file)
+                .unwrap()
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            disk::record(&path, true, true).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        drop(file);
+        disk::remove_file(&path).unwrap();
+        assert!(!disk::exists(&path).unwrap());
+        assert_eq!(
+            disk::record(&path, false, false).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        symlink(ns.root.join("absent-target"), &path).unwrap();
+        assert!(disk::exists(&path).unwrap());
+        assert_eq!(
+            disk::record(&path, false, false)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ELOOP)
+        );
+        disk::remove_file(&path).unwrap();
+        assert!(!ns.root.join("absent-target").exists());
     }
 
     #[test]
