@@ -341,45 +341,20 @@ pub fn listen(mut listener: sub_ipc::Listener, identity: Identity, tx: SyncSende
         }
     });
 }
-fn maintenance_request(kind: u8) -> bool {
-    matches!(
-        kind,
-        HELLO | AUTH | SNAPSHOT | CREDIT | ACK | EVENT_ACK | KILL | PING
-    )
-}
-
-pub fn relay(mut s: sub_ipc::Stream, maintenance_only: bool) -> io::Result<()> {
+pub fn relay(mut s: sub_ipc::Stream) -> io::Result<()> {
     let input = stdin_frames();
     let mut output = io::stdout().lock();
     let mut outstanding: Option<(u64, Instant)> = None;
     loop {
         if outstanding.is_none() {
             if let Some(f) = poll_stdin(&input, Duration::from_millis(1))? {
-                if maintenance_only && !maintenance_request(f.kind) {
-                    f.error("unsupported_capability", "request", "never")
-                        .write(&mut output)?;
-                    continue;
-                }
                 write_local(&mut *s, &f, Instant::now() + FRAME_TIMEOUT)?;
                 outstanding = Some((f.request, Instant::now() + REPLY_TIMEOUT + FRAME_TIMEOUT));
             }
         } else if outstanding.is_some_and(|(_, deadline)| Instant::now() >= deadline) {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        if let Some(mut response) = poll_local(&mut *s, FENCE_POLL)? {
-            if maintenance_only && matches!(response.kind, ATTACHED | SNAPSHOT_REPLY | EVENT) {
-                let mut value = response.value()?;
-                let summary = match response.kind {
-                    ATTACHED => &mut value["state_summary"],
-                    EVENT => &mut value["snapshot"],
-                    _ => &mut value,
-                };
-                summary
-                    .as_object_mut()
-                    .ok_or_else(invalid)?
-                    .insert("maintenance_only".into(), json!(true));
-                response = Frame::json(response.kind, response.request, response.epoch, value);
-            }
+        if let Some(response) = poll_local(&mut *s, FENCE_POLL)? {
             let terminal = outstanding.is_some_and(|(request, _)| response.request == request)
                 && !matches!(response.kind, OUTPUT | GAP | EVENT | STREAM_END);
             response.write(&mut output)?;

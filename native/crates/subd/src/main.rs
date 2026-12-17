@@ -20,7 +20,7 @@ use storage::{Output, Reply, Worker};
 use sub_guardian_core::{EventWindow, Input, Lifecycle, Phase, Transition};
 use sub_platform::{ManagedChild, Spec, VmWatch};
 use sub_protocol::*;
-use sub_spool::{ArtifactIdentity, Capacity, Discovery, Manifest, Namespace, Session};
+use sub_spool::{ArtifactIdentity, Capacity, Manifest, Namespace, Session};
 
 #[derive(Clone)]
 struct Identity {
@@ -36,14 +36,6 @@ impl Identity {
             id: m.session_id.clone(),
             incarnation: m.incarnation.clone(),
             secret: Some(fixed::<32>(&Value::String(m.secret.clone()))?),
-        })
-    }
-    fn from_discovery(d: &Discovery) -> io::Result<Self> {
-        Ok(Self {
-            namespace: d.namespace_id.clone(),
-            id: d.session_id.clone(),
-            incarnation: d.incarnation.clone(),
-            secret: Some(fixed::<32>(&json!(d.secret))?),
         })
     }
     fn public(&self) -> Value {
@@ -1708,62 +1700,6 @@ fn launch() -> io::Result<()> {
 }
 const INSPECT_PAGE: usize = 16;
 
-fn incompatible(e: &io::Error) -> bool {
-    e.to_string() == "incompatible_manifest"
-}
-
-fn incompatible_discovery(ns: &Namespace, id: &str) -> io::Result<(Discovery, bool)> {
-    let (d, held) = ns.discover(id)?;
-    if d.schema == 1 || d.endpoint != sub_ipc::endpoint(&ns.root, id, &d.incarnation) {
-        return Err(invalid());
-    }
-    Ok((d, held))
-}
-
-fn inspect_incompatible(
-    ns: &Namespace,
-    id: &str,
-    targeted: bool,
-    deadline: Instant,
-) -> io::Result<Value> {
-    let (d, held) = incompatible_discovery(ns, id)?;
-    let identity = Identity::from_discovery(&d)?;
-    let mut entry = identity.public();
-    entry["artifact"] = json!(d.artifact);
-    entry["outcome"] = json!("unreachable");
-    entry["reason"] = json!("incompatible_manifest");
-    // A future storage schema cannot establish terminal evidence by itself.
-    // Its pinned decoder is required even if the lifetime lock is held by a
-    // retained reader. An authenticated live snapshot is independent evidence.
-    if d.phase == "finalized" {
-        entry["reason"] = json!("compatible_helper_required");
-    } else if held
-        && Instant::now() < deadline
-        && let Ok(mut snapshot) = connection::inspect_live(
-            &identity,
-            &d.endpoint,
-            deadline.min(Instant::now() + Duration::from_secs(1)),
-        )
-    {
-        entry["outcome"] = json!(if matches!(
-            snapshot["phase"].as_str(),
-            Some("running" | "finalizing")
-        ) && !snapshot["pid"].is_null()
-        {
-            "running"
-        } else {
-            "outcome_unknown"
-        });
-        entry["reason"] = json!("maintenance_only");
-        snapshot["maintenance_only"] = json!(true);
-        entry["snapshot"] = snapshot;
-    }
-    if targeted {
-        entry["secret"] = json!(d.secret);
-    }
-    Ok(entry)
-}
-
 fn inspect_entry(ns: &Namespace, id: &str, targeted: bool, deadline: Instant) -> io::Result<Value> {
     match ns.inspect(id) {
         Ok((mut m, mut outcome)) => {
@@ -1837,19 +1773,9 @@ fn inspect_entry(ns: &Namespace, id: &str, targeted: bool, deadline: Instant) ->
             }
             Ok(e)
         }
-        Err(e) if incompatible(&e) => match inspect_incompatible(ns, id, targeted, deadline) {
-            Ok(entry) => Ok(entry),
-            Err(e)
-                if sub_spool::is_contention(&e) || e.kind() == io::ErrorKind::PermissionDenied =>
-            {
-                Ok(
-                    json!({"session_id":id,"outcome":"unreachable","reason":"inspection_unavailable"}),
-                )
-            }
-            Err(_) => {
-                Ok(json!({"session_id":id,"outcome":"outcome_unknown","reason":"manifest_corrupt"}))
-            }
-        },
+        Err(e) if e.to_string() == "incompatible_manifest" => {
+            Ok(json!({"session_id":id,"outcome":"outcome_unknown","reason":"protocol_mismatch"}))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound && targeted => Err(e),
         Err(e) if sub_spool::is_contention(&e) || e.kind() == io::ErrorKind::PermissionDenied => {
             Ok(json!({"session_id":id,"outcome":"unreachable","reason":"inspection_unavailable"}))
@@ -2006,66 +1932,22 @@ fn forget() -> io::Result<()> {
         if !v["namespace_id"].is_null() && v["namespace_id"] != ns.id {
             return Err(invalid());
         }
-        match ns.forget(id, inc) {
-            Ok(()) => Ok(None),
-            Err(e) if incompatible(&e) => {
-                let (d, held) = incompatible_discovery(&ns, id)?;
-                if held {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                if d.incarnation != inc || d.phase != "finalized" {
-                    return Err(e);
-                }
-                Ok(Some(d.artifact.ok_or_else(invalid)?))
-            }
-            Err(e) => Err(e),
-        }
+        ns.forget(id, inc)
     })();
     match result {
-        Ok(None) => f.reply(json!({})).write(io::stdout().lock()),
-        Ok(Some(artifact)) => helper_required(&f, &artifact).write(io::stdout().lock()),
+        Ok(()) => f.reply(json!({})).write(io::stdout().lock()),
         Err(e) => admin_error(&f, &e).write(io::stdout().lock()),
     }
 }
-fn helper_required(f: &Frame, artifact: &ArtifactIdentity) -> Frame {
-    Frame::json(
-        REPLY,
-        f.request,
-        f.epoch,
-        json!({"status":"error","error":{
-        "code":"compatible_helper_required","stage":"artifact","retry":"safe",
-        "detail":{"artifact":artifact}}}),
-    )
-}
 
 enum BridgeRoute {
-    Live(sub_ipc::Stream, bool),
+    Live(sub_ipc::Stream),
     Retained(Box<Session>),
-    RequiresHelper(ArtifactIdentity, String),
 }
 
 fn bridge_route(state: &Path, id: &str, inc: &str, deadline: Instant) -> io::Result<BridgeRoute> {
     let ns = Namespace::open_existing(state)?;
-    let (m, outcome) = match ns.inspect(id) {
-        Ok(record) => record,
-        Err(e) if incompatible(&e) => {
-            let (d, held) = incompatible_discovery(&ns, id)?;
-            if d.incarnation != inc {
-                return Err(invalid());
-            }
-            if d.phase == "finalized" {
-                return Ok(BridgeRoute::RequiresHelper(
-                    d.artifact.ok_or_else(invalid)?,
-                    d.namespace_id,
-                ));
-            }
-            if !held {
-                return Err(io::ErrorKind::NotConnected.into());
-            }
-            return connect_bridge(&d.endpoint, deadline, true);
-        }
-        Err(e) => return Err(e),
-    };
+    let (m, outcome) = ns.inspect(id)?;
     if m.incarnation != inc || m.endpoint != sub_ipc::endpoint(&ns.root, id, inc) {
         return Err(invalid());
     }
@@ -2082,20 +1964,16 @@ fn bridge_route(state: &Path, id: &str, inc: &str, deadline: Instant) -> io::Res
         // A free lifetime lock and nonterminal manifest cannot serve requests.
         return Err(io::ErrorKind::NotConnected.into());
     }
-    connect_bridge(&m.endpoint, deadline, false)
+    connect_bridge(&m.endpoint, deadline)
 }
 
-fn connect_bridge(
-    endpoint: &str,
-    deadline: Instant,
-    maintenance_only: bool,
-) -> io::Result<BridgeRoute> {
+fn connect_bridge(endpoint: &str, deadline: Instant) -> io::Result<BridgeRoute> {
     let budget = deadline.saturating_duration_since(Instant::now());
     if budget.is_zero() {
         return Err(io::ErrorKind::TimedOut.into());
     }
     match sub_ipc::connect_for(endpoint, budget.min(Duration::from_millis(250))) {
-        Ok(stream) => Ok(BridgeRoute::Live(stream, maintenance_only)),
+        Ok(stream) => Ok(BridgeRoute::Live(stream)),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
         // The endpoint can disappear between observing a held lifetime lock
         // and connecting. Resolve again rather than assuming a final record.
@@ -2110,19 +1988,8 @@ fn bridge(args: &[String]) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let session = loop {
         match bridge_route(&state, id, inc, deadline) {
-            Ok(BridgeRoute::Live(stream, maintenance_only)) => {
-                return connection::relay(stream, maintenance_only);
-            }
-            Ok(BridgeRoute::RequiresHelper(artifact, namespace)) => {
-                let f = bootstrap()?;
-                let v = f.value()?;
-                if v["namespace_id"] != namespace
-                    || v["session_id"] != *id
-                    || v["incarnation"] != *inc
-                {
-                    return Err(invalid());
-                }
-                return helper_required(&f, &artifact).write(io::stdout().lock());
+            Ok(BridgeRoute::Live(stream)) => {
+                return connection::relay(stream);
             }
             Ok(BridgeRoute::Retained(session)) => break *session,
             Err(e) if sub_spool::is_contention(&e) && Instant::now() < deadline => {

@@ -48,7 +48,7 @@ fn main() -> io::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let receipt = matches!(
         args.first().map(String::as_str),
-        Some("version" | "lock-status" | "process-census")
+        Some("version" | "lock-status" | "process-census" | "probe-args")
     ) && args.last().is_some_and(|arg| arg == "--await-receipt");
     if receipt {
         let _ = args.pop();
@@ -94,7 +94,9 @@ fn main() -> io::Result<()> {
                 error.flush()?;
             }
         }
-        Some("args") => println!("{}", serde_json::to_string(&args.collect::<Vec<_>>())?),
+        Some("args" | "probe-args") => {
+            println!("{}", serde_json::to_string(&args.collect::<Vec<_>>())?)
+        }
         Some("env") => println!(
             "{}",
             serde_json::to_string(

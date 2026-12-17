@@ -95,9 +95,8 @@ includes the selected certificate, exact pinned compiler and signing-tool
 sources. Both host and target build products use this directory. The first
 build is a separate cold build; later builds reuse it without routine cleaning.
 Conflicting wrapper and output-directory overrides fail rather than mixing
-caches. A certificate rotation selects a different cache; keep old retained
-recovery decoders byte-identical, even if they can no longer run under a new
-policy. Never re-sign installed, hash-addressed guardians in place.
+caches. A certificate rotation selects a different cache. Never re-sign
+installed, hash-addressed guardians in place.
 
 The current supported Cargo workspace does not contain executable Rust doctests
 or build scripts that independently invoke another compiler to produce PE files.

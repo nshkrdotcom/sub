@@ -381,7 +381,7 @@ impl Drop for NativePeer {
 
 #[cfg(any(target_os = "linux", windows))]
 #[test]
-fn build_pinned_discovery_and_maintenance_relay_preserve_unknown_storage() {
+fn unsupported_storage_rejects_attachment_and_preserves_records() {
     use std::fs;
     struct Root(std::path::PathBuf);
     impl Drop for Root {
@@ -390,7 +390,7 @@ fn build_pinned_discovery_and_maintenance_relay_preserve_unknown_storage() {
         }
     }
     let root =
-        Root(std::env::temp_dir().join(format!("sub-compat-{}", hex::encode(random::<16>()))));
+        Root(std::env::temp_dir().join(format!("sub-schema-{}", hex::encode(random::<16>()))));
     let dir = root.0.to_str().unwrap();
     let id = hex::encode(random::<16>());
     let mut guardian = NativePeer::new(&["guardian"]);
@@ -422,8 +422,8 @@ fn build_pinned_discovery_and_maintenance_relay_preserve_unknown_storage() {
     let mut record = parse_json(&original).unwrap();
     assert_eq!(record["artifact"], *pin);
     assert_eq!(record["lifetime"], "recover");
-    // Synthetic future storage representation, NOT a previous release. The
-    // test guardian is prepared and has accepted no START or storage effect.
+    // Unsupported schema while the prepared guardian owns the lifetime lock.
+    // Discovery must not authorize a connection using unvalidated fields.
     record["schema"] = json!(2);
     record["streams"] = json!({"future_index":"not a v1 stream map"});
     record["snapshot"] = json!("not a v1 snapshot");
@@ -442,11 +442,22 @@ fn build_pinned_discovery_and_maintenance_relay_preserve_unknown_storage() {
         .unwrap();
     assert_eq!(report["status"], "ok");
     let entry = &report["result"]["entries"][0];
-    assert_eq!(entry["artifact"], *pin);
-    assert_eq!(entry["reason"], "maintenance_only");
+    assert_eq!(entry["outcome"], "outcome_unknown");
+    assert_eq!(entry["reason"], "protocol_mismatch");
+    assert!(entry["snapshot"].is_null());
     assert!(entry.get("secret").is_none());
     assert_eq!(fs::read(&path).unwrap(), unknown);
     inspect.await_exit();
+    let rejected = Command::new(env!("CARGO_BIN_EXE_subd"))
+        .args(["bridge", dir, &id, inc])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), unknown);
+    // Restore the valid test record before authenticating and allowing the
+    // prepared guardian to publish its normal no-start result.
+    fs::write(&path, original).unwrap();
 
     let hello = json!({"namespace_id":namespace,"session_id":id,"incarnation":inc,
         "vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),
@@ -465,43 +476,43 @@ fn build_pinned_discovery_and_maintenance_relay_preserve_unknown_storage() {
         json!({"client_proof":proof(&secret,b"SP1/client",&t),"role":"controller"}),
     ));
     assert_eq!(attached.kind, ATTACHED);
-    assert_eq!(
-        attached.value().unwrap()["state_summary"]["maintenance_only"],
-        true
-    );
-    let epoch = attached.epoch;
-    let denied = bridge
-        .call(Frame::json(START, 3, epoch, json!({})))
-        .value()
-        .unwrap();
-    // The actual bridge must reject before the native START validator sees it.
-    assert_eq!(denied["error"]["code"], "unsupported_capability");
     let observed = bridge
-        .call(Frame::json(SNAPSHOT, 4, epoch, json!({})))
+        .call(Frame::json(SNAPSHOT, 3, attached.epoch, json!({})))
         .value()
         .unwrap();
     assert_eq!(observed["phase"], "prepared");
-    assert_eq!(observed["maintenance_only"], true);
     assert!(observed["pid"].is_null());
-    assert_eq!(fs::read(&path).unwrap(), unknown);
     drop(bridge);
     guardian.await_exit(); // confirmed pre-START detach publishes no-start final
 
-    // Unknown terminal storage is not itself terminal/cleanup evidence. A
-    // compatible retained decoder is required; no current-decoder mutation.
+    // Unsupported terminal storage is not terminal or cleanup evidence.
     let mut terminal = parse_json(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(terminal["phase"], "finalized");
     terminal["schema"] = json!(2);
     let unknown = serde_json::to_vec(&terminal).unwrap();
     fs::write(&path, &unknown).unwrap();
-    let mut bridge = NativePeer::new(&["bridge", dir, &id, inc]);
-    let required = bridge
-        .call(Frame::json(HELLO, 1, 0, hello))
+    let rejected = Command::new(env!("CARGO_BIN_EXE_subd"))
+        .args(["bridge", dir, &id, inc])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    let mut inspect = NativePeer::new(&["inspect"]);
+    let report = inspect
+        .call(Frame::json(
+            HELLO,
+            1,
+            0,
+            json!({"state_dir":dir,"session_id":id,"read_only":true}),
+        ))
         .value()
         .unwrap();
-    assert_eq!(required["error"]["code"], "compatible_helper_required");
-    assert_eq!(required["error"]["detail"]["artifact"], *pin);
-    bridge.await_exit();
+    assert_eq!(report["status"], "ok");
+    let entry = &report["result"]["entries"][0];
+    assert_eq!(entry["outcome"], "outcome_unknown");
+    assert_eq!(entry["reason"], "protocol_mismatch");
+    assert!(entry.get("secret").is_none());
+    inspect.await_exit();
     let mut forget = NativePeer::new(&["forget"]);
     let required = forget
         .call(Frame::json(
@@ -512,7 +523,7 @@ fn build_pinned_discovery_and_maintenance_relay_preserve_unknown_storage() {
         ))
         .value()
         .unwrap();
-    assert_eq!(required["error"]["code"], "compatible_helper_required");
+    assert_eq!(required["error"]["code"], "protocol_mismatch");
     forget.await_exit();
     let mut maintain = NativePeer::new(&["maintenance"]);
     let diagnostics = maintain

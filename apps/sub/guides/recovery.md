@@ -27,9 +27,8 @@ and deletion-remnant directories are empty. A conflicting policy returns
 `:capacity_conflict`. The logical budget must accommodate the configured number
 of full live reservations and cannot exceed 64 MiB times the record limit. The
 record limit is at most 1024. The native helper separately accounts for filesystem
-allocation overhead and checks available volume space. A nondefault namespace
-policy requires a helper that understands the policy envelope; older helpers
-must not be used to admit to such a namespace.
+allocation overhead and checks available volume space. Every namespace uses
+one validated JSON identity and capacity record.
 
 `config :sub, direct_capacity: capacity` configures the independent in-memory
 admission policy for the current BEAM at application startup. It neither opens
@@ -99,7 +98,7 @@ terminal evidence on controller disconnect or after 60 seconds without START.
 A new native record contains boot evidence when the platform provides it. A
 validated unlocked nonterminal record with differing boot evidence reports the
 `host_restarted` reason, without claiming cleanup or authorizing a new launch.
-Older records without that evidence retain their conservative classifications.
+Unavailable boot evidence does not establish a restart.
 A live guardian's authenticated observations take precedence over boot evidence.
 
 `Sub.stats/1` includes sampled native queue and output counters. Connected live
@@ -134,37 +133,13 @@ not remove unreferenced tails or unknown files. The report includes
 `ack_reclaimed_bytes` and `ack_reclamation_failures`; read-only inspection never
 performs this reclamation.
 
-## Native build retention and upgrades
+## Native build provenance and schema validation
 
-New recoverable records pin the exact native executable SHA-256, byte size,
-package version, target and maintenance wire version. `Sub.list/1` and recovery
-reports expose this nonsecret identity as `artifact`; older version-one records
-without a build pin remain readable by the version-one decoder. The protected
-secret is not included in public entries.
-
-Before replacing a deployed native executable, retain its verified installed
-bytes with `mix sub.artifacts --retain DIRECTORY`. The directory must be an
-administrator-controlled location outside recovery storage. The task creates a
-target/digest-specific executable (`TARGET/SHA256/subd` or `subd.exe`) and
-emits a JSON descriptor that also pins its package version. Supply
-these descriptors from trusted deployment configuration as a list under the
-`:sub` application's `:retained_native_helpers` key. Each descriptor must have
-exactly the emitted string-key fields, including its absolute `path`. Retain
-these files and descriptors until all active guardians and retained records that
-need them are gone. The selector verifies size, SHA-256, target and the native
-version response before opening a helper; missing, altered and ambiguous
-artifacts fail closed. Recovery never searches for executable paths in records,
-uses a record-supplied URL or downloads an executable at runtime.
-
-The stable discovery fields are interpreted separately from the full record
-schema. For an incompatible live schema, only the authenticated maintenance
-floor is available: status, read/replay, explicit ACK, lifecycle event ACK,
-health and forceful kill. Status marks the restricted connection with
-`maintenance_only?`. Full mutation commands are rejected. If terminal
-storage needs a different decoder, the current native executable requests its
-pinned verified helper before authentication or mutation; that helper alone may
-interpret and update its storage. Without the helper, the outcome remains
-unavailable, bytes stay charged, and no current-decoder reclamation or relaunch
-is attempted. Keep the helper directory and its parent directories protected
-against modification by untrusted users. This is an operational trust boundary,
-not a mechanism for trusting arbitrary executable content from a manifest.
+Recoverable records include the native executable SHA-256, byte size, package
+version, target and wire version. Public recovery reports expose this nonsecret
+identity as `artifact`. Only the currently installed, verified helper interprets
+session storage. The manifest must pass complete current-schema validation
+before attachment or administrative mutation. Unsupported records remain
+charged and are not reclaimed, executed, or used as cleanup evidence. No
+alternate decoder is selected. Use a fresh namespace for an incompatible
+schema; resolve active sessions before replacing their development build.

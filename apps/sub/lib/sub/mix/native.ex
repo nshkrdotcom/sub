@@ -427,50 +427,6 @@ defmodule Sub.Mix.Native do
     )
   end
 
-  # Preserve a verified installed executable in a deployment-owned immutable
-  # directory before replacing a release. The emitted descriptor belongs in
-  # trusted runtime configuration, not in the native state namespace.
-  def retain!(directory, target) do
-    with {:ok, raw} <- File.read(Path.join(priv(), "installed-native.json")),
-         {:ok,
-          %{
-            "name" => name,
-            "target" => ^target,
-            "package_version" => version,
-            "sha256" => hash,
-            "size" => size,
-            "protocol_major" => 1
-          } = installed} <- JSON.decode(raw),
-         true <-
-           is_binary(name) and name == Path.basename(name) and String.starts_with?(name, "subd-"),
-         true <- is_binary(hash) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash),
-         true <- is_integer(size) and size in 1..@max_bytes,
-         true <- version == version() do
-      binary = verify!(Path.join([priv(), "native", name]), installed)
-      # The digest already selects the exact build. Do not repeat it in the
-      # filename: Windows executable launch can fail on otherwise valid long
-      # paths even when the filesystem APIs accepted the copy.
-      filename = if target == "x86_64-pc-windows-msvc", do: "subd.exe", else: "subd"
-      path = Path.join([Path.expand(directory), target, hash, filename])
-      File.mkdir_p!(Path.dirname(path))
-      unless present?(path), do: atomic!(path, binary)
-      verify!(path, installed)
-      executable!(path)
-
-      %{
-        "path" => path,
-        "version" => version,
-        "target" => target,
-        "sha256" => hash,
-        "size" => size,
-        "wire_major" => 1,
-        "wire_minor" => 0
-      }
-    else
-      _ -> Mix.raise("verified installed native executable required; compile first")
-    end
-  end
-
   def digest(binary), do: Base.encode16(:crypto.hash(:sha256, binary), case: :lower)
 
   def executable!(path),

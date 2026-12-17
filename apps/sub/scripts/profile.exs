@@ -31,27 +31,12 @@ defmodule Sub.Dev.Profile do
       requested_seconds: seconds
     })
 
-    check_retention_tool(target)
     emit(%{event: :quiescent_baseline, resources: quiescent()})
     for lifetime <- [:terminate_on_vm_exit, :recover], do: capacity(lifetime)
     emit(%{event: :capacity_quiescent, resources: quiescent()})
     payload = :binary.copy(:binary.list_to_bin(Enum.to_list(0..255)), div(size, 256))
     started = System.monotonic_time(:second)
     batches(payload, count, seconds, started, 1)
-  end
-
-  defp check_retention_tool(target) do
-    dir = F.state_dir()
-
-    try do
-      descriptor = Sub.Mix.Native.retain!(dir, target)
-      pin = Map.delete(descriptor, "path")
-      {:ok, path} = Sub.Transport.Artifacts.retained_executable(pin, [descriptor], 5000)
-      true = path == descriptor["path"]
-      emit(%{event: :retained_helper_verified, artifact: pin})
-    after
-      File.rm_rf!(dir)
-    end
   end
 
   # A private measurement BEAM owns the direct capacity domain. The recovery

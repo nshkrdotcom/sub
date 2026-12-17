@@ -22,8 +22,7 @@ defmodule Sub.Contract.Status do
     :capabilities,
     :cleanup,
     :pending_controls,
-    :durability_pending?,
-    :maintenance_only?
+    :durability_pending?
   ]
 
   @type t :: %__MODULE__{}
@@ -53,8 +52,7 @@ defmodule Sub.Contract.Status do
       capabilities: if(is_map(m["capabilities"]), do: Capabilities.from_wire(m["capabilities"])),
       cleanup: Result.cleanup(m["cleanup"]),
       pending_controls: m["pending_controls"],
-      durability_pending?: m["durability_pending"],
-      maintenance_only?: m["maintenance_only"] == true
+      durability_pending?: m["durability_pending"]
     }
   end
 end

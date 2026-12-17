@@ -74,7 +74,7 @@ New recoverable records carry native boot evidence when available: the Linux
 kernel boot UUID or the Windows process telemetry `BootId` ([query API](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess),
 [structure](https://learn.microsoft.com/en-us/windows/win32/devnotes/process_telemetry_id_information_type)).
 Only a validated, unlocked nonterminal record with positively differing boot
-evidence receives the `host_restarted` reason. Missing legacy boot evidence or
+evidence receives the `host_restarted` reason. Missing boot evidence or
 an unavailable provider does not establish a restart. This reason does not
 prove descendant cleanup, authorize deletion, or trigger a new launch.
 
@@ -101,9 +101,9 @@ unknown names and deletion remnants are represented by opaque keys. A report
 spans multiple observations rather than an atomic namespace snapshot. See the
 package recovery guide for capacity agreement and terminal retention settings.
 Avoid performing administrative mutations
-against a live controller. Preserve versioned native executables and compatible
-state readers across upgrades, and stop or drain sessions before deleting an old
-release. Do not treat an incompatible record as permission to re-execute commands.
+against a live controller. Stop or drain sessions before replacing a development build. Unsupported
+storage is not permission to re-execute commands. Only the current verified
+helper interprets session storage.
 
 ## Build and packaging
 
@@ -202,7 +202,7 @@ actual payload. This scenario runs once per invocation, not per soak batch.
 
 A finalized direct session reports remaining retained bytes with a successful
 native ACK, allowing its local admission charge to shrink before the caller
-receives success. An older helper without that observation remains conservative.
+receives success. Missing evidence cannot release the charge.
 A successful forget also retires an inactive direct admission slot before returning; active or uncertain sessions cannot use this release path.
 The direct memory ring releases empty allocations and compacts excess capacity
 on trimming; allocator and OS resident memory need not immediately fall by the

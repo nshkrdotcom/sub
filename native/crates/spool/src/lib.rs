@@ -62,16 +62,6 @@ fn read_identity(path: &Path) -> io::Result<NamespaceIdentity> {
     disk::record(path, false, false)?
         .take(1025)
         .read_to_end(&mut bytes)?;
-    if bytes.len() == 32 {
-        // Existing version-one namespaces used a bare ID and the default policy.
-        let id = String::from_utf8(bytes).map_err(|_| invalid())?;
-        safe_id(&id)?;
-        return Ok(NamespaceIdentity {
-            schema: 1,
-            id,
-            capacity: Capacity::default(),
-        });
-    }
     if bytes.len() > 1024 {
         return Err(invalid());
     }
@@ -86,13 +76,7 @@ fn read_identity(path: &Path) -> io::Result<NamespaceIdentity> {
 }
 
 fn publish_identity(path: &Path, record: &NamespaceIdentity) -> io::Result<()> {
-    // Keep the legacy default namespace envelope readable by existing helpers.
-    // A nondefault policy cannot be silently ignored by a legacy helper.
-    if record.capacity == Capacity::default() {
-        atomic(path, record.id.as_bytes())
-    } else {
-        atomic(path, &serde_json::to_vec(record).map_err(io::Error::other)?)
-    }
+    atomic(path, &serde_json::to_vec(record).map_err(io::Error::other)?)
 }
 const MAX_SEGMENT_FILES: usize = 780;
 const MAX_TEMP_FILES: usize = 4;
@@ -992,7 +976,7 @@ impl Channel {
     }
 }
 /// Immutable identity of the native executable that created a recoverable record.
-/// This is a selector, not a trust anchor or executable pathname.
+/// Provenance only: never a trust anchor or executable pathname.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactIdentity {
@@ -1027,52 +1011,6 @@ impl ArtifactIdentity {
     }
 }
 
-/// Stable version-one discovery fields. Unknown snapshot/stream schemas are
-/// never deserialized, rewritten, reclaimed or used as terminal evidence here.
-#[derive(Deserialize)]
-pub struct Discovery {
-    pub schema: u32,
-    pub namespace_id: String,
-    pub session_id: String,
-    pub incarnation: String,
-    pub secret: String,
-    pub endpoint: String,
-    pub phase: String,
-    #[serde(default)]
-    pub artifact: Option<ArtifactIdentity>,
-    #[serde(default = "recovery_lifetime")]
-    pub lifetime: String,
-}
-fn recovery_lifetime() -> String {
-    "recover".into()
-}
-impl Discovery {
-    fn validate(&self, id: &str, ns: &str) -> io::Result<()> {
-        safe_id(id)?;
-        safe_id(ns)?;
-        safe_id(&self.incarnation)?;
-        fixed::<32>(&json!(self.secret))?;
-        if self.schema == 0
-            || self.session_id != id
-            || self.namespace_id != ns
-            || self.lifetime != "recover"
-            || !matches!(
-                self.phase.as_str(),
-                "prepared" | "starting" | "running" | "finalized"
-            )
-            || self.endpoint.is_empty()
-            || self.endpoint.len() > 4096
-            || (self.schema != 1 && self.artifact.is_none())
-        {
-            return Err(invalid());
-        }
-        if let Some(artifact) = &self.artifact {
-            artifact.validate()?;
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema: u32,
@@ -1083,7 +1021,6 @@ pub struct Manifest {
     pub endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<ArtifactIdentity>,
-    #[serde(default = "recovery_lifetime")]
     pub lifetime: String,
     pub phase: String,
     pub revision: u64,
@@ -1107,8 +1044,8 @@ fn valid_boot_identity(value: &str) -> bool {
     }
 }
 impl Manifest {
-    /// Compare only positively observed, same-platform boot evidence. Old
-    /// manifests and unavailable providers remain uncertain, not restarted.
+    /// Compare only positively observed, same-platform boot evidence.
+    /// Unavailable providers remain uncertain, not restarted.
     pub fn host_restarted(&self) -> bool {
         self.boot_identity.as_deref().is_some_and(|stored| {
             sub_platform::boot_identity().is_ok_and(|current| {
@@ -1388,35 +1325,18 @@ impl Namespace {
         }
         parse_json(&b)
     }
-    fn decode_discovery(&self, id: &str, value: Value) -> io::Result<Discovery> {
-        let discovery: Discovery = serde_json::from_value(value).map_err(|_| invalid())?;
-        discovery.validate(id, &self.id)?;
-        Ok(discovery)
-    }
     pub fn load(&self, id: &str) -> io::Result<Manifest> {
         let value = self.manifest_value(id)?;
-        if value["schema"] != 1 {
-            self.decode_discovery(id, value)?;
-            return Err(err("incompatible_manifest"));
+        match value["schema"].as_u64() {
+            Some(1) => (),
+            Some(n) if n > 0 && n <= u64::from(u32::MAX) => {
+                return Err(err("incompatible_manifest"));
+            }
+            _ => return Err(invalid()),
         }
         let m: Manifest = serde_json::from_value(value).map_err(|_| invalid())?;
         m.validate(id, &self.id)?;
         Ok(m)
-    }
-    /// Observe the stable discovery identity and lifetime-lock predicate under
-    /// admission, without interpreting an incompatible storage schema.
-    pub fn discover(&self, id: &str) -> io::Result<(Discovery, bool)> {
-        let _a = admission_lock(&self.root, false)?;
-        self.check_identity()?;
-        let path = self.session(id)?;
-        check_private_dir(&path)?;
-        let lock = match locked(&path.join("lock"), false) {
-            Ok(lock) => Some(lock),
-            Err(e) if is_contention(&e) => None,
-            Err(e) => return Err(e),
-        };
-        let d = self.decode_discovery(id, self.manifest_value(id)?)?;
-        Ok((d, lock.is_none()))
     }
     pub fn create(
         &self,
@@ -1463,7 +1383,7 @@ impl Namespace {
             secret,
             endpoint,
             artifact,
-            lifetime: recovery_lifetime(),
+            lifetime: "recover".into(),
             phase: "prepared".into(),
             revision: 0,
             reservation: RESERVATION,
@@ -1993,10 +1913,6 @@ mod tests {
 
     #[test]
     fn hex_encoded_identity_and_secret_survive_native_discovery() {
-        // Compare to independently authored v1 discovery values, including
-        // a leading-zero secret. No new record format or decoder is involved.
-        let raw = include_bytes!("../tests/fixtures/discovery-v1.json");
-        let golden: Discovery = serde_json::from_slice(raw).unwrap();
         let namespace_bytes: Vec<u8> = (0..16).map(|n| n * 17).collect();
         let mut id_bytes = namespace_bytes.clone();
         id_bytes.rotate_left(1);
@@ -2004,10 +1920,16 @@ mod tests {
         id_bytes.rotate_left(1);
         let incarnation = hex_string(&id_bytes);
         let secret = hex_string(&(0..32).collect::<Vec<u8>>());
-        assert_eq!(id, golden.session_id);
-        assert_eq!(incarnation, golden.incarnation);
-        assert_eq!(secret, golden.secret);
-        assert_eq!(hex_string(&namespace_bytes), golden.namespace_id);
+        assert_eq!(id, "112233445566778899aabbccddeeff00");
+        assert_eq!(incarnation, "2233445566778899aabbccddeeff0011");
+        assert_eq!(
+            secret,
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        );
+        assert_eq!(
+            hex_string(&namespace_bytes),
+            "00112233445566778899aabbccddeeff"
+        );
 
         let root = TestRoot::new();
         let ns = Namespace::open(&root.0).unwrap();
@@ -2016,7 +1938,7 @@ mod tests {
                 &id,
                 incarnation.clone(),
                 secret.clone(),
-                golden.endpoint,
+                "fixture-endpoint".into(),
                 100,
                 None,
             )
@@ -2025,8 +1947,8 @@ mod tests {
         let reopened = Namespace::open(&root.0).unwrap();
         assert_eq!(reopened.id, ns.id);
         assert_eq!(reopened.entries().unwrap(), vec![id.clone()]);
-        let (record, held) = reopened.discover(&id).unwrap();
-        assert!(!held);
+        let (record, outcome) = reopened.inspect(&id).unwrap();
+        assert_eq!(outcome, "never_started");
         assert_eq!(record.namespace_id, ns.id);
         assert_eq!(record.session_id, id);
         assert_eq!(record.incarnation, incarnation);
@@ -2104,10 +2026,10 @@ mod tests {
         let incarnation = session.manifest.incarnation.clone();
         let lock = session.dir.join("lock");
         assert!(is_contention(&locked(&lock, false).unwrap_err()));
-        assert!(ns.discover(&id).unwrap().1);
+        assert_eq!(ns.inspect(&id).unwrap().1, "unreachable");
         assert!(admission_lock(&ns.root, false).is_ok());
         drop(session);
-        assert!(!ns.discover(&id).unwrap().1);
+        assert_eq!(ns.inspect(&id).unwrap().1, "never_started");
         assert!(locked(&lock, false).is_ok());
         ns.forget(&id, &incarnation).unwrap();
     }
@@ -2131,45 +2053,57 @@ mod tests {
     }
 
     #[test]
-    fn frozen_discovery_envelope_is_independent_of_record_schema() {
-        let raw = include_bytes!("../tests/fixtures/discovery-v1.json");
-        let mut value = parse_json(raw).unwrap();
-        let id = "112233445566778899aabbccddeeff00";
-        let ns = "00112233445566778899aabbccddeeff";
-        let d: Discovery = serde_json::from_value(value.clone()).unwrap();
-        d.validate(id, ns).unwrap();
-        assert_eq!(d.incarnation, "2233445566778899aabbccddeeff0011");
-        assert_eq!(d.artifact.unwrap().size, 1_048_576);
-        value["schema"] = json!(2);
-        value["streams"] = json!(["unfamiliar", 1]);
-        let d: Discovery = serde_json::from_value(value.clone()).unwrap();
-        d.validate(id, ns).unwrap();
-        assert!(d.validate(id, id).is_err());
-        let mut bad = value.clone();
+    fn namespace_identity_uses_one_validated_record() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let path = root.0.join("namespace.id");
+        let original = fs::read(&path).unwrap();
+        let record: NamespaceIdentity = serde_json::from_slice(&original).unwrap();
+        assert_eq!(record.schema, 1);
+        assert_eq!(record.id, ns.id);
+        assert_eq!(record.capacity, Capacity::default());
+        assert_eq!(Namespace::open_existing(&root.0).unwrap().id, ns.id);
+        fs::write(&path, ns.id.as_bytes()).unwrap();
+        assert!(Namespace::open_existing(&root.0).is_err());
+        assert!(Namespace::open(&root.0).is_err());
+        assert_eq!(fs::read(&path).unwrap(), ns.id.as_bytes());
+        fs::write(&path, original).unwrap();
+        assert_eq!(Namespace::open_existing(&root.0).unwrap().id, ns.id);
+    }
+
+    #[test]
+    fn current_manifest_validates_provenance_and_required_lifetime() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut session = create(&ns, 100).unwrap();
+        let id = session.manifest.session_id.clone();
+        session.manifest.artifact = Some(ArtifactIdentity {
+            version: "0.1.0".into(),
+            target: "x86_64-unknown-linux-gnu".into(),
+            sha256: "01".repeat(32),
+            size: 1_048_576,
+            wire_major: 1,
+            wire_minor: 0,
+        });
+        session.publish().unwrap();
+        let original = serde_json::to_value(&session.manifest).unwrap();
+        let mut bad = original.clone();
         bad["artifact"]["wire_minor"] = json!(1);
         assert!(
-            serde_json::from_value::<Discovery>(bad)
+            serde_json::from_value::<Manifest>(bad)
                 .unwrap()
-                .validate(id, ns)
+                .validate(&id, &ns.id)
                 .is_err()
         );
-        let mut bad = value.clone();
-        bad["artifact"]["path"] = json!("not-a-selector");
-        assert!(serde_json::from_value::<Discovery>(bad).is_err());
-        value.as_object_mut().unwrap().remove("artifact");
-        assert!(
-            serde_json::from_value::<Discovery>(value.clone())
-                .unwrap()
-                .validate(id, ns)
-                .is_err()
-        );
-        value["schema"] = json!(1);
-        // An existing pre-pin v1 record remains readable by its own decoder.
-        serde_json::from_value::<Discovery>(value)
-            .unwrap()
-            .validate(id, ns)
-            .unwrap();
+        let mut bad = original.clone();
+        bad["artifact"]["path"] = json!("not-an-executable-selector");
+        assert!(serde_json::from_value::<Manifest>(bad).is_err());
+        let mut bad = original;
+        bad.as_object_mut().unwrap().remove("lifetime");
+        assert!(serde_json::from_value::<Manifest>(bad).is_err());
+        assert_eq!(ns.load(&id).unwrap().artifact, session.manifest.artifact);
     }
+
     fn finalize(s: &mut Session, cleanup: Value, until: u64) {
         s.manifest.phase = "finalized".into();
         s.manifest.snapshot = json!({"phase":"finalized", "final":{

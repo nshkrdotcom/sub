@@ -242,7 +242,7 @@ defmodule Sub.RecoveryTest do
     assert final.native_stats["final_guardian_output"]["acknowledged_bytes"] == 5
   end
 
-  test "version one maintenance client reattaches, reads, acknowledges and kills" do
+  test "native wire client reattaches, reads, acknowledges and kills" do
     dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)
     h = F.session(["echo"], lifetime: :recover, state_dir: dir)
@@ -253,7 +253,7 @@ defmodule Sub.RecoveryTest do
     assert :ok = Sub.detach(h)
     await_detached(h, dir, System.monotonic_time(:millisecond) + 10_000)
 
-    # Use only the frozen maintenance commands, without the session runtime.
+    # Exercise the current native protocol without the session runtime.
     assert {:ok, %{"entries" => [entry]}} = Recover.inspect(dir, h.id)
     assert {:ok, ^h, secret} = Recover.identity(entry)
     hex = fn bytes -> Base.encode16(bytes, case: :lower) end
@@ -264,7 +264,7 @@ defmodule Sub.RecoveryTest do
       incarnation: hex.(h.incarnation),
       vm_identity: hex.(:crypto.hash(:sha256, System.pid())),
       client_nonce: hex.(:crypto.strong_rand_bytes(32)),
-      minor_range: [0, 4],
+      minor_range: [0, 0],
       takeover: false
     }
 
@@ -322,66 +322,47 @@ defmodule Sub.RecoveryTest do
     assert status.streams["stdout"]["ack"] == "1"
   end
 
-  test "retained helpers use exact trusted build descriptors, not paths from records" do
-    dir = F.state_dir()
+  test "unsupported storage is not attached, reclaimed or relaunched" do
+    dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)
-    assert {:ok, target} = Transport.target()
-    assert {:ok, executable} = Transport.artifact()
-    binary = File.read!(executable)
+    h = F.session(["exit", "0"], lifetime: :recover, state_dir: dir)
+    assert {:ok, %{cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 10_000)
+    assert :ok = Sub.detach(h)
+    id = h.id
+    record = Path.join([dir, "sessions", Base.encode16(id, case: :lower)])
+    F.await_unlocked(Path.join(record, "lock"), 10_000)
+    manifest = Path.join(record, "manifest.json")
+    original = File.read!(manifest)
+    unknown = original |> JSON.decode!() |> Map.put("schema", 2) |> JSON.encode!()
 
-    pin = %{
-      "target" => target,
-      "version" => "0.1.0",
-      "sha256" => Base.encode16(:crypto.hash(:sha256, binary), case: :lower),
-      "size" => byte_size(binary),
-      "wire_major" => 1,
-      "wire_minor" => 0
-    }
+    try do
+      File.write!(manifest, unknown)
 
-    retained = Path.join(dir, Path.basename(executable))
-    File.cp!(executable, retained)
-    if not match?({:win32, _}, :os.type()), do: File.chmod!(retained, 0o700)
-    descriptor = Map.put(pin, "path", retained)
-    assert {:ok, ^retained} = Sub.Transport.Artifacts.retained_executable(pin, [descriptor], 5000)
+      assert {:ok,
+              [
+                %{id: ^id, outcome: :outcome_unknown, reason: "protocol_mismatch", result: nil}
+              ]} = Sub.list(state_dir: dir, read_only: true)
 
-    assert {:error, %Error{code: :artifact_missing}} =
-             Sub.Transport.Artifacts.retained_executable(pin, [], 5000)
+      assert {:ok, %{entries: [%{id: ^id, outcome: :outcome_unknown}], diagnostics: diagnostics}} =
+               Sub.recover(state_dir: dir)
 
-    assert {:error, %Error{code: :artifact_integrity}} =
-             Sub.Transport.Artifacts.retained_executable(pin, [descriptor, descriptor], 5000)
+      assert diagnostics["quarantined_records"] == 1
+      assert diagnostics["reclaimed_records"] == 0
+      assert {:error, %Error{code: :outcome_unknown}} = Recover.lookup(dir, id)
+      assert {:error, %Error{code: :protocol_mismatch}} = Recover.forget(h, dir, 10_000)
 
-    assert {:error, %Error{code: :artifact_integrity}} =
-             Sub.Transport.Artifacts.retained_executable(
-               Map.put(pin, "path", retained),
-               [descriptor],
-               5000
-             )
+      assert {:error, %Error{code: :session_exists}} =
+               Sub.spawn(F.path(), ["exit", "0"],
+                 lifetime: :recover,
+                 state_dir: dir,
+                 session_id: id,
+                 owner: nil
+               )
 
-    # A matching file length is not evidence of a matching build. The altered
-    # executable must be rejected without launching it for a version probe.
-    corrupt = Path.join(dir, "corrupt-" <> Path.basename(executable))
-    <<first, rest::binary>> = binary
-    File.write!(corrupt, <<Bitwise.bxor(first, 1), rest::binary>>)
-
-    assert {:error, %Error{code: :artifact_integrity}} =
-             Sub.Transport.Artifacts.retained_executable(
-               pin,
-               [Map.put(descriptor, "path", corrupt)],
-               5000
-             )
-  end
-
-  test "retention tooling publishes a compact executable path usable by the native launcher" do
-    dir = F.state_dir()
-    on_exit(fn -> File.rm_rf!(dir) end)
-    assert {:ok, target} = Transport.target()
-    descriptor = Sub.Mix.Native.retain!(dir, target)
-    pin = Map.delete(descriptor, "path")
-    path = descriptor["path"]
-    filename = if target == "x86_64-pc-windows-msvc", do: "subd.exe", else: "subd"
-    assert path == Path.join([Path.expand(dir), target, pin["sha256"], filename])
-    assert {:ok, ^path} = Sub.Transport.Artifacts.retained_executable(pin, [descriptor], 5000)
-    assert ^descriptor = Sub.Mix.Native.retain!(dir, target)
+      assert File.read!(manifest) == unknown
+    after
+      File.write!(manifest, original)
+    end
   end
 
   test "recoverable records expose build provenance without exposing credentials" do
