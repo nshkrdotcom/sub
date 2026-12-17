@@ -135,7 +135,7 @@ performs this reclamation.
 
 ## Native build provenance and schema validation
 
-Recoverable records include the native executable SHA-256, byte size, package
+Recoverable records require the native executable SHA-256, byte size, package
 version, target and wire version. Public recovery reports expose this nonsecret
 identity as `artifact`. Only the currently installed, verified helper interprets
 session storage. The manifest must pass complete current-schema validation

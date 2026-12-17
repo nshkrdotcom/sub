@@ -91,7 +91,7 @@ fn native_direct_start_is_fenced_and_final_is_immutable() {
     let pid = std::process::id();
     let identity = sub_platform::identity(pid).unwrap();
     let mut g = NativePeer::new(&["direct", &ns, &id, &inc, &pid.to_string(), &identity]);
-    let attached = g.call(Frame::json(HELLO,1,0,json!({"namespace_id":ns,"session_id":id,"incarnation":inc,"vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),"minor_range":[0,4],"takeover":false})));
+    let attached = g.call(Frame::json(HELLO,1,0,json!({"namespace_id":ns,"session_id":id,"incarnation":inc,"vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),"minor":0,"takeover":false})));
     assert_eq!(attached.kind, ATTACHED);
     let epoch = attached.epoch;
     let mut env = fixture_environment();
@@ -171,7 +171,7 @@ fn guardian_pushes_lifecycle_events_and_requires_exact_ack() {
         rx.recv_timeout(Duration::from_secs(10))
             .expect("guardian response deadline")
     };
-    Frame::json(HELLO, 1, 0, json!({"namespace_id":ns,"session_id":id,"incarnation":inc,"vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),"minor_range":[0,0],"takeover":false})).write(&mut input).unwrap();
+    Frame::json(HELLO, 1, 0, json!({"namespace_id":ns,"session_id":id,"incarnation":inc,"vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),"minor":0,"takeover":false})).write(&mut input).unwrap();
     let attached = receive();
     assert_eq!(attached.kind, ATTACHED);
     let epoch = attached.epoch;
@@ -240,7 +240,7 @@ fn forced_guardian_death_closes_the_last_job_handle() {
         0,
         json!({"namespace_id":ns,"session_id":id,"incarnation":inc,
         "vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),
-        "minor_range":[0,0],"takeover":false}),
+        "minor":0,"takeover":false}),
     ));
     assert_eq!(attached.kind, ATTACHED);
     // A stock Windows process that runs for about a minute on loopback, with
@@ -249,7 +249,7 @@ fn forced_guardian_death_closes_the_last_job_handle() {
         .join("System32")
         .join("PING.EXE");
     let spec = json!({"executable":ping,"args":["-n","60","127.0.0.1"],"cwd":std::env::current_dir().unwrap(),
-        "env":fixture_environment(),
+        "env":fixture_environment().into_iter().collect::<Vec<_>>(),
         "containment":"strong","stdin":"closed","stdout":"discard","stderr":"discard","terminal":null,
         "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":5000,"on_root_exit":"wait_containment",
         "limits":{},"credentials":"current","cgroup_dir":null,"overflow":"terminate","output_bytes":1048576,
@@ -461,7 +461,7 @@ fn unsupported_storage_rejects_attachment_and_preserves_records() {
 
     let hello = json!({"namespace_id":namespace,"session_id":id,"incarnation":inc,
         "vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),
-        "minor_range":[0,0],"takeover":false});
+        "minor":0,"takeover":false});
     let mut bridge = NativePeer::new(&["bridge", dir, &id, inc]);
     let c = bridge.call(Frame::json(HELLO, 1, 0, hello.clone()));
     assert_eq!(c.kind, CHALLENGE);

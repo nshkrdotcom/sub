@@ -718,7 +718,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sub_spool::{Namespace, hex_string};
+    use sub_spool::Namespace;
 
     struct Root(std::path::PathBuf);
     impl Drop for Root {
@@ -728,17 +728,17 @@ mod tests {
     }
     fn store() -> (Root, Namespace, Store, Receiver<Event>) {
         let root =
-            Root(std::env::temp_dir().join(format!("sub-storage-{}", hex_string(&random::<16>()))));
+            Root(std::env::temp_dir().join(format!("sub-storage-{}", hex::encode(random::<16>()))));
         let ns = Namespace::open(&root.0).unwrap();
-        let id = hex_string(&random::<16>());
+        let id = hex::encode(random::<16>());
         let mut session = ns
             .create(
                 &id,
-                hex_string(&random::<16>()),
-                hex_string(&random::<32>()),
+                hex::encode(random::<16>()),
+                hex::encode(random::<32>()),
                 "private".into(),
                 100,
-                None,
+                crate::test_artifact(),
             )
             .unwrap();
         let mut channel = Channel::new(1, Some(session.output()));

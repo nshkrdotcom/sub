@@ -17,38 +17,25 @@ pub struct Terminal {
     pub columns: u16,
     pub echo: bool,
 }
-// Keep the original map representation for small environments. Larger
-// snapshots can use an array of key/value pairs without increasing the
-// protocol's per-object key limit. Normalize before native launch.
+// Environments use bounded key/value pairs on the wire, independent of the
+// control object's key limit. Reject duplicates before normalizing for launch.
 fn deserialize_environment<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Environment {
-        Map(BTreeMap<String, String>),
-        Pairs(Vec<(String, String)>),
-    }
-    let entries = match Environment::deserialize(deserializer)? {
-        Environment::Map(map) => map,
-        Environment::Pairs(pairs) => {
-            let mut map = BTreeMap::new();
-            for (key, value) in pairs {
-                if map.insert(key, value).is_some() {
-                    return Err(serde::de::Error::custom("duplicate environment key"));
-                }
-            }
-            map
-        }
-    };
-    if entries.len() > 4096 {
+    let pairs = Vec::<(String, String)>::deserialize(deserializer)?;
+    if pairs.len() > 4096 {
         return Err(serde::de::Error::custom("environment entry limit"));
     }
-    Ok(entries)
+    let count = pairs.len();
+    let env: BTreeMap<_, _> = pairs.into_iter().collect();
+    if env.len() != count {
+        return Err(serde::de::Error::custom("duplicate environment key"));
+    }
+    Ok(env)
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
     pub executable: String,
@@ -467,7 +454,7 @@ mod environment_tests {
     use serde::de::IntoDeserializer;
 
     #[test]
-    fn environment_wire_forms_preserve_values_and_reject_ambiguous_pairs() {
+    fn environment_pairs_preserve_values_and_reject_ambiguous_input() {
         let entries: BTreeMap<_, _> = (0..129)
             .map(|n| (format!("SUB_ENV_{n}"), format!("value-{n}")))
             .collect();
@@ -477,7 +464,7 @@ mod environment_tests {
             entries
         );
         assert_eq!(
-            deserialize_environment(json!({"PATH":"", "HOME":"example"}).into_deserializer())
+            deserialize_environment(json!([["PATH", ""], ["HOME", "example"]]).into_deserializer())
                 .unwrap(),
             BTreeMap::from([
                 ("HOME".into(), "example".into()),
@@ -485,6 +472,7 @@ mod environment_tests {
             ])
         );
         for invalid in [
+            json!({"PATH":"", "HOME":"example"}),
             json!([["A", "first"], ["A", "second"]]),
             json!([["A"]]),
             json!([["A", 1]]),

@@ -191,9 +191,7 @@ defmodule Sub.Core.Validate do
   defp environment(_, _, _, _), do: :error
   defp environment_key?(k), do: text?(k) and k != "" and not String.contains?(k, "=")
 
-  # Preserve small v1 maps; use ordered pairs for larger snapshots so the
-  # JSON object's 128-key bound is not an accidental environment limit.
-  defp wire_environment(env) when map_size(env) <= 128, do: env
+  # One ordered representation, independent of the control object key limit.
   defp wire_environment(env), do: Enum.map(Enum.sort(env), fn {k, v} -> [k, v] end)
   defp duration(:infinity), do: {:ok, nil}
   defp duration(n), do: duration(n, 9_007_199_254_740_991)

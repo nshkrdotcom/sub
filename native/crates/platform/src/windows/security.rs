@@ -401,7 +401,7 @@ pub fn check_directory(path: &Path) -> io::Result<()> {
 }
 
 /// State roots must be on a local fixed volume, never a mapped network drive.
-pub fn check_local_drive(path: &Path) -> io::Result<()> {
+fn check_local_drive(path: &Path) -> io::Result<()> {
     use std::path::{Component, Prefix};
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return Err(denied());

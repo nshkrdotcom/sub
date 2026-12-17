@@ -156,7 +156,7 @@ defmodule Sub.Runtime.Effects do
       incarnation: hex(h.incarnation),
       vm_identity: :crypto.hash(:sha256, System.pid()) |> hex(),
       client_nonce: hex(:crypto.strong_rand_bytes(32)),
-      minor_range: [0, 0],
+      minor: 0,
       takeover: takeover
     }
 

@@ -1632,6 +1632,22 @@ fn current_artifact() -> io::Result<ArtifactIdentity> {
     pin.validate()?;
     Ok(pin)
 }
+#[cfg(test)]
+fn test_artifact() -> ArtifactIdentity {
+    ArtifactIdentity {
+        version: env!("CARGO_PKG_VERSION").into(),
+        target: if cfg!(windows) {
+            "x86_64-pc-windows-msvc"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        }
+        .into(),
+        sha256: "01".repeat(32),
+        size: 1_048_576,
+        wire_major: 1,
+        wire_minor: 0,
+    }
+}
 fn guardian() -> io::Result<()> {
     let f = bootstrap()?;
     let v = f.value()?;
@@ -1657,7 +1673,7 @@ fn guardian() -> io::Result<()> {
             secret,
             endpoint.clone(),
             wall_ms(),
-            Some(current_artifact()?),
+            current_artifact()?,
         )?;
         let listener = sub_ipc::Listener::bind(&endpoint)?;
         let identity = Identity::from_manifest(&session.manifest)?;
@@ -2115,7 +2131,14 @@ mod inspection_tests {
         let inc = hex::encode(random::<16>());
         let endpoint = sub_ipc::endpoint(&ns.root, &id, &inc);
         let session = ns
-            .create(&id, inc, hex::encode(random::<32>()), endpoint, 100, None)
+            .create(
+                &id,
+                inc,
+                hex::encode(random::<32>()),
+                endpoint,
+                100,
+                test_artifact(),
+            )
             .unwrap();
         (root, ns, session)
     }
@@ -2267,7 +2290,14 @@ mod inspection_tests {
             let inc = hex::encode(random::<16>());
             let endpoint = sub_ipc::endpoint(&ns.root, &id, &inc);
             let mut s = ns
-                .create(&id, inc, hex::encode(random::<32>()), endpoint, 100, None)
+                .create(
+                    &id,
+                    inc,
+                    hex::encode(random::<32>()),
+                    endpoint,
+                    100,
+                    test_artifact(),
+                )
                 .unwrap();
             // Two of these individually valid observations cannot fit in one
             // control reply. The page size limit alone is insufficient.

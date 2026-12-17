@@ -58,15 +58,8 @@ struct NamespaceIdentity {
 }
 
 fn read_identity(path: &Path) -> io::Result<NamespaceIdentity> {
-    let mut bytes = Vec::new();
-    disk::record(path, false, false)?
-        .take(1025)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 1024 {
-        return Err(invalid());
-    }
     let record: NamespaceIdentity =
-        serde_json::from_value(parse_json(&bytes)?).map_err(|_| invalid())?;
+        serde_json::from_value(read_record(path, 1024)?).map_err(|_| invalid())?;
     safe_id(&record.id)?;
     record.capacity.validate()?;
     if record.schema != 1 {
@@ -153,6 +146,65 @@ fn fault_at(stage: PublicationFault) -> io::Result<()> {
     }
     Ok(())
 }
+fn read_record_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    disk::record(path, false, false)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
+fn read_record(path: &Path, limit: u64) -> io::Result<Value> {
+    parse_json(&read_record_bytes(path, limit)?)
+}
+
+fn bounded_entries(path: &Path, limit: usize) -> io::Result<Vec<std::ffi::OsString>> {
+    let entries = fs::read_dir(path)?
+        .take(limit + 1)
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    if entries.len() > limit {
+        return Err(err("record limit"));
+    }
+    Ok(entries)
+}
+
+// The platform backend holds its authorized parent throughout this sequence.
+// Never remove an existing temporary record on a failed exclusive creation.
+fn publish_record(
+    data: &[u8],
+    create: impl FnOnce() -> io::Result<File>,
+    replace: impl FnOnce() -> io::Result<()>,
+    confirm: impl FnOnce() -> io::Result<()>,
+    discard: impl FnOnce(),
+) -> io::Result<()> {
+    #[cfg(test)]
+    fault_at(PublicationFault::Create)?;
+    let mut file = create()?;
+    let result = (|| {
+        #[cfg(test)]
+        fault_at(PublicationFault::Write)?;
+        file.write_all(data)?;
+        #[cfg(test)]
+        fault_at(PublicationFault::Flush)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(test)]
+        fault_at(PublicationFault::Replace)?;
+        replace()?;
+        #[cfg(test)]
+        fault_at(PublicationFault::AfterReplace)?;
+        confirm()
+    })();
+    if result.is_err() {
+        discard();
+    }
+    result
+}
+
 #[cfg(target_os = "linux")]
 mod disk {
     use super::{checked_file, err, invalid};
@@ -321,48 +373,24 @@ mod disk {
     }
     pub fn entries(p: &Path, limit: usize) -> io::Result<Vec<OsString>> {
         let d = directory(p, true)?;
-        fs::read_dir(fd_path(&d))?
-            .take(limit + 1)
-            .map(|e| e.map(|e| e.file_name()))
-            .collect::<io::Result<Vec<_>>>()
-            .and_then(|v| {
-                if v.len() > limit {
-                    Err(err("record limit"))
-                } else {
-                    Ok(v)
-                }
-            })
+        super::bounded_entries(&fd_path(&d), limit)
     }
     pub fn atomic(p: &Path, temp: &Path, data: &[u8]) -> io::Result<()> {
-        use std::io::Write;
         let (d, target) = parent(p, true)?;
         if exists_at(&d, target)? {
             // Publication must not overwrite an unsafe or substituted record.
             drop(open_file_at(&d, target, false, false)?);
         }
         let tmp = name(temp.file_name().ok_or_else(invalid)?)?;
-        #[cfg(test)]
-        super::fault_at(super::PublicationFault::Create)?;
-        let mut f = open_file_at(&d, tmp, true, true)?;
-        let result = (|| {
-            #[cfg(test)]
-            super::fault_at(super::PublicationFault::Write)?;
-            f.write_all(data)?;
-            #[cfg(test)]
-            super::fault_at(super::PublicationFault::Flush)?;
-            f.sync_all()?;
-            drop(f);
-            #[cfg(test)]
-            super::fault_at(super::PublicationFault::Replace)?;
-            rx::renameat(&d, tmp, &d, target)?;
-            #[cfg(test)]
-            super::fault_at(super::PublicationFault::AfterReplace)?;
-            d.sync_all()
-        })();
-        if result.is_err() {
-            let _ = rx::unlinkat(&d, tmp, AtFlags::empty());
-        }
-        result
+        super::publish_record(
+            data,
+            || open_file_at(&d, tmp, true, true),
+            || rx::renameat(&d, tmp, &d, target).map_err(Into::into),
+            || d.sync_all(),
+            || {
+                let _ = rx::unlinkat(&d, tmp, AtFlags::empty());
+            },
+        )
     }
     pub fn delete_tree(p: &Path, dst: &Path) -> io::Result<()> {
         let (from, source) = parent(p, true)?;
@@ -405,7 +433,11 @@ fn private_dir(p: &Path, exclusive: bool) -> io::Result<()> {
     }
     check_private_dir(p)
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn check_private_dir(p: &Path) -> io::Result<()> {
+    sub_platform::windows_security::check_directory(p)
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn check_private_dir(p: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(p)?;
     if !m.is_dir() || m.file_type().is_symlink() {
@@ -419,14 +451,6 @@ fn check_private_dir(p: &Path) -> io::Result<()> {
                 "state directory must be private and owned by current user",
             ));
         }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if m.file_attributes() & 0x400 != 0 {
-            return Err(err("reparse point"));
-        }
-        sub_platform::windows_security::check_directory(p)?;
     }
     Ok(())
 }
@@ -575,15 +599,7 @@ mod disk {
         let _pins = sub_platform::windows_security::pin_directory(p, true)?;
         #[cfg(not(windows))]
         check_private_dir(p)?;
-        let v = fs::read_dir(p)?
-            .take(limit + 1)
-            .map(|e| e.map(|e| e.file_name()))
-            .collect::<io::Result<Vec<_>>>()?;
-        if v.len() > limit {
-            Err(err("record limit"))
-        } else {
-            Ok(v)
-        }
+        super::bounded_entries(p, limit)
     }
     pub fn volume(p: &Path) -> io::Result<fs2::FsStats> {
         #[cfg(windows)]
@@ -599,34 +615,20 @@ mod disk {
         Ok(())
     }
     pub fn atomic(p: &Path, temp: &Path, data: &[u8]) -> io::Result<()> {
-        use std::io::Write;
         #[cfg(windows)]
         let _pins = pin_parent(p)?;
         if exists(p)? {
             drop(record(p, false, false)?);
         }
-        #[cfg(test)]
-        super::fault_at(super::PublicationFault::Create)?;
-        let mut f = record(temp, true, true)?;
-        let result = (|| {
-            #[cfg(test)]
-            super::fault_at(super::PublicationFault::Write)?;
-            f.write_all(data)?;
-            #[cfg(test)]
-            super::fault_at(super::PublicationFault::Flush)?;
-            f.sync_all()?;
-            drop(f);
-            #[cfg(test)]
-            super::fault_at(super::PublicationFault::Replace)?;
-            super::replace(temp, p)?;
-            #[cfg(test)]
-            super::fault_at(super::PublicationFault::AfterReplace)?;
-            sync_dir(p.parent().ok_or_else(super::invalid)?)
-        })();
-        if result.is_err() {
-            let _ = remove_file(temp);
-        }
-        result
+        super::publish_record(
+            data,
+            || record(temp, true, true),
+            || super::replace(temp, p),
+            || sync_dir(p.parent().ok_or_else(super::invalid)?),
+            || {
+                let _ = remove_file(temp);
+            },
+        )
     }
     pub fn delete_tree(p: &Path, dst: &Path) -> io::Result<()> {
         #[cfg(windows)]
@@ -681,7 +683,11 @@ fn regular(m: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if m.nlink() != 1 || m.mode() & 0o077 != 0 || m.uid() != unsafe { libc::geteuid() } {
+        #[cfg(target_os = "linux")]
+        let uid = rustix::process::geteuid().as_raw();
+        #[cfg(not(target_os = "linux"))]
+        let uid = unsafe { libc::geteuid() };
+        if m.nlink() != 1 || m.mode() & 0o077 != 0 || m.uid() != uid {
             return false;
         }
     }
@@ -696,43 +702,30 @@ fn checked_file(f: File) -> io::Result<File> {
     sub_platform::windows_security::check_record(&f)?;
     Ok(f)
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn check_ancestry(p: &Path) -> io::Result<()> {
+    use sub_platform::windows_security::pin_directory;
+    match pin_directory(p, false) {
+        // Only the final component may be absent. Every existing ancestor
+        // must pass the same handle-based validation as an existing root.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            pin_directory(p.parent().ok_or_else(invalid)?, false).map(drop)
+        }
+        result => result.map(drop),
+    }
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn check_ancestry(p: &Path) -> io::Result<()> {
     use std::path::Component;
     if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(invalid());
     }
-    #[cfg(windows)]
-    {
-        use std::path::Prefix;
-        if !matches!(p.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-        {
-            return Err(err("state directory must be on a local drive"));
-        }
-        sub_platform::windows_security::check_local_drive(p)?;
-    }
-    // Existing ancestors may be shared (e.g. /tmp), but not links or reparse
-    // points. The namespace itself and every child directory must be private.
     let mut ancestors: Vec<_> = p.ancestors().collect();
     ancestors.reverse();
     for path in ancestors {
-        #[cfg(windows)]
-        if !path.has_root() {
-            continue;
-        }
         match fs::symlink_metadata(path) {
-            Ok(m) => {
-                if !m.is_dir() || m.file_type().is_symlink() {
-                    return Err(err("unsafe state directory ancestry"));
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    if m.file_attributes() & 0x400 != 0 {
-                        return Err(err("reparse point in state directory ancestry"));
-                    }
-                }
-            }
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            Ok(_) => return Err(err("unsafe state directory ancestry")),
             Err(e) if e.kind() == io::ErrorKind::NotFound && path == p => {}
             Err(e) => return Err(e),
         }
@@ -743,7 +736,7 @@ fn safe_id(s: &str) -> io::Result<()> {
     fixed::<16>(&Value::String(s.into())).map(|_| ())
 }
 fn atomic(p: &Path, data: &[u8]) -> io::Result<()> {
-    let temp = p.with_file_name(format!(".manifest.tmp-{}", hex_string(&random::<16>())));
+    let temp = p.with_file_name(format!(".manifest.tmp-{}", hex::encode(random::<16>())));
     disk::atomic(p, &temp, data)
 }
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -771,8 +764,21 @@ fn replace(a: &Path, b: &Path) -> io::Result<()> {
         Ok(())
     }
 }
-pub fn hex_string(b: &[u8]) -> String {
-    hex::encode(b)
+fn segment_name(code: u8, start: u64) -> String {
+    format!("{code}-{start:020}.bin")
+}
+fn parse_segment_name(name: &str) -> io::Result<(u8, u64)> {
+    let (code, offset) = name.split_once('-').ok_or_else(invalid)?;
+    let code = code.parse::<u8>().map_err(|_| invalid())?;
+    let start = offset
+        .strip_suffix(".bin")
+        .ok_or_else(invalid)?
+        .parse::<u64>()
+        .map_err(|_| invalid())?;
+    if !(1..=3).contains(&code) || name != segment_name(code, start) {
+        return Err(invalid());
+    }
+    Ok((code, start))
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Segment {
@@ -814,7 +820,7 @@ impl Channel {
         self.dir
             .as_ref()
             .unwrap()
-            .join(format!("{}-{start:020}.bin", self.code))
+            .join(segment_name(self.code, start))
     }
     pub fn retained_end(&self) -> u64 {
         if self.dir.is_some() {
@@ -1012,6 +1018,7 @@ impl ArtifactIdentity {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub schema: u32,
     pub namespace_id: String,
@@ -1019,8 +1026,7 @@ pub struct Manifest {
     pub incarnation: String,
     pub secret: String,
     pub endpoint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact: Option<ArtifactIdentity>,
+    pub artifact: ArtifactIdentity,
     pub lifetime: String,
     pub phase: String,
     pub revision: u64,
@@ -1033,8 +1039,6 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_identity: Option<String>,
     pub retention_until: Option<u64>,
-    #[serde(default)]
-    pub metadata: BTreeMap<String, Value>,
 }
 fn valid_boot_identity(value: &str) -> bool {
     match value.split_once(':') {
@@ -1062,9 +1066,7 @@ impl Manifest {
         safe_id(ns)?;
         safe_id(&self.incarnation)?;
         fixed::<32>(&Value::String(self.secret.clone()))?;
-        if let Some(artifact) = &self.artifact {
-            artifact.validate()?;
-        }
+        self.artifact.validate()?;
         if self.schema != 1
             || self.lifetime != "recover"
             || self.session_id != id
@@ -1254,7 +1256,7 @@ impl Namespace {
             }
             let record = NamespaceIdentity {
                 schema: 1,
-                id: hex_string(&random::<16>()),
+                id: hex::encode(random::<16>()),
                 capacity: requested.unwrap_or_default(),
             };
             publish_identity(&p, &record)?;
@@ -1314,19 +1316,10 @@ impl Namespace {
         records.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(records)
     }
-    fn manifest_value(&self, id: &str) -> io::Result<Value> {
+    pub fn load(&self, id: &str) -> io::Result<Manifest> {
         let p = self.session(id)?;
         check_private_dir(&p)?;
-        let mut b = Vec::new();
-        let file = disk::record(&p.join("manifest.json"), false, false)?;
-        file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut b)?;
-        if b.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err(invalid());
-        }
-        parse_json(&b)
-    }
-    pub fn load(&self, id: &str) -> io::Result<Manifest> {
-        let value = self.manifest_value(id)?;
+        let value = read_record(&p.join("manifest.json"), MAX_MANIFEST_BYTES)?;
         match value["schema"].as_u64() {
             Some(1) => (),
             Some(n) if n > 0 && n <= u64::from(u32::MAX) => {
@@ -1345,11 +1338,9 @@ impl Namespace {
         secret: String,
         endpoint: String,
         created_ms: u64,
-        artifact: Option<ArtifactIdentity>,
+        artifact: ArtifactIdentity,
     ) -> io::Result<Session> {
-        if let Some(pin) = &artifact {
-            pin.validate()?;
-        }
+        artifact.validate()?;
         let _a = admission_lock(&self.root, false)?;
         self.check_identity()?;
         let p = self.session(id)?;
@@ -1396,7 +1387,6 @@ impl Namespace {
                 .ok()
                 .filter(|id| valid_boot_identity(id)),
             retention_until: None,
-            metadata: BTreeMap::new(),
         };
         let mut session = Session {
             dir: p,
@@ -1684,16 +1674,7 @@ fn reclaim_published_prefixes(
             return Err(err("maintenance deadline"));
         }
         let name = entry.into_string().map_err(|_| invalid())?;
-        let (code, offset) = name.split_once('-').ok_or_else(invalid)?;
-        let code = code.parse::<u8>().map_err(|_| invalid())?;
-        let start = offset
-            .strip_suffix(".bin")
-            .ok_or_else(invalid)?
-            .parse::<u64>()
-            .map_err(|_| invalid())?;
-        if name != format!("{code}-{start:020}.bin") {
-            return Err(invalid());
-        }
+        let (code, start) = parse_segment_name(&name)?;
         let Some(stream) = manifest.streams.get(&code) else {
             continue;
         };
@@ -1727,6 +1708,16 @@ fn reclaim_published_prefixes(
     Ok(reclaimed)
 }
 
+fn charge_record(path: &Path, physical: &mut u64, unit: u64) -> io::Result<u64> {
+    let file = disk::record(path, false, false)?;
+    let len = file.metadata()?.len();
+    *physical = physical
+        .checked_add(FileExt::allocated_size(&file)?.max(len))
+        .and_then(|n| n.checked_add(unit))
+        .ok_or_else(invalid)?;
+    Ok(len)
+}
+
 // Reconstruct terminal charge from actual segment files, including files left
 // behind by a crash after durable ACK publication. Charge entire files, not
 // just their unacknowledged suffix. Refuse unknown allocation or file layouts.
@@ -1736,7 +1727,7 @@ fn retained_allocation(path: &Path, manifest: &Manifest, unit: u64) -> io::Resul
     let mut expected = BTreeMap::new();
     for (code, stream) in &manifest.streams {
         for segment in &stream.segments {
-            expected.insert(format!("{code}-{:020}.bin", segment.start), segment.len);
+            expected.insert(segment_name(*code, segment.start), segment.len);
         }
     }
     let mut total = 0u64;
@@ -1746,30 +1737,17 @@ fn retained_allocation(path: &Path, manifest: &Manifest, unit: u64) -> io::Resul
     let mut physical = unit.checked_mul(CONTROL_RECORDS).ok_or_else(invalid)?;
     for entry in disk::entries(&output, MAX_SEGMENT_FILES)? {
         let name = entry.into_string().map_err(|_| invalid())?;
-        let file = disk::record(&output.join(&name), false, false)?;
-        let metadata = file.metadata()?;
-        physical = physical
-            .checked_add(FileExt::allocated_size(&file)?.max(metadata.len()))
-            .and_then(|n| n.checked_add(unit))
-            .ok_or_else(invalid)?;
-        if metadata.len() > SEGMENT as u64 {
+        let len = charge_record(&output.join(&name), &mut physical, unit)?;
+        if len > SEGMENT as u64 {
             return Err(invalid());
         }
-        let name_bytes = name.as_bytes();
-        if name_bytes.len() != 26
-            || !matches!(name_bytes[0], b'1'..=b'3')
-            || name_bytes[1] != b'-'
-            || !name_bytes[2..22].iter().all(u8::is_ascii_digit)
-            || &name_bytes[22..] != b".bin"
+        parse_segment_name(&name)?;
+        if let Some(expected_len) = expected.remove(&name)
+            && len != expected_len
         {
             return Err(invalid());
         }
-        if let Some(len) = expected.remove(&name)
-            && metadata.len() != len
-        {
-            return Err(invalid());
-        }
-        total = total.checked_add(metadata.len()).ok_or_else(invalid)?;
+        total = total.checked_add(len).ok_or_else(invalid)?;
     }
     if !expected.is_empty() || total > RESERVATION {
         return Err(invalid());
@@ -1782,20 +1760,13 @@ fn retained_allocation(path: &Path, manifest: &Manifest, unit: u64) -> io::Resul
         if name == "output" {
             continue;
         }
-        let file = disk::record(&path.join(&name), false, false)?;
-        let metadata = file.metadata()?;
-        physical = physical
-            .checked_add(FileExt::allocated_size(&file)?.max(metadata.len()))
-            .and_then(|n| n.checked_add(unit))
-            .ok_or_else(invalid)?;
-        if name == "lock" && metadata.len() == 0
-            || name == "manifest.json" && metadata.len() <= MAX_MANIFEST_BYTES
-        {
+        let len = charge_record(&path.join(&name), &mut physical, unit)?;
+        if name == "lock" && len == 0 || name == "manifest.json" && len <= MAX_MANIFEST_BYTES {
             continue;
         }
         if let Some(suffix) = name.strip_prefix(".manifest.tmp-")
             && safe_id(suffix).is_ok()
-            && metadata.len() <= MAX_MANIFEST_BYTES
+            && len <= MAX_MANIFEST_BYTES
             && temporary < MAX_TEMP_FILES
         {
             temporary += 1;
@@ -1837,14 +1808,7 @@ impl Session {
         atomic(&self.dir.join("manifest.json"), &data)
     }
     fn visible_bytes(&self) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        disk::record(&self.dir.join("manifest.json"), false, false)?
-            .take(MAX_MANIFEST_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err(invalid());
-        }
-        Ok(bytes)
+        read_record_bytes(&self.dir.join("manifest.json"), MAX_MANIFEST_BYTES)
     }
 
     pub fn publish_streams(&mut self, streams: BTreeMap<u8, Retained>) -> StreamPublication {
@@ -1874,7 +1838,7 @@ mod tests {
     struct TestRoot(PathBuf);
     impl TestRoot {
         fn new() -> Self {
-            Self(std::env::temp_dir().join(format!("sub-test-{}", hex_string(&random::<16>()))))
+            Self(std::env::temp_dir().join(format!("sub-test-{}", hex::encode(random::<16>()))))
         }
     }
     impl Drop for TestRoot {
@@ -1882,14 +1846,29 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    fn test_artifact() -> ArtifactIdentity {
+        ArtifactIdentity {
+            version: "0.1.0".into(),
+            target: if cfg!(windows) {
+                "x86_64-pc-windows-msvc"
+            } else {
+                "x86_64-unknown-linux-gnu"
+            }
+            .into(),
+            sha256: "01".repeat(32),
+            size: 1_048_576,
+            wire_major: 1,
+            wire_minor: 0,
+        }
+    }
     fn create(ns: &Namespace, now: u64) -> io::Result<Session> {
         ns.create(
-            &hex_string(&random::<16>()),
-            hex_string(&random::<16>()),
-            hex_string(&random::<32>()),
+            &hex::encode(random::<16>()),
+            hex::encode(random::<16>()),
+            hex::encode(random::<32>()),
             "private".into(),
             now,
-            None,
+            test_artifact(),
         )
     }
     #[test]
@@ -1905,10 +1884,10 @@ mod tests {
             &bytes[..],
         ] {
             let expected: String = input.iter().map(|x| format!("{x:02x}")).collect();
-            assert_eq!(hex_string(input), expected);
-            assert_eq!(hex_string(input).len(), input.len() * 2);
+            assert_eq!(hex::encode(input), expected);
+            assert_eq!(hex::encode(input).len(), input.len() * 2);
         }
-        assert_eq!(hex_string(&[0, 1, 15, 16, 171, 255]), "00010f10abff");
+        assert_eq!(hex::encode([0, 1, 15, 16, 171, 255]), "00010f10abff");
     }
 
     #[test]
@@ -1916,10 +1895,10 @@ mod tests {
         let namespace_bytes: Vec<u8> = (0..16).map(|n| n * 17).collect();
         let mut id_bytes = namespace_bytes.clone();
         id_bytes.rotate_left(1);
-        let id = hex_string(&id_bytes);
+        let id = hex::encode(&id_bytes);
         id_bytes.rotate_left(1);
-        let incarnation = hex_string(&id_bytes);
-        let secret = hex_string(&(0..32).collect::<Vec<u8>>());
+        let incarnation = hex::encode(id_bytes);
+        let secret = hex::encode((0..32).collect::<Vec<u8>>());
         assert_eq!(id, "112233445566778899aabbccddeeff00");
         assert_eq!(incarnation, "2233445566778899aabbccddeeff0011");
         assert_eq!(
@@ -1927,7 +1906,7 @@ mod tests {
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
         );
         assert_eq!(
-            hex_string(&namespace_bytes),
+            hex::encode(namespace_bytes),
             "00112233445566778899aabbccddeeff"
         );
 
@@ -1940,7 +1919,7 @@ mod tests {
                 secret.clone(),
                 "fixture-endpoint".into(),
                 100,
-                None,
+                test_artifact(),
             )
             .unwrap();
         drop(session);
@@ -2075,17 +2054,8 @@ mod tests {
     fn current_manifest_validates_provenance_and_required_lifetime() {
         let root = TestRoot::new();
         let ns = Namespace::open(&root.0).unwrap();
-        let mut session = create(&ns, 100).unwrap();
+        let session = create(&ns, 100).unwrap();
         let id = session.manifest.session_id.clone();
-        session.manifest.artifact = Some(ArtifactIdentity {
-            version: "0.1.0".into(),
-            target: "x86_64-unknown-linux-gnu".into(),
-            sha256: "01".repeat(32),
-            size: 1_048_576,
-            wire_major: 1,
-            wire_minor: 0,
-        });
-        session.publish().unwrap();
         let original = serde_json::to_value(&session.manifest).unwrap();
         let mut bad = original.clone();
         bad["artifact"]["wire_minor"] = json!(1);
@@ -2098,8 +2068,13 @@ mod tests {
         let mut bad = original.clone();
         bad["artifact"]["path"] = json!("not-an-executable-selector");
         assert!(serde_json::from_value::<Manifest>(bad).is_err());
+        for required in ["artifact", "lifetime"] {
+            let mut bad = original.clone();
+            bad.as_object_mut().unwrap().remove(required);
+            assert!(serde_json::from_value::<Manifest>(bad).is_err());
+        }
         let mut bad = original;
-        bad.as_object_mut().unwrap().remove("lifetime");
+        bad["artifact"] = Value::Null;
         assert!(serde_json::from_value::<Manifest>(bad).is_err());
         assert_eq!(ns.load(&id).unwrap().artifact, session.manifest.artifact);
     }
@@ -2252,6 +2227,52 @@ mod tests {
         assert_eq!(keys, ns.inspection_records().unwrap());
         assert!(invalid.exists() && remnant.exists());
         assert!(create(&ns, 101).is_err());
+    }
+
+    #[test]
+    fn namespace_creation_requires_valid_existing_parent() {
+        let root = TestRoot::new();
+        let nested = root.0.join("absent-parent").join("namespace");
+        assert!(Namespace::open(&nested).is_err());
+        assert!(!root.0.exists());
+        assert!(check_ancestry(Path::new("relative-namespace")).is_err());
+        let ns = Namespace::open(&root.0).unwrap();
+        assert_eq!(Namespace::open_existing(&root.0).unwrap().id, ns.id);
+    }
+
+    #[test]
+    fn segment_names_have_one_bounded_canonical_form() {
+        for code in 1..=3 {
+            for start in [0, 1, u64::MAX] {
+                assert_eq!(
+                    parse_segment_name(&segment_name(code, start)).unwrap(),
+                    (code, start)
+                );
+            }
+        }
+        for bad in [
+            "0-00000000000000000000.bin",
+            "1-0.bin",
+            "1-18446744073709551616.bin",
+            "1-00000000000000000000.BIN",
+            "01-00000000000000000000.bin",
+        ] {
+            assert!(parse_segment_name(bad).is_err(), "{bad}");
+        }
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut session = create(&ns, 100).unwrap();
+        let id = session.manifest.session_id.clone();
+        finalize(&mut session, json!(["confirmed", "group"]), 1000);
+        let invalid = session.output().join("1-18446744073709551616.bin");
+        disk::record(&invalid, true, true)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        drop(session);
+        assert!(create(&ns, 200).is_err());
+        assert!(invalid.exists());
+        assert!(ns.session(&id).unwrap().exists());
     }
 
     #[test]
@@ -2523,7 +2544,7 @@ mod tests {
         let manifest_path = session.dir.join("manifest.json");
         let temporary_path = session
             .dir
-            .join(format!(".manifest.tmp-{}", hex_string(&random::<16>())));
+            .join(format!(".manifest.tmp-{}", hex::encode(random::<16>())));
         let mut temporary = disk::record(&temporary_path, true, true).unwrap();
         temporary.write_all(&[0x3a; 4097]).unwrap();
         temporary.sync_all().unwrap();
@@ -2693,7 +2714,7 @@ mod tests {
         // An explicit, identity-checked forget is still allowed for confirmed
         // cleanup. It does not assert that missing output was intact.
         ns.forget(&id, &inc).unwrap();
-        let remnant = ns.root.join(".deleting").join(hex_string(&random::<16>()));
+        let remnant = ns.root.join(".deleting").join(hex::encode(random::<16>()));
         private_dir(&remnant, false).unwrap();
         assert!(create(&ns, 300).is_err());
         assert!(remnant.exists());
@@ -2711,7 +2732,7 @@ mod tests {
         m.phase = "finalized".into();
         m.snapshot = json!({"final":"not a result"});
         assert!(m.validate(&id, &ns.id).is_err());
-        m.snapshot = json!({"final":{"id":id,"incarnation":hex_string(&random::<16>())}});
+        m.snapshot = json!({"final":{"id":id,"incarnation":hex::encode(random::<16>())}});
         assert!(m.validate(&id, &ns.id).is_err());
     }
 
@@ -2736,18 +2757,18 @@ mod tests {
     }
     #[test]
     fn native_manifest_lock_and_final() {
-        let p = std::env::temp_dir().join(format!("sub-test-{}", hex_string(&random::<16>())));
+        let p = std::env::temp_dir().join(format!("sub-test-{}", hex::encode(random::<16>())));
         let ns = Namespace::open(&p).unwrap();
-        let id = hex_string(&random::<16>());
-        let inc = hex_string(&random::<16>());
+        let id = hex::encode(random::<16>());
+        let inc = hex::encode(random::<16>());
         let mut s = ns
             .create(
                 &id,
                 inc.clone(),
-                hex_string(&random::<32>()),
+                hex::encode(random::<32>()),
                 "private".into(),
                 0,
-                None,
+                test_artifact(),
             )
             .unwrap();
         assert_eq!(ns.inspect(&id).unwrap().1, "unreachable");

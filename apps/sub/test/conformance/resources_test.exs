@@ -138,7 +138,7 @@ defmodule Sub.ResourcesTest do
     authorized = %{context | windows_credentials: [request]}
     assert {:ok, spec} = Sub.Core.validate("fixture.exe", [], opts, authorized)
     assert spec.native.credentials == identity
-    assert spec.native.env == %{"SystemRoot" => "C:/Windows"}
+    assert spec.native.env == [["SystemRoot", "C:/Windows"]]
 
     for invalid <- [
           Keyword.put(opts, :credentials, {:windows, %{identity | creation_time: "1"}}),

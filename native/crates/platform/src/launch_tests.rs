@@ -164,7 +164,7 @@ fn creator() {
     let spec: Spec = serde_json::from_value(json!({
         "executable":std::env::current_exe().unwrap(),
         "args":["--exact",TEST,"--nocapture"],"cwd":std::env::current_dir().unwrap(),
-        "env":env,"containment":"group","stdin":"closed","stdout":"discard",
+        "env":env.into_iter().collect::<Vec<_>>(),"containment":"group","stdin":"closed","stdout":"discard",
         "stderr":"discard","terminal":null,"deadline_ms":null,"idle_timeout_ms":null,
         "drain_timeout_ms":5000,"on_root_exit":"terminate_containment","limits":{},
         "credentials":"current","cgroup_dir":null,"overflow":"terminate",

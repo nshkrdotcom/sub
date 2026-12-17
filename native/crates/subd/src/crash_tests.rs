@@ -86,7 +86,7 @@ fn guardian_worker() {
             hex::encode(random::<32>()),
             endpoint,
             wall_ms(),
-            None,
+            test_artifact(),
         )
         .unwrap();
     let identity = Identity::from_manifest(&session.manifest).unwrap();
@@ -104,7 +104,7 @@ fn guardian_worker() {
     }
     let spec = json!({"executable":std::env::current_exe().unwrap(),
         "args":["--exact",TEST,"--nocapture"],"cwd":std::env::current_dir().unwrap(),
-        "env":env,"containment":"group","stdin":"closed","stdout":"capture",
+        "env":env.into_iter().collect::<Vec<_>>(),"containment":"group","stdin":"closed","stdout":"capture",
         "stderr":"capture","terminal":null,"deadline_ms":null,"idle_timeout_ms":null,
         "drain_timeout_ms":5000,"on_root_exit":"terminate_containment","limits":{},
         "credentials":"current","cgroup_dir":null,"overflow":"terminate",
@@ -197,7 +197,7 @@ fn guardian_death_at_publication_barriers() {
                 hex::encode(random::<32>()),
                 before.endpoint.clone(),
                 wall_ms(),
-                None
+                test_artifact()
             )
             .err()
             .unwrap()

@@ -105,7 +105,7 @@ defmodule Sub.IOTest do
     end
   end
 
-  test "environment snapshots above the object limit use bounded wire pairs" do
+  test "environment snapshots always use bounded wire pairs" do
     context = %{
       owner: self(),
       id: <<0::128>>,
@@ -117,7 +117,7 @@ defmodule Sub.IOTest do
     }
 
     assert {:ok, small} = Sub.Core.validate("fixture", [], [], context)
-    assert small.native.env == context.env
+    assert small.native.env == Enum.map(Enum.sort(context.env), fn {k, v} -> [k, v] end)
 
     assert {:ok, large} =
              Sub.Core.validate("fixture", [], [env: %{"ADDED" => "value"}], context)
@@ -146,7 +146,7 @@ defmodule Sub.IOTest do
     }
 
     assert {:ok, spec} = Sub.Core.validate("fixture.exe", [], [env_mode: :inherit], context)
-    assert spec.native.env == %{"Path" => "C:/tools", "EMPTY" => ""}
+    assert spec.native.env == [["EMPTY", ""], ["Path", "C:/tools"]]
 
     assert {:error, %Error{code: :invalid_spec}} =
              Sub.Core.validate("fixture.exe", [], [env: %{"=C:" => "C:/work"}], context)
@@ -154,7 +154,7 @@ defmodule Sub.IOTest do
     assert {:ok, spec} =
              Sub.Core.validate("fixture.exe", [], [env: %{"PATH" => "C:/other"}], context)
 
-    assert spec.native.env == %{"PATH" => "C:/other", "EMPTY" => ""}
+    assert spec.native.env == [["EMPTY", ""], ["PATH", "C:/other"]]
   end
 
   test "run drains both pipes beyond OS pipe buffer" do
@@ -256,9 +256,13 @@ defmodule Sub.IOTest do
       F.read_until(h, :stdout, "INHERITED_READY")
       chunk = :binary.copy(<<0>>, 65_536)
 
+      deadline = System.monotonic_time(:millisecond) + 5000
+
       receipts =
         for _ <- 1..8 do
-          assert {:ok, receipt} = Sub.write(h, chunk)
+          op = :crypto.strong_rand_bytes(16)
+          assert {:ok, receipt} = write_when_ready(h, chunk, op, deadline)
+          assert receipt.op_id == op
           receipt
         end
 
@@ -282,6 +286,20 @@ defmodule Sub.IOTest do
       # Release the descendant's lock even if an assertion fails.
       Sub.close_stdin(holder)
       Sub.wait(holder, timeout: 10_000)
+    end
+  end
+
+  defp write_when_ready(h, bytes, op, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+    assert remaining > 0, "write admission deadline expired"
+
+    case Sub.write(h, bytes, op_id: op, timeout: remaining) do
+      {:error, %Error{code: :busy, stage: :transport, retry: :safe}} ->
+        :erlang.yield()
+        write_when_ready(h, bytes, op, deadline)
+
+      result ->
+        result
     end
   end
 

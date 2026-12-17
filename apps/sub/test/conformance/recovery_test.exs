@@ -264,7 +264,7 @@ defmodule Sub.RecoveryTest do
       incarnation: hex.(h.incarnation),
       vm_identity: hex.(:crypto.hash(:sha256, System.pid())),
       client_nonce: hex.(:crypto.strong_rand_bytes(32)),
-      minor_range: [0, 0],
+      minor: 0,
       takeover: false
     }
 

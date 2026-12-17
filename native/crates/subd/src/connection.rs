@@ -57,11 +57,7 @@ impl Write for TimedWrite<'_> {
 }
 // A single absolute deadline covers a complete handshake frame, including
 // its first byte. The post-authentication path polls for unsolicited events.
-fn read_local(
-    stream: &mut dyn Connection,
-    deadline: Instant,
-    _: Option<&AtomicBool>,
-) -> io::Result<Frame> {
+fn read_local(stream: &mut dyn Connection, deadline: Instant) -> io::Result<Frame> {
     Frame::read(TimedRead { stream, deadline })
 }
 fn write_local(stream: &mut dyn Connection, frame: &Frame, deadline: Instant) -> io::Result<()> {
@@ -105,7 +101,7 @@ fn poll_local(stream: &mut dyn Connection, wait: Duration) -> io::Result<Option<
     }
 }
 trait Channel {
-    fn read_frame(&mut self, active: Option<&AtomicBool>) -> io::Result<Frame>;
+    fn read_frame(&mut self) -> io::Result<Frame>;
     fn poll_frame(&mut self) -> io::Result<Option<Frame>>;
     fn write_frame(&mut self, frame: &Frame) -> io::Result<()>;
     fn finish(&mut self) -> io::Result<()> {
@@ -114,7 +110,7 @@ trait Channel {
 }
 struct Stdio<W>(Receiver<io::Result<Frame>>, W);
 impl<W: Write> Channel for Stdio<W> {
-    fn read_frame(&mut self, _: Option<&AtomicBool>) -> io::Result<Frame> {
+    fn read_frame(&mut self) -> io::Result<Frame> {
         poll_stdin(&self.0, FRAME_TIMEOUT)?.ok_or_else(|| io::ErrorKind::TimedOut.into())
     }
     fn poll_frame(&mut self) -> io::Result<Option<Frame>> {
@@ -126,8 +122,8 @@ impl<W: Write> Channel for Stdio<W> {
 }
 struct Local(sub_ipc::Stream);
 impl Channel for Local {
-    fn read_frame(&mut self, active: Option<&AtomicBool>) -> io::Result<Frame> {
-        read_local(&mut *self.0, Instant::now() + FRAME_TIMEOUT, active)
+    fn read_frame(&mut self) -> io::Result<Frame> {
+        read_local(&mut *self.0, Instant::now() + FRAME_TIMEOUT)
     }
     fn poll_frame(&mut self) -> io::Result<Option<Frame>> {
         poll_local(&mut *self.0, FENCE_POLL)
@@ -156,18 +152,16 @@ fn serve_channel(
     identity: Identity,
     tx: SyncSender<Control>,
 ) -> io::Result<()> {
-    let hello = io.read_frame(None)?;
+    let hello = io.read_frame()?;
     if hello.kind != HELLO || hello.epoch != 0 {
         return Err(invalid());
     }
     let v = hello.value()?;
-    let compatible = v["minor_range"].as_array().is_some_and(|r| {
-        r.len() == 2 && r[0].as_u64() == Some(0) && r[1].as_u64().is_some_and(|n| n <= 255)
-    });
     if v["namespace_id"] != identity.namespace
         || v["session_id"] != identity.id
         || v["incarnation"] != identity.incarnation
-        || !compatible
+        || v["minor"] != 0
+        || v.as_object().is_none_or(|fields| fields.len() != 7)
     {
         return Err(invalid());
     }
@@ -179,7 +173,7 @@ fn serve_channel(
         let nonce = random::<32>();
         let t = transcript(&v, &nonce)?;
         io.write_frame(&Frame::json(CHALLENGE,hello.request,0,json!({"server_nonce":hex::encode(nonce),"major":1,"minor":0,"server_proof":proof(&secret,b"SP1/server",&t)})))?;
-        let a = io.read_frame(None)?;
+        let a = io.read_frame()?;
         if a.kind != AUTH || a.epoch != 0 || a.request <= hello.request {
             return Err(invalid());
         }
@@ -365,13 +359,13 @@ pub fn relay(mut s: sub_ipc::Stream) -> io::Result<()> {
     }
 }
 pub fn hello_value(identity: &Identity, takeover: bool) -> Value {
-    json!({"namespace_id":identity.namespace,"session_id":identity.id,"incarnation":identity.incarnation,"vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),"minor_range":[0,0],"takeover":takeover})
+    json!({"namespace_id":identity.namespace,"session_id":identity.id,"incarnation":identity.incarnation,"vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),"minor":0,"takeover":takeover})
 }
 pub fn inspect_live(identity: &Identity, endpoint: &str, deadline: Instant) -> io::Result<Value> {
     let mut s = sub_ipc::connect_for(endpoint, remaining(deadline)?)?;
     let v = hello_value(identity, false);
     write_local(&mut *s, &Frame::json(HELLO, 1, 0, v.clone()), deadline)?;
-    let c = read_local(&mut *s, deadline, None)?;
+    let c = read_local(&mut *s, deadline)?;
     if c.kind != CHALLENGE || c.request != 1 || c.epoch != 0 {
         return Err(invalid());
     }
@@ -392,7 +386,7 @@ pub fn inspect_live(identity: &Identity, endpoint: &str, deadline: Instant) -> i
         ),
         deadline,
     )?;
-    let f = read_local(&mut *s, deadline, None)?;
+    let f = read_local(&mut *s, deadline)?;
     if f.kind != SNAPSHOT_REPLY || f.request != 2 || f.epoch != 0 {
         return Err(invalid());
     }
@@ -410,6 +404,30 @@ pub fn inspect_live(identity: &Identity, endpoint: &str, deadline: Instant) -> i
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hello_requires_exact_current_version_before_attachment() {
+        let identity = Identity {
+            namespace: hex::encode(random::<16>()),
+            id: hex::encode(random::<16>()),
+            incarnation: hex::encode(random::<16>()),
+            secret: Some(random::<32>()),
+        };
+        for minor in [Value::Null, json!(1), json!([0, 0])] {
+            let mut hello = hello_value(&identity, false);
+            hello["minor"] = minor;
+            let (input, frames) = mpsc::sync_channel(1);
+            input.send(Ok(Frame::json(HELLO, 1, 0, hello))).unwrap();
+            let (control, received) = mpsc::sync_channel(1);
+            let mut output = Vec::new();
+            assert!(serve_channel(Stdio(frames, &mut output), identity.clone(), control).is_err());
+            assert!(output.is_empty());
+            assert!(matches!(
+                received.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+        }
+    }
 
     #[test]
     fn observer_proof_is_not_a_controller_proof_and_cannot_authorize_takeover() {
@@ -441,10 +459,7 @@ mod tests {
                 deadline,
             )
             .unwrap();
-            let challenge = read_local(&mut *client, deadline, None)
-                .unwrap()
-                .value()
-                .unwrap();
+            let challenge = read_local(&mut *client, deadline).unwrap().value().unwrap();
             let t = transcript(&hello, &fixed::<32>(&challenge["server_nonce"]).unwrap()).unwrap();
             let key = identity.secret.unwrap();
             verify(&key, b"SP1/server", &t, &challenge["server_proof"]).unwrap();
