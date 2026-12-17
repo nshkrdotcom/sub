@@ -132,6 +132,11 @@ Run `tests/windows/signing_check.ps1 -Phase BeforeBuild` inside the signed shell
 for certificate, signing, wrapper, and cold/warm build checks. After ordinary
 Mix/Cargo tests and the independent consumer release have run, use
 `-Phase AfterBuild` for read-only cache and installed-artifact verification.
+The final check compares the exact content-addressed filename, provenance,
+target, size, digest and signature of checkout, independent consumer and
+assembled release installations against the signed Cargo build. It never
+re-signs installed files. Run both phases from the same signed development
+session and complete the normal test, dev and consumer builds between them.
 Qualification requires real Windows execution; the script does not create test
 certificates or install policy. The absence of a usable private key or suitable
 EKU can be tested only with appropriate already-provisioned certificates.

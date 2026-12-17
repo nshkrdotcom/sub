@@ -31,16 +31,62 @@ function Invoke-Checked([string]$Label, [string]$Exe, [string[]]$Arguments) {
     finally { $ErrorActionPreference = $old }
     if ($code -ne 0) { throw "$Label exited $code." }
 }
-function Verify-Installed([string]$Priv) {
-    $manifest = Get-Content -LiteralPath (Join-Path $Priv 'installed-native.json') -Raw | ConvertFrom-Json
-    if ($manifest.provenance -ne 'source-development-signed' -or $manifest.name -notmatch '^subd-[A-Za-z0-9.-]+\.exe$') {
-        throw "Missing signed-development native provenance at $Priv."
+# Match the installer's exact content-addressed identity, including the
+# underscore in x86_64. Validate before joining the name to a filesystem path.
+function Assert-InstalledIdentity($Manifest, $Expected, [string]$Label) {
+    if ($Manifest.provenance -cne 'source-development-signed') {
+        throw "Missing signed-development native provenance at $Label (observed: $($Manifest.provenance))."
     }
+    if ($Manifest.target -cne $target -or $Manifest.protocol_major -ne 1) {
+        throw "Unexpected native target or protocol at $Label."
+    }
+    if ($Manifest.package_version -cne $Expected.package_version) {
+        throw "Unexpected native package version at $Label."
+    }
+    if ($Manifest.sha256 -cne $Expected.sha256 -or $Manifest.size -ne $Expected.size) {
+        throw "Installed manifest does not identify the signed Cargo artifact at $Label."
+    }
+    $expectedName = "subd-$($Expected.package_version)-${target}-$($Expected.sha256).exe"
+    if ($Manifest.name -cne $expectedName) {
+        throw "Invalid content-addressed native filename at $Label (expected: $expectedName)."
+    }
+}
+function Test-InstalledIdentity {
+    $digest = 'a' * 64
+    $valid = @{
+        provenance = 'source-development-signed'; target = $target; protocol_major = 1
+        package_version = '0.1.0'; sha256 = $digest; size = 1234
+        name = "subd-0.1.0-${target}-${digest}.exe"
+    }
+    $expected = @{ package_version = '0.1.0'; sha256 = $digest; size = 1234 }
+    Assert-InstalledIdentity $valid $expected 'identity regression'
+    $invalid = @{
+        provenance = 'source'; target = 'x86_64-unknown-linux-gnu'; protocol_major = 2
+        package_version = '0.2.0'; sha256 = ('b' * 64); size = 1235
+        name = ('..\' + $valid.name)
+    }
+    foreach ($field in $invalid.Keys) {
+        $bad = $valid.Clone()
+        $bad[$field] = $invalid[$field]
+        Assert-Rejected "installed manifest $field mismatch" {
+            Assert-InstalledIdentity $bad $expected 'identity regression'
+        }
+    }
+    Write-Host '[signing check] Content-addressed Windows identity accepted; all mismatched identities rejected.'
+}
+function Verify-Installed([string]$Priv, $Expected) {
+    $manifestPath = Join-Path $Priv 'installed-native.json'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "Installed native manifest not found: $manifestPath"
+    }
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    Assert-InstalledIdentity $manifest $Expected $Priv
     $path = Join-Path (Join-Path $Priv 'native') $manifest.name
     & $sign -Path $path -VerifyOnly
-    if ((Hash $path) -ne $manifest.sha256 -or (Get-Item -LiteralPath $path).Length -ne $manifest.size -or
-        (Hash $path) -ne (Hash $guardian)) { throw "Installed guardian bytes differ from the signed native build: $Priv" }
-    Write-Host "[signing check] Verified installed guardian digest and signature at $Priv"
+    if ((Hash $path).ToLowerInvariant() -cne $Expected.sha256 -or (Get-Item -LiteralPath $path).Length -ne $Expected.size) {
+        throw "Installed guardian bytes differ from the signed native build: $Priv"
+    }
+    Write-Host "[signing check] Verified installed guardian provenance, signature, size and SHA-256 at $Priv ($($Expected.sha256))"
 }
 
 if ($Phase -eq 'AfterBuild') {
@@ -52,18 +98,31 @@ if ($Phase -eq 'AfterBuild') {
     }
     & $sign -Path @($files | ForEach-Object FullName) -VerifyOnly
     Write-Host "[signing check] Verified $($files.Count) cached PE artifacts, including build scripts, proc macros and test binaries."
+    $versionProof = Invoke-Checked 'Signed Cargo guardian version' $guardian @('version')
+    if ($versionProof -isnot [string] -or $versionProof -cnotmatch '^subd ([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?) protocol 1\.0$') {
+        throw 'Unexpected signed Cargo guardian version response.'
+    }
+    $expected = @{
+        package_version = $Matches[1]
+        sha256 = (Hash $guardian).ToLowerInvariant()
+        size = (Get-Item -LiteralPath $guardian).Length
+    }
     $testPriv = Join-Path $repo 'apps\sub\_build\test\lib\sub\priv'
-    Verify-Installed $testPriv
+    Verify-Installed $testPriv $expected
     $copiedFixture = Join-Path $testPriv 'test-fixtures\sub-fixture.exe'
     & $sign -Path $copiedFixture -VerifyOnly
     if ((Hash $copiedFixture) -ne (Hash $fixture)) { throw 'Installed test fixture differs from signed build.' }
+    Verify-Installed (Join-Path $repo 'apps\sub\_build\dev\lib\sub\priv') $expected
+    Verify-Installed (Join-Path $repo 'integration\port_only\_build\test\lib\sub\priv') $expected
+    Verify-Installed (Join-Path $repo 'integration\port_only\_build\prod\lib\sub\priv') $expected
     $releaseLib = Join-Path $repo 'integration\port_only\_build\prod\rel\sub_port_consumer\lib'
     $subLib = @(Get-ChildItem -LiteralPath $releaseLib -Directory -Filter 'sub-*')
     if ($subLib.Count -ne 1) { throw 'Cannot identify installed Sub library in consumer release.' }
-    Verify-Installed (Join-Path $subLib[0].FullName 'priv')
+    Verify-Installed (Join-Path $subLib[0].FullName 'priv') $expected
     return
 }
 
+Test-InstalledIdentity
 & $sign -CheckCertificate | Out-Null
 & $sign -Path $env:RUSTC_WRAPPER -VerifyOnly
 Assert-Rejected 'malformed certificate identity' { & $sign -CheckCertificate -Thumbprint 'bad' }
