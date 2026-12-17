@@ -28,11 +28,42 @@ defmodule Sub.NativeCommandRetainedTest do
     assert {:error, %{reason: :probe_incomplete_response, received_bytes: 0}} =
              NativeCommand.run_without_receipt(F.path(), ["exit", "0"], 5000)
 
-    assert {:error, %{reason: :probe_incomplete_response, received_bytes: 1}} =
-             NativeCommand.run_without_receipt(F.path(), ["flood", "1"], 5000)
+    dir = F.state_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    lock = Path.join(dir, "partial.lock")
+    holder = F.session(["lock-hold", lock])
 
+    try do
+      F.read_until(holder, :stdout, "READY")
+
+      # Observe the actual port data before allowing the receipt-free fixture
+      # to exit. A fast exit alone cannot guarantee delivery of a pending byte.
+      task =
+        Task.async(fn ->
+          receive do
+            :probe -> NativeCommand.run_without_receipt(F.path(), ["partial-line", lock], 20_000)
+          end
+        end)
+
+      pid = task.pid
+      assert 1 == :erlang.trace(pid, true, [:receive, {:tracer, self()}])
+      send(pid, :probe)
+      assert_receive {:trace, ^pid, :receive, {port, {:data, "o"}}}, 10_000
+      assert is_port(port)
+      assert 1 == :erlang.trace(pid, false, [:receive])
+      assert {:ok, _} = Sub.close_stdin(holder)
+
+      assert {:error, %{reason: :probe_incomplete_response, received_bytes: 1}} =
+               Task.await(task, 20_000)
+    after
+      Sub.close_stdin(holder)
+      Sub.wait(holder, timeout: 10_000)
+    end
+
+    # This fixture emits two bytes and waits for stdin EOF, so the collector
+    # must reject the size limit before any process-exit notification.
     assert {:error, %{reason: :probe_oversize}} =
-             NativeCommand.run_without_receipt(F.path(), ["version"], 5000, max_bytes: 1)
+             NativeCommand.run_without_receipt(F.path(), ["blocked-output"], 5000, max_bytes: 1)
   end
 
   test "receipt-free collection times out instead of accepting an unterminated response" do

@@ -115,6 +115,17 @@ fn main() -> io::Result<()> {
             io::stdout().flush()?;
             io::copy(&mut io::stdin().lock(), &mut io::sink())?;
         }
+        Some("partial-line") => {
+            // Keep the process alive until the test observes this byte on
+            // the collector's port and releases the independently held lock.
+            let file = OpenOptions::new().read(true).write(true).open(
+                args.next()
+                    .ok_or_else(|| io::Error::other("missing lock path"))?,
+            )?;
+            io::stdout().write_all(b"o")?;
+            io::stdout().flush()?;
+            FileExt::lock_exclusive(&file)?;
+        }
         Some("flood") => {
             let bytes = args
                 .next()
