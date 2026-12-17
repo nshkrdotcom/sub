@@ -174,6 +174,9 @@ pub type Reader = Box<dyn Read + Send>;
 pub type Writer = Box<dyn Write + Send>;
 pub trait ManagedChild: Send {
     fn maintain(&mut self) {}
+    fn health(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn pid(&self) -> u32;
     fn actual(&self) -> &'static str;
     fn root_exit(&mut self) -> io::Result<Option<Value>>;

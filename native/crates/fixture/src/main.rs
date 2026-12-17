@@ -109,6 +109,13 @@ fn main() -> io::Result<()> {
                 Err(e) => return Err(e),
             }
         }
+        Some("hold-no-stdin") => {
+            println!("READY");
+            io::stdout().flush()?;
+            loop {
+                std::thread::park();
+            }
+        }
         Some("hold") => {
             println!("READY");
             io::stdout().flush()?;

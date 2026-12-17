@@ -19,7 +19,8 @@ defmodule Sub.Contract.Status do
     :retained_bytes,
     :pid,
     :containment_actual,
-    :cleanup
+    :cleanup,
+    :pending_controls
   ]
 
   @type t :: %__MODULE__{}
@@ -46,7 +47,8 @@ defmodule Sub.Contract.Status do
       retained_bytes: m["retained_bytes"],
       pid: m["pid"],
       containment_actual: Result.atom(m["containment_actual"]),
-      cleanup: Result.cleanup(m["cleanup"])
+      cleanup: Result.cleanup(m["cleanup"]),
+      pending_controls: m["pending_controls"]
     }
   end
 end

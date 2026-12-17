@@ -31,6 +31,7 @@ defmodule Sub.Runtime.Session do
         owner_ref: nil,
         owner_death: config[:owner_death] || :detach,
         monitors: %{},
+        native_events?: false,
         timer: nil
       }
 
@@ -337,7 +338,14 @@ defmodule Sub.Runtime.Session do
             {:sub, ref, s.handle.id, snap.event_seq, %Event{tag: :snapshot, snapshot: snap}}
           )
 
-          m = %{pid: caller, mon: Process.monitor(caller), seq: snap.event_seq, outstanding: true}
+          m = %{
+            pid: caller,
+            mon: Process.monitor(caller),
+            seq: snap.event_seq,
+            outstanding: true,
+            pending: nil
+          }
+
           s = put_in(s.monitors[ref], m) |> schedule_monitor()
           {{:ok, ref}, s, false}
 
@@ -349,8 +357,16 @@ defmodule Sub.Runtime.Session do
 
   defp perform({:ack_monitor, ref, seq}, _, {caller, _}, s) do
     case s.monitors do
-      %{^ref => %{pid: ^caller, seq: ^seq} = m} ->
-        {:ok, put_in(s.monitors[ref], %{m | outstanding: false}), false}
+      %{^ref => %{pid: ^caller, seq: ^seq, outstanding: true} = m} ->
+        m = %{m | outstanding: false}
+
+        m =
+          case m.pending do
+            {pending_seq, event} -> deliver_monitor(s, ref, m, pending_seq, event)
+            nil -> m
+          end
+
+        {:ok, put_in(s.monitors[ref], m), false}
 
       _ ->
         {{:error, Error.new(:invalid_spec, :monitor)}, s, false}
@@ -581,7 +597,7 @@ defmodule Sub.Runtime.Session do
       end
 
     case result do
-      {:ok, v, conn} -> {:ok, remember(%{s | conn: conn}, v)}
+      {:ok, v, conn} -> {:ok, remember(%{s | conn: conn, native_events?: false}, v)}
       {:error, e} -> {:error, e, s}
     end
   end
@@ -594,7 +610,7 @@ defmodule Sub.Runtime.Session do
       {:error, %Error{code: code} = e, conn}
       when code in [:guardian_lost, :protocol_mismatch, :stale_attachment] ->
         Transport.close(conn)
-        {{:error, e}, %{s | conn: nil}}
+        {{:error, e}, %{s | conn: nil, native_events?: false}}
 
       {:error, e, conn} ->
         {{:error, e}, %{s | conn: conn}}
@@ -603,7 +619,13 @@ defmodule Sub.Runtime.Session do
 
   defp remember(s, v) when is_map(v) do
     snap = Status.from_wire(v)
-    %{s | snapshot: snap}
+    s = %{s | snapshot: snap}
+
+    if snap.phase == :finalized do
+      notify_monitors(s, snap.event_seq, %Event{tag: :finalized, snapshot: snap})
+    else
+      s
+    end
   end
 
   defp adopt(s, owner) do
@@ -613,7 +635,7 @@ defmodule Sub.Runtime.Session do
 
   defp disconnect(s) do
     Transport.close(s.conn)
-    %{s | conn: nil}
+    %{s | conn: nil, native_events?: false}
   end
 
   defp remove_monitor(s, ref) do
@@ -623,14 +645,101 @@ defmodule Sub.Runtime.Session do
     %{s | monitors: monitors}
   end
 
+  defp deliver_monitor(s, ref, m, seq, event) do
+    send(m.pid, {:sub, ref, s.handle.id, seq, event})
+    %{m | seq: seq, outstanding: true, pending: nil}
+  end
+
+  defp notify_monitors(s, seq, %Event{} = event) do
+    monitors =
+      Map.new(s.monitors, fn {ref, m} ->
+        latest =
+          case m.pending do
+            {pending_seq, _} -> max(pending_seq, m.seq)
+            nil -> m.seq
+          end
+
+        cond do
+          seq <= latest ->
+            {ref, m}
+
+          not m.outstanding ->
+            {ref, deliver_monitor(s, ref, m, seq, event)}
+
+          m.pending == nil or event.tag == :finalized ->
+            {ref, %{m | pending: {seq, event}}}
+
+          match?({_, %Event{tag: :finalized}}, m.pending) ->
+            {ref, m}
+
+          true ->
+            coalesced = %Event{
+              tag: :monitor_overrun,
+              snapshot: event.snapshot,
+              detail: %{latest_tag: event.tag}
+            }
+
+            {ref, %{m | pending: {seq, coalesced}}}
+        end
+      end)
+
+    %{s | monitors: monitors}
+  end
+
+  @event_tags ~w(started attachment_changed stdin_closed stream_closed root_exited cancellation_stage containment_finalized finalized recovery_required gap monitor_overrun)a
+  defp native_event(s, %{"event_seq" => seq, "tag" => tag, "snapshot" => snapshot} = value)
+       when is_integer(seq) and seq >= 0 and is_map(snapshot) do
+    # The authenticated channel is tied to this incarnation. Validate again
+    # before publishing a lifecycle event to user code.
+    if snapshot["session_id"] == hex(s.handle.id) and
+         snapshot["incarnation"] == hex(s.handle.incarnation) and
+         snapshot["namespace_id"] == hex(s.handle.namespace) and
+         snapshot["attachment_epoch"] == Integer.to_string(s.conn.epoch) and
+         snapshot["event_seq"] == seq do
+      snap = Status.from_wire(snapshot)
+
+      tag =
+        if snap.phase == :finalized,
+          do: :finalized,
+          else: Enum.find(@event_tags, :monitor_overrun, &(Atom.to_string(&1) == tag))
+
+      s = if is_nil(s.snapshot) or s.snapshot.event_seq <= seq, do: %{s | snapshot: snap}, else: s
+      s = notify_monitors(s, seq, %Event{tag: tag, snapshot: snap, detail: value["data"]})
+
+      if s.lifetime == :terminate_on_vm_exit and snap.phase == :finalized and
+           (snap.cleanup == :not_requested or match?({:confirmed, _}, snap.cleanup)),
+         do: Namespace.shrink(self(), snap.retained_bytes || 0)
+
+      # ACK the native window independently of each local subscriber's ACK.
+      # The subscriber only controls its own single outstanding notification.
+      {result, s} = request(%{s | native_events?: true}, :event_ack, %{event_seq: seq}, 5000)
+      if match?({:ok, _, _}, result), do: s, else: %{s | native_events?: false}
+    else
+      disconnect(s)
+    end
+  end
+
+  defp native_event(s, _), do: disconnect(s)
+
   defp schedule_monitor(%{timer: nil, monitors: m} = s) when map_size(m) > 0,
     do: %{s | timer: Process.send_after(self(), :monitor_tick, 100)}
 
   defp schedule_monitor(s), do: s
   @impl true
   def handle_info({:transport, ref, {:down, _}}, %{conn: %{ref: ref}} = s),
-    do: {:noreply, %{s | conn: nil}}
+    do: {:noreply, %{s | conn: nil, native_events?: false}}
 
+  def handle_info({:transport, ref, {:frame, frame}}, %{conn: %{ref: ref, epoch: epoch}} = s) do
+    case Transport.event(frame, epoch) do
+      {:ok, value} -> {:noreply, native_event(s, value)}
+      :error -> {:noreply, s}
+    end
+  end
+
+  def handle_info({:sub_native_event, ref, epoch, value}, %{conn: %{ref: ref, epoch: epoch}} = s),
+    do: {:noreply, native_event(s, value)}
+
+  def handle_info({:sub_native_event, _, _, _}, s), do: {:noreply, s}
   def handle_info({:transport, _, _}, s), do: {:noreply, s}
 
   def handle_info({:DOWN, ref, :process, _, _}, %{owner_ref: ref} = s) do
@@ -658,42 +767,31 @@ defmodule Sub.Runtime.Session do
     end
   end
 
+  # A guardian may exit immediately after final publication, and older
+  # compatible guardians may not push lifecycle frames. In those cases only,
+  # reconcile through the authoritative snapshot/retained reader.
   def handle_info(:monitor_tick, s) do
     s = %{s | timer: nil}
 
-    if map_size(s.monitors) == 0 do
-      {:noreply, s}
-    else
-      {res, s, _} = status(s, 1000)
+    cond do
+      map_size(s.monitors) == 0 ->
+        {:noreply, s}
 
-      case res do
-        {:ok, snap} ->
-          monitors =
-            Map.new(s.monitors, fn {ref, m} ->
-              if not m.outstanding and snap.event_seq != m.seq do
-                tag =
-                  cond do
-                    snap.phase == :finalized -> :finalized
-                    snap.root_exit != nil -> :root_exited
-                    true -> :monitor_overrun
-                  end
+      s.conn != nil and s.native_events? ->
+        {:noreply, schedule_monitor(s)}
 
-                send(
-                  m.pid,
-                  {:sub, ref, s.handle.id, snap.event_seq, %Event{tag: tag, snapshot: snap}}
-                )
+      true ->
+        {res, s, _} = status(s, 1000)
 
-                {ref, %{m | seq: snap.event_seq, outstanding: true}}
-              else
-                {ref, m}
-              end
-            end)
+        case res do
+          {:ok, snap} ->
+            tag = if snap.phase == :finalized, do: :finalized, else: :monitor_overrun
+            s = notify_monitors(s, snap.event_seq, %Event{tag: tag, snapshot: snap})
+            {:noreply, schedule_monitor(s)}
 
-          {:noreply, schedule_monitor(%{s | monitors: monitors})}
-
-        _ ->
-          {:noreply, schedule_monitor(s)}
-      end
+          _ ->
+            {:noreply, schedule_monitor(s)}
+        end
     end
   end
 

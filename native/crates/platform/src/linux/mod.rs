@@ -1,11 +1,12 @@
 //! Linux process groups, pidfds, delegated cgroups, and controlling PTYs.
 use super::*;
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    ffi::{CStr, CString},
+    fs::{self, File},
+    io::{Seek, SeekFrom},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::process::CommandExt,
+        unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     },
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -162,103 +163,292 @@ impl Read for PtyReader {
         }
     }
 }
+// All control operations are relative to opened directory descriptors. In
+// particular, neither a renamed leaf nor a substituted symlink can redirect a
+// kill or membership write to another cgroup.
+fn open_at(dir: &File, name: &CStr, flags: i32) -> io::Result<File> {
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    cv(fd)?;
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+fn open_directory(path: &Path) -> io::Result<File> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(unsupported());
+    }
+    let mut dir = File::open("/")?;
+    for component in path.components() {
+        match component {
+            Component::RootDir => (),
+            Component::Normal(name) => {
+                let name = CString::new(name.as_bytes()).map_err(io::Error::other)?;
+                dir = open_at(&dir, &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            }
+            _ => return Err(unsupported()),
+        }
+    }
+    Ok(dir)
+}
+fn cgroup_fs(dir: &File) -> io::Result<()> {
+    let mut info = unsafe { std::mem::zeroed::<libc::statfs>() };
+    cv(unsafe { libc::fstatfs(dir.as_raw_fd(), &mut info) })?;
+    if info.f_type != 0x63677270 {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+fn directory_identity(dir: &File) -> io::Result<String> {
+    let metadata = dir.metadata()?;
+    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+fn read_control(dir: &File, name: &CStr) -> io::Result<String> {
+    let mut value = String::new();
+    open_at(dir, name, libc::O_RDONLY)?
+        .take(65536)
+        .read_to_string(&mut value)?;
+    Ok(value)
+}
+fn populated(value: &str) -> io::Result<bool> {
+    match value
+        .lines()
+        .find_map(|line| line.strip_prefix("populated "))
+    {
+        Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        _ => Err(io::Error::other("invalid cgroup.events")),
+    }
+}
+fn remove_leaf(parent: &File, name: &CStr, leaf: &File) -> io::Result<()> {
+    let current = open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    if directory_identity(&current)? != directory_identity(leaf)? {
+        return Err(io::Error::other("cgroup identity changed"));
+    }
+    cv(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) })
+}
+fn wait_ready(out: File) -> io::Result<()> {
+    let mut out = ParentPipe::new(out)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut bytes = [0; 6];
+    let mut n = 0;
+    while n < bytes.len() && Instant::now() < deadline {
+        match out.read(&mut bytes[n..]) {
+            Ok(0) => break,
+            Ok(count) => n += count,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                ()
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if n == bytes.len() && &bytes == b"READY\n" {
+        Ok(())
+    } else {
+        Err(io::Error::other("custodian readiness failed"))
+    }
+}
 struct Cgroup {
-    path: PathBuf,
+    parent: File,
+    name: CString,
+    lost: bool,
+    leaf: File,
     kill: File,
     custodian: Child,
+    handed_off: bool,
 }
 impl Cgroup {
-    fn create(spec: &Spec) -> io::Result<(Self, File)> {
+    fn create(spec: &Spec) -> io::Result<(Self, File, File)> {
         let base = PathBuf::from(spec.cgroup_dir.as_ref().ok_or_else(unsupported)?);
-        if !base.is_absolute() || !base.join("cgroup.controllers").is_file() {
-            return Err(unsupported());
-        }
+        let parent = open_directory(&base)?;
+        cgroup_fs(&parent)?;
+        let _ = read_control(&parent, c"cgroup.controllers")?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let p = base.join(format!(
+        let guardian_identity = identity(std::process::id())?;
+        let name = format!(
             "sub-{}-{}-{}",
             std::process::id(),
-            crate::backend::identity(std::process::id())?
-                .rsplit(':')
-                .next()
-                .unwrap_or("unknown"),
+            guardian_identity.rsplit(':').next().unwrap_or("unknown"),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&p)?;
+        );
+        let path = base.join(&name);
+        let name = CString::new(name).map_err(io::Error::other)?;
+        cv(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) })?;
+        let leaf = open_at(&parent, &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
         let setup = (|| {
+            cgroup_fs(&leaf)?;
+            if populated(&read_control(&leaf, c"cgroup.events")?)? {
+                return Err(io::Error::other("new cgroup populated"));
+            }
             for (k, v) in &spec.limits {
                 let file = match k.as_str() {
-                    "memory_bytes" => "memory.max",
-                    "pids" => "pids.max",
+                    "memory_bytes" => c"memory.max",
+                    "pids" => c"pids.max",
                     "cpu_seconds" => continue,
                     _ => return Err(unsupported()),
                 };
-                fs::write(p.join(file), v.to_string())?;
+                open_at(&leaf, file, libc::O_WRONLY)?.write_all(v.to_string().as_bytes())?;
+                // memory.max can be rounded to the system page size. Never
+                // silently accept a weaker limit than the requested value.
+                let actual = read_control(&leaf, file)?
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(io::Error::other)?;
+                if actual > *v {
+                    return Err(unsupported());
+                }
             }
-            let kill = OpenOptions::new().write(true).open(p.join("cgroup.kill"))?;
-            let procs = OpenOptions::new()
-                .write(true)
-                .open(p.join("cgroup.procs"))?;
+            let kill = open_at(&leaf, c"cgroup.kill", libc::O_WRONLY)?;
+            let procs = open_at(&leaf, c"cgroup.procs", libc::O_WRONLY)?;
+            let membership = open_at(&leaf, c"cgroup.procs", libc::O_RDONLY)?;
             let mut command = Command::new(std::env::current_exe()?);
             command
                 .arg("custodian")
-                .arg(&p)
+                .arg(&path)
                 .arg(std::process::id().to_string())
-                .stdin(Stdio::null())
+                .arg(&guardian_identity)
+                .arg(directory_identity(&leaf)?)
+                .arg(directory_identity(&parent)?)
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
             detach(&mut command);
             let mut custodian = command.spawn()?;
-            let mut ready = String::new();
-            let mut out = BufReader::new(
-                custodian
-                    .stdout
-                    .take()
-                    .ok_or_else(|| io::Error::other("custodian readiness unavailable"))?,
-            );
-            let fd = out.get_ref().as_raw_fd();
-            let mut poll = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut poll, 1, 5000) } <= 0
-                || out.read_line(&mut ready).is_err()
-                || ready != "READY\n"
-            {
+            let ready = custodian
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("custodian readiness unavailable"))
+                .and_then(|out| wait_ready(File::from(OwnedFd::from(out))));
+            if let Err(e) = ready {
                 let _ = custodian.kill();
                 let _ = custodian.wait();
-                return Err(io::Error::other("custodian readiness failed"));
+                return Err(e);
             }
-            Ok((
+            Ok((kill, procs, membership, custodian))
+        })();
+        match setup {
+            Ok((kill, procs, membership, custodian)) => Ok((
                 Self {
-                    path: p.clone(),
+                    parent,
+                    name,
+                    lost: false,
+                    leaf,
                     kill,
                     custodian,
+                    handed_off: false,
                 },
                 procs,
-            ))
-        })();
-        if setup.is_err() {
-            let _ = fs::remove_dir(&p);
+                membership,
+            )),
+            Err(e) => {
+                let _ = remove_leaf(&parent, &name, &leaf);
+                Err(e)
+            }
         }
-        setup
     }
-    fn empty(&self) -> io::Result<bool> {
-        Ok(fs::read_to_string(self.path.join("cgroup.events"))?
-            .lines()
-            .any(|l| l == "populated 0"))
+    fn empty(&mut self) -> io::Result<bool> {
+        if self.lost {
+            if populated(&read_control(&self.leaf, c"cgroup.events")?)? {
+                return Ok(false);
+            }
+            remove_leaf(&self.parent, &self.name, &self.leaf)?;
+            self.hand_off();
+            return Ok(true);
+        }
+        if !self.handed_off {
+            if populated(&read_control(&self.leaf, c"cgroup.events")?)? {
+                return Ok(false);
+            }
+            self.hand_off();
+        }
+        // Do not publish confirmed cleanup until the independent owner has
+        // observed emptiness and removed this exact leaf successfully.
+        match self.custodian.try_wait()? {
+            Some(status) if status.success() => Ok(true),
+            Some(_) => Err(io::Error::other("custodian cleanup failed")),
+            None => Ok(false),
+        }
     }
     fn kill(&mut self) -> io::Result<()> {
+        if self.handed_off {
+            return Ok(());
+        }
         self.kill.seek(SeekFrom::Start(0))?;
         self.kill.write_all(b"1")
+    }
+    fn healthy(&mut self) -> io::Result<()> {
+        if !self.handed_off && self.custodian.try_wait()?.is_some() {
+            self.lost = true;
+            return Err(io::Error::other("custodian lost"));
+        }
+        Ok(())
+    }
+    fn hand_off(&mut self) {
+        // EOF on the exclusive noninherited pipe authorizes the custodian to
+        // finish cleanup, even if the guardian remains alive serving results.
+        drop(self.custodian.stdin.take());
+        self.handed_off = true;
     }
 }
 impl Drop for Cgroup {
     fn drop(&mut self) {
-        let _ = self.kill();
-        let _ = self.custodian.kill();
-        let _ = self.custodian.wait();
-        let _ = fs::remove_dir(&self.path);
+        if !self.handed_off {
+            let _ = self.kill();
+            if self.lost
+                && matches!(
+                    read_control(&self.leaf, c"cgroup.events").and_then(|v| populated(&v)),
+                    Ok(false)
+                )
+            {
+                let _ = remove_leaf(&self.parent, &self.name, &self.leaf);
+            }
+            self.hand_off();
+        }
+        // Never terminate the independent cleanup owner while a leaf may be
+        // populated. Reap if already done; otherwise it outlives the guardian.
+        let _ = self.custodian.try_wait();
+    }
+}
+// Runs before exec, with no allocation, using the just-created leaf's already
+// opened membership file. A successful migration must also be observed there.
+fn verify_membership(file: &File) -> io::Result<()> {
+    let pid = unsafe { libc::getpid() } as u32;
+    let mut bytes = [0u8; 256];
+    let mut value = 0u32;
+    let mut digits = false;
+    loop {
+        let n = unsafe { libc::read(file.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n == 0 {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
+        for &byte in &bytes[..n as usize] {
+            if byte == b'\n' {
+                if digits && value == pid {
+                    return Ok(());
+                }
+                value = 0;
+                digits = false;
+            } else if byte.is_ascii_digit() {
+                value = value
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(byte - b'0'));
+                digits = true;
+            } else {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+        }
     }
 }
 struct Process {
@@ -319,7 +509,18 @@ impl ManagedChild for Process {
         if now >= self.next_reap {
             self.next_reap = now + Duration::from_millis(250);
             let _ = self.reap_adopted();
+            if let Some(c) = &mut self.cgroup
+                && c.handed_off
+            {
+                let _ = c.custodian.try_wait();
+            }
         }
+    }
+    fn health(&mut self) -> io::Result<()> {
+        if let Some(c) = &mut self.cgroup {
+            c.healthy()?;
+        }
+        Ok(())
     }
     fn pid(&self) -> u32 {
         self.pid
@@ -390,10 +591,6 @@ impl ManagedChild for Process {
     fn empty(&mut self) -> io::Result<bool> {
         self.reap_adopted()?;
         if let Some(c) = &mut self.cgroup {
-            if c.custodian.try_wait()?.is_some() {
-                c.kill()?;
-                return Err(io::Error::other("custodian lost"));
-            }
             return c.empty();
         }
         if self.root_exit()?.is_none() {
@@ -440,12 +637,12 @@ impl ManagedChild for Process {
     fn stats(&mut self) -> Value {
         let mut v = json!({"pid":self.pid,"source":"procfs","freshness":"sampled"});
         if let Some(c) = &self.cgroup {
-            if let Ok(s) = fs::read_to_string(c.path.join("memory.current"))
+            if let Ok(s) = read_control(&c.leaf, c"memory.current")
                 && let Ok(n) = s.trim().parse::<u64>()
             {
                 v["memory_bytes"] = json!(n)
             }
-            if let Ok(s) = fs::read_to_string(c.path.join("cpu.stat")) {
+            if let Ok(s) = read_control(&c.leaf, c"cpu.stat") {
                 for line in s.lines() {
                     if let Some(n) = line
                         .strip_prefix("usage_usec ")
@@ -464,6 +661,9 @@ impl ManagedChild for Process {
             self.reaped = true;
         }
         self.master.take();
+        if let Some(c) = &mut self.cgroup {
+            c.hand_off();
+        }
         self.reap_adopted()?;
         Ok(())
     }
@@ -491,8 +691,9 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
         return Err(unsupported());
     }
     let (cgroup, procs) = if spec.containment == "strong" {
-        let (c, p) = Cgroup::create(spec)?;
-        (Some(c), Some(p))
+        let (c, p, membership) = Cgroup::create(spec)
+            .map_err(|_| io::Error::new(io::ErrorKind::Unsupported, "containment_unavailable"))?;
+        (Some(c), Some((p, membership)))
     } else {
         (None, None)
     };
@@ -574,20 +775,32 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
     }
     let group = spec.containment != "root";
     let terminal = slave_fd.is_some();
+    let guardian_pid = std::process::id() as libc::pid_t;
     // SAFETY: pre-exec path uses only async-signal-safe libc operations, preallocated data and static errors.
     unsafe {
         cmd.pre_exec(move || {
+            // Establish the parent-death guard before any containment setup.
+            cv(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0))?;
+            if libc::getppid() != guardian_pid {
+                return Err(io::Error::from_raw_os_error(libc::ECHILD));
+            }
             if terminal {
                 cv(libc::setsid())?;
                 cv(libc::ioctl(0, libc::TIOCSCTTY, 0))?;
             } else if group {
                 cv(libc::setpgid(0, 0))?;
             }
-            if let Some(p) = &procs {
+            if (group || terminal) && libc::getpgrp() != libc::getpid() {
+                return Err(io::Error::from_raw_os_error(libc::EPERM));
+            }
+            if let Some((p, membership)) = &procs {
                 let b = b"0";
                 if libc::write(p.as_raw_fd(), b.as_ptr().cast(), 1) != 1 {
                     return Err(io::Error::last_os_error());
                 }
+                verify_membership(membership)?;
+                cv(libc::close(p.as_raw_fd()))?;
+                cv(libc::close(membership.as_raw_fd()))?;
             }
             for (r, n) in &limits {
                 let l = libc::rlimit {
@@ -600,6 +813,12 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
                 cv(libc::setgroups(groups.len(), groups.as_ptr()))?;
                 cv(libc::setgid(*gid))?;
                 cv(libc::setuid(*uid))?;
+            }
+            // Credential changes may clear PDEATHSIG. Restore it and verify
+            // that the exact parent still owns the pre-exec authorization.
+            cv(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0))?;
+            if libc::getppid() != guardian_pid {
+                return Err(io::Error::from_raw_os_error(libc::ECHILD));
             }
             Ok(())
         });
@@ -643,33 +862,109 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
         stdin: input,
     })
 }
-pub fn custodian(path: &Path, pid: u32) -> io::Result<()> {
-    let w = watch(pid)?;
-    let mut kill = OpenOptions::new()
-        .write(true)
-        .open(path.join("cgroup.kill"))?;
+pub fn custodian(
+    path: &Path,
+    pid: u32,
+    guardian: &str,
+    leaf_id: &str,
+    parent_id: &str,
+) -> io::Result<()> {
+    let watch = pidfd(pid)?;
+    if identity(pid)? != guardian {
+        return Err(io::Error::other("guardian identity mismatch"));
+    }
+    let parent = open_directory(path.parent().ok_or_else(unsupported)?)?;
+    let name = CString::new(path.file_name().ok_or_else(unsupported)?.as_bytes())
+        .map_err(io::Error::other)?;
+    let leaf = open_at(&parent, &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    cgroup_fs(&leaf)?;
+    if directory_identity(&parent)? != parent_id || directory_identity(&leaf)? != leaf_id {
+        return Err(io::Error::other("cgroup identity mismatch"));
+    }
+    let mut kill = open_at(&leaf, c"cgroup.kill", libc::O_WRONLY)?;
+    let _ = populated(&read_control(&leaf, c"cgroup.events")?)?;
     println!("READY");
     io::stdout().flush()?;
-    while !w.dead()? {
+    let mut fds = [
+        libc::pollfd {
+            fd: watch.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if n > 0 {
+            break;
+        }
+        if n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // Both guardian death and normal handoff require independent emptiness
+    // confirmation. Continue to own cleanup if it takes longer than expected.
+    loop {
+        if !populated(&read_control(&leaf, c"cgroup.events")?)? {
+            match remove_leaf(&parent, &name, &leaf) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if !populated(&read_control(&leaf, c"cgroup.events")?)? {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        kill.seek(SeekFrom::Start(0))?;
+        kill.write_all(b"1")?;
         std::thread::sleep(Duration::from_millis(50));
     }
-    kill.write_all(b"1")?;
-    for _ in 0..200 {
-        if fs::read_to_string(path.join("cgroup.events"))?
-            .lines()
-            .any(|s| s == "populated 0")
-        {
-            fs::remove_dir(path)?;
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    Err(io::Error::other("cleanup unconfirmed"))
 }
 
 #[cfg(test)]
 mod parent_pipe_tests {
     use super::*;
+
+    #[test]
+    fn cgroup_control_paths_reject_symlinks_and_substituted_leaves() {
+        use std::os::unix::fs::symlink;
+        let name = format!("sub-cgroup-path-test-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        fs::create_dir(dir.join("leaf")).unwrap();
+        let parent = open_directory(&dir).unwrap();
+        let leaf = open_at(&parent, c"leaf", libc::O_RDONLY | libc::O_DIRECTORY).unwrap();
+        fs::rename(dir.join("leaf"), dir.join("original")).unwrap();
+        fs::create_dir(dir.join("leaf")).unwrap();
+        assert!(remove_leaf(&parent, c"leaf", &leaf).is_err());
+        assert!(dir.join("leaf").is_dir());
+        assert!(dir.join("original").is_dir());
+        symlink(dir.join("original"), dir.join("alias")).unwrap();
+        assert!(open_directory(&dir.join("alias")).is_err());
+        assert!(open_at(&parent, c"alias", libc::O_RDONLY | libc::O_DIRECTORY).is_err());
+        remove_leaf(&parent, c"original", &leaf).unwrap();
+        assert!(!dir.join("original").exists());
+    }
+
+    #[test]
+    fn cgroup_events_require_explicit_empty_or_populated_state() {
+        assert!(!populated("populated 0\nfrozen 0\n").unwrap());
+        assert!(populated("frozen 0\npopulated 1\n").unwrap());
+        for malformed in ["", "frozen 0", "populated 2", "populated unknown"] {
+            assert!(populated(malformed).is_err());
+        }
+    }
 
     #[test]
     fn idle_and_saturated_parent_pipes_yield_then_report_eof() {

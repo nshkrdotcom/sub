@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use storage::{Output, Reply, Worker};
-use sub_guardian_core::{Input, Lifecycle, Phase, Transition};
+use sub_guardian_core::{EventWindow, Input, Lifecycle, Phase, Transition};
 use sub_platform::{ManagedChild, Spec, VmWatch};
 use sub_protocol::*;
 use sub_spool::{Manifest, Namespace, Session};
@@ -46,6 +46,7 @@ enum Control {
         request: u64,
         reply: Reply,
         active: Arc<AtomicBool>,
+        events: SyncSender<Frame>,
     },
     Inspect {
         request: u64,
@@ -83,6 +84,10 @@ struct Engine {
     epoch: u64,
     attached: bool,
     attachment_active: Option<Arc<AtomicBool>>,
+    event_sink: Option<SyncSender<Frame>>,
+    events: EventWindow,
+    cancel_outcomes: std::collections::VecDeque<Value>,
+    custody_lost: bool,
     last_request: Instant,
     storage: Worker,
     controls: Receiver<Control>,
@@ -141,7 +146,9 @@ fn invalid_start(f: &Frame, reason: &str) -> Frame {
     )
 }
 fn native_error(f: &Frame, e: &io::Error, stage: &str) -> Frame {
-    let code = if e.kind() == io::ErrorKind::Unsupported {
+    let code = if stage == "spawn" && e.to_string() == "containment_unavailable" {
+        "containment_unavailable"
+    } else if e.kind() == io::ErrorKind::Unsupported {
         "unsupported_capability"
     } else if e.kind() == io::ErrorKind::InvalidInput {
         "invalid_spec"
@@ -207,6 +214,10 @@ impl Engine {
             epoch: 0,
             attached: false,
             attachment_active: None,
+            event_sink: None,
+            events: EventWindow::default(),
+            cancel_outcomes: std::collections::VecDeque::new(),
+            custody_lost: false,
             last_request: now,
             storage,
             controls,
@@ -271,7 +282,26 @@ impl Engine {
         v["pid"] = json!(self.child.as_ref().map(|c| c.pid()));
         v["containment_actual"] = json!(self.child.as_ref().map(|c| c.actual()));
         v["cleanup"] = self.cleanup.clone().unwrap_or(Value::Null);
+        v["pending_controls"] = json!({"cancel":self.cancel.as_ref().map(|c|json!({"scope":c.scope,"next_stage":c.stage,"plan":c.plan})),"outcomes":self.cancel_outcomes});
         v
+    }
+    fn flush_event(&mut self) {
+        let Some(sink) = &self.event_sink else {
+            return;
+        };
+        let Some((tag, detail)) = self.events.next() else {
+            return;
+        };
+        let sequence = self.life.sequence;
+        let frame = Frame::json(
+            EVENT,
+            0,
+            self.epoch,
+            json!({"event_seq":sequence,"tag":tag,"data":detail,"snapshot":self.snapshot()}),
+        );
+        if sink.try_send(frame).is_ok() {
+            self.events.sent(sequence);
+        }
     }
     fn disconnect_epoch(&mut self, epoch: u64) {
         if epoch != self.epoch && !(self.retained && self.epoch == 0) {
@@ -280,6 +310,8 @@ impl Engine {
         if let Some(active) = self.attachment_active.take() {
             active.store(false, Ordering::Release);
         }
+        self.event_sink = None;
+        self.events = EventWindow::default();
         if self.attached {
             self.attached = false;
             self.life.sequence += 1;
@@ -300,7 +332,14 @@ impl Engine {
             self.disconnect_epoch(self.epoch);
         }
     }
-    fn attach(&mut self, takeover: bool, request: u64, r: Reply, active: Arc<AtomicBool>) {
+    fn attach(
+        &mut self,
+        takeover: bool,
+        request: u64,
+        r: Reply,
+        active: Arc<AtomicBool>,
+        events: SyncSender<Frame>,
+    ) {
         self.refresh_attachment();
         if self.terminate || !active.load(Ordering::Acquire) {
             return;
@@ -346,6 +385,10 @@ impl Engine {
         }
         self.epoch = epoch;
         self.attached = true;
+        self.event_sink = Some(events);
+        self.events = EventWindow::default();
+        self.events
+            .offer("attachment_changed", json!({"attached":true}));
         self.last_request = Instant::now();
         self.life.sequence += 1;
         if r.try_send(vec![Frame::json(
@@ -463,7 +506,9 @@ impl Engine {
     fn running_publication(&mut self, ok: bool) {
         if let Some((f, r)) = self.running_reply.take() {
             if ok {
+                self.life.sequence += 1;
                 one(r, f.reply(self.snapshot()));
+                self.events.offer("started", json!({}));
             } else {
                 one(
                     r,
@@ -606,6 +651,10 @@ impl Engine {
         }
     }
     fn close(&mut self, f: Frame, r: Reply) {
+        if fixed::<16>(&f.value().unwrap_or(Value::Null)["op_id"]).is_err() {
+            one(r, f.error("invalid_spec", "close_stdin", "never"));
+            return;
+        }
         if self.spec.as_ref().is_some_and(|s| s.terminal.is_some()) {
             one(r, f.error("unsupported_capability", "close_stdin", "never"));
             return;
@@ -675,7 +724,7 @@ impl Engine {
     }
     fn signal(&mut self, f: Frame, r: Reply) {
         let v = f.value().unwrap_or(Value::Null);
-        let scope = v["scope"].as_str().unwrap_or("containment");
+        let scope = v["scope"].as_str().unwrap_or("");
         if !matches!(scope, "root" | "containment") || fixed::<16>(&v["op_id"]).is_err() {
             one(r, f.error("invalid_spec", "control", "never"));
             return;
@@ -710,6 +759,9 @@ impl Engine {
                 },
                 false,
             );
+            Ok(())
+        } else if stage == "kill" && self.cancel.is_some() {
+            self.begin_cancel(scope, "cancelled", true);
             Ok(())
         } else {
             let p = self.child.as_mut().unwrap();
@@ -776,6 +828,10 @@ impl Engine {
             }
             RESIZE => {
                 let v = f.value().unwrap_or(Value::Null);
+                if fixed::<16>(&v["op_id"]).is_err() {
+                    one(r, f.error("invalid_spec", "resize", "never"));
+                    return;
+                }
                 let rows = v["rows"].as_u64().and_then(|n| u16::try_from(n).ok());
                 let cols = v["cols"].as_u64().and_then(|n| u16::try_from(n).ok());
                 match (self.child.as_mut(), rows, cols) {
@@ -798,7 +854,14 @@ impl Engine {
                 v["blocked_output_chunks"] = json!(self.pending_output);
                 one(r, f.reply(v));
             }
-            EVENT_ACK => one(r, f.reply(json!({}))),
+            EVENT_ACK => {
+                let sequence = f.value().ok().and_then(|v| v["event_seq"].as_u64());
+                if sequence.is_some_and(|seq| self.events.acknowledge(seq)) {
+                    one(r, f.reply(json!({})));
+                } else {
+                    one(r, f.error("invalid_spec", "monitor", "never"));
+                }
+            }
             RELEASE => {
                 if self.life.phase == Phase::Finalized {
                     let cleanup = self.life.result.as_ref().map(|v| &v["cleanup"]);
@@ -830,6 +893,20 @@ impl Engine {
             } => {
                 if self.stream_snapshot != streams {
                     self.life.sequence += 1;
+                    if let Some(channels) = streams.as_object() {
+                        for (channel, state) in channels {
+                            let old = &self.stream_snapshot[channel];
+                            if state["eof"] == true && old["eof"] != true {
+                                self.events
+                                    .offer("stream_closed", json!({"channel":channel}));
+                            } else if state["truncated"] == true && old["truncated"] != true {
+                                self.events.offer(
+                                    "gap",
+                                    json!({"channel":channel,"reason":state["reason"]}),
+                                );
+                            }
+                        }
+                    }
                 }
                 self.stream_snapshot = streams;
                 self.physical = physical;
@@ -846,6 +923,7 @@ impl Engine {
                 if ok {
                     self.life.result = Some(v["final"].clone());
                     let _ = self.life.step(Transition::FinalPublished);
+                    self.events.offer("finalized", json!({}));
                     if self.recover && !self.retained {
                         self.terminate = true;
                     }
@@ -858,8 +936,15 @@ impl Engine {
     }
     fn tick(&mut self) {
         let now = Instant::now();
-        if let Some(child) = &mut self.child {
+        let custody_failed = if let Some(child) = &mut self.child {
             child.maintain();
+            self.cleanup.is_none() && child.health().is_err()
+        } else {
+            false
+        };
+        if custody_failed && !self.custody_lost {
+            self.custody_lost = true;
+            self.begin_cancel("containment", "guardian_lost", true);
         }
         if self.stop_input.load(Ordering::Acquire) && !self.writer_done {
             self.abort_input();
@@ -906,22 +991,38 @@ impl Engine {
             self.unblock_requested = self.storage.send(storage::Command::Unblock).is_ok();
         }
         if let Some(c) = &mut self.cancel
+            && self.cleanup.is_none()
             && c.stage < c.plan.len()
             && now >= c.when
         {
             let (stage, delay) = &c.plan[c.stage];
-            let delivered = self
-                .child
-                .as_mut()
-                .is_some_and(|p| p.signal(stage, &c.scope).is_ok());
+            let result = self.child.as_mut().map(|p| p.signal(stage, &c.scope));
+            let outcome = match &result {
+                Some(Ok(())) => "delivered",
+                Some(Err(e)) if e.kind() == io::ErrorKind::Unsupported => "unsupported",
+                Some(Err(_)) => "failed",
+                None => "no_process",
+            };
+            let native = result
+                .as_ref()
+                .and_then(|r| r.as_ref().err())
+                .and_then(io::Error::raw_os_error);
+            let record =
+                json!({"stage":stage,"scope":c.scope,"outcome":outcome,"native_code":native});
+            if self.cancel_outcomes.len() == 8 {
+                self.cancel_outcomes.pop_front();
+            }
+            self.cancel_outcomes.push_back(record.clone());
             c.stage += 1;
-            c.when = now + Duration::from_millis(if delivered { *delay } else { 0 });
+            c.when = now + Duration::from_millis(if outcome == "delivered" { *delay } else { 0 });
             self.life.sequence += 1;
+            self.events.offer("cancellation_stage", record);
         }
         if let Some(p) = &mut self.child {
             match p.root_exit() {
                 Ok(Some(exit)) if self.life.root.is_none() => {
                     self.life.observe_exit(exit);
+                    self.events.offer("root_exited", json!({}));
                     if self
                         .spec
                         .as_ref()
@@ -937,15 +1038,23 @@ impl Engine {
                 match p.empty() {
                     Ok(true) => {
                         if self.cleanup.is_none() {
-                            self.cleanup = Some(json!(["confirmed", p.actual()]));
+                            self.cleanup = Some(if self.custody_lost {
+                                json!(["unconfirmed", "custodian_lost", {"empty_observed":true}])
+                            } else {
+                                json!(["confirmed", p.actual()])
+                            });
                             // No member remains to read stdin. Drop the command
                             // sender so an idle writer exits and reports closure.
                             self.stop_input.store(true, Ordering::Release);
                             self.input.close();
                             drop(self.writer.take());
-                            let _ = p.finish();
+                            if p.finish().is_err() {
+                                self.cleanup =
+                                    Some(json!(["unconfirmed", "observation_failed", {}]));
+                            }
                             self.drain = Some(now);
                             self.life.sequence += 1;
+                            self.events.offer("containment_finalized", json!({}));
                         }
                     }
                     Ok(false) => {
@@ -961,6 +1070,8 @@ impl Engine {
                     Err(_) => {
                         let _ = p.signal("kill", "containment");
                         self.cleanup = Some(json!(["unconfirmed", "observation_failed", {}]));
+                        self.life.sequence += 1;
+                        self.events.offer("containment_finalized", json!({}));
                         self.drain.get_or_insert(now);
                     }
                 }
@@ -975,6 +1086,8 @@ impl Engine {
             if now.duration_since(start) >= Duration::from_millis(timeout) {
                 if self.cleanup.is_none() {
                     self.cleanup = Some(json!(["unconfirmed", "cleanup_timeout", {}]));
+                    self.life.sequence += 1;
+                    self.events.offer("containment_finalized", json!({}));
                 }
                 if !self.streams_done {
                     let _ = self.storage.send(storage::Command::Truncate);
@@ -1013,7 +1126,8 @@ impl Engine {
                     request,
                     reply,
                     active,
-                }) => self.attach(takeover, request, reply, active),
+                    events,
+                }) => self.attach(takeover, request, reply, active, events),
                 Ok(Control::Inspect { request, reply }) => {
                     self.refresh_attachment();
                     one(
@@ -1050,6 +1164,7 @@ impl Engine {
                         self.writer_done = true;
                         self.writer = None;
                         self.life.sequence += 1;
+                        self.events.offer("stdin_closed", json!({}));
                     }
                     Err(_) => break,
                 }
@@ -1062,6 +1177,7 @@ impl Engine {
                 }
             }
             self.tick();
+            self.flush_event();
         }
         self.abort_input();
         self.abort_output();
@@ -1099,7 +1215,7 @@ fn direct(args: &[String]) -> io::Result<()> {
     let itx = tx.clone();
     let iid = id.clone();
     thread::spawn(move || {
-        let _ = connection::serve(io::stdin().lock(), io::stdout().lock(), iid, itx.clone());
+        let _ = connection::serve(iid, itx.clone());
         let _ = itx.send(Control::Disconnected(1));
     });
     Engine::new(id, None, false, rx, Some(watch)).run();
@@ -1297,7 +1413,7 @@ fn bridge(args: &[String]) -> io::Result<()> {
     let itx = tx.clone();
     let iid = identity.clone();
     thread::spawn(move || {
-        let _ = connection::serve(io::stdin().lock(), io::stdout().lock(), iid, itx.clone());
+        let _ = connection::serve(iid, itx.clone());
         let _ = itx.send(Control::Disconnected(1));
     });
     Engine::new(identity, Some(session), true, rx, None).run();
@@ -1338,8 +1454,10 @@ fn main() {
         Some("custodian") => {
             let p = args.get(1).map(Path::new);
             let pid = args.get(2).and_then(|p| p.parse().ok());
-            match (p, pid) {
-                (Some(p), Some(pid)) => sub_platform::custodian(p, pid),
+            match (p, pid, args.get(3), args.get(4), args.get(5)) {
+                (Some(p), Some(pid), Some(identity), Some(leaf), Some(parent)) => {
+                    sub_platform::custodian(p, pid, identity, leaf, parent)
+                }
                 _ => Err(invalid()),
             }
         }

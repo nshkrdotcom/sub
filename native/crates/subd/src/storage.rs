@@ -217,6 +217,7 @@ impl Store {
                 self.notify(None);
             }
             Command::Final(mut snapshot) => {
+                snapshot["event_seq"] = snapshot["final"]["final_event_seq"].clone();
                 let ok = self.channels.values().all(|c| c.flush().is_ok());
                 snapshot["streams"] = self.state();
                 snapshot["final"]["stream_summaries"] = self.state();

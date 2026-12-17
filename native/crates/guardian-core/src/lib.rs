@@ -59,6 +59,48 @@ impl Lifecycle {
         }
     }
 }
+/// Attachment-local control delivery. One in-flight notification plus a
+/// coalesced latest transition is sufficient to recover authoritative state;
+/// neither an idle nor a slow controller can accumulate a native event queue.
+#[derive(Default)]
+pub struct EventWindow {
+    pending: Option<(&'static str, Value)>,
+    outstanding: Option<u64>,
+    acknowledged: Option<u64>,
+}
+impl EventWindow {
+    pub fn offer(&mut self, tag: &'static str, detail: Value) {
+        if tag == "finalized" || self.pending.is_none() {
+            self.pending = Some((tag, detail));
+        } else if self
+            .pending
+            .as_ref()
+            .is_some_and(|(tag, _)| *tag != "finalized")
+        {
+            self.pending = Some(("monitor_overrun", json!({"latest_tag":tag})));
+        }
+    }
+    pub fn next(&self) -> Option<(&'static str, &Value)> {
+        if self.outstanding.is_some() {
+            None
+        } else {
+            self.pending.as_ref().map(|(tag, value)| (*tag, value))
+        }
+    }
+    pub fn sent(&mut self, seq: u64) {
+        self.pending = None;
+        self.outstanding = Some(seq);
+    }
+    pub fn acknowledge(&mut self, seq: u64) -> bool {
+        if self.outstanding == Some(seq) {
+            self.outstanding = None;
+            self.acknowledged = Some(seq);
+            true
+        } else {
+            self.acknowledged == Some(seq)
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Receipt {
     pub id: String,
@@ -295,5 +337,33 @@ mod tests {
             s.reset_attachment();
             assert_eq!(s.delivered, n);
         }
+    }
+}
+
+#[cfg(test)]
+mod event_window_tests {
+    use super::*;
+
+    #[test]
+    fn control_window_requires_exact_ack_and_coalesces_without_losing_final() {
+        let mut window = EventWindow::default();
+        window.offer("started", json!({}));
+        assert_eq!(window.next().unwrap().0, "started");
+        window.sent(3);
+        for _ in 0..1000 {
+            window.offer("stream_closed", json!({}));
+        }
+        assert!(window.next().is_none());
+        assert!(!window.acknowledge(4));
+        assert!(window.acknowledge(3));
+        assert_eq!(window.next().unwrap().0, "monitor_overrun");
+        window.sent(1003);
+        assert!(window.acknowledge(3));
+        assert!(window.next().is_none());
+        window.offer("root_exited", json!({}));
+        window.offer("finalized", json!({}));
+        window.offer("stdin_closed", json!({}));
+        assert!(window.acknowledge(1003));
+        assert_eq!(window.next().unwrap().0, "finalized");
     }
 }

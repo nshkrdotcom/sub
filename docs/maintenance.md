@@ -10,7 +10,17 @@ notifications, not process containment or a durable session database. The native
 storage worker serializes manifest publication and retained-stream operations.
 
 Linux creates a process group (or controlling PTY) before exec and pins process
-identity. A delegated cgroup path uses cgroup membership and a separate custodian.
+identity. A delegated cgroup path uses descriptor-relative control files, verifies
+membership before exec, and has a separate custodian. The custodian watches the
+original guardian using its creation identity and pidfd, and retains the leaf's
+control descriptors after validating its identity. Normal strong cleanup is not
+confirmed until the custodian has independently observed an empty leaf, removed
+it and exited successfully. Loss of the custodian triggers immediate containment
+cancellation and an unconfirmed cleanup result. A parent-death guard prevents a
+child stranded during launch from proceeding after guardian loss; it is not a
+tree cleanup guarantee. Qualification requires a writable delegated cgroup v2
+root with the requested controllers enabled; ordinary process-group tests do not
+establish strong containment correctness.
 Windows uses direct Win32 creation because suspended-create/assign/resume leaves a
 creator-death window outside the job; creation-time job-list and handle-list
 attributes remove that ordinary gap. The job owner retains the original root
@@ -44,6 +54,14 @@ its epoch and wakes its connection worker. A retained reader releases its
 session lock after 30 seconds without a valid request. Readers can reconnect
 and replay according to the persisted cursor; writes are not automatically
 reissued.
+
+The guardian sends lifecycle events independently of client requests. The
+attachment owns one unacknowledged event and one coalesced pending transition.
+The client acknowledges the native sequence separately from each subscriber's
+acknowledgment. Subscribers receive snapshots and lifecycle transitions, not raw
+output. Final results remain available through status or the retained reader even
+if the guardian exits before sending its last notification. Cancellation snapshots
+include stage delivery outcomes, including unsupported or failed native signals.
 
 Use `mix sub.doctor` to probe installed capabilities and `mix sub.recover --report
 --state-dir PATH` for recovery evidence. Avoid performing administrative mutations

@@ -38,6 +38,30 @@ defmodule Sub.LifecycleTest do
     assert :ok = Sub.demonitor(ref)
   end
 
+  test "lifecycle notifications reach an idle subscriber in sequence without wait or status" do
+    h = F.session(["hold"])
+    F.read_until(h, :stdout, "READY")
+    assert {:ok, ref} = Sub.monitor(h)
+    assert_receive {:sub, ^ref, _, seq, %{tag: :snapshot}}, 1000
+    assert :ok = Sub.ack_monitor(ref, seq)
+    assert {:ok, _} = Sub.close_stdin(h)
+    final = await_final_event(ref, seq, System.monotonic_time(:millisecond) + 10_000)
+    assert {:confirmed, _} = final.cleanup
+    assert {:ok, ^final} = Sub.wait(h)
+    assert :ok = Sub.demonitor(ref)
+  end
+
+  test "native cancellation records stage delivery outcomes" do
+    h = F.session(["hold-no-stdin"], cancel_plan: [kill: 0])
+    F.read_until(h, :stdout, "READY")
+    assert {:ok, _} = Sub.cancel(h)
+    assert {:ok, %{termination_reason: :cancelled}} = Sub.wait(h, timeout: 10_000)
+    assert {:ok, snapshot} = Sub.status(h)
+
+    assert [%{"stage" => "kill", "scope" => "containment", "outcome" => "delivered"}] =
+             snapshot.pending_controls["outcomes"]
+  end
+
   test "owner death requests native termination" do
     parent = self()
 
@@ -115,6 +139,24 @@ defmodule Sub.LifecycleTest do
       assert {:ok, h} = Sub.lookup(result.id)
       on_exit(fn -> F.cleanup(h) end)
       assert {:ok, ^result} = Sub.wait(h)
+    end
+  end
+
+  defp await_final_event(ref, previous, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:sub, ^ref, _, seq, event} ->
+        assert seq > previous
+        assert event.snapshot.event_seq == seq
+        assert :ok = Sub.ack_monitor(ref, seq)
+
+        case event do
+          %{tag: :finalized, snapshot: %{final: final}} -> final
+          _ -> await_final_event(ref, seq, deadline)
+        end
+    after
+      remaining -> flunk("final lifecycle event was not delivered")
     end
   end
 

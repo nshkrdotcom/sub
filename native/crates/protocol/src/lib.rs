@@ -80,8 +80,9 @@ impl Frame {
             epoch: u64::from_be_bytes(b[12..20].try_into().unwrap()),
             payload: b[24..].to_vec(),
         };
-        if matches!(f.kind, OUTPUT | EVENT | GAP | STREAM_END) {
-        } else if f.request == 0 {
+        if (f.kind == EVENT && f.request != 0)
+            || (f.request == 0 && !matches!(f.kind, OUTPUT | EVENT | GAP | STREAM_END))
+        {
             return Err(invalid());
         }
         match f.kind {
@@ -259,6 +260,15 @@ mod tests {
     fn rejects_duplicates_and_bounds() {
         assert!(parse_json(br#"{"x":1,"x":2}"#).is_err());
         assert!(Frame::read(&[0, 4, 0, 1][..]).is_err());
+    }
+    #[test]
+    fn lifecycle_events_have_no_command_request_id() {
+        for (request, valid) in [(0, true), (7, false)] {
+            let f = Frame::json(EVENT, request, 1, json!({"event_seq":2}));
+            let mut bytes = Vec::new();
+            f.write(&mut bytes).unwrap();
+            assert_eq!(Frame::read(&bytes[..]).is_ok(), valid);
+        }
     }
     #[test]
     fn golden_ping() {

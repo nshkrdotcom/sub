@@ -279,7 +279,7 @@ mod backend {
         });
         let result = unsafe { WaitForSingleObject(event.as_raw_handle(), ms) };
         if result == WAIT_OBJECT_0 {
-            if unsafe { GetOverlappedResult(h, &mut ov, &mut n, 0) } != 0 {
+            if unsafe { GetOverlappedResult(h, &ov, &mut n, 0) } != 0 {
                 return Ok(n as usize);
             }
             return Err(io::Error::last_os_error());
@@ -289,7 +289,7 @@ mod backend {
             CancelIoEx(h, &ov);
             // Completion may win the cancellation race. Report actual bytes
             // in that case, rather than allowing the caller to duplicate I/O.
-            if GetOverlappedResult(h, &mut ov, &mut n, 1) != 0 {
+            if GetOverlappedResult(h, &ov, &mut n, 1) != 0 {
                 return Ok(n as usize);
             }
         }

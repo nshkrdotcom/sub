@@ -6,7 +6,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, SyncSender},
+        mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
 };
@@ -14,7 +14,7 @@ use sub_ipc::Connection;
 use sub_protocol::*;
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
-const FENCE_POLL: Duration = Duration::from_millis(250);
+const FENCE_POLL: Duration = Duration::from_millis(25);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(65);
 // The existing controller transcript and proof are unchanged. A distinct proof
 // domain prevents an inspection request being transformed into an attachment.
@@ -55,57 +55,70 @@ impl Write for TimedWrite<'_> {
         self.stream.flush()
     }
 }
-// An authenticated live controller may legitimately be idle for hours. Poll
-// only its first byte so an explicitly fenced controller is promptly released.
-// After the first byte, a single absolute deadline covers the complete frame;
-// a peer cannot keep a worker alive by dribbling individual bytes.
+// A single absolute deadline covers a complete handshake frame, including
+// its first byte. The post-authentication path polls for unsolicited events.
 fn read_local(
     stream: &mut dyn Connection,
     deadline: Instant,
-    active: Option<&AtomicBool>,
+    _: Option<&AtomicBool>,
 ) -> io::Result<Frame> {
-    let mut first = [0u8; 1];
-    loop {
-        let wait = if let Some(flag) = active {
-            if !flag.load(Ordering::Acquire) {
-                return Err(io::ErrorKind::ConnectionAborted.into());
-            }
-            FENCE_POLL
-        } else {
-            remaining(deadline)?
-        };
-        stream.read_timeout(Some(wait))?;
-        match stream.read(&mut first) {
-            Ok(1) => break,
-            Ok(_) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if active.is_some() && timeout(&e) => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let deadline = if active.is_some() {
-        Instant::now() + FRAME_TIMEOUT
-    } else {
-        deadline
-    };
-    Frame::read(io::Cursor::new(first).chain(TimedRead { stream, deadline }))
+    Frame::read(TimedRead { stream, deadline })
 }
 fn write_local(stream: &mut dyn Connection, frame: &Frame, deadline: Instant) -> io::Result<()> {
     frame.write(TimedWrite { stream, deadline })
 }
+// The stdio reader owns its blocking OS handle. Only one decoded inbound
+// frame can wait for the connection loop; it cannot block outbound events.
+fn stdin_frames() -> Receiver<io::Result<Frame>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            let frame = Frame::read(&mut input);
+            let ended = frame.is_err();
+            if tx.send(frame).is_err() || ended {
+                break;
+            }
+        }
+    });
+    rx
+}
+fn poll_stdin(input: &Receiver<io::Result<Frame>>, wait: Duration) -> io::Result<Option<Frame>> {
+    match input.recv_timeout(wait) {
+        Ok(frame) => frame.map(Some),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::ErrorKind::UnexpectedEof.into()),
+    }
+}
+fn poll_local(stream: &mut dyn Connection, wait: Duration) -> io::Result<Option<Frame>> {
+    let mut first = [0u8; 1];
+    stream.read_timeout(Some(wait))?;
+    match stream.read(&mut first) {
+        Ok(1) => Frame::read(io::Cursor::new(first).chain(TimedRead {
+            stream,
+            deadline: Instant::now() + FRAME_TIMEOUT,
+        }))
+        .map(Some),
+        Ok(_) => Err(io::ErrorKind::UnexpectedEof.into()),
+        Err(e) if timeout(&e) || e.kind() == io::ErrorKind::Interrupted => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 trait Channel {
     fn read_frame(&mut self, active: Option<&AtomicBool>) -> io::Result<Frame>;
+    fn poll_frame(&mut self) -> io::Result<Option<Frame>>;
     fn write_frame(&mut self, frame: &Frame) -> io::Result<()>;
     fn finish(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
-struct Stdio<R, W>(R, W);
-impl<R: Read, W: Write> Channel for Stdio<R, W> {
+struct Stdio<W>(Receiver<io::Result<Frame>>, W);
+impl<W: Write> Channel for Stdio<W> {
     fn read_frame(&mut self, _: Option<&AtomicBool>) -> io::Result<Frame> {
-        // The direct owner has its exact VM watch. A retained helper has an
-        // engine-owned idle deadline, even if stdio itself is blocked.
-        Frame::read(&mut self.0)
+        poll_stdin(&self.0, FRAME_TIMEOUT)?.ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+    fn poll_frame(&mut self) -> io::Result<Option<Frame>> {
+        poll_stdin(&self.0, FENCE_POLL)
     }
     fn write_frame(&mut self, frame: &Frame) -> io::Result<()> {
         frame.write(&mut self.1)
@@ -115,6 +128,9 @@ struct Local(sub_ipc::Stream);
 impl Channel for Local {
     fn read_frame(&mut self, active: Option<&AtomicBool>) -> io::Result<Frame> {
         read_local(&mut *self.0, Instant::now() + FRAME_TIMEOUT, active)
+    }
+    fn poll_frame(&mut self) -> io::Result<Option<Frame>> {
+        poll_local(&mut *self.0, FENCE_POLL)
     }
     fn write_frame(&mut self, frame: &Frame) -> io::Result<()> {
         write_local(&mut *self.0, frame, Instant::now() + FRAME_TIMEOUT)
@@ -132,13 +148,8 @@ impl Channel for Local {
     }
 }
 
-pub fn serve<R: Read, W: Write>(
-    r: R,
-    w: W,
-    identity: Identity,
-    tx: SyncSender<Control>,
-) -> io::Result<()> {
-    serve_channel(Stdio(r, w), identity, tx)
+pub fn serve(identity: Identity, tx: SyncSender<Control>) -> io::Result<()> {
+    serve_channel(Stdio(stdin_frames(), io::stdout().lock()), identity, tx)
 }
 fn serve_channel(
     mut io: impl Channel,
@@ -197,12 +208,14 @@ fn serve_channel(
         request = hello.request;
     }
     let active = Arc::new(AtomicBool::new(true));
+    let (events, event_rx) = mpsc::sync_channel(1);
     let (reply, rx) = mpsc::sync_channel(1);
     tx.try_send(Control::Attach {
         takeover,
         request,
         reply,
         active: active.clone(),
+        events,
     })
     .map_err(|_| invalid())?;
     let attached = match rx.recv_timeout(FRAME_TIMEOUT) {
@@ -231,7 +244,18 @@ fn serve_channel(
         }
         let mut last = request;
         loop {
-            let f = io.read_frame(Some(&active))?;
+            if !active.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            if let Ok(event) = event_rx.try_recv() {
+                if !active.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                io.write_frame(&event)?;
+            }
+            let Some(f) = io.poll_frame()? else {
+                continue;
+            };
             if f.request <= last
                 || f.epoch != epoch
                 || matches!(
@@ -263,6 +287,12 @@ fn serve_channel(
             let frames = loop {
                 if !active.load(Ordering::Acquire) {
                     return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                if let Ok(event) = event_rx.try_recv() {
+                    if !active.load(Ordering::Acquire) {
+                        return Err(io::ErrorKind::ConnectionAborted.into());
+                    }
+                    io.write_frame(&event)?;
                 }
                 match rx.recv_timeout(remaining(deadline)?.min(FENCE_POLL)) {
                     Ok(frames) => break frames,
@@ -309,19 +339,24 @@ pub fn listen(mut listener: sub_ipc::Listener, identity: Identity, tx: SyncSende
     });
 }
 pub fn relay(mut s: sub_ipc::Stream) -> io::Result<()> {
-    let mut input = io::stdin().lock();
+    let input = stdin_frames();
     let mut output = io::stdout().lock();
+    let mut outstanding: Option<(u64, Instant)> = None;
     loop {
-        let f = Frame::read(&mut input)?;
-        write_local(&mut *s, &f, Instant::now() + FRAME_TIMEOUT)?;
-        let deadline = Instant::now() + REPLY_TIMEOUT + FRAME_TIMEOUT;
-        loop {
-            let response = read_local(&mut *s, deadline, None)?;
-            let terminal = response.request == f.request
+        if outstanding.is_none() {
+            if let Some(f) = poll_stdin(&input, Duration::from_millis(1))? {
+                write_local(&mut *s, &f, Instant::now() + FRAME_TIMEOUT)?;
+                outstanding = Some((f.request, Instant::now() + REPLY_TIMEOUT + FRAME_TIMEOUT));
+            }
+        } else if outstanding.is_some_and(|(_, deadline)| Instant::now() >= deadline) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if let Some(response) = poll_local(&mut *s, FENCE_POLL)? {
+            let terminal = outstanding.is_some_and(|(request, _)| response.request == request)
                 && !matches!(response.kind, OUTPUT | GAP | EVENT | STREAM_END);
             response.write(&mut output)?;
             if terminal {
-                break;
+                outstanding = None;
             }
         }
     }

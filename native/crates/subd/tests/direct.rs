@@ -70,3 +70,79 @@ fn native_direct_start_is_fenced_and_final_is_immutable() {
     assert_eq!(final_value, s["final"]);
     assert_eq!(final_value["output_complete"], true);
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn guardian_pushes_lifecycle_events_and_requires_exact_ack() {
+    use std::sync::mpsc;
+    let exe = env!("CARGO_BIN_EXE_subd");
+    let id = hex::encode(random::<16>());
+    let ns = hex::encode(random::<16>());
+    let inc = hex::encode(random::<16>());
+    let pid = std::process::id();
+    let identity = sub_platform::identity(pid).unwrap();
+    let mut g = Guardian(
+        Command::new(exe)
+            .args(["direct", &ns, &id, &inc, &pid.to_string(), &identity])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut out = g.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::sync_channel(8);
+    let reader = std::thread::spawn(move || {
+        while let Ok(frame) = Frame::read(&mut out) {
+            if tx.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    let mut input = g.0.stdin.take().unwrap();
+    let receive = || {
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("guardian response deadline")
+    };
+    Frame::json(HELLO, 1, 0, json!({"namespace_id":ns,"session_id":id,"incarnation":inc,"vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),"minor_range":[0,0],"takeover":false})).write(&mut input).unwrap();
+    let attached = receive();
+    assert_eq!(attached.kind, ATTACHED);
+    let epoch = attached.epoch;
+    // No SNAPSHOT or CREDIT request precedes this notification.
+    let event = receive();
+    assert_eq!((event.kind, event.request, event.epoch), (EVENT, 0, epoch));
+    let value = event.value().unwrap();
+    assert_eq!(value["tag"], "attachment_changed");
+    assert_eq!(value["snapshot"]["session_id"], id);
+    let seq = value["event_seq"].as_u64().unwrap();
+    assert_eq!(value["snapshot"]["event_seq"], seq);
+    Frame::json(EVENT_ACK, 2, epoch, json!({"event_seq":seq + 1}))
+        .write(&mut input)
+        .unwrap();
+    let invalid = receive();
+    assert_eq!(invalid.request, 2);
+    assert_eq!(invalid.value().unwrap()["status"], "error");
+    Frame::json(EVENT_ACK, 3, epoch, json!({"event_seq":seq}))
+        .write(&mut input)
+        .unwrap();
+    let ack = receive();
+    assert_eq!(ack.request, 3);
+    assert_eq!(ack.value().unwrap()["status"], "ok");
+    // A malformed mutation must fail before it alters the prepared session.
+    Frame::json(CLOSE_STDIN, 4, epoch, json!({}))
+        .write(&mut input)
+        .unwrap();
+    let invalid = receive();
+    assert_eq!(invalid.request, 4);
+    assert_eq!(invalid.value().unwrap()["status"], "error");
+    Frame::json(SNAPSHOT, 5, epoch, json!({}))
+        .write(&mut input)
+        .unwrap();
+    let snapshot = receive().value().unwrap();
+    assert_eq!(snapshot["phase"], "prepared");
+    assert_eq!(snapshot["stdin_closed"], false);
+    drop(input);
+    drop(rx);
+    drop(g);
+    reader.join().unwrap();
+}

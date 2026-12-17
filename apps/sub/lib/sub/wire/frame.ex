@@ -41,6 +41,7 @@ defmodule Sub.Wire.Frame do
              is_integer(epoch) and epoch >= 0 and epoch <= 18_446_744_073_709_551_615 do
     with {:ok, code} <- Map.fetch(@kinds, kind),
          true <- req != 0 or kind in @async,
+         true <- kind != :event or req == 0,
          {:ok, p} <- payload(kind, payload),
          true <- byte_size(p) + 24 <= @max do
       {:ok, <<1, code, 0::16, req::64, epoch::64, 0::32, p::binary>>}
@@ -55,6 +56,7 @@ defmodule Sub.Wire.Frame do
       when byte_size(b) <= @max do
     with {:ok, kind} <- Map.fetch(@reverse, code),
          true <- req != 0 or kind in @async,
+         true <- kind != :event or req == 0,
          {:ok, payload} <- decode_payload(kind, p) do
       {:ok, %{kind: kind, request: req, epoch: epoch, payload: payload}}
     else

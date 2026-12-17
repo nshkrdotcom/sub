@@ -10,6 +10,13 @@ defmodule Sub.Transport do
   defdelegate target(), to: Artifacts
   defdelegate channel(c), to: Wire
 
+  def event(frame, epoch) do
+    case Wire.decode(frame) do
+      {:ok, %{kind: :event, request: 0, epoch: ^epoch, payload: value}} -> {:ok, value}
+      _ -> :error
+    end
+  end
+
   def open(mode, args, hello, secret, timeout) do
     with {:ok, path} <- artifact(),
          {:ok, ref} <- PortClient.connect(self(), %{path: path, args: [mode | args]}) do
@@ -118,8 +125,15 @@ defmodule Sub.Transport do
     receive do
       {:transport, ^ref, {:frame, frame}} ->
         case Wire.decode(frame) do
+          {:ok, %{request: 0, epoch: epoch, kind: :event, payload: event}}
+          when epoch == conn.epoch and epoch > 0 ->
+            # Keep lifecycle frames out of request-correlated read results.
+            # The native event window permits at most one outstanding frame.
+            send(self(), {:sub_native_event, ref, epoch, event})
+            receive_response(conn, req, deadline, frames, bytes)
+
           {:ok, %{request: 0, epoch: epoch, kind: kind} = f}
-          when epoch == conn.epoch and kind in [:output, :gap, :stream_end, :event] and
+          when epoch == conn.epoch and kind in [:output, :gap, :stream_end] and
                  bytes + byte_size(frame) <= 262_144 and length(frames) < 8 ->
             receive_response(conn, req, deadline, [f | frames], bytes + byte_size(frame))
 
