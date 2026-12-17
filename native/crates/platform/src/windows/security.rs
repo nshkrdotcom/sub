@@ -1,13 +1,11 @@
 //! Windows owner/SID checks for private native state and local IPC.
+use super::backend::{owned, wide, win};
 use std::{
     ffi::c_void,
     fs::File,
     io,
     mem::size_of,
-    os::windows::{
-        ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    },
+    os::windows::io::{AsRawHandle, OwnedHandle},
     path::Path,
     ptr::{null, null_mut},
 };
@@ -24,18 +22,13 @@ fn denied() -> io::Error {
         "state or peer identity is not private to the current user",
     )
 }
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
-}
 fn token(process: HANDLE) -> io::Result<OwnedHandle> {
     token_with_access(process, TOKEN_QUERY)
 }
 fn token_with_access(process: HANDLE, access: u32) -> io::Result<OwnedHandle> {
     let mut handle = null_mut();
-    if unsafe { OpenProcessToken(process, access, &mut handle) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    win(unsafe { OpenProcessToken(process, access, &mut handle) })?;
+    owned(handle)
 }
 // Store the TOKEN_USER in aligned storage. Its SID points into this buffer,
 // so neither buffer may be freed before EqualSid returns.
@@ -48,7 +41,7 @@ fn token_user(token: &OwnedHandle) -> io::Result<Vec<usize>> {
         return Err(io::Error::last_os_error());
     }
     let mut buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
-    if unsafe {
+    win(unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
             TokenUser,
@@ -56,10 +49,7 @@ fn token_user(token: &OwnedHandle) -> io::Result<Vec<usize>> {
             len,
             &mut len,
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    })?;
     Ok(buf)
 }
 
@@ -76,19 +66,15 @@ impl User {
     }
     fn string(&self) -> io::Result<String> {
         let mut text = null_mut();
-        if unsafe { ConvertSidToStringSidW(self.sid(), &mut text) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let allocation = LocalAllocation(text.cast());
+        win(unsafe { ConvertSidToStringSidW(self.sid(), &mut text) })?;
+        let _allocation = LocalAllocation(text.cast());
         let mut len = 0;
         // Win32 returns a NUL-terminated SID string allocated by LocalAlloc.
         while unsafe { *text.add(len) } != 0 {
             len += 1;
         }
-        let result = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) })
-            .map_err(io::Error::other);
-        drop(allocation);
-        result
+        String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) })
+            .map_err(io::Error::other)
     }
 }
 /// The process handle is held by the caller for the full token comparison.
@@ -97,47 +83,37 @@ pub fn same_user(process: &OwnedHandle) -> io::Result<bool> {
     let theirs = User::for_process(process.as_raw_handle())?;
     Ok(unsafe { EqualSid(ours.sid(), theirs.sid()) } != 0)
 }
-// Access-token information has fixed-size, pointer-free representations here.
-// The token remains open for the entire query.
-fn token_session(token: &OwnedHandle) -> io::Result<u32> {
-    let mut session = 0u32;
+// SAFETY: T must be the fixed-size, pointer-free Win32 output type for
+// class, with valid zero initialization and no invalid bit patterns.
+unsafe fn fixed_token_value<T>(
+    token: &OwnedHandle,
+    class: TOKEN_INFORMATION_CLASS,
+) -> io::Result<T> {
+    let mut value = std::mem::MaybeUninit::<T>::zeroed();
+    let size = size_of::<T>() as u32;
     let mut len = 0;
-    if unsafe {
+    win(unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
-            TokenSessionId,
-            (&mut session as *mut u32).cast(),
-            size_of::<u32>() as u32,
+            class,
+            value.as_mut_ptr().cast(),
+            size,
             &mut len,
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if len != size_of::<u32>() as u32 {
+    })?;
+    if len != size {
         return Err(denied());
     }
-    Ok(session)
+    // SAFETY: the successful query returned the exact requested representation.
+    Ok(unsafe { value.assume_init() })
+}
+fn token_session(token: &OwnedHandle) -> io::Result<u32> {
+    // SAFETY: TokenSessionId returns a DWORD.
+    unsafe { fixed_token_value(token, TokenSessionId) }
 }
 fn token_statistics(token: &OwnedHandle) -> io::Result<TOKEN_STATISTICS> {
-    let mut stats: TOKEN_STATISTICS = unsafe { std::mem::zeroed() };
-    let mut len = 0;
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenStatistics,
-            (&mut stats as *mut TOKEN_STATISTICS).cast(),
-            size_of::<TOKEN_STATISTICS>() as u32,
-            &mut len,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if len != size_of::<TOKEN_STATISTICS>() as u32 {
-        return Err(denied());
-    }
-    Ok(stats)
+    // SAFETY: TokenStatistics returns a pointer-free TOKEN_STATISTICS.
+    unsafe { fixed_token_value(token, TokenStatistics) }
 }
 /// Duplicate an existing, explicitly authorized primary token. Pipe inheritance
 /// is only valid within the current Windows session. We do not adjust privileges,
@@ -152,7 +128,7 @@ pub(super) fn primary_token(process: &OwnedHandle, expected_sid: &str) -> io::Re
         return Err(denied());
     }
     let mut duplicate = null_mut();
-    if unsafe {
+    win(unsafe {
         DuplicateTokenEx(
             source.as_raw_handle(),
             TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
@@ -161,11 +137,8 @@ pub(super) fn primary_token(process: &OwnedHandle, expected_sid: &str) -> io::Re
             TokenPrimary,
             &mut duplicate,
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let duplicate = unsafe { OwnedHandle::from_raw_handle(duplicate) };
+    })?;
+    let duplicate = owned(duplicate)?;
     verify_token(&source, &duplicate)?;
     Ok(duplicate)
 }
@@ -229,22 +202,16 @@ pub fn private_descriptor(directory: bool) -> io::Result<Descriptor> {
 fn descriptor_from_sddl(sddl: &str) -> io::Result<Descriptor> {
     let sddl = wide(sddl);
     let mut p = null_mut();
-    if unsafe {
+    win(unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut p, null_mut())
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    })?;
     Ok(Descriptor(LocalAllocation(p.cast())))
 }
 pub fn create_directory(path: &Path) -> io::Result<()> {
     let d = private_descriptor(true)?;
     let sa = d.attributes();
-    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    if unsafe { CreateDirectoryW(name.as_ptr(), &sa) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    let name = wide(path.as_os_str());
+    win(unsafe { CreateDirectoryW(name.as_ptr(), &sa) })
 }
 /// Create a record with an explicit user owner and protected DACL. An
 /// elevated process's default owner can be the Administrators group even
@@ -263,7 +230,7 @@ fn create_record_with_descriptor(
     descriptor: &Descriptor,
 ) -> io::Result<File> {
     let attributes = descriptor.attributes();
-    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let name = wide(path.as_os_str());
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
@@ -275,10 +242,7 @@ fn create_record_with_descriptor(
             null_mut(),
         )
     };
-    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_handle(handle) })
+    Ok(File::from(owned(handle)?))
 }
 
 /// Reject null DACLs, foreign owners, and grants to any untrusted SID. Local
@@ -345,7 +309,7 @@ pub fn check_handle(handle: &impl AsRawHandle) -> io::Result<()> {
 }
 fn open_directory(path: &Path, private: bool) -> io::Result<File> {
     use std::os::windows::fs::MetadataExt;
-    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let name = wide(path.as_os_str());
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
@@ -360,10 +324,7 @@ fn open_directory(path: &Path, private: bool) -> io::Result<File> {
             null_mut(),
         )
     };
-    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let file = unsafe { File::from_raw_handle(handle) };
+    let file = File::from(owned(handle)?);
     let meta = file.metadata()?;
     if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(denied());
@@ -420,9 +381,7 @@ fn check_local_drive(path: &Path) -> io::Result<()> {
 }
 pub fn check_record(file: &File) -> io::Result<()> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    win(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) })?;
     if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(denied());
     }
@@ -540,7 +499,7 @@ mod tests {
         let sid = user.string().unwrap();
         let d = descriptor_from_sddl(&format!("O:{sid}D:P(A;OICI;GA;;;{sid})(A;OICI;GA;;;WD)"))
             .unwrap();
-        let name: Vec<u16> = child.as_os_str().encode_wide().chain(Some(0)).collect();
+        let name = wide(child.as_os_str());
         assert_ne!(
             unsafe { CreateDirectoryW(name.as_ptr(), &d.attributes()) },
             0

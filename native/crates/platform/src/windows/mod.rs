@@ -1,10 +1,11 @@
 //! Win32 creation-time job containment and explicit inherited handle lists.
 use super::*;
 use std::{
-    ffi::c_void,
+    ffi::{OsStr, c_void},
     fs::File,
     mem::{size_of, zeroed},
     os::windows::{
+        ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
@@ -13,21 +14,20 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Security::*,
     Storage::FileSystem::*,
-    System::{Console::*, JobObjects::*, Pipes::*, ProcessStatus::*, Threading::*},
+    System::{Console::*, JobObjects::*, ProcessStatus::*, Threading::*},
 };
-fn win(n: i32) -> io::Result<()> {
+pub(super) fn win(n: i32) -> io::Result<()> {
     if n == 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
     }
 }
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
+pub(super) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(Some(0)).collect()
 }
-fn owned(h: HANDLE) -> io::Result<OwnedHandle> {
+pub(super) fn owned(h: HANDLE) -> io::Result<OwnedHandle> {
     if h.is_null() || h == INVALID_HANDLE_VALUE {
         Err(io::Error::last_os_error())
     } else {
@@ -39,14 +39,8 @@ fn raw(h: &OwnedHandle) -> HANDLE {
     h.as_raw_handle()
 }
 fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
-    let (mut r, mut w) = (null_mut(), null_mut());
-    let a = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: null_mut(),
-        bInheritHandle: 0,
-    };
-    win(unsafe { CreatePipe(&mut r, &mut w, &a, 0) })?;
-    Ok((owned(r)?, owned(w)?))
+    let (reader, writer) = io::pipe()?;
+    Ok((reader.into(), writer.into()))
 }
 fn inheritable(h: &OwnedHandle) -> io::Result<()> {
     win(unsafe { SetHandleInformation(raw(h), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })
@@ -80,6 +74,17 @@ impl Attributes {
         let list = storage.as_mut_ptr().cast();
         win(unsafe { InitializeProcThreadAttributeList(list, n, 0, &mut bytes) })?;
         Ok(Self { storage, list })
+    }
+    // The caller keeps this attribute list alive through CreateProcessW.
+    fn startup(&self) -> STARTUPINFOEXW {
+        let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.lpAttributeList = self.list;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+        startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+        startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+        startup
     }
     fn set(&mut self, attr: usize, p: *const c_void, len: usize) -> io::Result<()> {
         win(unsafe {
@@ -129,25 +134,27 @@ fn quote(s: &str) -> String {
     out.push('"');
     out
 }
+fn process_exited(handle: &OwnedHandle) -> io::Result<bool> {
+    match unsafe { WaitForSingleObject(raw(handle), 0) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
 struct Watch(OwnedHandle);
 impl VmWatch for Watch {
     fn dead(&self) -> io::Result<bool> {
-        match unsafe { WaitForSingleObject(raw(&self.0), 0) } {
-            WAIT_OBJECT_0 => Ok(true),
-            WAIT_TIMEOUT => Ok(false),
-            _ => Err(io::Error::last_os_error()),
-        }
+        process_exited(&self.0)
     }
 }
+fn process_times(handle: HANDLE) -> io::Result<(u64, u64)> {
+    let [mut created, mut exited, mut kernel, mut user]: [FILETIME; 4] = unsafe { zeroed() };
+    win(unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) })?;
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Ok((ticks(created), ticks(kernel).saturating_add(ticks(user))))
+}
 fn process_identity(handle: HANDLE) -> io::Result<String> {
-    let (mut created, mut exit, mut kernel, mut user) = (
-        unsafe { zeroed::<FILETIME>() },
-        unsafe { zeroed::<FILETIME>() },
-        unsafe { zeroed::<FILETIME>() },
-        unsafe { zeroed::<FILETIME>() },
-    );
-    win(unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) })?;
-    Ok(((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)).to_string())
+    Ok(process_times(handle)?.0.to_string())
 }
 pub fn boot_identity() -> io::Result<String> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -230,7 +237,7 @@ fn credential_token(request: &Value, policy: &[Value]) -> io::Result<OwnedHandle
         let process =
             owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) })?;
         if process_identity(raw(&process))? != creation
-            || unsafe { WaitForSingleObject(raw(&process), 0) } != WAIT_TIMEOUT
+            || !matches!(process_exited(&process), Ok(false))
         {
             return Err(unsupported());
         }
@@ -268,19 +275,12 @@ impl ManagedChild for Process {
         self.actual
     }
     fn root_exit(&mut self) -> io::Result<Option<Value>> {
-        if self.exit.is_some() {
-            return Ok(self.exit.clone());
+        if self.exit.is_none() && process_exited(&self.root)? {
+            let mut n = 0;
+            win(unsafe { GetExitCodeProcess(raw(&self.root), &mut n) })?;
+            self.exit = Some(json!(["windows_code", n]));
         }
-        match unsafe { WaitForSingleObject(raw(&self.root), 0) } {
-            WAIT_TIMEOUT => Ok(None),
-            WAIT_OBJECT_0 => {
-                let mut n = 0;
-                win(unsafe { GetExitCodeProcess(raw(&self.root), &mut n) })?;
-                self.exit = Some(json!(["windows_code", n]));
-                Ok(self.exit.clone())
-            }
-            _ => Err(io::Error::last_os_error()),
-        }
+        Ok(self.exit.clone())
     }
     fn signal(&mut self, stage: &str, scope: &str) -> io::Result<()> {
         if stage != "kill" {
@@ -323,40 +323,13 @@ impl ManagedChild for Process {
         }
     }
     fn stats(&mut self) -> Value {
-        let mut a: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
         let mut v = json!({"pid":self.pid,"source":"win32","freshness":"sampled"});
-        if unsafe {
-            QueryInformationJobObject(
-                raw(&self.job),
-                JobObjectBasicAccountingInformation,
-                (&mut a as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                null_mut(),
-            )
-        } != 0
-        {
+        if let Ok(a) = job_accounting(&self.job) {
             v["cpu_100ns"] = json!(a.TotalKernelTime + a.TotalUserTime);
             v["job_processes"] = json!(a.ActiveProcesses)
         }
-        let (mut created, mut exited, mut kernel, mut user): (
-            FILETIME,
-            FILETIME,
-            FILETIME,
-            FILETIME,
-        ) = unsafe { zeroed() };
-        if unsafe {
-            GetProcessTimes(
-                raw(&self.root),
-                &mut created,
-                &mut exited,
-                &mut kernel,
-                &mut user,
-            )
-        } != 0
-        {
-            let ticks =
-                |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-            v["root_cpu_100ns"] = json!(ticks(kernel).saturating_add(ticks(user)));
+        if let Ok((_, cpu)) = process_times(raw(&self.root)) {
+            v["root_cpu_100ns"] = json!(cpu);
         }
         let mut m: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
         m.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
@@ -383,7 +356,7 @@ impl Drop for Process {
         self.console.take();
     }
 }
-fn job_empty(job: &OwnedHandle) -> io::Result<bool> {
+fn job_accounting(job: &OwnedHandle) -> io::Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
     let mut a: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
     win(unsafe {
         QueryInformationJobObject(
@@ -394,7 +367,10 @@ fn job_empty(job: &OwnedHandle) -> io::Result<bool> {
             null_mut(),
         )
     })?;
-    Ok(a.ActiveProcesses == 0)
+    Ok(a)
+}
+fn job_empty(job: &OwnedHandle) -> io::Result<bool> {
+    Ok(job_accounting(job)?.ActiveProcesses == 0)
 }
 // Called only with handles returned by this launch. Termination requests
 // alone do not establish cleanup; observe both the root and the private job.
@@ -562,17 +538,11 @@ fn configure_echo(console: HPCON, root: &OwnedHandle, echo: bool) -> io::Result<
         handles.as_ptr().cast(),
         std::mem::size_of_val(&handles),
     )?;
-    let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
-    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    startup.lpAttributeList = attrs.list;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
-    startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
-    startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+    let startup = attrs.startup();
     let exe = std::env::current_exe()?;
     let exe = exe.to_str().ok_or_else(unsupported)?;
     let app = wide(exe);
-    let mut cmd = wide(&format!(
+    let mut cmd = wide(format!(
         "{} console-echo {} {} {}",
         quote(exe),
         if echo { "on" } else { "off" },
@@ -705,9 +675,9 @@ fn spawn_with_token(
     let exe = spec.executable_path()?;
     let exe = exe.to_str().ok_or_else(unsupported)?;
     let app = wide(exe);
-    let cwd = wide(&spec.cwd);
+    let cwd = wide(spec.cwd.as_str());
     let mut cmd = wide(
-        &std::iter::once(exe)
+        std::iter::once(exe)
             .chain(spec.args.iter().map(String::as_str))
             .map(quote)
             .collect::<Vec<_>>()
@@ -729,7 +699,7 @@ fn spawn_with_token(
     }
     let mut block = vec![];
     for (k, v) in env {
-        block.extend(wide(&format!("{k}={v}")));
+        block.extend(wide(format!("{k}={v}")));
     }
     block.push(0);
     if block.len() == 1 {
@@ -739,9 +709,7 @@ fn spawn_with_token(
     let mut attrs = Attributes::new(2)?;
     let jobs = [raw(&job)];
     attrs.set(0x0002000d, jobs.as_ptr().cast(), size_of::<HANDLE>())?;
-    let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
-    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    startup.lpAttributeList = attrs.list;
+    let mut startup = attrs.startup();
     let mut readers: Vec<(u8, Reader)> = vec![];
     let mut input: Option<Writer> = None;
     let mut child_handles: Vec<OwnedHandle> = vec![];
@@ -751,10 +719,6 @@ fn spawn_with_token(
         // The console host owns child stdio. Explicitly exclude the guardian's
         // redirected control pipes, including the Windows standard-handle
         // inheritance special cases.
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
-        startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
-        startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
         let (rin, winp) = pipe()?;
         let (rout, wout) = pipe()?;
         // The normal output reader must be running before the console host
@@ -809,7 +773,6 @@ fn spawn_with_token(
         } else {
             Some(nul(false)?)
         };
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         startup.StartupInfo.hStdInput = raw(&ci);
         startup.StartupInfo.hStdOutput = raw(&co);
         startup.StartupInfo.hStdError = ce.as_ref().map(raw).unwrap_or(raw(&co));
@@ -944,18 +907,12 @@ mod tests {
         attrs
             .set(0x0002000d, jobs.as_ptr().cast(), size_of::<HANDLE>())
             .unwrap();
-        let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
-        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        startup.lpAttributeList = attrs.list;
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
-        startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
-        startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+        let startup = attrs.startup();
         // Use this real executable, but never resume its primary thread.
         let exe = std::env::current_exe().unwrap();
         let exe = exe.to_str().unwrap();
         let app = wide(exe);
-        let mut cmd = wide(&quote(exe));
+        let mut cmd = wide(quote(exe));
         let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
         win(unsafe {
             CreateProcessW(
@@ -975,6 +932,10 @@ mod tests {
         let (root, _primary) = suspended_handles(&job, pi, "strong").unwrap();
         let alive_before = unsafe { WaitForSingleObject(raw(&root), 0) } == WAIT_TIMEOUT;
         let nonempty_before = !job_empty(&job).unwrap();
+        let creation = identity(pi.dwProcessId).unwrap();
+        assert_eq!(process_identity(raw(&root)).unwrap(), creation);
+        assert_eq!(job_accounting(&job).unwrap().ActiveProcesses, 1);
+        assert!(!process_exited(&root).unwrap());
         let error = rollback_launch(&job, &root, io::Error::from_raw_os_error(5), Some("strong"));
         let failure = LaunchFailure::get(&error).unwrap();
         assert!(alive_before && nonempty_before);
@@ -982,6 +943,35 @@ mod tests {
         assert_eq!(failure.cleanup, json!(["confirmed", "strong"]));
         assert_eq!(unsafe { WaitForSingleObject(raw(&root), 0) }, WAIT_OBJECT_0);
         assert!(job_empty(&job).unwrap());
+        assert!(process_exited(&root).unwrap());
+        assert_eq!(process_identity(raw(&root)).unwrap(), creation);
+        assert_eq!(job_accounting(&job).unwrap().ActiveProcesses, 0);
+    }
+    #[test]
+    fn windows_standard_pipe_preserves_private_handles_and_eof() {
+        let (reader, writer) = pipe().unwrap();
+        for handle in [&reader, &writer] {
+            let mut flags = 0;
+            win(unsafe { GetHandleInformation(raw(handle), &mut flags) }).unwrap();
+            assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+        }
+        let mut first = File::from(writer.try_clone().unwrap());
+        let mut last = File::from(writer);
+        first.write_all(&[0, 255, 10]).unwrap();
+        drop(first);
+        last.write_all(&[128, 0]).unwrap();
+        drop(last);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            File::from(reader).read_to_end(&mut received).unwrap();
+            tx.send(received).unwrap();
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            [0, 255, 10, 128, 0]
+        );
+        reader.join().unwrap();
     }
     #[test]
     fn authorized_token_pins_source_identity_and_checks_real_launch() {
