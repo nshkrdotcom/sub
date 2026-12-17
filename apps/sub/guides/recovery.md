@@ -40,7 +40,7 @@ namespace capacity per spawn.
 24 hours, supported range 1 ms to 30 days). The direct helper expires final
 in-memory data using its monotonic clock; the local client releases its slot at
 local expiry. Recoverable deadlines are native persisted wall-clock evidence.
-Expired records are eligible for reclamation on subsequent native admission only
+Expired records are eligible for reclamation on subsequent native admission or discovery only
 when the lifetime lock is available and cleanup and retained allocation are
 verified. Retention is not a deadline on a running child and does not establish
 cleanup. Explicit `Sub.forget/1` remains the supported identity-checked removal
@@ -56,3 +56,39 @@ without revealing the raw name of an invalid record or a bootstrap secret. The
 read-only Mix recovery report and doctor use this inspection path. Preserve
 uncertain records for operator investigation; never remove them on the basis of
 age or a diagnostic process ID.
+
+With `config :sub, state_dir: directory`, the runtime starts recovery discovery
+asynchronously after supervision is available. It never launches a stored command
+or requests takeover. The startup scan has a 30-second budget, at most eight
+concurrent reconciliation tasks per scan, and exponential retry delays from
+100 ms to 5 seconds for transient failures. Direct work remains independent of
+recovery storage. Existing authenticated local controllers are observed without
+changing their owner. Explicit `Sub.recover/1` permits `takeover: true`.
+
+Discovery also performs native expiry maintenance. A record is reclaimable only
+with the namespace admission lock and its lifetime lock, verified terminal cleanup,
+valid retention evidence, and verified retained allocation. Locked, unknown and
+quarantined records remain conservatively charged. Failed removals are never
+reported as reclaimed. `Sub.recover(state_dir: directory, read_only: true)` returns
+namespace diagnostics and evidence without changing attachments or reclaiming data.
+Diagnostics include capacity, logical and physical charges, lock and quarantine
+counts, temporary publication evidence, expiry/reclamation counts and available
+volume space. Check `scan_complete` and `accounting_complete` before interpreting
+charges; an incomplete report is not admission authorization. Inspection remains
+bounded and non-atomic across multiple pages. `mix sub.recover --report` and
+`mix sub.doctor` use this read-only path without starting the recovery coordinator.
+
+`Sub.stats/1` includes sampled native queue and output counters. Connected live
+clients sample these at most once per second when their command queue permits,
+without reconnecting solely for telemetry. The `[:sub, :input, :queue]`,
+`[:sub, :output, :queue]`, `[:sub, :spool, :pressure]`, and
+`[:sub, :manifest, :publish]` events contain allowlisted numeric observations and
+fixed metadata, not payloads, secrets, paths or session identifiers. Counters are
+cumulative per helper; credit counts describe requested bytes, delivery counts
+frames produced, and acknowledgements describe native acknowledged cursors.
+`metrics_scope` distinguishes a live guardian from a retained reader. Barrier
+counts, failures and duration in nanoseconds are sampled, not transactional
+snapshots. Final results preserve the guardian input and output sample taken
+before final manifest publication; that immutable record cannot include timing
+of its own successful publication. Subsequent retained reads or ACKs do not
+rewrite the final result.

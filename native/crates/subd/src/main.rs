@@ -1061,6 +1061,20 @@ impl Engine {
                 }
                 v["retained_bytes"] = json!(self.physical);
                 v["blocked_output_chunks"] = json!(self.pending_output);
+                v["metrics_scope"] = json!(if self.retained {
+                    "retained_reader"
+                } else {
+                    "guardian"
+                });
+                v["input_queue_bytes"] = json!(self.input.queued_bytes());
+                if !self.retained {
+                    v["input_busy_count"] = json!(self.input.busy_count);
+                }
+                v["output_metrics"] = self.storage.metrics();
+                if let Some(spec) = &self.spec {
+                    v["output_quota_bytes"] = json!(spec.output_bytes);
+                    v["overflow_mode"] = json!(spec.overflow);
+                }
                 one(r, f.reply(v));
             }
             EVENT_ACK => {
@@ -1130,6 +1144,7 @@ impl Engine {
             storage::Event::Final(ok, v) => {
                 self.final_pending = false;
                 if ok {
+                    self.final_stats = Some(v["final"]["native_stats"].clone());
                     self.life.result = Some(v["final"].clone());
                     let _ = self.life.step(Transition::FinalPublished);
                     self.events.offer("finalized", json!({}));
@@ -1366,7 +1381,16 @@ impl Engine {
                 .or(self.failed_containment);
             v["phase"] = json!("finalized");
             v["final"] = json!({"id":self.identity.id,"incarnation":self.identity.incarnation,"root_exit":self.life.root,"termination_reason":self.reason,"started_at_wall_ms":self.started_wall,"finished_at_wall_ms":wall_ms(),"elapsed_ms":self.started.map(|t|t.elapsed().as_millis()as u64).unwrap_or(0),"containment_requested":self.spec.as_ref().map(|s|&s.containment),"containment_actual":actual,"cleanup":self.cleanup,"final_event_seq":self.life.sequence+1,"stream_summaries":self.stream_snapshot,"output_complete":false});
-            v["final"]["native_stats"] = json!(self.final_stats);
+            v["final"]["native_stats"] = self
+                .final_stats
+                .clone()
+                .unwrap_or_else(|| json!({"source":"native","freshness":"final"}));
+            v["final"]["native_stats"]["final_guardian_input"] = json!({
+                "accepted_bytes":self.input.accepted,
+                "written_bytes":self.input.written,
+                "queue_bytes":self.input.queued_bytes(),
+                "busy_count":self.input.busy_count
+            });
             if self.storage.send(storage::Command::Final(v)).is_ok() {
                 self.final_pending = true;
             }
@@ -1749,6 +1773,26 @@ fn inspect() -> io::Result<()> {
         Err(e) => admin_error(&f, &e).write(io::stdout().lock()),
     }
 }
+fn maintenance() -> io::Result<()> {
+    let f = bootstrap()?;
+    let v = f.value()?;
+    let result = (|| {
+        let budget = v["timeout_ms"].as_u64().unwrap_or(5000).clamp(1, 60_000);
+        let deadline = Instant::now() + Duration::from_millis(budget.saturating_sub(100).max(1));
+        let path = Path::new(v["state_dir"].as_str().ok_or_else(invalid)?);
+        let read_only = v["read_only"].as_bool().ok_or_else(invalid)?;
+        let ns = if read_only {
+            Namespace::open_existing(path)?
+        } else {
+            Namespace::open(path)?
+        };
+        ns.maintenance(wall_ms(), deadline, read_only)
+    })();
+    match result {
+        Ok(v) => f.reply(v).write(io::stdout().lock()),
+        Err(e) => admin_error(&f, &e).write(io::stdout().lock()),
+    }
+}
 fn forget() -> io::Result<()> {
     let f = bootstrap()?;
     let v = f.value()?;
@@ -1836,6 +1880,7 @@ fn main() {
         Some("guardian") => guardian(),
         Some("launch") => launch(),
         Some("inspect") => inspect(),
+        Some("maintenance") => maintenance(),
         Some("forget") => forget(),
         Some("bridge") => bridge(&args[1..]),
         #[cfg(windows)]

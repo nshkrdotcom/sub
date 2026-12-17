@@ -142,6 +142,67 @@ defmodule Sub.RecoveryTest do
     end
   end
 
+  test "startup coordinator reconciles a detached session without changing process identity" do
+    dir = F.recovery_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    h = F.session(["hold"], lifetime: :recover, state_dir: dir)
+    F.read_until(h, :stdout, "READY")
+    assert {:ok, before} = Sub.status(h)
+    assert :ok = Sub.detach(h)
+    await_detached(h, dir, System.monotonic_time(:millisecond) + 10_000)
+
+    assert {:ok, report} = Sub.recover(state_dir: dir, read_only: true)
+    assert report.diagnostics["read_only"] == true
+    assert report.diagnostics["locked_records"] == 1
+    assert [%{id: id, outcome: :running, attachment: :detached}] = report.entries
+    assert id == h.id
+
+    coordinator = start_supervised!({Sub.Runtime.RecoveryCoordinator, dir})
+    observed = await_reconciled(h, System.monotonic_time(:millisecond) + 10_000)
+    assert observed.pid == before.pid
+    assert observed.incarnation == before.incarnation
+    assert observed.attachment_epoch == before.attachment_epoch + 1
+    assert Process.alive?(coordinator)
+    assert {:ok, _} = Sub.kill(h)
+    assert {:ok, _} = Sub.wait(h, timeout: 10_000)
+  end
+
+  defp await_reconciled(h, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+    assert remaining > 0, "startup coordinator did not reconcile the session"
+
+    # This observation cannot reconnect, unlike public status/attach.
+    case Sub.Runtime.call(h, :recovery_observation, min(remaining, 1000)) do
+      {:ok, status} -> status
+      {:error, _} -> await_reconciled(h, deadline)
+    end
+  end
+
+  test "native stats measure accepted input, output credits and durable ACK barriers" do
+    dir = F.recovery_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    h = F.session(["echo"], lifetime: :recover, state_dir: dir)
+    bytes = <<0, 255, 1, 13, 10>>
+    F.send_bytes(h, bytes)
+    assert {^bytes, 5} = read_unacked(h, 5)
+    assert :ok = Sub.ack(h, :stdout, 5)
+    assert {:ok, %{fields: fields}} = Sub.stats(h)
+    assert fields["metrics_scope"] == "guardian"
+    assert fields["accepted_input"] == "5"
+    output = fields["output_metrics"]
+    assert output["credit_bytes"] >= 5
+    assert output["delivered_bytes"] >= 5
+    assert output["acknowledged_bytes"] == 5
+    assert output["manifest"]["starting"]["count"] == 1
+    assert output["manifest"]["running"]["count"] == 1
+    assert output["manifest"]["ack"]["count"] >= 1
+    assert output["manifest"]["ack"]["failures"] == 0
+    assert {:ok, _} = Sub.close_stdin(h)
+    assert {:ok, final} = Sub.wait(h, timeout: 10_000)
+    assert final.native_stats["final_guardian_input"]["accepted_bytes"] == 5
+    assert final.native_stats["final_guardian_output"]["acknowledged_bytes"] == 5
+  end
+
   test "version one maintenance client reattaches, reads, acknowledges and kills" do
     dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)
@@ -323,6 +384,8 @@ defmodule Sub.RecoveryTest do
     assert {:ok, _} = Sub.kill(h)
     assert {:ok, _} = Sub.wait(h, timeout: 10_000)
     assert :ok = Sub.forget(h)
+    assert {:error, %Error{code: :not_found}} = Sub.attach(h, state_dir: dir, owner: nil)
+    assert {:error, %Error{code: :not_found}} = Sub.status(h)
   end
 
   # Pipe writes and reads have no shared message boundaries. Collect the expected

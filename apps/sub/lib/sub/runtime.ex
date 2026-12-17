@@ -3,7 +3,7 @@ defmodule Sub.Runtime do
   @moduledoc false
   use Boundary, type: :strict, deps: [Sub.Contract, Sub.Core, Sub.Transport], exports: []
   alias Sub.Contract.{Capabilities, Error, Handle, RecoveryEntry}
-  alias Sub.Runtime.{Namespace, Session, Recover}
+  alias Sub.Runtime.{Namespace, Session, Recover, RecoveryCoordinator}
   alias Sub.{Core, Transport}
   @registry Sub.Runtime.Registry
   @supervisor Sub.Runtime.SessionSupervisor
@@ -13,7 +13,8 @@ defmodule Sub.Runtime do
       {Registry, keys: :unique, name: @registry},
       Namespace,
       {DynamicSupervisor, strategy: :one_for_one, name: @supervisor},
-      {Task.Supervisor, name: Sub.Runtime.TaskSupervisor, max_children: 64}
+      {Task.Supervisor, name: Sub.Runtime.TaskSupervisor, max_children: 64},
+      {RecoveryCoordinator, Application.get_env(:sub, :state_dir)}
     ]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Sub.Runtime.Supervisor)
@@ -178,15 +179,18 @@ defmodule Sub.Runtime do
 
   def attach(%Handle{} = h, opts) do
     with {:ok, timeout} <- timeout(opts) do
+      deadline = System.monotonic_time(:millisecond) + timeout
+
       case call(h, {:attach, opts}, timeout) do
         {:error, %Error{code: :not_found}} ->
           dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir))
 
-          with {:ok, %{"entries" => [e]}} <- Recover.inspect(dir, h.id, timeout),
+          with {:ok, remaining} <- remaining(deadline),
+               {:ok, %{"entries" => [e]}} <- Recover.inspect(dir, h.id, remaining),
                {:ok, ^h, secret} <- Recover.identity(e),
-               {:ok, _} <-
-                 start_session(%{handle: h, lifetime: :recover, state_dir: dir, secret: secret}) do
-            call(h, {:attach, opts}, timeout)
+               :ok <- ensure_session(h, dir, secret),
+               {:ok, remaining} <- remaining(deadline) do
+            call(h, {:attach, opts}, remaining)
           else
             {:ok, _, _} ->
               {:error,
@@ -205,6 +209,29 @@ defmodule Sub.Runtime do
     end
   end
 
+  defp ensure_session(h, dir, secret) do
+    case start_session(%{handle: h, lifetime: :recover, state_dir: dir, secret: secret}) do
+      {:ok, _} ->
+        :ok
+
+      {:error, %Error{code: :session_exists}} = error ->
+        case Registry.lookup(@registry, {h.namespace, h.id}) do
+          [{_, {^h, _}}] -> :ok
+          _ -> error
+        end
+
+      error ->
+        error
+    end
+  end
+
+  defp remaining(deadline) do
+    case deadline - System.monotonic_time(:millisecond) do
+      n when n > 0 -> {:ok, n}
+      _ -> {:error, Error.new(:timeout, :recover, :safe)}
+    end
+  end
+
   def local_handles do
     Registry.select(@registry, [{{{:"$1", :"$2"}, :_, {:"$3", :_}}, [], [:"$3"]}])
     |> Enum.filter(&is_struct(&1, Handle))
@@ -218,53 +245,61 @@ defmodule Sub.Runtime do
     with {:ok, timeout} <- timeout(opts),
          true <- is_boolean(read_only) || {:error, Error.new(:invalid_spec, :validation)},
          {:ok, report} <- if(dir, do: Recover.report(dir, timeout, read_only), else: {:ok, nil}) do
-      direct = Namespace.id()
-      native = if report, do: report.namespace, else: nil
-
-      local =
-        local_handles()
-        |> Enum.filter(&(not read_only and (&1.namespace == direct or &1.namespace == native)))
-        |> Enum.map(fn h ->
-          case call(h, :list_observation, timeout) do
-            {:ok, s} ->
-              outcome =
-                cond do
-                  s.phase == :finalized and s.final != nil -> :finished
-                  s.phase in [:running, :finalizing] -> :running
-                  true -> :outcome_unknown
-                end
-
-              %RecoveryEntry{
-                id: h.id,
-                incarnation: h.incarnation,
-                outcome: outcome,
-                snapshot: s,
-                result: s.final,
-                cleanup: s.cleanup,
-                freshness: s.freshness,
-                attachment: if(s.attached?, do: :attached, else: :detached)
-              }
-
-            {:error, e} ->
-              %RecoveryEntry{
-                id: h.id,
-                incarnation: h.incarnation,
-                outcome: :unreachable,
-                reason: e.code,
-                freshness: :stale,
-                attachment: :unknown
-              }
-          end
-        end)
-
-      {current, stale} = Enum.split_with(local, &(&1.freshness == :authoritative))
-      entries = if report, do: report.entries, else: []
-
-      {:ok,
-       Enum.uniq_by(current ++ entries ++ stale, fn entry ->
-         if entry.id, do: {entry.id, entry.incarnation}, else: entry.record_key
-       end)}
+      if read_only do
+        {:ok, if(report, do: report.entries, else: [])}
+      else
+        list_local(report, timeout)
+      end
     end
+  end
+
+  defp list_local(report, timeout) do
+    direct = Namespace.id()
+    native = if report, do: report.namespace, else: nil
+
+    local =
+      local_handles()
+      |> Enum.filter(&(&1.namespace == direct or &1.namespace == native))
+      |> Enum.map(fn h ->
+        case call(h, :list_observation, timeout) do
+          {:ok, s} ->
+            outcome =
+              cond do
+                s.phase == :finalized and s.final != nil -> :finished
+                s.phase in [:running, :finalizing] -> :running
+                true -> :outcome_unknown
+              end
+
+            %RecoveryEntry{
+              id: h.id,
+              incarnation: h.incarnation,
+              outcome: outcome,
+              snapshot: s,
+              result: s.final,
+              cleanup: s.cleanup,
+              freshness: s.freshness,
+              attachment: if(s.attached?, do: :attached, else: :detached)
+            }
+
+          {:error, e} ->
+            %RecoveryEntry{
+              id: h.id,
+              incarnation: h.incarnation,
+              outcome: :unreachable,
+              reason: e.code,
+              freshness: :stale,
+              attachment: :unknown
+            }
+        end
+      end)
+
+    {current, stale} = Enum.split_with(local, &(&1.freshness == :authoritative))
+    entries = if report, do: report.entries, else: []
+
+    {:ok,
+     Enum.uniq_by(current ++ entries ++ stale, fn entry ->
+       if entry.id, do: {entry.id, entry.incarnation}, else: entry.record_key
+     end)}
   end
 
   def recover(opts) do
@@ -272,12 +307,19 @@ defmodule Sub.Runtime do
 
     result =
       with {:ok, timeout} <- timeout(opts),
+           read_only = Keyword.get(opts, :read_only, false),
+           true <-
+             (is_boolean(read_only) and is_boolean(Keyword.get(opts, :takeover, false))) ||
+               {:error, Error.new(:invalid_spec, :recover)},
            dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir)),
-           {:ok, report} <- Recover.report(dir, timeout) do
-        entries =
-          Enum.map(report.entries, &recover_entry(&1, report.namespace, dir, opts, timeout))
-
-        {:ok, %{report | entries: entries}}
+           deadline = System.monotonic_time(:millisecond) + timeout,
+           {:ok, report} <- Recover.report(dir, timeout, read_only) do
+        if read_only do
+          {:ok, report}
+        else
+          entries = recover_entries(report, dir, opts, deadline)
+          {:ok, %{report | entries: entries}}
+        end
       end
 
     counts =
@@ -295,6 +337,39 @@ defmodule Sub.Runtime do
     result
   end
 
+  # Discovery and attachment share a deadline. Do not use a new full timeout
+  # per record or let a large retained namespace create unbounded tasks.
+  defp recover_entries(report, dir, opts, deadline) do
+    stream =
+      Task.Supervisor.async_stream_nolink(
+        Sub.Runtime.TaskSupervisor,
+        report.entries,
+        fn entry ->
+          remaining = deadline - System.monotonic_time(:millisecond)
+
+          if remaining > 0 do
+            recover_entry(entry, report.namespace, dir, opts, remaining)
+          else
+            recovery_timeout(entry)
+          end
+        end,
+        max_concurrency: 8,
+        timeout: max(1, deadline - System.monotonic_time(:millisecond)),
+        on_timeout: :kill_task
+      )
+
+    Enum.zip_with(report.entries, stream, fn
+      _entry, {:ok, observed} -> observed
+      entry, {:exit, _} -> recovery_timeout(entry)
+    end)
+  end
+
+  defp recovery_timeout(%RecoveryEntry{outcome: outcome} = entry)
+       when outcome in [:running, :finished, :unreachable],
+       do: %{entry | reason: :timeout}
+
+  defp recovery_timeout(entry), do: entry
+
   defp recover_entry(
          %RecoveryEntry{outcome: outcome, id: id, incarnation: inc} = entry,
          namespace,
@@ -304,6 +379,7 @@ defmodule Sub.Runtime do
        )
        when outcome in [:running, :finished, :unreachable] and is_binary(id) and is_binary(inc) do
     h = %Handle{namespace: namespace, id: id, incarnation: inc}
+    deadline = System.monotonic_time(:millisecond) + timeout
 
     # A local controller or retained reader may itself hold the session lock.
     # Query its authenticated connection before attempting any replacement attach.
@@ -312,9 +388,19 @@ defmodule Sub.Runtime do
         recover_observed(entry, status)
 
       {:error, _} when outcome in [:running, :finished] ->
-        case attach(h, Keyword.merge(opts, state_dir: dir, owner: nil)) do
-          {:ok, status} -> recover_observed(entry, status)
-          {:error, e} -> %{entry | outcome: :unreachable, reason: e.code, freshness: :stale}
+        if entry.attachment == :attached and not Keyword.get(opts, :takeover, false) do
+          %{entry | reason: :attachment_busy}
+        else
+          remaining = deadline - System.monotonic_time(:millisecond)
+
+          if remaining > 0 do
+            case attach(h, Keyword.merge(opts, state_dir: dir, owner: nil, timeout: remaining)) do
+              {:ok, status} -> recover_observed(entry, status)
+              {:error, e} -> %{entry | reason: e.code}
+            end
+          else
+            recovery_timeout(entry)
+          end
         end
 
       {:error, _} ->

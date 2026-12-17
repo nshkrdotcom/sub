@@ -56,6 +56,56 @@ defmodule Sub.ClientTest do
     s
   end
 
+  test "native metrics are sampled by one fenced timer and redact unrecognized fields" do
+    s = %{connected() | sample_metrics?: true}
+    gen = s.connection.generation
+    {s, [{:schedule, {:sample_metrics, ^gen, timer}, 1000}]} = step(s, {:poll, nil})
+    assert {^s, []} = step(s, {:sample_metrics, gen + 1, timer})
+
+    {s, [{:io, request, {:request, ^gen, :stats, %{}}, _}]} =
+      step(s, {:sample_metrics, gen, timer}, 1000)
+
+    sample = %{
+      "metrics_scope" => "guardian",
+      "accepted_input" => "10",
+      "written_input" => "8",
+      "input_queue_bytes" => 2,
+      "input_busy_count" => 1,
+      "secret" => "redact-this",
+      "retained_bytes" => 5,
+      "overflow_mode" => "block",
+      "output_metrics" => %{
+        "credit_bytes" => 16,
+        "delivered_bytes" => 8,
+        "acknowledged_bytes" => 3,
+        "logical_retained_bytes" => 5,
+        "manifest" => %{"ack" => %{"count" => 1, "failures" => 0, "duration_ns" => 100}}
+      }
+    }
+
+    {s, effects} = step(s, {:completed, request, {:ok, sample, []}, :connected}, 1001)
+
+    assert {:telemetry, [:sub, :input, :queue],
+            %{accepted_input: 10, written_input: 8, input_queue_bytes: 2, input_busy_count: 1},
+            %{lifetime: :recover, transport: :port, scope: "guardian", aggregation: :cumulative}} in effects
+
+    assert Enum.any?(
+             effects,
+             &match?(
+               {:telemetry, [:sub, :manifest, :publish],
+                %{count: 1, failures: 0, duration_ns: 100}, %{barrier: "ack"}},
+               &1
+             )
+           )
+
+    refute inspect(effects) =~ "redact-this"
+    assert {^gen, next} = s.metrics_timer
+    assert {:schedule, {:sample_metrics, gen, next}, 1000} in effects
+    {s, effects} = step(s, {:down, gen}, 1002)
+    assert {:cancel_timer, {:sample_metrics, gen, next}} in effects
+    assert {^s, []} = step(s, {:sample_metrics, gen, next}, 1003)
+  end
+
   test "generation-correlated native evidence is required for reply and freshness" do
     s = connected()
     old = s.connection.generation
@@ -228,7 +278,7 @@ defmodule Sub.ClientTest do
   end
 
   test "direct retention expiry is local and generation-fenced" do
-    s = %{connected() | lifetime: :terminate_on_vm_exit, spec: %{native: %{retention_ms: 1200}}}
+    s = %{connected() | lifetime: :terminate_on_vm_exit, spec: nil, retention_ms: 1200}
     gen = s.connection.generation
     assert {^s, []} = step(s, {:down, gen + 1})
     assert {next, [{:schedule, :expire_direct, 1200}]} = step(s, {:down, gen})

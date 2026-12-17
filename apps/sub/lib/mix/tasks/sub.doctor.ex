@@ -5,7 +5,10 @@ defmodule Mix.Tasks.Sub.Doctor do
   @impl true
   def run(args) do
     {opts, [], []} = OptionParser.parse(args, strict: [state_dir: :string])
-    Mix.Task.run("app.start")
+    Mix.Task.run("compile")
+    Mix.Task.run("app.config")
+    {:ok, _} = Application.ensure_all_started(:crypto)
+    {:ok, _} = Application.ensure_all_started(:telemetry)
 
     case Sub.capabilities() do
       {:ok, caps} -> Mix.shell().info(inspect(caps, pretty: true))

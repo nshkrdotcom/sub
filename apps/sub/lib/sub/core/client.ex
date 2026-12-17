@@ -13,7 +13,7 @@ defmodule Sub.Core.Client do
     WriteStatus
   }
 
-  alias Sub.Core.{Delivery, Monitors}
+  alias Sub.Core.{Delivery, Metrics, Monitors}
   @max_cursor 18_446_744_073_709_551_615
   @event_tags ~w(started attachment_changed stdin_closed stream_closed root_exited cancellation_stage containment_finalized finalized recovery_required gap monitor_overrun)a
 
@@ -40,14 +40,21 @@ defmodule Sub.Core.Client do
       monitors: %{},
       poll: nil,
       poll_due?: false,
+      sample_metrics?: config[:sample_metrics] == true,
+      metrics_timer: nil,
+      metrics_due?: false,
       native_events?: false,
       event_ack: nil,
       cleanup_reported?: false,
       retention_scheduled?: false,
+      retention_ms: retention_ms(config[:spec]),
       detached?: false,
       stopping?: false
     }
   end
+
+  defp retention_ms(%{native: %{retention_ms: ms}}), do: ms
+  defp retention_ms(_), do: 86_400_000
 
   # facts.now, op_id and monitor_ref are supplied by the shell. The reducer
   # never calls a clock, allocates a reference, sends a message or opens a port.
@@ -55,7 +62,8 @@ defmodule Sub.Core.Client do
     {s, effects} = reduce(s, input, facts)
     {s, pending} = pump(s, facts)
     {s, timers} = poll_timer(s)
-    {s, effects ++ pending ++ timers}
+    {s, metrics} = metrics_timer(s)
+    {s, effects ++ pending ++ timers ++ metrics}
   end
 
   defp reduce(s, {:command, id, caller, op, deadline}, f) do
@@ -245,6 +253,15 @@ defmodule Sub.Core.Client do
 
   defp reduce(s, {:poll, _}, _f), do: {s, []}
 
+  defp reduce(
+         %{metrics_timer: {gen, token}, connection: %{generation: gen}} = s,
+         {:sample_metrics, gen, token},
+         _f
+       ),
+       do: {%{s | metrics_timer: nil, metrics_due?: true}, []}
+
+  defp reduce(s, {:sample_metrics, _, _}, _f), do: {s, []}
+
   defp pump(%{stopping?: true} = s, _), do: {s, []}
   defp pump(%{active: active} = s, _) when not is_nil(active), do: {s, []}
   defp pump(%{flight: flight} = s, _) when not is_nil(flight), do: {s, []}
@@ -299,6 +316,16 @@ defmodule Sub.Core.Client do
 
     if needs_poll?(s) and not (s.connection != nil and s.native_events?) do
       request(internal(s, :poll, f), :snapshot, %{}, {:status, :poll}, :observe, f)
+    else
+      pump(s, f)
+    end
+  end
+
+  defp pump(%{metrics_due?: true} = s, f) do
+    s = %{s | metrics_due?: false}
+
+    if needs_metrics?(s) do
+      request(internal(s, :metrics_sample, f), :stats, %{}, :metrics_sample, :local, f)
     else
       {s, []}
     end
@@ -365,7 +392,7 @@ defmodule Sub.Core.Client do
 
   defp command(s, :recovery_observation, f) do
     if s.lifetime == :recover and s.connection != nil,
-      do: request(s, :snapshot, %{}, {:status, :public}, :observe, f),
+      do: request(s, :snapshot, %{}, {:status, :public}, :local, f),
       else: finish(s, error(:not_found, :recover), f)
   end
 
@@ -695,6 +722,11 @@ defmodule Sub.Core.Client do
     end
   end
 
+  defp continue(s, :metrics_sample, {:ok, m, _}, f),
+    do: prepend(finish(s, :ok, f), Metrics.effects(m, s.lifetime))
+
+  defp continue(s, :metrics_sample, _, f), do: finish(s, :ok, f)
+
   defp continue(s, :stats, {:ok, m, _}, f) when is_map(m) do
     freshness = Enum.find([:sampled, :final], :stale, &(Atom.to_string(&1) == m["freshness"]))
 
@@ -917,13 +949,7 @@ defmodule Sub.Core.Client do
   # Expiry is local retention policy, not a process lifecycle transition. The
   # direct guardian also enforces a native monotonic expiry after finalization.
   defp direct_retention(%{lifetime: :terminate_on_vm_exit, retention_scheduled?: false} = s) do
-    delay =
-      case s.spec do
-        %{native: %{retention_ms: ms}} -> ms
-        _ -> 86_400_000
-      end
-
-    {%{s | retention_scheduled?: true}, [{:schedule, :expire_direct, delay}]}
+    {%{s | retention_scheduled?: true}, [{:schedule, :expire_direct, s.retention_ms}]}
   end
 
   defp direct_retention(s), do: {s, []}
@@ -996,7 +1022,7 @@ defmodule Sub.Core.Client do
 
     effects = if s.retry, do: [{:cancel_timer, {:retry, s.retry.token}} | effects], else: effects
     s = %{s | active: nil, retry: nil, stopping?: stop?}
-    {s, if(stop?, do: effects ++ [:stop], else: effects)}
+    {s, if(stop?, do: [:stop | effects], else: effects)}
   end
 
   defp timeout_result(%{active: %{op: :start, sent_start?: true}} = s), do: start_unknown(s)
@@ -1040,6 +1066,34 @@ defmodule Sub.Core.Client do
 
       not needs_poll?(s) and not is_nil(s.poll) ->
         {%{s | poll: nil}, [{:cancel_timer, {:poll, s.poll}}]}
+
+      true ->
+        {s, []}
+    end
+  end
+
+  defp needs_metrics?(s),
+    do:
+      s.sample_metrics? and s.connection != nil and not s.stopping? and
+        match?(%Status{phase: phase} when phase in [:running, :finalizing], s.snapshot)
+
+  defp metrics_timer(s) do
+    generation = if s.connection, do: s.connection.generation
+
+    cond do
+      s.metrics_timer != nil and
+          (not needs_metrics?(s) or elem(s.metrics_timer, 0) != generation) ->
+        {gen, token} = s.metrics_timer
+
+        {%{s | metrics_timer: nil, metrics_due?: false},
+         [{:cancel_timer, {:sample_metrics, gen, token}}]}
+
+      needs_metrics?(s) and is_nil(s.metrics_timer) and not s.metrics_due? and
+          not match?(%{op: :metrics_sample}, s.active) ->
+        token = s.serial + 1
+
+        {%{s | serial: token, metrics_timer: {generation, token}},
+         [{:schedule, {:sample_metrics, generation, token}, 1000}]}
 
       true ->
         {s, []}

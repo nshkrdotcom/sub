@@ -2,8 +2,13 @@
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
     thread,
+    time::Instant,
 };
 use sub_platform::Spec;
 use sub_protocol::*;
@@ -44,16 +49,68 @@ pub enum Event {
     Final(bool, Value),
     Overflow(&'static str),
 }
+#[derive(Default)]
+struct BarrierMetrics {
+    count: AtomicU64,
+    failures: AtomicU64,
+    elapsed_ns: AtomicU64,
+}
+impl BarrierMetrics {
+    fn record(&self, started: Instant, ok: bool) {
+        self.elapsed_ns.fetch_add(
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        if !ok {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+    fn value(&self) -> Value {
+        json!({"count":self.count.load(Ordering::Relaxed),
+            "failures":self.failures.load(Ordering::Relaxed),
+            "duration_ns":self.elapsed_ns.load(Ordering::Relaxed)})
+    }
+}
+#[derive(Default)]
+struct Metrics {
+    credit_bytes: AtomicU64,
+    delivered_bytes: AtomicU64,
+    reported_gap_bytes: AtomicU64,
+    acknowledged_bytes: AtomicU64,
+    logical_retained_bytes: AtomicU64,
+    barriers: [BarrierMetrics; 5],
+}
+const BARRIER_KINDS: [&str; 5] = ["starting", "running", "final", "ack", "overflow"];
+impl Metrics {
+    fn value(&self) -> Value {
+        let barriers: serde_json::Map<String, Value> = BARRIER_KINDS
+            .iter()
+            .zip(&self.barriers)
+            .map(|(kind, metric)| (kind.to_string(), metric.value()))
+            .collect();
+        json!({"credit_bytes":self.credit_bytes.load(Ordering::Relaxed),
+            "delivered_bytes":self.delivered_bytes.load(Ordering::Relaxed),
+            "reported_gap_bytes":self.reported_gap_bytes.load(Ordering::Relaxed),
+            "acknowledged_bytes":self.acknowledged_bytes.load(Ordering::Relaxed),
+            "logical_retained_bytes":self.logical_retained_bytes.load(Ordering::Relaxed),
+            "manifest":barriers})
+    }
+}
 pub struct Worker {
     tx: SyncSender<Command>,
     pub events: Receiver<Event>,
+    metrics: Arc<Metrics>,
 }
 impl Worker {
     pub fn new(session: Option<Session>, retained: bool) -> Self {
         let (tx, rx) = mpsc::sync_channel(16);
         let (et, events) = mpsc::sync_channel(16);
+        let metrics = Arc::new(Metrics::default());
+        let worker_metrics = Arc::clone(&metrics);
         thread::spawn(move || {
-            let mut s = Store::new(session, retained, et);
+            let mut s = Store::new(session, retained, et, worker_metrics);
+            s.update_metrics();
             while let Ok(c) = rx.recv() {
                 if matches!(c, Command::Stop) {
                     break;
@@ -61,7 +118,14 @@ impl Worker {
                 s.handle(c);
             }
         });
-        Self { tx, events }
+        Self {
+            tx,
+            events,
+            metrics,
+        }
+    }
+    pub fn metrics(&self) -> Value {
+        self.metrics.value()
     }
     pub fn send(&self, c: Command) -> Result<(), Command> {
         self.tx.try_send(c).map_err(|e| match e {
@@ -79,6 +143,7 @@ struct Store {
     event: SyncSender<Event>,
     discarding: bool,
     cancellation_drain: bool,
+    metrics: Arc<Metrics>,
 }
 fn name(c: u8) -> &'static str {
     match c {
@@ -88,7 +153,12 @@ fn name(c: u8) -> &'static str {
     }
 }
 impl Store {
-    fn new(session: Option<Session>, retained: bool, event: SyncSender<Event>) -> Self {
+    fn new(
+        session: Option<Session>,
+        retained: bool,
+        event: SyncSender<Event>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         let mut channels = BTreeMap::new();
         if retained && let Some(s) = &session {
             for (c, r) in &s.manifest.streams {
@@ -107,6 +177,7 @@ impl Store {
             event,
             discarding: false,
             cancellation_drain: false,
+            metrics,
         }
     }
     fn state(&self) -> Value {
@@ -120,7 +191,26 @@ impl Store {
     fn physical(&self) -> u64 {
         self.channels.values().map(Channel::physical).sum()
     }
+    fn update_metrics(&self) {
+        let ack = self
+            .channels
+            .values()
+            .map(|c| c.index.state.ack)
+            .fold(0u64, u64::saturating_add);
+        let logical = self
+            .channels
+            .values()
+            .map(|c| c.retained_end().saturating_sub(c.index.state.earliest))
+            .sum();
+        self.metrics
+            .acknowledged_bytes
+            .store(ack, Ordering::Relaxed);
+        self.metrics
+            .logical_retained_bytes
+            .store(logical, Ordering::Relaxed);
+    }
     fn notify(&self, completion: Option<(Reply, Vec<Frame>)>) {
+        self.update_metrics();
         let _ = self.event.send(Event::State {
             streams: self.state(),
             physical: self.physical(),
@@ -129,7 +219,15 @@ impl Store {
             completion,
         });
     }
-    fn publish(&mut self) -> bool {
+    fn publish(&mut self, kind: usize) -> bool {
+        let started = Instant::now();
+        let ok = self.publish_unmeasured();
+        if self.session.is_some() {
+            self.metrics.barriers[kind].record(started, ok);
+        }
+        ok
+    }
+    fn publish_unmeasured(&mut self) -> bool {
         if let Some(s) = &mut self.session {
             s.manifest.streams = self
                 .channels
@@ -162,7 +260,7 @@ impl Store {
             s.manifest.spec_digest = Some(digest);
             s.manifest.metadata = spec.metadata;
         }
-        self.publish()
+        self.publish(0)
     }
     fn handle(&mut self, c: Command) {
         match c {
@@ -176,7 +274,7 @@ impl Store {
                     s.manifest.phase = "running".into();
                     s.manifest.snapshot = snapshot;
                 }
-                let ok = self.publish();
+                let ok = self.publish(1);
                 let _ = self.event.send(Event::Running(ok));
             }
             Command::Data(d) => {
@@ -185,6 +283,27 @@ impl Store {
             }
             Command::Read(f, r) => {
                 let frames = self.read(&f);
+                let credit = u32::from_be_bytes(f.payload[9..13].try_into().unwrap());
+                self.metrics
+                    .credit_bytes
+                    .fetch_add(u64::from(credit), Ordering::Relaxed);
+                for frame in &frames {
+                    if frame.kind == OUTPUT {
+                        self.metrics
+                            .delivered_bytes
+                            .fetch_add((frame.payload.len() - 9) as u64, Ordering::Relaxed);
+                    } else if frame.kind == GAP
+                        && let Ok(v) = frame.value()
+                    {
+                        let from = v["from"].as_str().and_then(|s| s.parse::<u64>().ok());
+                        let to = v["to"].as_str().and_then(|s| s.parse::<u64>().ok());
+                        if let Some((from, to)) = from.zip(to) {
+                            self.metrics
+                                .reported_gap_bytes
+                                .fetch_add(to.saturating_sub(from), Ordering::Relaxed);
+                        }
+                    }
+                }
                 let _ = r.send(frames);
             }
             Command::Ack(f, r) => {
@@ -221,7 +340,10 @@ impl Store {
             }
             Command::Final(mut snapshot) => {
                 snapshot["event_seq"] = snapshot["final"]["final_event_seq"].clone();
+                let barrier_started = Instant::now();
                 let ok = self.channels.values().all(|c| c.flush().is_ok());
+                self.update_metrics();
+                snapshot["final"]["native_stats"]["final_guardian_output"] = self.metrics.value();
                 snapshot["streams"] = self.state();
                 snapshot["final"]["stream_summaries"] = self.state();
                 snapshot["final"]["output_complete"] = json!(
@@ -236,13 +358,19 @@ impl Store {
                         .as_u64()
                         .and_then(|finished| finished.checked_add(self.retention_ms));
                 }
-                let ok = ok && self.publish();
+                let ok = if self.session.is_some() {
+                    let ok = ok && self.publish_unmeasured();
+                    self.metrics.barriers[2].record(barrier_started, ok);
+                    ok
+                } else {
+                    ok
+                };
                 let _ = self.event.send(Event::Final(ok, snapshot));
             }
             Command::Stop => {}
         }
     }
-    fn trim(&mut self, channel: u8, through: u64) -> bool {
+    fn trim(&mut self, channel: u8, through: u64, kind: usize) -> bool {
         let Some(c) = self.channels.get_mut(&channel) else {
             return false;
         };
@@ -265,7 +393,10 @@ impl Store {
             s.manifest.streams.insert(channel, planned);
             // Every still-referenced segment must reach the storage barrier
             // before a durable ACK or dropped-prefix index is published.
-            if !self.channels.values().all(|c| c.flush().is_ok()) || s.publish().is_err() {
+            let started = Instant::now();
+            let ok = self.channels.values().all(|c| c.flush().is_ok()) && s.publish().is_ok();
+            self.metrics.barriers[kind].record(started, ok);
+            if !ok {
                 self.channels.get_mut(&channel).unwrap().index = old;
                 return false;
             }
@@ -303,7 +434,7 @@ impl Store {
                 c.index.state.reason = Some("drop_oldest".into());
             }
             let before = self.physical();
-            if !self.trim(ch, through) || self.discarding || self.physical() >= before {
+            if !self.trim(ch, through, 4) || self.discarding || self.physical() >= before {
                 return false;
             }
         }
@@ -422,7 +553,7 @@ impl Store {
             return vec![f.error("invalid_spec", "ack", "never")];
         }
         let through = cursor.max(c.index.state.earliest);
-        if !self.trim(ch, through) {
+        if !self.trim(ch, through, 3) {
             self.channels.get_mut(&ch).unwrap().index.state = old;
             return vec![f.error("persistence_unavailable", "ack", "reconcile")];
         }

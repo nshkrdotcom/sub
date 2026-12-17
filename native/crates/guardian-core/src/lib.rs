@@ -121,6 +121,7 @@ pub struct Input {
     pub written: u64,
     pub closing: bool,
     pub closed: bool,
+    pub busy_count: u64,
     records: HashMap<String, Receipt>,
     order: VecDeque<String>,
     pending: usize,
@@ -152,6 +153,7 @@ impl Input {
         if self.pending >= PENDING
             || self.accepted - self.written + data.len() as u64 > INPUT_BYTES as u64
         {
+            self.busy_count = self.busy_count.saturating_add(1);
             return Err("busy");
         }
         let r = Receipt {
@@ -215,6 +217,15 @@ impl Input {
         self.closing = true;
         self.closed = true;
         self.evict();
+    }
+    /// Only accepted operations still awaiting a writer completion are queued.
+    /// An incomplete terminal write is not outstanding queue occupancy.
+    pub fn queued_bytes(&self) -> u64 {
+        self.records
+            .values()
+            .filter(|r| r.state == "accepted")
+            .map(|r| r.accepted as u64)
+            .sum()
     }
     pub fn query(&self, id: &str) -> Option<Value> {
         self.records.get(id).map(Receipt::value)

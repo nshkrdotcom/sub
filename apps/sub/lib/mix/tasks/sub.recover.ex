@@ -6,7 +6,10 @@ defmodule Mix.Tasks.Sub.Recover do
   def run(args) do
     {opts, [], []} = OptionParser.parse(args, strict: [report: :boolean, state_dir: :string])
     unless opts[:report], do: Mix.raise("use --report for read-only recovery inspection")
-    Mix.Task.run("app.start")
+    Mix.Task.run("compile")
+    Mix.Task.run("app.config")
+    {:ok, _} = Application.ensure_all_started(:crypto)
+    {:ok, _} = Application.ensure_all_started(:telemetry)
 
     report(
       opts[:state_dir] || Application.get_env(:sub, :state_dir) ||
@@ -15,8 +18,10 @@ defmodule Mix.Tasks.Sub.Recover do
   end
 
   def report(dir) do
-    case Sub.list(state_dir: dir, read_only: true) do
-      {:ok, entries} ->
+    case Sub.recover(state_dir: dir, read_only: true) do
+      {:ok, %{entries: entries, diagnostics: diagnostics}} ->
+        Mix.shell().info("Namespace accounting: #{inspect(diagnostics)}")
+
         Mix.shell().info(
           "Recovery evidence: #{inspect(Enum.frequencies_by(entries, & &1.outcome))}"
         )

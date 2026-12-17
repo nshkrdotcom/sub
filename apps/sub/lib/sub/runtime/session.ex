@@ -25,7 +25,7 @@ defmodule Sub.Runtime.Session do
 
       {:ok,
        %{
-         client: Core.client(config),
+         client: Core.client(Map.put(config, :sample_metrics, true)),
          counter: counter,
          worker: worker,
          spec_digest: digest,
@@ -190,7 +190,13 @@ defmodule Sub.Runtime.Session do
     s
   end
 
-  defp interpret(:stop, s), do: %{s | stop?: true}
+  defp interpret(:stop, s) do
+    # A successful forget must not leave a discoverable actor between replying
+    # and the asynchronous Registry cleanup on process exit.
+    h = s.client.handle
+    Registry.unregister(@registry, {h.namespace, h.id})
+    %{s | stop?: true}
+  end
 
   defp reply(s, id, result) do
     case s.calls do

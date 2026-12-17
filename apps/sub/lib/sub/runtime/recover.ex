@@ -43,7 +43,9 @@ defmodule Sub.Runtime.Recover do
   def report(dir, timeout, read_only \\ false) do
     deadline = System.monotonic_time(:millisecond) + timeout
 
-    with {:ok, ns, entries} <- pages(dir, deadline, read_only, nil, nil, [], 0) do
+    with {:ok, diagnostics} when is_map(diagnostics) <- maintenance(dir, timeout, read_only),
+         {:ok, <<_::128>> = ns} <- decode(diagnostics["namespace_id"]),
+         {:ok, ^ns, entries} <- pages(dir, deadline, true, ns, nil, [], 0) do
       counts = Enum.frequencies_by(entries, & &1.outcome)
       outcomes = [:running, :finished, :never_started, :outcome_unknown, :lost, :unreachable]
 
@@ -53,9 +55,23 @@ defmodule Sub.Runtime.Recover do
         %{}
       )
 
-      {:ok, %RecoveryReport{namespace: ns, entries: entries}}
+      {:ok, %RecoveryReport{namespace: ns, entries: entries, diagnostics: diagnostics}}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, Error.new(:protocol_mismatch, :recover, :never)}
     end
   end
+
+  defp maintenance(dir, timeout, read_only) when is_binary(dir) do
+    Transport.admin(
+      "maintenance",
+      %{state_dir: dir, timeout_ms: timeout, read_only: read_only},
+      timeout
+    )
+  end
+
+  defp maintenance(_, _, _),
+    do: {:error, Error.new(:invalid_spec, :recover, :never, %{field: :state_dir})}
 
   # Native pages are lexically ordered by opaque record key, including
   # quarantine evidence. A single caller deadline covers the whole scan.

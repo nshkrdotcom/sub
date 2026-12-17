@@ -183,7 +183,8 @@ defmodule Sub do
   @doc "Release verified terminal state; never discard a live or unresolved session."
   @spec forget(handle()) :: :ok | {:error, error()}
   def forget(handle), do: Runtime.call(handle, :forget)
-  @doc "Reconcile and attach to native recovery records, without launching a child."
+
+  @doc "Reconcile and attach to native recovery records without launching a child; `read_only: true` inspects without attachment or expiry reclamation."
   @spec recover(keyword()) :: outcome(RecoveryReport.t())
   def recover(opts \\ []), do: Runtime.recover(opts)
   @doc "Read both captured streams and await finalization with a bounded collection budget."

@@ -7,6 +7,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::Instant,
 };
 use sub_guardian_core::StreamState;
 use sub_protocol::{fixed, invalid, parse_json, random};
@@ -1049,6 +1050,13 @@ impl Manifest {
         json!({"namespace_id":self.namespace_id,"session_id":self.session_id,"incarnation":self.incarnation,"snapshot":self.observation(),"phase":self.phase})
     }
 }
+struct TerminalAllocation {
+    id: String,
+    lock: File,
+    manifest: Manifest,
+    logical: u64,
+    physical: u64,
+}
 pub struct Namespace {
     pub root: PathBuf,
     pub id: String,
@@ -1277,6 +1285,114 @@ impl Namespace {
             charge.records += 1;
         }
         Ok(charge)
+    }
+    /// A bounded administrative scan. Accounting uses the same reservation
+    /// and retained-allocation rules as admission. Unknown layouts remain
+    /// charged conservatively and are never deleted by expiry maintenance.
+    pub fn maintenance(&self, now: u64, deadline: Instant, read_only: bool) -> io::Result<Value> {
+        let _admission = locked(&self.root.join("admission.lock"), false)?;
+        self.check_identity()?;
+        let volume = disk::volume(&self.root)?;
+        let unit = volume.allocation_granularity();
+        let overhead = physical_overhead(unit)?;
+        let names = disk::entries(&self.root.join("sessions"), MAX_RECORDS)?;
+        let remnants = disk::entries(&self.root.join(".deleting"), MAX_RECORDS)?.len();
+        let mut charge = Accounting::default();
+        let mut quarantined = 0usize;
+        let mut locked_records = 0usize;
+        let mut expired = 0usize;
+        let mut reclaimed = 0usize;
+        let mut deletion_failures = 0usize;
+        let mut temporary_records = 0usize;
+        let mut complete = true;
+        for name in names {
+            if Instant::now() >= deadline {
+                complete = false;
+                break;
+            }
+            let terminal = (|| -> io::Result<Option<TerminalAllocation>> {
+                let id = name.to_str().ok_or_else(invalid)?;
+                let path = self.session(id)?;
+                check_private_dir(&path)?;
+                let lock = match locked(&path.join("lock"), false) {
+                    Ok(lock) => lock,
+                    Err(e) if is_contention(&e) => {
+                        locked_records += 1;
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                };
+                let m = self.load(id)?;
+                if !m.cleanup_confirmed() {
+                    return Ok(None);
+                }
+                let (logical, physical) = retained_allocation(&path, &m, unit)?;
+                if disk::entries(&path, MAX_TEMP_FILES + 3)?
+                    .iter()
+                    .any(|n| n.to_str().is_some_and(|s| s.starts_with(".manifest.tmp-")))
+                {
+                    temporary_records += 1;
+                }
+                Ok(Some(TerminalAllocation {
+                    id: id.to_owned(),
+                    lock,
+                    manifest: m,
+                    logical,
+                    physical,
+                }))
+            })();
+            match terminal {
+                Ok(Some(TerminalAllocation {
+                    id,
+                    lock,
+                    manifest,
+                    logical,
+                    physical,
+                })) => {
+                    if manifest.expired(now) {
+                        expired += 1;
+                        if !read_only && Instant::now() < deadline {
+                            if self.delete_locked(&id, lock).is_ok() {
+                                reclaimed += 1;
+                                continue;
+                            }
+                            deletion_failures += 1;
+                            // A failed rename/remove may have left an unknown
+                            // amount of data in .deleting. Do not release charge.
+                            charge.reserve(overhead)?;
+                            charge.records += 1;
+                            continue;
+                        }
+                    }
+                    charge.charge(logical, physical)?;
+                }
+                Ok(None) => charge.reserve(overhead)?,
+                Err(_) => {
+                    quarantined += 1;
+                    charge.reserve(overhead)?;
+                }
+            }
+            charge.records += 1;
+        }
+        Ok(json!({
+            "namespace_id": self.id,
+            "capacity": self.capacity,
+            "records": charge.records,
+            "reserved_records": charge.active,
+            "locked_records": locked_records,
+            "quarantined_records": quarantined,
+            "deletion_remnants": remnants,
+            "temporary_records": temporary_records,
+            "expired_records": expired,
+            "reclaimed_records": reclaimed,
+            "deletion_failures": deletion_failures,
+            "scan_complete": complete,
+            "accounting_complete": complete && quarantined == 0 && remnants == 0 && deletion_failures == 0,
+            "logical_charge_bytes": charge.logical,
+            "physical_charge_bytes": charge.physical,
+            "volume_available_bytes": volume.available_space(),
+            "read_only": read_only
+        }))
     }
     pub fn inspect(&self, id: &str) -> io::Result<(Manifest, &'static str)> {
         let _a = locked(&self.root.join("admission.lock"), false)?;
@@ -1892,6 +2008,39 @@ mod tests {
         assert_eq!(ns.account(1001).unwrap().records, 3);
         assert!(!ns.session(&held_id).unwrap().exists());
         assert!(ns.session(&uncertain_id).unwrap().exists());
+    }
+
+    #[test]
+    fn maintenance_reports_and_reclaims_only_verified_expired_records() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut expired = create(&ns, 100).unwrap();
+        let expired_id = expired.manifest.session_id.clone();
+        finalize(&mut expired, json!(["confirmed", "group"]), 300);
+        drop(expired);
+        let mut held = create(&ns, 100).unwrap();
+        let held_id = held.manifest.session_id.clone();
+        finalize(&mut held, json!(["confirmed", "group"]), 300);
+        let invalid_path = ns.root.join("sessions").join("unverifiable-name");
+        private_dir(&invalid_path, true).unwrap();
+        let deadline = || Instant::now() + std::time::Duration::from_secs(10);
+        let report = ns.maintenance(300, deadline(), true).unwrap();
+        assert_eq!(report["expired_records"], 1);
+        assert_eq!(report["reclaimed_records"], 0);
+        assert_eq!(report["locked_records"], 1);
+        assert_eq!(report["quarantined_records"], 1);
+        assert_eq!(report["accounting_complete"], false);
+        assert!(ns.session(&expired_id).unwrap().exists());
+        let report = ns.maintenance(300, deadline(), false).unwrap();
+        assert_eq!(report["reclaimed_records"], 1);
+        assert!(!ns.session(&expired_id).unwrap().exists());
+        assert!(ns.session(&held_id).unwrap().exists());
+        assert!(invalid_path.exists());
+        drop(held);
+        let report = ns.maintenance(301, deadline(), false).unwrap();
+        assert_eq!(report["reclaimed_records"], 1);
+        assert!(!ns.session(&held_id).unwrap().exists());
+        assert!(invalid_path.exists());
     }
 
     #[test]
