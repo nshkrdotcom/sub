@@ -73,6 +73,7 @@ struct Cancel {
     scope: String,
     stage: usize,
     when: Instant,
+    started: Instant,
     plan: Vec<(String, u64)>,
 }
 struct Engine {
@@ -80,6 +81,7 @@ struct Engine {
     recover: bool,
     retained: bool,
     retained_snapshot: Option<Value>,
+    final_stats: Option<Value>,
     life: Lifecycle,
     epoch: u64,
     attached: bool,
@@ -178,6 +180,10 @@ impl Engine {
         } else {
             None
         };
+        let final_stats = retained_snapshot.as_ref().and_then(|s| {
+            let stats = &s["final"]["native_stats"];
+            stats.is_object().then(|| stats.clone())
+        });
         let mut life = Lifecycle::default();
         let mut streams = json!({});
         if retained {
@@ -210,6 +216,7 @@ impl Engine {
             recover,
             retained,
             retained_snapshot,
+            final_stats,
             life,
             epoch: 0,
             attached: false,
@@ -718,6 +725,7 @@ impl Engine {
             scope: scope.into(),
             stage: 0,
             when: Instant::now(),
+            started: Instant::now(),
             plan,
         });
         self.life.sequence += 1;
@@ -843,13 +851,26 @@ impl Engine {
                 }
             }
             STATS => {
-                let mut v = self
-                    .child
-                    .as_mut()
-                    .map(|p| p.stats())
-                    .unwrap_or_else(|| json!({"source":"retained"}));
-                v["accepted_input"] = json!(self.input.accepted.to_string());
-                v["written_input"] = json!(self.input.written.to_string());
+                let mut v = if let Some(stats) = &self.final_stats {
+                    stats.clone()
+                } else if self.life.phase == Phase::Finalized {
+                    json!({"source":"native","freshness":"stale"})
+                } else {
+                    self.child
+                        .as_mut()
+                        .map(|p| p.stats())
+                        .unwrap_or_else(|| json!({"source":"native","freshness":"sampled"}))
+                };
+                if let Some(snapshot) = &self.retained_snapshot {
+                    for key in ["accepted_input", "written_input"] {
+                        if let Some(value) = snapshot.get(key) {
+                            v[key] = value.clone();
+                        }
+                    }
+                } else {
+                    v["accepted_input"] = json!(self.input.accepted.to_string());
+                    v["written_input"] = json!(self.input.written.to_string());
+                }
                 v["retained_bytes"] = json!(self.physical);
                 v["blocked_output_chunks"] = json!(self.pending_output);
                 one(r, f.reply(v));
@@ -1007,8 +1028,7 @@ impl Engine {
                 .as_ref()
                 .and_then(|r| r.as_ref().err())
                 .and_then(io::Error::raw_os_error);
-            let record =
-                json!({"stage":stage,"scope":c.scope,"outcome":outcome,"native_code":native});
+            let record = json!({"stage":stage,"scope":c.scope,"outcome":outcome,"native_code":native,"elapsed_ms":c.started.elapsed().as_millis() as u64});
             if self.cancel_outcomes.len() == 8 {
                 self.cancel_outcomes.pop_front();
             }
@@ -1048,6 +1068,9 @@ impl Engine {
                             self.stop_input.store(true, Ordering::Release);
                             self.input.close();
                             drop(self.writer.take());
+                            let mut stats = p.stats();
+                            stats["freshness"] = json!("final");
+                            self.final_stats = Some(stats);
                             if p.finish().is_err() {
                                 self.cleanup =
                                     Some(json!(["unconfirmed", "observation_failed", {}]));
@@ -1108,10 +1131,18 @@ impl Engine {
             if self.life.phase != Phase::Finalizing {
                 let _ = self.life.step(Transition::BeginFinal);
             }
+            if self.final_stats.is_none()
+                && let Some(child) = &mut self.child
+            {
+                let mut stats = child.stats();
+                stats["freshness"] = json!("final");
+                self.final_stats = Some(stats);
+            }
             let mut v = self.snapshot();
             let actual = self.child.as_ref().map(|p| p.actual());
             v["phase"] = json!("finalized");
             v["final"] = json!({"id":self.identity.id,"incarnation":self.identity.incarnation,"root_exit":self.life.root,"termination_reason":self.reason,"started_at_wall_ms":self.started_wall,"finished_at_wall_ms":wall_ms(),"elapsed_ms":self.started.map(|t|t.elapsed().as_millis()as u64).unwrap_or(0),"containment_requested":self.spec.as_ref().map(|s|&s.containment),"containment_actual":actual,"cleanup":self.cleanup,"final_event_seq":self.life.sequence+1,"stream_summaries":self.stream_snapshot,"output_complete":false});
+            v["final"]["native_stats"] = json!(self.final_stats);
             if self.storage.send(storage::Command::Final(v)).is_ok() {
                 self.final_pending = true;
             }
@@ -1234,6 +1265,7 @@ fn admin_error(f: &Frame, e: &io::Error) -> Frame {
         "session_exists" => "session_exists",
         "quota_exceeded" => "quota_exceeded",
         "not_finalized" => "not_finalized",
+        "namespace_unverifiable" => "namespace_unverifiable",
         _ if e.kind() == io::ErrorKind::NotFound => "not_found",
         _ if sub_spool::is_contention(e) => "namespace_busy",
         _ => "persistence_unavailable",
@@ -1306,6 +1338,10 @@ fn inspect() -> io::Result<()> {
         for id in ids {
             match ns.inspect(&id) {
                 Ok((mut m, mut outcome)) => {
+                    if m.endpoint != sub_ipc::endpoint(&ns.root, &id, &m.incarnation) {
+                        entries.push(json!({"session_id":id,"outcome":"outcome_unknown","reason":"manifest_corrupt"}));
+                        continue;
+                    }
                     let mut observed = None;
                     if outcome == "unreachable" {
                         let deadline = scan_deadline.min(Instant::now() + Duration::from_secs(1));
@@ -1345,8 +1381,11 @@ fn inspect() -> io::Result<()> {
                         _ => Value::Null,
                     };
                     e["snapshot"] = snapshot;
-                    e["endpoint"] = json!(m.endpoint);
-                    e["secret"] = json!(m.secret);
+                    // Only an exact, targeted identity lookup supplies the
+                    // bootstrap credential. Bulk discovery never exports it.
+                    if v["session_id"].is_string() {
+                        e["secret"] = json!(m.secret);
+                    }
                     entries.push(e);
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound && v["session_id"].is_string() => return Err(e),
@@ -1382,7 +1421,7 @@ fn bridge(args: &[String]) -> io::Result<()> {
     let inc = args.get(2).ok_or_else(invalid)?;
     let ns = Namespace::open(&state)?;
     let m = ns.load(id)?;
-    if m.incarnation != *inc {
+    if m.incarnation != *inc || m.endpoint != sub_ipc::endpoint(&ns.root, id, inc) {
         return Err(invalid());
     }
     // A finalized manifest may be visible just before the live guardian releases

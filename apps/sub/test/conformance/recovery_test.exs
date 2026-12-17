@@ -61,6 +61,10 @@ defmodule Sub.RecoveryTest do
     assert status.final == final
     assert status.streams["stdout"]["ack"] == Integer.to_string(byte_size(bytes))
     assert status.streams["stderr"]["ack"] == Integer.to_string(byte_size(bytes))
+    assert is_map(final.native_stats)
+    assert {:ok, %{freshness: :final, fields: fields}} = Sub.stats(h)
+    assert fields["accepted_input"] == Integer.to_string(byte_size(bytes))
+    assert fields["written_input"] == Integer.to_string(byte_size(bytes))
   end
 
   test "recovery observation does not silently remove a local owner monitor" do

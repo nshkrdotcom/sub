@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
@@ -21,8 +21,266 @@ const MAX_MANIFEST_BYTES: u64 = 245_760;
 fn err(s: &str) -> io::Error {
     io::Error::other(s)
 }
-fn private_dir(p: &Path) -> io::Result<()> {
-    if !p.exists() {
+#[cfg(target_os = "linux")]
+mod disk {
+    use super::{checked_file, err, invalid};
+    use std::{
+        ffi::{CString, OsStr, OsString},
+        fs::{self, File},
+        io,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::{ffi::OsStrExt, fs::MetadataExt},
+        },
+        path::{Component, Path, PathBuf},
+    };
+
+    fn name(n: &OsStr) -> io::Result<CString> {
+        if n.is_empty() || n.as_bytes().contains(&b'/') || n == "." || n == ".." {
+            return Err(invalid());
+        }
+        CString::new(n.as_bytes()).map_err(|_| invalid())
+    }
+    fn owned(fd: libc::c_int) -> io::Result<File> {
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: successful open/openat returns a unique descriptor.
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    }
+    fn check_dir(f: &File, private: bool) -> io::Result<()> {
+        let m = f.metadata()?;
+        let uid = unsafe { libc::geteuid() };
+        let mode = m.mode();
+        let unsafe_permissions = if private {
+            m.uid() != uid || mode & 0o077 != 0
+        } else {
+            // Foreign-owned ancestors can rename the next component. A
+            // root/current-user-owned sticky directory (e.g. /tmp) is safe
+            // only because every traversed child is also owner-checked.
+            (m.uid() != 0 && m.uid() != uid) || (mode & 0o022 != 0 && mode & 0o1000 == 0)
+        };
+        if !m.is_dir() || unsafe_permissions {
+            return Err(err("unsafe state directory ancestry"));
+        }
+        Ok(())
+    }
+    fn open_dir_at(parent: &File, n: &CString, private: bool) -> io::Result<File> {
+        let f = owned(unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                n.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })?;
+        check_dir(&f, private)?;
+        Ok(f)
+    }
+    fn directory(p: &Path, private: bool) -> io::Result<File> {
+        let mut components = p.components();
+        if components.next() != Some(Component::RootDir) {
+            return Err(invalid());
+        }
+        let mut f = owned(unsafe {
+            libc::open(
+                c"/".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        })?;
+        check_dir(&f, false)?;
+        for component in components {
+            match component {
+                Component::Normal(n) => f = open_dir_at(&f, &name(n)?, false)?,
+                _ => return Err(invalid()),
+            }
+        }
+        check_dir(&f, private)?;
+        if private {
+            check_local(&f)?;
+        }
+        Ok(f)
+    }
+    fn parent(p: &Path, private: bool) -> io::Result<(File, CString)> {
+        Ok((
+            directory(p.parent().ok_or_else(invalid)?, private)?,
+            name(p.file_name().ok_or_else(invalid)?)?,
+        ))
+    }
+    fn check_local(f: &File) -> io::Result<()> {
+        let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(f.as_raw_fd(), &mut info) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Local Linux filesystems with native Unix permission and locking
+        // semantics. Do not accept remote mounts or arbitrary FUSE providers.
+        match info.f_type as u32 {
+            0xef53 | 0x58465342 | 0x9123683e | 0x01021994 | 0x794c7630 | 0x2fc12fc1
+            | 0xf2f52010 | 0x858458f6 => Ok(()),
+            _ => Err(err(
+                "state directory must be on a supported local filesystem",
+            )),
+        }
+    }
+    pub fn check_ancestry(p: &Path) -> io::Result<()> {
+        // The last component may not exist. Resolve its parent safely first.
+        let (d, n) = parent(p, false)?;
+        match open_dir_at(&d, &n, true) {
+            Ok(f) => check_local(&f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => check_local(&d),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn private_dir(p: &Path, exclusive: bool) -> io::Result<()> {
+        let (d, n) = parent(p, false)?;
+        check_local(&d)?;
+        if unsafe { libc::mkdirat(d.as_raw_fd(), n.as_ptr(), 0o700) } != 0 {
+            let e = io::Error::last_os_error();
+            if exclusive || e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        } else {
+            d.sync_all()?;
+        }
+        check_local(&open_dir_at(&d, &n, true)?)
+    }
+    pub fn check_private_dir(p: &Path) -> io::Result<()> {
+        check_local(&directory(p, true)?)
+    }
+    fn open_file_at(d: &File, n: &CString, create: bool, exclusive: bool) -> io::Result<File> {
+        let flags = libc::O_RDWR
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK
+            | if create || exclusive {
+                libc::O_CREAT
+            } else {
+                0
+            }
+            | if exclusive { libc::O_EXCL } else { 0 };
+        checked_file(owned(unsafe {
+            libc::openat(d.as_raw_fd(), n.as_ptr(), flags, 0o600)
+        })?)
+    }
+    pub fn record(p: &Path, create: bool, exclusive: bool) -> io::Result<File> {
+        let (d, n) = parent(p, true)?;
+        open_file_at(&d, &n, create, exclusive)
+    }
+    fn exists_at(d: &File, n: &CString) -> io::Result<bool> {
+        let mut info: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                d.as_raw_fd(),
+                n.as_ptr(),
+                &mut info,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+        {
+            Ok(true)
+        } else {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(e)
+            }
+        }
+    }
+    pub fn exists(p: &Path) -> io::Result<bool> {
+        let (d, n) = parent(p, true)?;
+        exists_at(&d, &n)
+    }
+    fn unlink_at(d: &File, n: &CString) -> io::Result<()> {
+        if unsafe { libc::unlinkat(d.as_raw_fd(), n.as_ptr(), 0) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    pub fn remove_file(p: &Path) -> io::Result<()> {
+        let (d, n) = parent(p, true)?;
+        unlink_at(&d, &n)
+    }
+    pub fn sync_dir(p: &Path) -> io::Result<()> {
+        directory(p, true)?.sync_all()
+    }
+    fn fd_path(d: &File) -> PathBuf {
+        // Only internally generated descriptor paths are used for directory
+        // enumeration. Record I/O and publication use openat/renameat/unlinkat.
+        PathBuf::from(format!("/proc/self/fd/{}", d.as_raw_fd()))
+    }
+    pub fn entries(p: &Path, limit: usize) -> io::Result<Vec<OsString>> {
+        let d = directory(p, true)?;
+        fs::read_dir(fd_path(&d))?
+            .take(limit + 1)
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<io::Result<Vec<_>>>()
+            .and_then(|v| {
+                if v.len() > limit {
+                    Err(err("record limit"))
+                } else {
+                    Ok(v)
+                }
+            })
+    }
+    pub fn atomic(p: &Path, temp: &Path, data: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let (d, target) = parent(p, true)?;
+        if exists_at(&d, &target)? {
+            // Publication must not overwrite an unsafe or substituted record.
+            drop(open_file_at(&d, &target, false, false)?);
+        }
+        let tmp = name(temp.file_name().ok_or_else(invalid)?)?;
+        let mut f = open_file_at(&d, &tmp, true, true)?;
+        let result = (|| {
+            f.write_all(data)?;
+            f.sync_all()?;
+            drop(f);
+            if unsafe {
+                libc::renameat(d.as_raw_fd(), tmp.as_ptr(), d.as_raw_fd(), target.as_ptr())
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            d.sync_all()
+        })();
+        if result.is_err() {
+            let _ = unlink_at(&d, &tmp);
+        }
+        result
+    }
+    pub fn delete_tree(p: &Path, dst: &Path) -> io::Result<()> {
+        let (from, source) = parent(p, true)?;
+        let (to, target) = parent(dst, true)?;
+        // Open and verify the actual session directory before moving it.
+        let _session = open_dir_at(&from, &source, true)?;
+        if exists_at(&to, &target)? {
+            return Err(err("quota_exceeded"));
+        }
+        if unsafe {
+            libc::renameat(
+                from.as_raw_fd(),
+                source.as_ptr(),
+                to.as_raw_fd(),
+                target.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        from.sync_all()?;
+        to.sync_all()?;
+        // Rust's Unix remove_dir_all uses descriptor-relative, no-follow
+        // traversal. Anchor its starting path in the open deletion directory.
+        fs::remove_dir_all(fd_path(&to).join(dst.file_name().ok_or_else(invalid)?))?;
+        to.sync_all()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn private_dir(p: &Path, exclusive: bool) -> io::Result<()> {
+    if exclusive || !p.exists() {
         #[cfg(unix)]
         let result = {
             use std::os::unix::fs::DirBuilderExt;
@@ -34,12 +292,13 @@ fn private_dir(p: &Path) -> io::Result<()> {
         let result = fs::create_dir(p);
         match result {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) if !exclusive && e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
     }
     check_private_dir(p)
 }
+#[cfg(not(target_os = "linux"))]
 fn check_private_dir(p: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(p)?;
     if !m.is_dir() || m.file_type().is_symlink() {
@@ -64,13 +323,13 @@ fn check_private_dir(p: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-fn options() -> OpenOptions {
-    let mut o = OpenOptions::new();
+#[cfg(not(target_os = "linux"))]
+fn options() -> fs::OpenOptions {
+    let mut o = fs::OpenOptions::new();
     o.read(true).write(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // Do not resolve reparse points when opening private record files.
         o.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     #[cfg(unix)]
@@ -81,9 +340,73 @@ fn options() -> OpenOptions {
     }
     o
 }
+#[cfg(not(target_os = "linux"))]
+mod disk {
+    use super::check_private_dir;
+    use super::{File, Path, checked_file, err, fs, io, options};
+    pub fn record(p: &Path, create: bool, exclusive: bool) -> io::Result<File> {
+        checked_file(options().create(create).create_new(exclusive).open(p)?)
+    }
+    pub fn exists(p: &Path) -> io::Result<bool> {
+        match fs::symlink_metadata(p) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn remove_file(p: &Path) -> io::Result<()> {
+        fs::remove_file(p)
+    }
+    pub fn entries(p: &Path, limit: usize) -> io::Result<Vec<std::ffi::OsString>> {
+        check_private_dir(p)?;
+        let v = fs::read_dir(p)?
+            .take(limit + 1)
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        if v.len() > limit {
+            Err(err("record limit"))
+        } else {
+            Ok(v)
+        }
+    }
+    #[cfg(unix)]
+    pub fn sync_dir(p: &Path) -> io::Result<()> {
+        File::open(p)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    pub fn sync_dir(_: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    pub fn atomic(p: &Path, temp: &Path, data: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        if exists(p)? {
+            drop(record(p, false, false)?);
+        }
+        let mut f = record(temp, true, true)?;
+        let result = (|| {
+            f.write_all(data)?;
+            f.sync_all()?;
+            drop(f);
+            super::replace(temp, p)?;
+            sync_dir(p.parent().ok_or_else(super::invalid)?)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
+    pub fn delete_tree(p: &Path, dst: &Path) -> io::Result<()> {
+        if exists(dst)? {
+            return Err(err("quota_exceeded"));
+        }
+        fs::rename(p, dst)?;
+        fs::remove_dir_all(dst)
+    }
+}
+#[cfg(target_os = "linux")]
+use disk::{check_ancestry, check_private_dir, private_dir};
 fn open_lock(p: &Path, create: bool) -> io::Result<File> {
-    let f = options().create(create).open(p)?;
-    checked_file(f)
+    disk::record(p, create, false)
 }
 pub fn locked(p: &Path, create: bool) -> io::Result<File> {
     let f = open_lock(p, create)?;
@@ -122,6 +445,7 @@ fn checked_file(f: File) -> io::Result<File> {
     sub_platform::windows_security::check_record(&f)?;
     Ok(f)
 }
+#[cfg(not(target_os = "linux"))]
 fn check_ancestry(p: &Path) -> io::Result<()> {
     use std::path::Component;
     if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -169,22 +493,9 @@ fn safe_id(s: &str) -> io::Result<()> {
 }
 fn atomic(p: &Path, data: &[u8]) -> io::Result<()> {
     let temp = p.with_file_name(format!(".manifest.tmp-{}", hex_string(&random::<16>())));
-    let result = (|| {
-        let mut f = checked_file(options().create_new(true).open(&temp)?)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        drop(f);
-        replace(&temp, p)?;
-        #[cfg(unix)]
-        File::open(p.parent().ok_or_else(invalid)?)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    disk::atomic(p, &temp, data)
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn replace(a: &Path, b: &Path) -> io::Result<()> {
     fs::rename(a, b)
 }
@@ -290,7 +601,7 @@ impl Channel {
             };
             let n = data.len().min(SEGMENT - len as usize);
             let p = self.file(segment_start);
-            let mut f = checked_file(options().create_new(new).open(&p)?)?;
+            let mut f = disk::record(&p, new, new)?;
             f.seek(SeekFrom::Start(len))?;
             if let Err(e) = f.write_all(&data[..n]) {
                 // Keep the last known prefix. A failed rollback leaves a file
@@ -298,7 +609,7 @@ impl Channel {
                 let _ = f.set_len(len);
                 drop(f);
                 if new {
-                    let _ = fs::remove_file(&p);
+                    let _ = disk::remove_file(&p);
                 }
                 return Err(e);
             }
@@ -318,12 +629,9 @@ impl Channel {
     pub fn flush(&self) -> io::Result<()> {
         if let Some(dir) = &self.dir {
             for s in &self.index.segments {
-                checked_file(options().open(self.file(s.start))?)?.sync_all()?;
+                disk::record(&self.file(s.start), false, false)?.sync_all()?;
             }
-            #[cfg(unix)]
-            File::open(dir)?.sync_all()?;
-            #[cfg(not(unix))]
-            let _ = dir;
+            disk::sync_dir(dir)?;
         }
         Ok(())
     }
@@ -352,7 +660,7 @@ impl Channel {
                 break;
             }
             let count = (seg.start + seg.len - pos).min((n - out.len()) as u64) as usize;
-            let mut f = checked_file(options().open(self.file(seg.start))?)?;
+            let mut f = disk::record(&self.file(seg.start), false, false)?;
             f.seek(SeekFrom::Start(pos - seg.start))?;
             let old = out.len();
             out.resize(old + count, 0);
@@ -382,7 +690,7 @@ impl Channel {
                 .is_some_and(|s| s.start + s.len <= through)
             {
                 let start = self.index.segments.front().unwrap().start;
-                fs::remove_file(self.file(start))?;
+                disk::remove_file(&self.file(start))?;
                 self.index.segments.pop_front();
             }
         }
@@ -447,21 +755,32 @@ impl Manifest {
         for (code, r) in &self.streams {
             if !(1..=3).contains(code)
                 || r.state.earliest > r.state.next
-                || r.state.ack > r.state.next
+                || r.state.ack > r.state.earliest
+                || r.state.ack > r.state.delivered
+                || r.state.delivered > r.state.next
                 || r.segments.len() > 260
             {
                 return Err(invalid());
             }
-            let mut end = 0;
+            let mut end = None;
             for s in &r.segments {
-                if s.start < end || s.len == 0 || s.len > SEGMENT as u64 {
+                if end.map_or(s.start > r.state.earliest, |prior| s.start != prior)
+                    || s.len == 0
+                    || s.len > SEGMENT as u64
+                {
                     return Err(invalid());
                 }
                 bytes = bytes.checked_add(s.len).ok_or_else(invalid)?;
-                end = s.start.checked_add(s.len).ok_or_else(invalid)?;
-                if end > r.state.next {
+                let next = s.start.checked_add(s.len).ok_or_else(invalid)?;
+                if next > r.state.next {
                     return Err(invalid());
                 }
+                end = Some(next);
+            }
+            // Only a recorded truncated tail may lack retained bytes. An
+            // interior hole is never a valid retained index.
+            if end.unwrap_or(r.state.earliest) < r.state.next && !r.state.truncated {
+                return Err(invalid());
             }
         }
         if bytes > RESERVATION {
@@ -533,19 +852,30 @@ pub struct Namespace {
 impl Namespace {
     pub fn open(root: &Path) -> io::Result<Self> {
         check_ancestry(root)?;
-        private_dir(root)?;
+        private_dir(root, false)?;
         let _admission = locked(&root.join("admission.lock"), true)?;
-        private_dir(&root.join("sessions"))?;
-        private_dir(&root.join(".deleting"))?;
+        let sessions = root.join("sessions");
+        let deleting = root.join(".deleting");
         let p = root.join("namespace.id");
-        let id = if p.exists() {
+        let id = if disk::exists(&p)? {
+            // A previously initialized namespace must not silently replace
+            // missing directories or its identity.
+            check_private_dir(&sessions)?;
+            check_private_dir(&deleting)?;
             let mut id = String::new();
-            checked_file(options().open(&p)?)?
+            disk::record(&p, false, false)?
                 .take(33)
                 .read_to_string(&mut id)?;
             safe_id(&id)?;
             id
         } else {
+            private_dir(&sessions, false)?;
+            private_dir(&deleting, false)?;
+            if !disk::entries(&sessions, MAX_SESSIONS)?.is_empty()
+                || !disk::entries(&deleting, MAX_SESSIONS)?.is_empty()
+            {
+                return Err(err("namespace_unverifiable"));
+            }
             let id = hex_string(&random::<16>());
             atomic(&p, id.as_bytes())?;
             id
@@ -561,12 +891,8 @@ impl Namespace {
     }
     pub fn entries(&self) -> io::Result<Vec<String>> {
         let mut v = vec![];
-        for e in fs::read_dir(self.root.join("sessions"))? {
-            if v.len() >= MAX_SESSIONS {
-                return Err(err("record limit"));
-            }
-            let e = e?;
-            let id = e.file_name().into_string().map_err(|_| invalid())?;
+        for name in disk::entries(&self.root.join("sessions"), MAX_SESSIONS)? {
+            let id = name.into_string().map_err(|_| invalid())?;
             safe_id(&id)?;
             v.push(id);
         }
@@ -575,12 +901,9 @@ impl Namespace {
     }
     pub fn load(&self, id: &str) -> io::Result<Manifest> {
         let p = self.session(id)?;
-        if !p.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "session not found"));
-        }
         check_private_dir(&p)?;
         let mut b = Vec::new();
-        let file = checked_file(options().open(p.join("manifest.json"))?)?;
+        let file = disk::record(&p.join("manifest.json"), false, false)?;
         file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut b)?;
         let m: Manifest = serde_json::from_value(parse_json(&b)?).map_err(|_| invalid())?;
         m.validate(id, &self.id)?;
@@ -596,16 +919,16 @@ impl Namespace {
     ) -> io::Result<Session> {
         let _a = locked(&self.root.join("admission.lock"), true)?;
         let p = self.session(id)?;
-        if p.exists() {
+        if disk::exists(&p)? {
             return Err(err("session_exists"));
         }
         let (records, active, charge) = self.account(created_ms)?;
         if records >= MAX_SESSIONS || active >= MAX_ACTIVE || charge > DISK_QUOTA - RESERVATION {
             return Err(err("quota_exceeded"));
         }
-        private_dir(&p)?;
+        private_dir(&p, true)?;
         let lock = locked(&p.join("lock"), true)?;
-        private_dir(&p.join("output"))?;
+        private_dir(&p.join("output"), true)?;
         let m = Manifest {
             schema: 1,
             namespace_id: self.id.clone(),
@@ -635,7 +958,7 @@ impl Namespace {
     fn account(&self, now: u64) -> io::Result<(usize, usize, u64)> {
         // A failed deletion can contain an unknown amount of storage. Preserve
         // evidence and refuse admission rather than silently release its charge.
-        if fs::read_dir(self.root.join(".deleting"))?.next().is_some() {
+        if !disk::entries(&self.root.join(".deleting"), MAX_SESSIONS)?.is_empty() {
             return Err(err("quota_exceeded"));
         }
         let mut records = 0;
@@ -733,13 +1056,12 @@ impl Namespace {
     fn delete_locked(&self, id: &str, lock: File) -> io::Result<()> {
         let p = self.session(id)?;
         let dst = self.root.join(".deleting").join(id);
-        if dst.exists() {
-            return Err(err("quota_exceeded"));
-        }
+        #[cfg(windows)]
         drop(lock);
-        fs::rename(p, &dst)?;
-        fs::remove_dir_all(dst)?;
-        Ok(())
+        let result = disk::delete_tree(&p, &dst);
+        #[cfg(not(windows))]
+        drop(lock);
+        result
     }
 }
 // Reconstruct terminal charge from actual segment files, including files left
@@ -755,13 +1077,9 @@ fn retained_allocation(path: &Path, manifest: &Manifest) -> io::Result<u64> {
         }
     }
     let mut total = 0u64;
-    for (count, entry) in fs::read_dir(&output)?.enumerate() {
-        if count >= MAX_SEGMENT_FILES {
-            return Err(invalid());
-        }
-        let entry = entry?;
-        let name = entry.file_name().into_string().map_err(|_| invalid())?;
-        let metadata = checked_file(options().open(entry.path())?)?.metadata()?;
+    for entry in disk::entries(&output, MAX_SEGMENT_FILES)? {
+        let name = entry.into_string().map_err(|_| invalid())?;
+        let metadata = disk::record(&output.join(&name), false, false)?.metadata()?;
         if metadata.len() > SEGMENT as u64 {
             return Err(invalid());
         }
@@ -787,13 +1105,12 @@ fn retained_allocation(path: &Path, manifest: &Manifest) -> io::Result<u64> {
     // The control and publication overhead is separate from logical output.
     // Bound it as well; unknown objects cannot release their reservation.
     let mut temporary = 0;
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let name = entry.file_name().into_string().map_err(|_| invalid())?;
+    for entry in disk::entries(path, MAX_TEMP_FILES + 3)? {
+        let name = entry.into_string().map_err(|_| invalid())?;
         if name == "output" {
             continue;
         }
-        let metadata = checked_file(options().open(entry.path())?)?.metadata()?;
+        let metadata = disk::record(&path.join(&name), false, false)?.metadata()?;
         if name == "lock" && metadata.len() == 0
             || name == "manifest.json" && metadata.len() <= MAX_MANIFEST_BYTES
         {
@@ -885,6 +1202,95 @@ mod tests {
         let alias = root.0.join("alias");
         fs::hard_link(&id, &alias).unwrap();
         assert!(Namespace::open(&root.0).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacing_output_directory_with_symlink_cannot_read_or_write_elsewhere() {
+        use std::os::unix::fs::symlink;
+        let root = TestRoot::new();
+        let other = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        private_dir(&other.0, true).unwrap();
+        let s = create(&ns, 100).unwrap();
+        let output = s.output();
+        let mut channel = Channel::new(1, Some(output.clone()));
+        channel.append(b"original").unwrap();
+        channel.flush().unwrap();
+        let segment = channel.file(0).file_name().unwrap().to_owned();
+        let foreign = other.0.join(&segment);
+        let mut file = disk::record(&foreign, true, true).unwrap();
+        file.write_all(b"outside!").unwrap();
+        drop(file);
+        fs::rename(&output, s.dir.join("saved-output")).unwrap();
+        symlink(&other.0, &output).unwrap();
+        assert!(channel.read(0, 8).is_err());
+        assert!(channel.append(b"must not escape").is_err());
+        assert!(channel.trim(8).is_err());
+        assert!(channel.flush().is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), b"outside!");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publication_rejects_a_substituted_manifest_and_shared_ancestor() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = TestRoot::new();
+        let other = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut session = create(&ns, 100).unwrap();
+        private_dir(&other.0, true).unwrap();
+        let target = other.0.join("unrelated");
+        let mut file = disk::record(&target, true, true).unwrap();
+        file.write_all(b"preserve").unwrap();
+        drop(file);
+        let manifest = session.dir.join("manifest.json");
+        fs::rename(&manifest, session.dir.join("saved-manifest")).unwrap();
+        symlink(&target, &manifest).unwrap();
+        assert!(session.publish().is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"preserve");
+        assert!(
+            fs::symlink_metadata(&manifest)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::set_permissions(&other.0, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(Namespace::open(&other.0.join("nested")).is_err());
+        fs::set_permissions(&other.0, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn missing_namespace_identity_is_not_recreated_over_existing_records() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let session = create(&ns, 100).unwrap();
+        let manifest = session.dir.join("manifest.json");
+        drop(session);
+        fs::remove_file(root.0.join("namespace.id")).unwrap();
+        assert!(Namespace::open(&root.0).is_err());
+        assert!(!root.0.join("namespace.id").exists());
+        assert!(manifest.exists());
+    }
+
+    #[test]
+    fn invalid_stream_indexes_cannot_be_published() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let session = create(&ns, 100).unwrap();
+        let mut manifest = session.manifest.clone();
+        let mut stream = Retained::default();
+        stream.state.next = 12;
+        stream.segments.push_back(Segment { start: 0, len: 4 });
+        stream.segments.push_back(Segment { start: 8, len: 4 });
+        manifest.streams.insert(1, stream.clone());
+        assert!(manifest.validate(&manifest.session_id, &ns.id).is_err());
+        stream.segments[0].len = 8;
+        manifest.streams.insert(1, stream.clone());
+        assert!(manifest.validate(&manifest.session_id, &ns.id).is_ok());
+        stream.state.ack = 1;
+        manifest.streams.insert(1, stream);
+        assert!(manifest.validate(&manifest.session_id, &ns.id).is_err());
     }
 
     #[test]
@@ -1012,7 +1418,7 @@ mod tests {
         // cleanup. It does not assert that missing output was intact.
         ns.forget(&id, &inc).unwrap();
         let remnant = ns.root.join(".deleting").join(hex_string(&random::<16>()));
-        private_dir(&remnant).unwrap();
+        private_dir(&remnant, false).unwrap();
         assert!(create(&ns, 300).is_err());
         assert!(remnant.exists());
     }

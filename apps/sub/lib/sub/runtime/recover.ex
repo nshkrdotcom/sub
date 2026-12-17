@@ -38,7 +38,17 @@ defmodule Sub.Runtime.Recover do
 
   def report(dir, timeout) do
     with {:ok, m} <- inspect(dir, nil, timeout), {:ok, ns} <- decode(m["namespace_id"]) do
-      {:ok, %RecoveryReport{namespace: ns, entries: Enum.map(m["entries"], &Core.classify/1)}}
+      entries = Enum.map(m["entries"], &Core.classify/1)
+      counts = Enum.frequencies_by(entries, & &1.outcome)
+      outcomes = [:running, :finished, :never_started, :outcome_unknown, :lost, :unreachable]
+
+      :telemetry.execute(
+        [:sub, :recovery, :classify],
+        Map.merge(Map.new(outcomes, &{&1, 0}), counts),
+        %{}
+      )
+
+      {:ok, %RecoveryReport{namespace: ns, entries: entries}}
     end
   end
 

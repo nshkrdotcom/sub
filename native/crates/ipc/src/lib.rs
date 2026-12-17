@@ -33,7 +33,7 @@ mod backend {
     use std::{
         fs,
         os::unix::{
-            fs::PermissionsExt,
+            fs::{FileTypeExt, MetadataExt, PermissionsExt},
             io::{AsRawFd, FromRawFd, OwnedFd},
             net::{UnixListener, UnixStream},
         },
@@ -153,15 +153,22 @@ mod backend {
     pub struct Listener {
         inner: UnixListener,
         path: String,
+        identity: (u64, u64),
     }
     impl Listener {
         pub fn bind(e: &str) -> io::Result<Self> {
             let inner = UnixListener::bind(e)?;
-            fs::set_permissions(e, fs::Permissions::from_mode(0o600))?;
-            Ok(Self {
+            let m = fs::symlink_metadata(e)?;
+            if !m.file_type().is_socket() || m.uid() != unsafe { libc::geteuid() } {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let listener = Self {
                 inner,
                 path: e.into(),
-            })
+                identity: (m.dev(), m.ino()),
+            };
+            fs::set_permissions(e, fs::Permissions::from_mode(0o600))?;
+            Ok(listener)
         }
         pub fn accept(&mut self) -> io::Result<Stream> {
             loop {
@@ -176,7 +183,11 @@ mod backend {
     }
     impl Drop for Listener {
         fn drop(&mut self) {
-            let _ = fs::remove_file(&self.path);
+            if fs::symlink_metadata(&self.path)
+                .is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == self.identity)
+            {
+                let _ = fs::remove_file(&self.path);
+            }
         }
     }
 }
@@ -488,6 +499,18 @@ mod tests {
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
         )
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_a_listener_does_not_unlink_a_replacement_record() {
+        let temp = Temp::new();
+        let addr = endpoint(&temp.0, "replacement", "listener");
+        let listener = Listener::bind(&addr).unwrap();
+        fs::remove_file(&addr).unwrap();
+        fs::write(&addr, b"preserve").unwrap();
+        drop(listener);
+        assert_eq!(fs::read(&addr).unwrap(), b"preserve");
+    }
+
     #[test]
     fn timed_out_read_leaves_no_pending_io_and_stream_can_be_reused() {
         let temp = Temp::new();

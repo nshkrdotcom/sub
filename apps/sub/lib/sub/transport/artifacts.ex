@@ -24,6 +24,31 @@ defmodule Sub.Transport.Artifacts do
   defp unsupported, do: {:error, Error.new(:unsupported_platform, :artifact)}
 
   def executable do
+    started = System.monotonic_time()
+    result = verified_executable()
+
+    outcome =
+      case result do
+        {:ok, _} -> :ok
+        {:error, %Error{code: code}} -> code
+      end
+
+    target_name =
+      case target() do
+        {:ok, name} -> name
+        _ -> :unsupported
+      end
+
+    :telemetry.execute(
+      [:sub, :artifact, :verify],
+      %{duration: System.monotonic_time() - started},
+      %{target: target_name, outcome: outcome}
+    )
+
+    result
+  end
+
+  defp verified_executable do
     with {:ok, target} <- target(),
          priv when is_list(priv) <- :code.priv_dir(:sub),
          dir = List.to_string(priv),

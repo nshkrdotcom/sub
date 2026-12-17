@@ -174,6 +174,34 @@ defmodule Sub.LifecycleTest do
     end
   end
 
+  test "spawn telemetry reports outcome without exposing command data" do
+    tag = make_ref()
+    handler = {__MODULE__, tag}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:sub, :spawn, :stop],
+        &__MODULE__.capture_spawn/4,
+        {self(), tag}
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    marker = "private-" <> Base.encode16(:crypto.strong_rand_bytes(16))
+    h = F.session(["args", marker], env: %{"SUB_PRIVATE_VALUE" => marker})
+    assert_receive {^tag, %{duration: duration}, metadata}, 1000
+    assert is_integer(duration) and duration >= 0
+    assert metadata.outcome == :ok
+    assert metadata.stage == :spawn
+    assert Map.keys(metadata) |> Enum.sort() == [:outcome, :platform, :stage]
+    refute inspect(metadata) =~ marker
+    assert {:ok, _} = Sub.wait(h, timeout: 10_000)
+  end
+
+  def capture_spawn(_event, measurements, metadata, {owner, tag}) do
+    if self() == owner, do: send(owner, {tag, measurements, metadata})
+  end
+
   test "parallel independent sessions preserve data and identities" do
     tasks =
       for n <- 1..8 do

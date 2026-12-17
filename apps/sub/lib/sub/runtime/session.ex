@@ -32,6 +32,7 @@ defmodule Sub.Runtime.Session do
         owner_death: config[:owner_death] || :detach,
         monitors: %{},
         native_events?: false,
+        cleanup_reported?: false,
         timer: nil
       }
 
@@ -57,15 +58,19 @@ defmodule Sub.Runtime.Session do
         started = System.monotonic_time()
         {result, s, stop?} = perform(operation, remaining, from, s)
 
-        :telemetry.execute(
-          [:sub, :operation, :stop],
-          %{duration: System.monotonic_time() - started},
-          %{
-            operation: operation_name(operation),
-            status: if(match?({:error, _}, result), do: :error, else: :ok),
-            lifetime: s.lifetime
-          }
-        )
+        # Payload operations can be high-frequency; account for their bytes
+        # via native stats rather than invoking handlers on every chunk.
+        if operation_name(operation) not in [:read, :write, :ack, :op_status, :status, :stats] do
+          :telemetry.execute(
+            [:sub, :operation, :stop],
+            %{duration: System.monotonic_time() - started},
+            %{
+              operation: operation_name(operation),
+              status: if(match?({:error, _}, result), do: :error, else: :ok),
+              lifetime: s.lifetime
+            }
+          )
+        end
 
         if stop?, do: {:stop, :normal, result, s}, else: {:reply, result, s}
       end
@@ -289,15 +294,25 @@ defmodule Sub.Runtime.Session do
     end
   end
 
-  defp perform(:stats, timeout, _, s),
-    do:
-      action(s, :stats, %{}, timeout, fn m ->
-        %Stats{
+  defp perform(:stats, timeout, _, s) do
+    {result, s} = observe(s, :stats, %{}, deadline(timeout))
+
+    case result do
+      {:ok, m, _} ->
+        freshness = Enum.find([:sampled, :final], :stale, &(Atom.to_string(&1) == m["freshness"]))
+
+        stats = %Stats{
           source: m["source"],
-          freshness: :sampled,
+          freshness: freshness,
           fields: Map.drop(m, ["source", "freshness"])
         }
-      end)
+
+        {{:ok, stats}, s, false}
+
+      {:error, error} ->
+        {{:error, error}, s, false}
+    end
+  end
 
   defp perform(:forget, timeout, _, s) do
     case status(s, timeout) do
@@ -561,6 +576,7 @@ defmodule Sub.Runtime.Session do
   defp ensure(s, _), do: {:error, Error.new(:guardian_lost, :transport, :reconcile), s}
 
   defp connect(s, takeover, timeout) do
+    started = System.monotonic_time()
     h = s.handle
 
     hello = %{
@@ -596,6 +612,16 @@ defmodule Sub.Runtime.Session do
         end
       end
 
+    :telemetry.execute(
+      [:sub, :attachment, :change],
+      %{duration: System.monotonic_time() - started},
+      %{
+        cause: if(takeover, do: :takeover, else: :connect),
+        lifetime: s.lifetime,
+        outcome: if(match?({:ok, _, _}, result), do: :ok, else: :error)
+      }
+    )
+
     case result do
       {:ok, v, conn} -> {:ok, remember(%{s | conn: conn, native_events?: false}, v)}
       {:error, e} -> {:error, e, s}
@@ -609,6 +635,12 @@ defmodule Sub.Runtime.Session do
 
       {:error, %Error{code: code} = e, conn}
       when code in [:guardian_lost, :protocol_mismatch, :stale_attachment] ->
+        :telemetry.execute([:sub, :native, :failure], %{count: 1}, %{
+          stage: e.stage,
+          outcome: code,
+          transport: :port
+        })
+
         Transport.close(conn)
         {{:error, e}, %{s | conn: nil, native_events?: false}}
 
@@ -619,7 +651,7 @@ defmodule Sub.Runtime.Session do
 
   defp remember(s, v) when is_map(v) do
     snap = Status.from_wire(v)
-    s = %{s | snapshot: snap}
+    s = report_final(%{s | snapshot: snap}, snap)
 
     if snap.phase == :finalized do
       notify_monitors(s, snap.event_seq, %Event{tag: :finalized, snapshot: snap})
@@ -628,12 +660,46 @@ defmodule Sub.Runtime.Session do
     end
   end
 
+  defp report_final(%{cleanup_reported?: false} = s, %Status{
+         phase: :finalized,
+         final: %Sub.Contract.Result{} = result
+       }) do
+    {confirmation, reason} =
+      case result.cleanup do
+        {:confirmed, strength} -> {:confirmed, strength}
+        {:unconfirmed, reason, _} -> {:unconfirmed, reason}
+        :not_requested -> {:not_requested, :not_requested}
+        _ -> {:unknown, :unknown}
+      end
+
+    measurements =
+      if is_integer(result.elapsed_ms), do: %{elapsed_ms: result.elapsed_ms}, else: %{}
+
+    :telemetry.execute([:sub, :cleanup, :stop], measurements, %{
+      confirmation: confirmation,
+      reason: reason,
+      lifetime: s.lifetime
+    })
+
+    %{s | cleanup_reported?: true}
+  end
+
+  defp report_final(s, _), do: s
+
   defp adopt(s, owner) do
     if s.owner_ref, do: Process.demonitor(s.owner_ref, [:flush])
     %{s | owner: owner, owner_ref: if(is_pid(owner), do: Process.monitor(owner), else: nil)}
   end
 
   defp disconnect(s) do
+    if s.conn do
+      :telemetry.execute([:sub, :attachment, :change], %{count: 1}, %{
+        cause: :disconnect,
+        lifetime: s.lifetime,
+        outcome: :ok
+      })
+    end
+
     Transport.close(s.conn)
     %{s | conn: nil, native_events?: false}
   end
@@ -704,6 +770,8 @@ defmodule Sub.Runtime.Session do
           else: Enum.find(@event_tags, :monitor_overrun, &(Atom.to_string(&1) == tag))
 
       s = if is_nil(s.snapshot) or s.snapshot.event_seq <= seq, do: %{s | snapshot: snap}, else: s
+      s = report_final(s, snap)
+      if tag == :cancellation_stage, do: report_cancel(value["data"])
       s = notify_monitors(s, seq, %Event{tag: tag, snapshot: snap, detail: value["data"]})
 
       if s.lifetime == :terminate_on_vm_exit and snap.phase == :finalized and
@@ -720,6 +788,24 @@ defmodule Sub.Runtime.Session do
   end
 
   defp native_event(s, _), do: disconnect(s)
+
+  defp report_cancel(%{
+         "stage" => stage,
+         "scope" => scope,
+         "outcome" => outcome,
+         "elapsed_ms" => elapsed
+       })
+       when stage in ["interrupt", "terminate", "kill"] and scope in ["root", "containment"] and
+              outcome in ["delivered", "unsupported", "failed", "no_process"] and
+              is_integer(elapsed) and elapsed >= 0 do
+    :telemetry.execute([:sub, :cancel, :stage], %{elapsed_ms: elapsed}, %{
+      stage: stage,
+      scope: scope,
+      outcome: outcome
+    })
+  end
+
+  defp report_cancel(_), do: :ok
 
   defp schedule_monitor(%{timer: nil, monitors: m} = s) when map_size(m) > 0,
     do: %{s | timer: Process.send_after(self(), :monitor_tick, 100)}

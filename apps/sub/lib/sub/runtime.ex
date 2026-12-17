@@ -33,13 +33,30 @@ defmodule Sub.Runtime do
   end
 
   def spawn(exe, args, opts) do
-    with {:ok, timeout} <- timeout(opts),
-         {:ok, spec} <- Core.validate(exe, args, opts, context()),
-         :ok <- check_capabilities(spec.required_capabilities, opts),
-         {:ok, config} <- config(spec, timeout),
-         {:ok, _pid} <- start_session(config) do
-      call(config.handle, :start, timeout)
-    end
+    started = System.monotonic_time()
+
+    result =
+      with {:ok, timeout} <- timeout(opts),
+           {:ok, spec} <- Core.validate(exe, args, opts, context()),
+           :ok <- check_capabilities(spec.required_capabilities, opts),
+           {:ok, config} <- config(spec, timeout),
+           {:ok, _pid} <- start_session(config) do
+        call(config.handle, :start, timeout)
+      end
+
+    {outcome, stage} =
+      case result do
+        {:ok, _} -> {:ok, :spawn}
+        {:error, %Error{code: code, stage: stage}} -> {code, stage}
+      end
+
+    :telemetry.execute([:sub, :spawn, :stop], %{duration: System.monotonic_time() - started}, %{
+      platform: if(match?({:win32, _}, :os.type()), do: :windows, else: :linux),
+      outcome: outcome,
+      stage: stage
+    })
+
+    result
   end
 
   defp context do
@@ -239,12 +256,31 @@ defmodule Sub.Runtime do
   end
 
   def recover(opts) do
-    with {:ok, timeout} <- timeout(opts),
-         dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir)),
-         {:ok, report} <- Recover.report(dir, timeout) do
-      entries = Enum.map(report.entries, &recover_entry(&1, report.namespace, dir, opts, timeout))
-      {:ok, %{report | entries: entries}}
-    end
+    started = System.monotonic_time()
+
+    result =
+      with {:ok, timeout} <- timeout(opts),
+           dir = Keyword.get(opts, :state_dir, Application.get_env(:sub, :state_dir)),
+           {:ok, report} <- Recover.report(dir, timeout) do
+        entries =
+          Enum.map(report.entries, &recover_entry(&1, report.namespace, dir, opts, timeout))
+
+        {:ok, %{report | entries: entries}}
+      end
+
+    counts =
+      case result do
+        {:ok, report} -> Enum.frequencies_by(report.entries, & &1.outcome)
+        {:error, _} -> %{}
+      end
+
+    :telemetry.execute(
+      [:sub, :recovery, :stop],
+      Map.put(counts, :duration, System.monotonic_time() - started),
+      %{outcome: if(match?({:ok, _}, result), do: :ok, else: :error)}
+    )
+
+    result
   end
 
   defp recover_entry(

@@ -244,10 +244,7 @@ fn wait_ready(out: File) -> io::Result<()> {
                 if matches!(
                     e.kind(),
                     io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                ()
-            }
+                ) => {}
             Err(e) => return Err(e),
         }
     }
@@ -636,6 +633,31 @@ impl ManagedChild for Process {
     }
     fn stats(&mut self) -> Value {
         let mut v = json!({"pid":self.pid,"source":"procfs","freshness":"sampled"});
+        // waitid(WNOWAIT) keeps the root PID pinned until finish. Never read a
+        // numeric PID's procfs record after releasing that creation identity.
+        if !self.reaped
+            && let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", self.pid))
+            && let Some((_, tail)) = stat.rsplit_once(") ")
+        {
+            let fields: Vec<_> = tail.split_whitespace().collect();
+            let number = |index: usize| fields.get(index).and_then(|s| s.parse::<u64>().ok());
+            if let Some(ticks) = number(11)
+                .zip(number(12))
+                .and_then(|(a, b)| a.checked_add(b))
+            {
+                let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+                if hz > 0 {
+                    v["root_cpu_ticks"] = json!(ticks);
+                    v["root_cpu_tick_hz"] = json!(hz);
+                }
+            }
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if page > 0
+                && let Some(bytes) = number(21).and_then(|n| n.checked_mul(page as u64))
+            {
+                v["root_resident_bytes"] = json!(bytes);
+            }
+        }
         if let Some(c) = &self.cgroup {
             if let Ok(s) = read_control(&c.leaf, c"memory.current")
                 && let Ok(n) = s.trim().parse::<u64>()
