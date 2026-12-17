@@ -307,11 +307,7 @@ fn serve_channel(
     let _ = tx.try_send(Control::Disconnected(epoch));
     result
 }
-pub fn serve_stream(
-    s: sub_ipc::Stream,
-    identity: Identity,
-    tx: SyncSender<Control>,
-) -> io::Result<()> {
+fn serve_stream(s: sub_ipc::Stream, identity: Identity, tx: SyncSender<Control>) -> io::Result<()> {
     serve_channel(Local(s), identity, tx)
 }
 pub fn listen(mut listener: sub_ipc::Listener, identity: Identity, tx: SyncSender<Control>) {
@@ -354,7 +350,7 @@ pub fn relay(mut s: sub_ipc::Stream) -> io::Result<()> {
         }
     }
 }
-pub fn hello_value(identity: &Identity, takeover: bool) -> Value {
+fn hello_value(identity: &Identity, takeover: bool) -> Value {
     json!({"namespace_id":identity.namespace,"session_id":identity.id,"incarnation":identity.incarnation,"vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),"minor":0,"takeover":takeover})
 }
 pub fn inspect_live(identity: &Identity, endpoint: &str, deadline: Instant) -> io::Result<Value> {
@@ -446,7 +442,7 @@ mod tests {
             let server = std::thread::spawn(move || {
                 serve_stream(listener.accept().unwrap(), server_identity, tx)
             });
-            let mut client = sub_ipc::connect(&endpoint).unwrap();
+            let mut client = sub_ipc::connect_for(&endpoint, Duration::from_secs(5)).unwrap();
             let deadline = Instant::now() + FRAME_TIMEOUT;
             let hello = hello_value(&identity, takeover);
             write_local(

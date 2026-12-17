@@ -12,9 +12,6 @@ pub type Stream = Box<dyn Connection>;
 pub fn endpoint(dir: &Path, session: &str, incarnation: &str) -> String {
     backend::endpoint(dir, session, incarnation)
 }
-pub fn connect(endpoint: &str) -> io::Result<Stream> {
-    connect_for(endpoint, Duration::from_secs(5))
-}
 pub fn connect_for(endpoint: &str, timeout: Duration) -> io::Result<Stream> {
     backend::connect(endpoint, timeout)
 }
@@ -587,7 +584,7 @@ mod tests {
             stream.read_exact(&mut bytes[..1]).unwrap();
             assert_eq!(bytes[0], 1);
         });
-        let mut client = connect(&addr).unwrap();
+        let mut client = connect_for(&addr, Duration::from_secs(5)).unwrap();
         client.read_timeout(Some(Duration::from_secs(5))).unwrap();
         wait.recv_timeout(Duration::from_secs(5)).unwrap();
         client.write_all(b"he").unwrap();
@@ -611,7 +608,7 @@ mod tests {
             ready.send(()).unwrap();
             done.recv_timeout(Duration::from_secs(10)).unwrap();
         });
-        let mut client = connect(&addr).unwrap();
+        let mut client = connect_for(&addr, Duration::from_secs(5)).unwrap();
         wait.recv_timeout(Duration::from_secs(5)).unwrap();
         client
             .write_timeout(Some(Duration::from_millis(100)))

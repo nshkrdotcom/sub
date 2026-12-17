@@ -1,14 +1,16 @@
 //! OS-specific process ownership. The reactor alone chooses lifecycle actions.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(any(target_os = "linux", windows))]
+use std::path::PathBuf;
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 pub const MAX_METADATA_BYTES: usize = 4096;
 pub const DEFAULT_RETENTION_MS: u64 = 86_400_000;
-pub const MAX_RETENTION_MS: u64 = 2_592_000_000;
+const MAX_RETENTION_MS: u64 = 2_592_000_000;
 fn default_retention_ms() -> u64 {
     DEFAULT_RETENTION_MS
 }
@@ -189,7 +191,8 @@ impl Spec {
         }
         Ok(())
     }
-    pub fn executable_path(&self) -> io::Result<PathBuf> {
+    #[cfg(any(target_os = "linux", windows))]
+    fn executable_path(&self) -> io::Result<PathBuf> {
         let p = Path::new(&self.executable);
         if p.is_absolute() {
             return validate_executable(p.to_owned());
@@ -230,6 +233,7 @@ impl Spec {
         ))
     }
 }
+#[cfg(any(target_os = "linux", windows))]
 fn validate_executable(p: PathBuf) -> io::Result<PathBuf> {
     if cfg!(windows)
         && p.extension()
@@ -294,11 +298,8 @@ impl LaunchFailure {
     pub fn native_code(&self) -> Option<i32> {
         Self::get(&self.cause).map_or_else(|| self.cause.raw_os_error(), Self::native_code)
     }
-    pub fn wrap(
-        cause: io::Error,
-        actual: Option<&'static str>,
-        confirmed: Option<&str>,
-    ) -> io::Error {
+    #[cfg(any(target_os = "linux", windows))]
+    fn wrap(cause: io::Error, actual: Option<&'static str>, confirmed: Option<&str>) -> io::Error {
         // An uncertain initializer rollback must not be hidden by successful
         // cleanup of the workload itself.
         let nested_uncertain = Self::get(&cause).is_some_and(|f| f.cleanup[0] != "confirmed");
@@ -319,7 +320,7 @@ impl LaunchFailure {
 pub trait VmWatch: Send {
     fn dead(&self) -> io::Result<bool>;
 }
-pub fn unsupported() -> io::Error {
+fn unsupported() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, "unsupported_capability")
 }
 pub fn capabilities() -> Value {

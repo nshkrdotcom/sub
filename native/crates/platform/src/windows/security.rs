@@ -249,7 +249,7 @@ fn create_record_with_descriptor(
 /// administrators are already outside the library's trust boundary; existing
 /// user-owned directories may have inherited SYSTEM/Administrators ACEs.
 /// Unknown/object/callback ACE forms fail closed instead of guessing access.
-pub fn check_handle(handle: &impl AsRawHandle) -> io::Result<()> {
+fn check_handle(handle: &impl AsRawHandle) -> io::Result<()> {
     let user = User::current()?;
     let (mut owner, mut acl, mut descriptor) = (null_mut(), null_mut(), null_mut());
     let result = unsafe {

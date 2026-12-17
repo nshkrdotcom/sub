@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 
-pub const INPUT_BYTES: usize = 1024 * 1024;
-pub const PENDING: usize = 64;
+const INPUT_BYTES: usize = 1024 * 1024;
+const PENDING: usize = 64;
 pub const HISTORY: usize = 4096;
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,12 +105,12 @@ impl EventWindow {
 }
 #[derive(Debug, Clone)]
 pub struct Receipt {
-    pub id: String,
-    pub digest: [u8; 32],
-    pub offset: u64,
-    pub accepted: usize,
-    pub written: usize,
-    pub state: &'static str,
+    id: String,
+    digest: [u8; 32],
+    offset: u64,
+    accepted: usize,
+    written: usize,
+    state: &'static str,
 }
 impl Receipt {
     pub fn value(&self) -> Value {

@@ -64,7 +64,7 @@ pub const ERROR: u8 = 0x33;
 pub fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid protocol data")
 }
-pub fn known(t: u8) -> bool {
+fn known(t: u8) -> bool {
     matches!(t,1..=6|0x10..=0x1a|0x20..=0x26|0x30..=0x33)
 }
 #[derive(Debug, Clone, PartialEq, Eq)]

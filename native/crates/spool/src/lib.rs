@@ -2,22 +2,24 @@
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(any(target_os = "linux", windows))]
+use std::fs;
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
 use sub_guardian_core::StreamState;
 use sub_protocol::{fixed, invalid, parse_json, random};
-pub const SEGMENT: usize = 256 * 1024;
-pub const RESERVATION: u64 = 64 * 1024 * 1024;
-pub const DISK_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
-pub const MAX_SESSIONS: usize = 256;
+const SEGMENT: usize = 256 * 1024;
+const RESERVATION: u64 = 64 * 1024 * 1024;
+const DISK_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_SESSIONS: usize = 256;
 const MAX_ACTIVE: usize = (DISK_QUOTA / RESERVATION) as usize;
 // Hard safety ceiling for directory enumeration, independent of configured quotas.
-pub const MAX_RECORDS: usize = 1024;
+const MAX_RECORDS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -110,7 +112,7 @@ impl Accounting {
         self.physical = self.physical.checked_add(physical).ok_or_else(invalid)?;
         Ok(())
     }
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     fn counts(&self) -> (usize, usize, u64) {
         (self.records, self.active, self.logical)
     }
@@ -119,7 +121,7 @@ fn err(s: &str) -> io::Error {
     io::Error::other(s)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublicationFault {
     Create,
@@ -128,11 +130,11 @@ enum PublicationFault {
     Replace,
     AfterReplace,
 }
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 thread_local! {
     static PUBLICATION_FAULT: std::cell::Cell<Option<PublicationFault>> = const { std::cell::Cell::new(None) };
 }
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 fn fault_at(stage: PublicationFault) -> io::Result<()> {
     if PUBLICATION_FAULT.with(|fault| {
         if fault.get() == Some(stage) {
@@ -161,6 +163,7 @@ fn read_record(path: &Path, limit: u64) -> io::Result<Value> {
     parse_json(&read_record_bytes(path, limit)?)
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn bounded_entries(path: &Path, limit: usize) -> io::Result<Vec<std::ffi::OsString>> {
     let entries = fs::read_dir(path)?
         .take(limit + 1)
@@ -174,6 +177,7 @@ fn bounded_entries(path: &Path, limit: usize) -> io::Result<Vec<std::ffi::OsStri
 
 // The platform backend holds its authorized parent throughout this sequence.
 // Never remove an existing temporary record on a failed exclusive creation.
+#[cfg(any(target_os = "linux", windows))]
 fn publish_record(
     data: &[u8],
     create: impl FnOnce() -> io::Result<File>,
@@ -410,22 +414,12 @@ mod disk {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 fn private_dir(p: &Path, exclusive: bool) -> io::Result<()> {
-    #[cfg(windows)]
     let _pins =
         sub_platform::windows_security::pin_directory(p.parent().ok_or_else(invalid)?, false)?;
     if exclusive || !p.exists() {
-        #[cfg(unix)]
-        let result = {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(p)
-        };
-        #[cfg(windows)]
-        let result = sub_platform::windows_security::create_directory(p);
-        #[cfg(not(any(unix, windows)))]
-        let result = fs::create_dir(p);
-        match result {
+        match sub_platform::windows_security::create_directory(p) {
             Ok(()) => {}
             Err(e) if !exclusive && e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -437,63 +431,35 @@ fn private_dir(p: &Path, exclusive: bool) -> io::Result<()> {
 fn check_private_dir(p: &Path) -> io::Result<()> {
     sub_platform::windows_security::check_directory(p)
 }
-#[cfg(not(any(windows, target_os = "linux")))]
-fn check_private_dir(p: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(p)?;
-    if !m.is_dir() || m.file_type().is_symlink() {
-        return Err(err("unsafe state directory"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if m.mode() & 0o077 != 0 || m.uid() != unsafe { libc::geteuid() } {
-            return Err(err(
-                "state directory must be private and owned by current user",
-            ));
-        }
-    }
-    Ok(())
-}
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 fn options() -> fs::OpenOptions {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     let mut o = fs::OpenOptions::new();
-    o.read(true).write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        o.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
-    }
+    o.read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     o
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 mod disk {
-    use super::check_private_dir;
-    use super::{File, Path, checked_file, err, fs, io, options};
-    #[cfg(windows)]
+    use super::{File, Path, check_private_dir, checked_file, err, fs, io, options};
     fn pin_parent(p: &Path) -> io::Result<Vec<File>> {
         sub_platform::windows_security::pin_directory(p.parent().ok_or_else(super::invalid)?, true)
     }
     fn open_record(p: &Path, create: bool, exclusive: bool) -> io::Result<File> {
-        #[cfg(windows)]
         if create || exclusive {
-            return sub_platform::windows_security::create_record(p, exclusive);
+            sub_platform::windows_security::create_record(p, exclusive)
+        } else {
+            options().open(p)
         }
-        options().create(create).create_new(exclusive).open(p)
     }
     pub fn record(p: &Path, create: bool, exclusive: bool) -> io::Result<File> {
-        #[cfg(windows)]
         let _pins = pin_parent(p)?;
         checked_file(open_record(p, create, exclusive)?)
     }
     // Windows file scanners can briefly deny a sharing mode. Retry only the
     // pre-write open, never a write, rollback, deletion or ambiguous mutation.
-    #[cfg(windows)]
     fn retry_sharing<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
         use std::time::{Duration, Instant};
         let deadline = Instant::now() + Duration::from_millis(200);
@@ -513,7 +479,7 @@ mod disk {
             }
         }
     }
-    #[cfg(all(windows, test))]
+    #[cfg(test)]
     #[test]
     fn prewrite_retry_is_limited_to_explicit_sharing_errors() {
         let mut calls = 0;
@@ -539,14 +505,12 @@ mod disk {
         assert_eq!(error.raw_os_error(), Some(5));
         assert_eq!(denied, 1);
     }
-    #[cfg(windows)]
     pub fn append_record(p: &Path, new: bool) -> io::Result<File> {
         let _pins = retry_sharing(|| pin_parent(p))?;
         let file = retry_sharing(|| open_record(p, new, new))?;
         checked_file(file)
     }
     pub fn exists(p: &Path) -> io::Result<bool> {
-        #[cfg(windows)]
         let _pins = pin_parent(p)?;
         match fs::symlink_metadata(p) {
             Ok(_) => Ok(true),
@@ -554,7 +518,6 @@ mod disk {
             Err(e) => Err(e),
         }
     }
-    #[cfg(windows)]
     pub fn remove_file(p: &Path) -> io::Result<()> {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::{
@@ -589,33 +552,20 @@ mod disk {
         }
         Ok(())
     }
-    #[cfg(not(windows))]
-    pub fn remove_file(p: &Path) -> io::Result<()> {
-        drop(record(p, false, false)?);
-        fs::remove_file(p)
-    }
     pub fn entries(p: &Path, limit: usize) -> io::Result<Vec<std::ffi::OsString>> {
-        #[cfg(windows)]
         let _pins = sub_platform::windows_security::pin_directory(p, true)?;
-        #[cfg(not(windows))]
-        check_private_dir(p)?;
         super::bounded_entries(p, limit)
     }
     pub fn volume(p: &Path) -> io::Result<fs2::FsStats> {
-        #[cfg(windows)]
         let _pins = sub_platform::windows_security::pin_directory(p, true)?;
         fs2::statvfs(p)
     }
-    #[cfg(unix)]
-    pub fn sync_dir(p: &Path) -> io::Result<()> {
-        File::open(p)?.sync_all()
-    }
-    #[cfg(not(unix))]
+    // MoveFileExW uses WRITE_THROUGH for record publication. The Windows
+    // backend has no separate directory sync operation.
     pub fn sync_dir(_: &Path) -> io::Result<()> {
         Ok(())
     }
     pub fn atomic(p: &Path, temp: &Path, data: &[u8]) -> io::Result<()> {
-        #[cfg(windows)]
         let _pins = pin_parent(p)?;
         if exists(p)? {
             drop(record(p, false, false)?);
@@ -631,7 +581,6 @@ mod disk {
         )
     }
     pub fn delete_tree(p: &Path, dst: &Path) -> io::Result<()> {
-        #[cfg(windows)]
         let (_source_parent, _destination_parent) = (pin_parent(p)?, pin_parent(dst)?);
         check_private_dir(p)?;
         if exists(dst)? {
@@ -644,9 +593,53 @@ mod disk {
         fs::remove_dir_all(dst)
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(not(any(target_os = "linux", windows)))]
+mod disk {
+    use super::{File, Path, io};
+
+    fn unsupported<T>() -> io::Result<T> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported_platform",
+        ))
+    }
+    pub fn check_ancestry(_: &Path) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn check_private_dir(_: &Path) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn private_dir(_: &Path, _: bool) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn record(_: &Path, _: bool, _: bool) -> io::Result<File> {
+        unsupported()
+    }
+    pub fn exists(_: &Path) -> io::Result<bool> {
+        unsupported()
+    }
+    pub fn remove_file(_: &Path) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn entries(_: &Path, _: usize) -> io::Result<Vec<std::ffi::OsString>> {
+        unsupported()
+    }
+    pub fn volume(_: &Path) -> io::Result<fs2::FsStats> {
+        unsupported()
+    }
+    pub fn sync_dir(_: &Path) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn atomic(_: &Path, _: &Path, _: &[u8]) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn delete_tree(_: &Path, _: &Path) -> io::Result<()> {
+        unsupported()
+    }
+}
+#[cfg(not(windows))]
 use disk::{check_ancestry, check_private_dir, private_dir};
-pub fn locked(p: &Path, create: bool) -> io::Result<File> {
+fn locked(p: &Path, create: bool) -> io::Result<File> {
     let f = disk::record(p, create, false)?;
     f.try_lock()?;
     Ok(f)
@@ -669,6 +662,7 @@ pub fn is_contention(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::WouldBlock
         || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)))
 }
+#[cfg(any(target_os = "linux", windows))]
 fn regular(m: &fs::Metadata) -> bool {
     if !m.is_file() || m.file_type().is_symlink() {
         return false;
@@ -680,13 +674,10 @@ fn regular(m: &fs::Metadata) -> bool {
             return false;
         }
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
-        #[cfg(target_os = "linux")]
         let uid = rustix::process::geteuid().as_raw();
-        #[cfg(not(target_os = "linux"))]
-        let uid = unsafe { libc::geteuid() };
         if m.nlink() != 1 || m.mode() & 0o077 != 0 || m.uid() != uid {
             return false;
         }
@@ -694,6 +685,7 @@ fn regular(m: &fs::Metadata) -> bool {
     true
 }
 // Validate the opened object, not merely the path used to open it.
+#[cfg(any(target_os = "linux", windows))]
 fn checked_file(f: File) -> io::Result<File> {
     if !regular(&f.metadata()?) {
         return Err(err("unsafe state file"));
@@ -714,34 +706,12 @@ fn check_ancestry(p: &Path) -> io::Result<()> {
         result => result.map(drop),
     }
 }
-#[cfg(not(any(windows, target_os = "linux")))]
-fn check_ancestry(p: &Path) -> io::Result<()> {
-    use std::path::Component;
-    if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(invalid());
-    }
-    let mut ancestors: Vec<_> = p.ancestors().collect();
-    ancestors.reverse();
-    for path in ancestors {
-        match fs::symlink_metadata(path) {
-            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
-            Ok(_) => return Err(err("unsafe state directory ancestry")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && path == p => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
 fn safe_id(s: &str) -> io::Result<()> {
     fixed::<16>(&Value::String(s.into())).map(|_| ())
 }
 fn atomic(p: &Path, data: &[u8]) -> io::Result<()> {
     let temp = p.with_file_name(format!(".manifest.tmp-{}", hex::encode(random::<16>())));
     disk::atomic(p, &temp, data)
-}
-#[cfg(not(any(windows, target_os = "linux")))]
-fn replace(a: &Path, b: &Path) -> io::Result<()> {
-    fs::rename(a, b)
 }
 #[cfg(windows)]
 fn replace(a: &Path, b: &Path) -> io::Result<()> {
@@ -1062,7 +1032,7 @@ impl Manifest {
             })
         })
     }
-    pub fn validate(&self, id: &str, ns: &str) -> io::Result<()> {
+    fn validate(&self, id: &str, ns: &str) -> io::Result<()> {
         safe_id(id)?;
         safe_id(ns)?;
         safe_id(&self.incarnation)?;
@@ -1206,7 +1176,7 @@ struct TerminalAllocation {
 pub struct Namespace {
     pub root: PathBuf,
     pub id: String,
-    pub capacity: Capacity,
+    capacity: Capacity,
 }
 impl Namespace {
     /// Discovery uses the persisted policy; admission supplies an explicit policy.
@@ -1285,11 +1255,11 @@ impl Namespace {
         }
         Ok(())
     }
-    pub fn session(&self, id: &str) -> io::Result<PathBuf> {
+    fn session(&self, id: &str) -> io::Result<PathBuf> {
         safe_id(id)?;
         Ok(self.root.join("sessions").join(id))
     }
-    pub fn entries(&self) -> io::Result<Vec<String>> {
+    fn entries(&self) -> io::Result<Vec<String>> {
         let mut v = vec![];
         for name in disk::entries(&self.root.join("sessions"), MAX_RECORDS)? {
             let id = name.into_string().map_err(|_| invalid())?;
@@ -1801,7 +1771,7 @@ pub enum StreamPublication {
     Pending,
 }
 pub struct Session {
-    pub dir: PathBuf,
+    dir: PathBuf,
     pub manifest: Manifest,
     _lock: File,
 }
@@ -1840,7 +1810,7 @@ impl Session {
         self.dir.join("output")
     }
 }
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
 
@@ -1983,7 +1953,7 @@ mod tests {
             disk::record(&path, false, false)
                 .unwrap_err()
                 .raw_os_error(),
-            Some(libc::ELOOP)
+            Some(rustix::io::Errno::LOOP.raw_os_error())
         );
         disk::remove_file(&path).unwrap();
         assert!(!ns.root.join("absent-target").exists());
@@ -2823,5 +2793,20 @@ mod tests {
         assert_eq!(m.observation()["final"], final_result);
         ns.forget(&id, &inc).unwrap();
         fs::remove_dir_all(p).unwrap();
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "linux", windows))))]
+mod unsupported_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_storage_creates_no_namespace() {
+        let root = std::env::temp_dir().join(hex::encode(random::<16>()));
+        assert!(!root.exists());
+        for result in [Namespace::open(&root), Namespace::open_existing(&root)] {
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+            assert!(!root.exists());
+        }
     }
 }
