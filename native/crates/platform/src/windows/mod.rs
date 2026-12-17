@@ -327,7 +327,13 @@ fn job(spec: &Spec) -> io::Result<OwnedHandle> {
     })?;
     Ok(j)
 }
-pub fn spawn(spec: &Spec) -> io::Result<Launched> {
+// Diagnostic output is never written to the framed stdout transport.
+fn terminal_trace(stage: &str) {
+    if std::env::var_os("SUB_NATIVE_DIAGNOSTICS").is_some_and(|v| v == "1") {
+        let _ = writeln!(io::stderr().lock(), "sub: ConPTY {stage}");
+    }
+}
+pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Result<Launched> {
     if spec.credentials != json!("current") {
         return Err(unsupported());
     }
@@ -377,8 +383,19 @@ pub fn spawn(spec: &Spec) -> io::Result<Launched> {
     let mut list: Vec<HANDLE> = vec![];
     let mut console = None;
     if let Some(t) = &spec.terminal {
+        // The console host owns child stdio. Explicitly exclude the guardian's
+        // redirected control pipes, including the Windows standard-handle
+        // inheritance special cases.
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+        startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+        startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
         let (rin, winp) = pipe()?;
         let (rout, wout) = pipe()?;
+        // The normal output reader must be running before the console host
+        // or the child can write. It uses the same retention worker as pipes.
+        start_reader(3, Box::new(File::from(rout)));
+        terminal_trace("CreatePseudoConsole: begin");
         let mut h: HPCON = unsafe { zeroed() };
         let hr = unsafe {
             CreatePseudoConsole(
@@ -395,12 +412,14 @@ pub fn spawn(spec: &Spec) -> io::Result<Launched> {
         if hr < 0 {
             return Err(io::Error::from_raw_os_error(hr));
         }
+        terminal_trace("CreatePseudoConsole: returned");
         console = Some(Console(h));
         attrs.set(0x00020016, h as *const c_void, size_of::<HPCON>())?;
-        drop(rin);
-        drop(wout);
+        // Keep the console-side handles alive through CreateProcessW, then
+        // close our redundant copies, as required by the ConPTY API.
+        child_handles.push(rin);
+        child_handles.push(wout);
         input = Some(Box::new(File::from(winp)));
-        readers.push((3, Box::new(File::from(rout))));
     } else {
         let ci = if spec.stdin == "pipe" {
             let (r, w) = pipe()?;
@@ -453,6 +472,9 @@ pub fn spawn(spec: &Spec) -> io::Result<Launched> {
         } else {
             0
         };
+    if console.is_some() {
+        terminal_trace("CreateProcessW: begin");
+    }
     // SAFETY: argument buffers and attribute storage remain live until CreateProcessW returns.
     win(unsafe {
         CreateProcessW(
@@ -468,6 +490,9 @@ pub fn spawn(spec: &Spec) -> io::Result<Launched> {
             &mut pi,
         )
     })?;
+    if console.is_some() {
+        terminal_trace("CreateProcessW: returned");
+    }
     let root = owned(pi.hProcess)?;
     let thread = owned(pi.hThread)?;
     drop(child_handles);
@@ -476,10 +501,19 @@ pub fn spawn(spec: &Spec) -> io::Result<Launched> {
         let _ = unsafe { TerminateProcess(raw(&root), 1) };
         return Err(io::Error::other("containment_unavailable"));
     }
+    for (channel, reader) in readers {
+        start_reader(channel, reader);
+    }
+    if console.is_some() {
+        terminal_trace("ResumeThread: begin");
+    }
     if unsafe { ResumeThread(raw(&thread)) } != 1 {
         let e = io::Error::last_os_error();
         let _ = unsafe { TerminateJobObject(raw(&job), 1) };
         return Err(e);
+    }
+    if console.is_some() {
+        terminal_trace("ResumeThread: returned");
     }
     let actual = if spec.containment == "root" {
         "root"
@@ -496,7 +530,6 @@ pub fn spawn(spec: &Spec) -> io::Result<Launched> {
             exit: None,
         }),
         stdin: input,
-        readers,
     })
 }
 #[cfg(test)]

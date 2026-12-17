@@ -154,7 +154,7 @@ impl Engine {
     ) -> Self {
         let recover = session.is_some();
         let retained_snapshot = if retained {
-            session.as_ref().map(|s| s.manifest.snapshot.clone())
+            session.as_ref().map(|s| s.manifest.observation())
         } else {
             None
         };
@@ -169,7 +169,7 @@ impl Engine {
                 .as_u64()
                 .unwrap_or(0)
                 .max(m.snapshot["final"]["final_event_seq"].as_u64().unwrap_or(0));
-            streams = m.snapshot["streams"].clone();
+            streams = retained_snapshot.as_ref().unwrap()["streams"].clone();
         }
         let physical = session
             .as_ref()
@@ -368,7 +368,8 @@ impl Engine {
             self.terminate = true;
             return;
         }
-        match sub_platform::spawn(&spec) {
+        let chunk = spec.output_bytes.min(CHUNK as u64).max(1) as usize;
+        match sub_platform::spawn(&spec, |ch, reader| self.spawn_reader(ch, reader, chunk)) {
             Ok(p) => {
                 self.started = Some(Instant::now());
                 self.started_wall = wall_ms();
@@ -378,9 +379,6 @@ impl Engine {
                 self.input.closed = p.stdin.is_none();
                 if let Some(writer) = p.stdin {
                     self.spawn_writer(writer);
-                }
-                for (ch, reader) in p.readers {
-                    self.spawn_reader(ch, reader);
                 }
                 let _ = self.life.step(Transition::LaunchObserved);
                 self.running_reply = Some((frame, reply));
@@ -456,14 +454,9 @@ impl Engine {
             }
         });
     }
-    fn spawn_reader(&self, ch: u8, mut r: sub_platform::Reader) {
+    fn spawn_reader(&self, ch: u8, mut r: sub_platform::Reader, chunk: usize) {
         let et = self.io_tx.clone();
         let stop = self.stop_workers.clone();
-        let chunk = self
-            .spec
-            .as_ref()
-            .map(|s| s.output_bytes.min(CHUNK as u64).max(1) as usize)
-            .unwrap_or(CHUNK);
         thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
                 let mut b = vec![0; chunk];
@@ -704,13 +697,23 @@ impl Engine {
         match e {
             storage::Event::Prepared(ok) => self.launch(ok),
             storage::Event::Running(ok) => self.running_publication(ok),
-            storage::Event::State(v, p, done) => {
-                if self.stream_snapshot != v {
+            storage::Event::State {
+                streams,
+                physical,
+                done,
+                completion,
+            } => {
+                if self.stream_snapshot != streams {
                     self.life.sequence += 1;
                 }
-                self.stream_snapshot = v;
-                self.physical = p;
+                self.stream_snapshot = streams;
+                self.physical = physical;
                 self.streams_done = done;
+                // Report ACK completion only after the reactor observes the
+                // corresponding native state, so later status cannot lag it.
+                if let Some((reply, frames)) = completion {
+                    respond(reply, frames);
+                }
             }
             storage::Event::Final(ok, v) => {
                 self.final_pending = false;
@@ -1039,7 +1042,7 @@ fn inspect() -> io::Result<()> {
         for id in ids {
             match ns.inspect(&id) {
                 Ok((m, mut outcome)) => {
-                    let mut snapshot = m.snapshot.clone();
+                    let mut snapshot = m.observation();
                     if outcome == "unreachable"
                         && let Ok(live) = connection::inspect_live(&Identity::from_manifest(&m)?, &m.endpoint)
                     {

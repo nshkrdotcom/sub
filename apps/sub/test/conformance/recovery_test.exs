@@ -50,6 +50,9 @@ defmodule Sub.RecoveryTest do
     assert :ok = Sub.ack(h, :stdout, first.next_cursor)
     assert F.read_all(h, :stderr) == bytes
     assert {:ok, ^final} = Sub.wait(h)
+    assert {:ok, acknowledged} = Sub.status(h)
+    assert acknowledged.streams["stdout"]["ack"] == Integer.to_string(byte_size(bytes))
+    assert acknowledged.streams["stderr"]["ack"] == Integer.to_string(byte_size(bytes))
 
     assert :ok = Sub.detach(h)
     assert {:ok, _} = Sub.attach(h, state_dir: dir, owner: nil)

@@ -33,7 +33,12 @@ pub enum Command {
 pub enum Event {
     Prepared(bool),
     Running(bool),
-    State(Value, u64, bool),
+    State {
+        streams: Value,
+        physical: u64,
+        done: bool,
+        completion: Option<(Reply, Vec<Frame>)>,
+    },
     Final(bool, Value),
     Overflow(&'static str),
 }
@@ -109,12 +114,13 @@ impl Store {
     fn physical(&self) -> u64 {
         self.channels.values().map(Channel::physical).sum()
     }
-    fn notify(&self) {
-        let _ = self.event.send(Event::State(
-            self.state(),
-            self.physical(),
-            self.channels.values().all(|c| c.index.state.eof),
-        ));
+    fn notify(&self, completion: Option<(Reply, Vec<Frame>)>) {
+        let _ = self.event.send(Event::State {
+            streams: self.state(),
+            physical: self.physical(),
+            done: self.channels.values().all(|c| c.index.state.eof),
+            completion,
+        });
     }
     fn publish(&mut self) -> bool {
         if let Some(s) = &mut self.session {
@@ -154,7 +160,7 @@ impl Store {
         match c {
             Command::Prepare { op, digest, spec } => {
                 let ok = self.prepare(op, digest, *spec);
-                self.notify();
+                self.notify(None);
                 let _ = self.event.send(Event::Prepared(ok));
             }
             Command::Running(snapshot) => {
@@ -167,7 +173,7 @@ impl Store {
             }
             Command::Data(d) => {
                 self.data(d);
-                self.notify();
+                self.notify(None);
             }
             Command::Read(f, r) => {
                 let frames = self.read(&f);
@@ -175,9 +181,11 @@ impl Store {
             }
             Command::Ack(f, r) => {
                 let frames = self.ack(&f);
-                let _ = r.send(frames);
-                self.drain_pending();
-                self.notify();
+                self.notify(Some((r, frames)));
+                if !self.pending.is_empty() {
+                    self.drain_pending();
+                    self.notify(None);
+                }
             }
             Command::Reset => {
                 for c in self.channels.values_mut() {
@@ -196,7 +204,7 @@ impl Store {
                 while let Some(o) = self.pending.pop_front() {
                     let _ = o.permit.try_send(());
                 }
-                self.notify();
+                self.notify(None);
             }
             Command::Final(mut snapshot) => {
                 let ok = self.channels.values().all(|c| c.flush().is_ok());

@@ -188,7 +188,6 @@ pub trait ManagedChild: Send {
 pub struct Launched {
     pub child: Box<dyn ManagedChild>,
     pub stdin: Option<Writer>,
-    pub readers: Vec<(u8, Reader)>,
 }
 pub trait VmWatch: Send {
     fn dead(&self) -> io::Result<bool>;
@@ -203,9 +202,9 @@ pub fn capabilities() -> Value {
     v["transport"] = json!("port");
     v
 }
-pub fn spawn(spec: &Spec) -> io::Result<Launched> {
+pub fn spawn(spec: &Spec, start_reader: impl FnMut(u8, Reader)) -> io::Result<Launched> {
     spec.validate()?;
-    backend::spawn(spec)
+    backend::spawn(spec, start_reader)
 }
 pub fn watch(pid: u32) -> io::Result<Box<dyn VmWatch>> {
     backend::watch(pid)

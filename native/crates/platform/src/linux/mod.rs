@@ -377,7 +377,7 @@ impl Drop for Process {
         }
     }
 }
-pub fn spawn(spec: &Spec) -> io::Result<Launched> {
+pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Result<Launched> {
     let exe = spec.executable_path()?;
     let mut cmd = Command::new(exe);
     cmd.args(&spec.args)
@@ -508,6 +508,9 @@ pub fn spawn(spec: &Spec) -> io::Result<Launched> {
         "group" => "group",
         _ => "root",
     };
+    for (channel, reader) in readers {
+        start_reader(channel, reader);
+    }
     Ok(Launched {
         child: Box::new(Process {
             child,
@@ -519,7 +522,6 @@ pub fn spawn(spec: &Spec) -> io::Result<Launched> {
             reaped: false,
         }),
         stdin: input,
-        readers,
     })
 }
 pub fn custodian(path: &Path, pid: u32) -> io::Result<()> {

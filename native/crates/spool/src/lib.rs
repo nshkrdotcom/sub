@@ -346,8 +346,36 @@ impl Manifest {
         }
         Ok(())
     }
+    /// A terminal result is immutable, but retained output may be acknowledged
+    /// after finalization. The persisted stream indexes are the cursor authority.
+    pub fn observation(&self) -> Value {
+        let mut snapshot = self.snapshot.clone();
+        if self.phase == "finalized" {
+            let streams = self
+                .streams
+                .iter()
+                .map(|(code, stream)| {
+                    let name = match code {
+                        1 => "stdout",
+                        2 => "stderr",
+                        _ => "terminal",
+                    };
+                    (name.to_owned(), stream.state.value())
+                })
+                .collect();
+            snapshot["streams"] = Value::Object(streams);
+            snapshot["retained_bytes"] = json!(
+                self.streams
+                    .values()
+                    .flat_map(|r| r.segments.iter())
+                    .map(|s| s.len)
+                    .sum::<u64>()
+            );
+        }
+        snapshot
+    }
     pub fn public(&self) -> Value {
-        json!({"namespace_id":self.namespace_id,"session_id":self.session_id,"incarnation":self.incarnation,"snapshot":self.snapshot,"phase":self.phase})
+        json!({"namespace_id":self.namespace_id,"session_id":self.session_id,"incarnation":self.incarnation,"snapshot":self.observation(),"phase":self.phase})
     }
 }
 pub struct Namespace {
@@ -566,11 +594,37 @@ mod tests {
             .unwrap();
         assert_eq!(ns.inspect(&id).unwrap().1, "unreachable");
         assert!(ns.forget(&id, &inc).is_err());
+        let mut channel = Channel::new(1, Some(s.output()));
+        channel.append(b"hello").unwrap();
+        channel.index.state.eof = true;
+        channel.flush().unwrap();
+        let summary = json!({"stdout":channel.index.state.value()});
         s.manifest.phase = "finalized".into();
-        s.manifest.snapshot = json!({"final":{"root_exit":["code",0]}});
+        s.manifest.snapshot = json!({"streams":summary,"retained_bytes":5,"final":{"root_exit":["code",0],"stream_summaries":summary}});
+        s.manifest.streams.insert(1, channel.index.clone());
         s.publish().unwrap();
+        let final_result = s.manifest.snapshot["final"].clone();
         drop(s);
-        assert_eq!(ns.inspect(&id).unwrap().1, "finished");
+        let mut s = ns.retained(&id).unwrap();
+        let mut channel = Channel::retained(1, s.output(), s.manifest.streams[&1].clone());
+        assert_eq!(channel.read(0, 5).unwrap(), b"hello");
+        channel.index.state.deliver(0, 5).unwrap();
+        channel.index.state.acknowledge(5).unwrap();
+        // Publish the ACK and updated retained index before removing the data.
+        let mut planned = channel.index.clone();
+        planned.state.earliest = 5;
+        planned.segments.clear();
+        s.manifest.streams.insert(1, planned);
+        s.publish().unwrap();
+        channel.trim(5).unwrap();
+        drop(s);
+        let (m, outcome) = ns.inspect(&id).unwrap();
+        assert_eq!(outcome, "finished");
+        assert_eq!(m.snapshot["streams"]["stdout"]["ack"], "0");
+        assert_eq!(m.observation()["streams"]["stdout"]["ack"], "5");
+        assert_eq!(m.observation()["streams"]["stdout"]["earliest"], "5");
+        assert_eq!(m.observation()["retained_bytes"], 0);
+        assert_eq!(m.observation()["final"], final_result);
         ns.forget(&id, &inc).unwrap();
         fs::remove_dir_all(p).unwrap();
     }

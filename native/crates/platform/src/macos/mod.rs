@@ -3,7 +3,7 @@ use super::*;
 pub fn capabilities() -> Value {
     json!({"platform":std::env::consts::OS,"supported":false,"terminal":"none","recoverable":false,"vm_death_watch":false,"containment_available":[]})
 }
-pub fn spawn(_: &Spec) -> io::Result<Launched> {
+pub fn spawn(_: &Spec, _: impl FnMut(u8, Reader)) -> io::Result<Launched> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "unsupported_platform",
