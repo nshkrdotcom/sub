@@ -9,6 +9,6 @@ serde.workspace = true
 serde_json.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["event", "fs"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
