@@ -17,12 +17,44 @@ pub struct Terminal {
     pub columns: u16,
     pub echo: bool,
 }
+// Keep the original map representation for small environments. Larger
+// snapshots can use an array of key/value pairs without increasing the
+// protocol's per-object key limit. Normalize before native launch.
+fn deserialize_environment<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Environment {
+        Map(BTreeMap<String, String>),
+        Pairs(Vec<(String, String)>),
+    }
+    let entries = match Environment::deserialize(deserializer)? {
+        Environment::Map(map) => map,
+        Environment::Pairs(pairs) => {
+            let mut map = BTreeMap::new();
+            for (key, value) in pairs {
+                if map.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate environment key"));
+                }
+            }
+            map
+        }
+    };
+    if entries.len() > 4096 {
+        return Err(serde::de::Error::custom("environment entry limit"));
+    }
+    Ok(entries)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
     pub executable: String,
     pub args: Vec<String>,
     pub cwd: String,
+    #[serde(deserialize_with = "deserialize_environment")]
     pub env: BTreeMap<String, String>,
     pub containment: String,
     pub stdin: String,
@@ -52,10 +84,11 @@ impl Spec {
         if !Path::new(&self.cwd).is_absolute() || !text(&self.cwd) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid cwd"));
         }
-        if self
-            .env
-            .iter()
-            .any(|(k, v)| k.is_empty() || k.contains('=') || !text(k) || !text(v))
+        if self.env.len() > 4096
+            || self
+                .env
+                .iter()
+                .any(|(k, v)| k.is_empty() || k.contains('=') || !text(k) || !text(v))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -427,3 +460,38 @@ pub use backend::console_echo;
 
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod launch_tests;
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+    use serde::de::IntoDeserializer;
+
+    #[test]
+    fn environment_wire_forms_preserve_values_and_reject_ambiguous_pairs() {
+        let entries: BTreeMap<_, _> = (0..129)
+            .map(|n| (format!("SUB_ENV_{n}"), format!("value-{n}")))
+            .collect();
+        let pairs: Vec<_> = entries.iter().collect();
+        assert_eq!(
+            deserialize_environment(json!(pairs).into_deserializer()).unwrap(),
+            entries
+        );
+        assert_eq!(
+            deserialize_environment(json!({"PATH":"", "HOME":"example"}).into_deserializer())
+                .unwrap(),
+            BTreeMap::from([
+                ("HOME".into(), "example".into()),
+                ("PATH".into(), "".into())
+            ])
+        );
+        for invalid in [
+            json!([["A", "first"], ["A", "second"]]),
+            json!([["A"]]),
+            json!([["A", 1]]),
+            json!([["A", "value", "extra"]]),
+            json!((0..4097).map(|n| (format!("K{n}"), "")).collect::<Vec<_>>()),
+        ] {
+            assert!(deserialize_environment(invalid.into_deserializer()).is_err());
+        }
+    }
+}

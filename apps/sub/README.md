@@ -81,6 +81,10 @@ Windows drive-current-directory pseudo-variables are not inherited as ordinary
 environment entries. Explicit keys containing `=` are rejected; use `cwd` to set
 the working directory. `env_mode: :replace` includes only explicitly supplied
 entries, including any Windows environment entries the executable requires.
+Environment snapshots are limited to 4,096 entries and must fit the bounded
+START control frame and the platform's native process limits. Environments with
+more than 128 keys use a key/value sequence on the wire; no inherited variables
+are silently dropped to fit the JSON object limit.
 
 ### Lifetimes
 

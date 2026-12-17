@@ -69,7 +69,7 @@ defmodule Sub.Core.Validate do
           executable: executable,
           args: args,
           cwd: cwd,
-          env: env,
+          env: wire_environment(env),
           containment: containment,
           on_root_exit: policy,
           deadline_ms: deadline,
@@ -159,7 +159,7 @@ defmodule Sub.Core.Validate do
 
     valid =
       Enum.all?(env, fn {k, v} ->
-        text?(k) and k != "" and not String.contains?(k, "=") and (is_nil(v) or text?(v))
+        environment_key?(k) and (is_nil(v) or text?(v))
       end)
 
     if valid and length(Enum.uniq(Enum.map(Map.keys(env), norm))) == map_size(env) and
@@ -177,13 +177,24 @@ defmodule Sub.Core.Validate do
           if is_nil(v), do: acc, else: Map.put(acc, k, v)
         end)
 
-      {:ok, result}
+      if map_size(result) <= 4096 and
+           Enum.all?(result, fn {k, v} -> environment_key?(k) and text?(v) end) do
+        {:ok, result}
+      else
+        {:error, Error.new(:invalid_spec, :validation, :never, %{field: :env})}
+      end
     else
       :error
     end
   end
 
   defp environment(_, _, _, _), do: :error
+  defp environment_key?(k), do: text?(k) and k != "" and not String.contains?(k, "=")
+
+  # Preserve small v1 maps; use ordered pairs for larger snapshots so the
+  # JSON object's 128-key bound is not an accidental environment limit.
+  defp wire_environment(env) when map_size(env) <= 128, do: env
+  defp wire_environment(env), do: Enum.map(Enum.sort(env), fn {k, v} -> [k, v] end)
   defp duration(:infinity), do: {:ok, nil}
   defp duration(n), do: duration(n, 9_007_199_254_740_991)
   defp duration(n, max) when is_integer(n) and n > 0 and n <= max, do: {:ok, n}

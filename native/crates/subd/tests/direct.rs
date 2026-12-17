@@ -1,6 +1,5 @@
 use serde_json::json;
 use std::{
-    io,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -13,13 +12,16 @@ impl Drop for Guardian {
         let _ = self.0.wait();
     }
 }
-fn transact(g: &mut Guardian, frame: Frame) -> io::Result<Frame> {
-    frame.write(g.0.stdin.as_mut().expect("stdin"))?;
-    loop {
-        let response = Frame::read(g.0.stdout.as_mut().expect("stdout"))?;
-        if response.request == frame.request {
-            return Ok(response);
-        }
+// Workloads need only their own explicit environment, not Cargo metadata or
+// CI credentials. Exercise the large-environment wire form with synthetic data.
+fn fixture_environment() -> std::collections::BTreeMap<String, String> {
+    if cfg!(windows) {
+        std::collections::BTreeMap::from([(
+            "SystemRoot".into(),
+            std::env::var("SystemRoot").unwrap(),
+        )])
+    } else {
+        std::collections::BTreeMap::new()
     }
 }
 #[cfg(any(target_os = "linux", windows))]
@@ -31,29 +33,29 @@ fn native_direct_start_is_fenced_and_final_is_immutable() {
     let inc = hex::encode(random::<16>());
     let pid = std::process::id();
     let identity = sub_platform::identity(pid).unwrap();
-    let mut g = Guardian(
-        Command::new(exe)
-            .args(["direct", &ns, &id, &inc, &pid.to_string(), &identity])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let attached = transact(&mut g, Frame::json(HELLO,1,0,json!({"namespace_id":ns,"session_id":id,"incarnation":inc,"vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),"minor_range":[0,4],"takeover":false}))).unwrap();
+    let mut g = NativePeer::new(&["direct", &ns, &id, &inc, &pid.to_string(), &identity]);
+    let attached = g.call(Frame::json(HELLO,1,0,json!({"namespace_id":ns,"session_id":id,"incarnation":inc,"vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),"minor_range":[0,4],"takeover":false})));
     assert_eq!(attached.kind, ATTACHED);
     let epoch = attached.epoch;
-    let spec = json!({"executable":exe,"args":["version"],"cwd":std::env::current_dir().unwrap(),"env":std::env::vars().collect::<std::collections::BTreeMap<_,_>>(),"containment":"group","stdin":"closed","stdout":"capture","stderr":"capture","terminal":null,"deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":5000,"on_root_exit":"terminate_containment","limits":{},"credentials":"current","cgroup_dir":null,"overflow":"terminate","output_bytes":1048576,"cancel_plan":[["kill",0]]});
+    let mut env = fixture_environment();
+    env.extend((0..129).map(|n| (format!("SUB_DIRECT_ENV_{n}"), format!("value-{n}"))));
+    let env: Vec<_> = env.into_iter().collect();
+    let spec = json!({"executable":exe,"args":["version"],"cwd":std::env::current_dir().unwrap(),"env":env,"containment":"group","stdin":"closed","stdout":"capture","stderr":"capture","terminal":null,"deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":5000,"on_root_exit":"terminate_containment","limits":{},"credentials":"current","cgroup_dir":null,"overflow":"terminate","output_bytes":1048576,"cancel_plan":[["kill",0]]});
     let start = json!({"op_id":hex::encode(random::<16>()),"spec_digest":digest(&serde_json::to_vec(&spec).unwrap()),"spec":spec});
-    let r = transact(&mut g, Frame::json(START, 2, epoch, start.clone())).unwrap();
-    assert_eq!(r.value().unwrap()["status"], "ok");
-    let duplicate = transact(&mut g, Frame::json(START, 3, epoch, start)).unwrap();
+    let r = g.call(Frame::json(START, 2, epoch, start.clone()));
+    assert_eq!(
+        r.value().unwrap()["status"],
+        "ok",
+        "START reply: {:?}",
+        r.value()
+    );
+    let duplicate = g.call(Frame::json(START, 3, epoch, start));
     assert_eq!(duplicate.value().unwrap()["status"], "error");
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut request = 4;
     let final_value = loop {
-        let s = transact(&mut g, Frame::json(SNAPSHOT, request, epoch, json!({})))
-            .unwrap()
+        let s = g
+            .call(Frame::json(SNAPSHOT, request, epoch, json!({})))
             .value()
             .unwrap();
         request += 1;
@@ -63,12 +65,20 @@ fn native_direct_start_is_fenced_and_final_is_immutable() {
         assert!(Instant::now() < deadline, "native finalization deadline");
         std::thread::yield_now();
     };
-    let s = transact(&mut g, Frame::json(SNAPSHOT, request, epoch, json!({})))
-        .unwrap()
+    let s = g
+        .call(Frame::json(SNAPSHOT, request, epoch, json!({})))
         .value()
         .unwrap();
     assert_eq!(final_value, s["final"]);
     assert_eq!(final_value["output_complete"], true);
+    assert_eq!(
+        final_value["root_exit"],
+        if cfg!(windows) {
+            json!(["windows_code", 0])
+        } else {
+            json!(["code", 0])
+        }
+    );
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -161,33 +171,20 @@ fn forced_guardian_death_closes_the_last_job_handle() {
             OpenProcess, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
         },
     };
-    let exe = env!("CARGO_BIN_EXE_subd");
     let id = hex::encode(random::<16>());
     let ns = hex::encode(random::<16>());
     let inc = hex::encode(random::<16>());
     let pid = std::process::id();
     let identity = sub_platform::identity(pid).unwrap();
-    let mut guardian = Guardian(
-        Command::new(exe)
-            .args(["direct", &ns, &id, &inc, &pid.to_string(), &identity])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let attached = transact(
-        &mut guardian,
-        Frame::json(
-            HELLO,
-            1,
-            0,
-            json!({"namespace_id":ns,"session_id":id,"incarnation":inc,
+    let mut guardian = NativePeer::new(&["direct", &ns, &id, &inc, &pid.to_string(), &identity]);
+    let attached = guardian.call(Frame::json(
+        HELLO,
+        1,
+        0,
+        json!({"namespace_id":ns,"session_id":id,"incarnation":inc,
         "vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),
         "minor_range":[0,0],"takeover":false}),
-        ),
-    )
-    .unwrap();
+    ));
     assert_eq!(attached.kind, ATTACHED);
     // A stock Windows process that runs for about a minute on loopback, with
     // no controller-dependent input or output pipes whose closure could exit it.
@@ -195,24 +192,21 @@ fn forced_guardian_death_closes_the_last_job_handle() {
         .join("System32")
         .join("PING.EXE");
     let spec = json!({"executable":ping,"args":["-n","60","127.0.0.1"],"cwd":std::env::current_dir().unwrap(),
-        "env":std::env::vars().collect::<std::collections::BTreeMap<_,_>>(),
+        "env":fixture_environment(),
         "containment":"strong","stdin":"closed","stdout":"discard","stderr":"discard","terminal":null,
         "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":5000,"on_root_exit":"wait_containment",
         "limits":{},"credentials":"current","cgroup_dir":null,"overflow":"terminate","output_bytes":1048576,
         "cancel_plan":[["kill",0]]});
     let start = json!({"op_id":hex::encode(random::<16>()),"spec_digest":digest(&serde_json::to_vec(&spec).unwrap()),"spec":spec});
-    let started = transact(&mut guardian, Frame::json(START, 2, attached.epoch, start))
-        .unwrap()
+    let started = guardian
+        .call(Frame::json(START, 2, attached.epoch, start))
         .value()
         .unwrap();
-    assert_eq!(started["status"], "ok");
-    let snapshot = transact(
-        &mut guardian,
-        Frame::json(SNAPSHOT, 3, attached.epoch, json!({})),
-    )
-    .unwrap()
-    .value()
-    .unwrap();
+    assert_eq!(started["status"], "ok", "START reply: {started}");
+    let snapshot = guardian
+        .call(Frame::json(SNAPSHOT, 3, attached.epoch, json!({})))
+        .value()
+        .unwrap();
     assert_eq!(snapshot["phase"], "running");
     assert_eq!(snapshot["containment_actual"], "strong");
     let workload = u32::try_from(snapshot["pid"].as_u64().unwrap()).unwrap();
@@ -226,8 +220,8 @@ fn forced_guardian_death_closes_the_last_job_handle() {
     assert!(!watch.dead().unwrap());
     // Child::kill uses TerminateProcess; no protocol cancellation, EOF or
     // ordinary guardian destructor is allowed to perform the job cleanup.
-    guardian.0.kill().unwrap();
-    guardian.0.wait().unwrap();
+    guardian.child.kill().unwrap();
+    guardian.child.wait().unwrap();
     let observed = unsafe { WaitForSingleObject(handle.as_raw_handle(), 10_000) };
     if observed != WAIT_OBJECT_0 {
         unsafe {
@@ -242,14 +236,14 @@ fn forced_guardian_death_closes_the_last_job_handle() {
 // A sacrificial guardian and bridge, owned by this test harness. Every request
 // has a deadline and every child is reaped even when an assertion fails.
 #[cfg(any(target_os = "linux", windows))]
-struct CompatibilityPeer {
+struct NativePeer {
     child: Child,
     input: Option<std::process::ChildStdin>,
     frames: Option<std::sync::mpsc::Receiver<Frame>>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
 #[cfg(any(target_os = "linux", windows))]
-impl CompatibilityPeer {
+impl NativePeer {
     fn new(args: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_subd"))
             .args(args)
@@ -276,6 +270,14 @@ impl CompatibilityPeer {
         }
     }
     fn call(&mut self, f: Frame) -> Frame {
+        // All calls here are control frames. Reject invalid test payloads
+        // locally rather than waiting for the guardian's prepared expiry.
+        assert!(
+            f.value().is_ok(),
+            "invalid test control frame: kind={} request={}",
+            f.kind,
+            f.request
+        );
         f.write(self.input.as_mut().unwrap()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -284,7 +286,12 @@ impl CompatibilityPeer {
                 .as_ref()
                 .unwrap()
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("native compatibility response deadline");
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "native response failed: kind={} request={}: {e}",
+                        f.kind, f.request
+                    )
+                });
             if r.request == f.request {
                 return r;
             }
@@ -303,7 +310,7 @@ impl CompatibilityPeer {
     }
 }
 #[cfg(any(target_os = "linux", windows))]
-impl Drop for CompatibilityPeer {
+impl Drop for NativePeer {
     fn drop(&mut self) {
         drop(self.input.take());
         let _ = self.child.kill();
@@ -329,7 +336,7 @@ fn build_pinned_discovery_and_maintenance_relay_preserve_unknown_storage() {
         Root(std::env::temp_dir().join(format!("sub-compat-{}", hex::encode(random::<16>()))));
     let dir = root.0.to_str().unwrap();
     let id = hex::encode(random::<16>());
-    let mut guardian = CompatibilityPeer::new(&["guardian"]);
+    let mut guardian = NativePeer::new(&["guardian"]);
     let ready = guardian
         .call(Frame::json(
             HELLO,
@@ -366,7 +373,7 @@ fn build_pinned_discovery_and_maintenance_relay_preserve_unknown_storage() {
     let unknown = serde_json::to_vec(&record).unwrap();
     fs::write(&path, &unknown).unwrap();
 
-    let mut inspect = CompatibilityPeer::new(&["inspect"]);
+    let mut inspect = NativePeer::new(&["inspect"]);
     let report = inspect
         .call(Frame::json(
             HELLO,
@@ -387,7 +394,7 @@ fn build_pinned_discovery_and_maintenance_relay_preserve_unknown_storage() {
     let hello = json!({"namespace_id":namespace,"session_id":id,"incarnation":inc,
         "vm_identity":hex::encode(random::<32>()),"client_nonce":hex::encode(random::<32>()),
         "minor_range":[0,0],"takeover":false});
-    let mut bridge = CompatibilityPeer::new(&["bridge", dir, &id, inc]);
+    let mut bridge = NativePeer::new(&["bridge", dir, &id, inc]);
     let c = bridge.call(Frame::json(HELLO, 1, 0, hello.clone()));
     assert_eq!(c.kind, CHALLENGE);
     let c = c.value().unwrap();
@@ -430,7 +437,7 @@ fn build_pinned_discovery_and_maintenance_relay_preserve_unknown_storage() {
     terminal["schema"] = json!(2);
     let unknown = serde_json::to_vec(&terminal).unwrap();
     fs::write(&path, &unknown).unwrap();
-    let mut bridge = CompatibilityPeer::new(&["bridge", dir, &id, inc]);
+    let mut bridge = NativePeer::new(&["bridge", dir, &id, inc]);
     let required = bridge
         .call(Frame::json(HELLO, 1, 0, hello))
         .value()
@@ -438,7 +445,7 @@ fn build_pinned_discovery_and_maintenance_relay_preserve_unknown_storage() {
     assert_eq!(required["error"]["code"], "compatible_helper_required");
     assert_eq!(required["error"]["detail"]["artifact"], *pin);
     bridge.await_exit();
-    let mut forget = CompatibilityPeer::new(&["forget"]);
+    let mut forget = NativePeer::new(&["forget"]);
     let required = forget
         .call(Frame::json(
             HELLO,
@@ -450,7 +457,7 @@ fn build_pinned_discovery_and_maintenance_relay_preserve_unknown_storage() {
         .unwrap();
     assert_eq!(required["error"]["code"], "compatible_helper_required");
     forget.await_exit();
-    let mut maintain = CompatibilityPeer::new(&["maintenance"]);
+    let mut maintain = NativePeer::new(&["maintenance"]);
     let diagnostics = maintain
         .call(Frame::json(
             HELLO,

@@ -53,6 +53,64 @@ defmodule Sub.IOTest do
     assert JSON.decode!(String.trim(out)) == [["SUB_VALUE", "value"], ["PATH", nil]]
   end
 
+  test "large environments retain exact values in both lifetimes" do
+    env = Map.new(0..128, fn n -> {"SUB_ENV_#{n}", "value-#{n}"} end)
+
+    env =
+      if match?({:win32, _}, :os.type()),
+        do: Map.put(env, "SystemRoot", System.fetch_env!("SystemRoot")),
+        else: env
+
+    for lifetime <- [:terminate_on_vm_exit, :recover] do
+      dir = F.recovery_dir()
+      on_exit(fn -> File.rm_rf!(dir) end)
+      keys = Map.keys(env) |> Enum.sort()
+
+      h =
+        F.session(["env"] ++ keys ++ ["PATH"],
+          env_mode: :replace,
+          env: env,
+          lifetime: lifetime,
+          state_dir: dir
+        )
+
+      assert {:ok, %{output_complete?: true, root_exit: exit}} = Sub.wait(h, timeout: 10_000)
+      assert exit in [{:code, 0}, {:windows_code, 0}]
+      assert F.read_all(h, :stderr) == <<>>
+      expected = Enum.map(keys, &[&1, Map.fetch!(env, &1)]) ++ [["PATH", nil]]
+      assert JSON.decode!(F.read_all(h, :stdout)) == expected
+    end
+  end
+
+  test "environment snapshots above the object limit use bounded wire pairs" do
+    context = %{
+      owner: self(),
+      id: <<0::128>>,
+      cwd: "/work",
+      env: Map.new(0..127, fn n -> {"SUB_ENV_#{n}", "value-#{n}"} end),
+      windows: false,
+      state_dir: nil,
+      transport: :port
+    }
+
+    assert {:ok, small} = Sub.Core.validate("fixture", [], [], context)
+    assert small.native.env == context.env
+
+    assert {:ok, large} =
+             Sub.Core.validate("fixture", [], [env: %{"ADDED" => "value"}], context)
+
+    assert large.env == Map.put(context.env, "ADDED", "value")
+    assert length(large.native.env) == 129
+    assert Map.new(large.native.env, fn [k, v] -> {k, v} end) == large.env
+    assert {:ok, _} = Sub.Wire.Codec.encode(large.native)
+    assert {:error, :invalid_json} = Sub.Wire.Codec.encode(large.env)
+
+    excessive = Map.new(0..4096, fn n -> {"K#{n}", ""} end)
+
+    assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
+             Sub.Core.validate("fixture", [], [env_mode: :replace, env: excessive], context)
+  end
+
   test "Windows inherited drive directory entries are not passed as ordinary environment keys" do
     context = %{
       owner: self(),
