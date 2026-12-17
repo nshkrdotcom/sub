@@ -35,6 +35,34 @@ defmodule Sub.RecoveryTest do
     assert after_recovery.cleanup == result.cleanup
   end
 
+  test "immediate local reattachment preserves native identity without takeover" do
+    dir = F.recovery_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    h = F.session(["echo"], lifetime: :recover, state_dir: dir)
+    bytes = <<0, 255, 13, 10, 1>>
+    F.send_bytes(h, bytes)
+    assert {^bytes, 5} = read_unacked(h, 5)
+    assert {:ok, before} = Sub.status(h)
+    assert is_integer(before.pid) and before.pid > 0
+
+    Enum.reduce(1..3, before, fn _, previous ->
+      assert :ok = Sub.detach(h)
+      assert {:ok, %{phase: :running} = attached} = Sub.attach(h, state_dir: dir, owner: nil)
+      assert attached.pid == previous.pid
+      assert attached.incarnation == h.incarnation
+      assert attached.attachment_epoch == previous.attachment_epoch + 1
+      assert {^bytes, 5} = read_unacked(h, 5)
+      attached
+    end)
+
+    assert :ok = Sub.ack(h, :stdout, 5)
+    assert {:ok, _} = Sub.close_stdin(h)
+    assert F.read_all(h, :stderr) == bytes
+
+    assert {:ok, %{cleanup: {:confirmed, _}, output_complete?: true}} =
+             Sub.wait(h, timeout: 10_000)
+  end
+
   test "targeted native lookup exposes only the validated handle" do
     dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)

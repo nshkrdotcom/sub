@@ -7,27 +7,8 @@ defmodule SubPortConsumer do
     {:ok, %{transport: :port}} = Sub.capabilities()
     false = Code.ensure_loaded?(SubNif)
 
-    {executable, args} =
-      case :os.type() do
-        {:win32, _} ->
-          {Path.join(System.fetch_env!("SystemRoot"), "System32/cmd.exe"),
-           ["/d", "/c", "echo", "consumer"]}
-
-        _ ->
-          {"/bin/echo", ["consumer"]}
-      end
-
-    {:ok, direct, %{stdout: stdout, stderr: <<>>}} = run(executable, args)
-    true = direct.output_complete?
-    true = direct.root_exit in [{:code, 0}, {:windows_code, 0}]
-    {:confirmed, _} = direct.cleanup
-    "consumer" = String.trim(stdout)
-    {:ok, direct_handle} = Sub.lookup(direct.id)
-    :ok = Sub.forget(direct_handle)
-    {:error, %{code: :not_found}} = Sub.lookup(direct.id)
-
-    # A normal argv-aware executable consumes stdin until EOF. This tests
-    # interactive pipe execution without a shell, a fixture, or a build tool.
+    # Use ordinary argv-aware executables in both lifetimes. In particular,
+    # cmd.exe has its own command-tail parser and is not an argv smoke test.
     {sort, input} =
       case :os.type() do
         {:win32, _} ->
@@ -37,13 +18,35 @@ defmodule SubPortConsumer do
           {"/usr/bin/sort", "zeta\nalpha\n"}
       end
 
+    :ok = direct_smoke!(sort, input)
+    :ok = recovery_smoke!(sort, input)
+    :ok
+  end
+
+  defp direct_smoke!(sort, input) do
+    # Exercise a real filename argument containing spaces, without shell
+    # interpolation, a test fixture executable, or build-time dependencies.
+    path = Path.join(System.tmp_dir!(), "sub consumer #{unique_name()}.txt")
+    File.write!(path, input, [:exclusive])
+
+    try do
+      {:ok, final, %{stdout: stdout, stderr: <<>>}} = run(sort, [path])
+      true = final.output_complete?
+      true = final.root_exit in [{:code, 0}, {:windows_code, 0}]
+      {:confirmed, _} = final.cleanup
+      {:ok, handle} = Sub.lookup(final.id)
+      :ok = Sub.forget(handle)
+      {:error, %{code: :not_found}} = Sub.lookup(final.id)
+      :ok = sorted!(stdout)
+    after
+      File.rm!(path)
+    end
+  end
+
+  defp recovery_smoke!(sort, input) do
     # An independent packaged consumer must also recover an immutable result
     # using only runtime APIs and the installed executable.
-    dir =
-      Path.join(
-        System.tmp_dir!(),
-        "sub-consumer-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
-      )
+    dir = Path.join(System.tmp_dir!(), "sub-consumer-" <> unique_name())
 
     {:ok, handle} = Sub.spawn(sort, [], lifetime: :recover, state_dir: dir)
 
@@ -54,8 +57,13 @@ defmodule SubPortConsumer do
         Sub.await_write(handle, receipt.op_id, 15_000)
 
       true = written == byte_size(input)
+      {:ok, before} = Sub.status(handle)
+      true = is_integer(before.pid) and before.pid > 0
       :ok = Sub.detach(handle)
-      {:ok, %{phase: :running}} = Sub.attach(handle, state_dir: dir, owner: nil)
+      {:ok, %{phase: :running} = attached} = Sub.attach(handle, state_dir: dir, owner: nil)
+      true = attached.pid == before.pid
+      true = attached.incarnation == handle.incarnation
+      true = attached.attachment_epoch == before.attachment_epoch + 1
       {:ok, _} = Sub.close_stdin(handle)
       {:ok, final} = Sub.wait(handle, timeout: 15_000)
       true = final.output_complete?
@@ -67,7 +75,7 @@ defmodule SubPortConsumer do
       deadline = System.monotonic_time(:millisecond) + 15_000
       {stdout, cursor} = collect(handle, :stdout, 0, <<>>, deadline)
       {<<>>, 0} = collect(handle, :stderr, 0, <<>>, deadline)
-      ["alpha", "zeta"] = String.split(stdout, ["\r\n", "\n"], trim: true)
+      :ok = sorted!(stdout)
       :ok = Sub.ack(handle, :stdout, cursor)
       :ok = Sub.forget(handle)
 
@@ -89,6 +97,13 @@ defmodule SubPortConsumer do
         reraise(error, __STACKTRACE__)
     end
 
+    :ok
+  end
+
+  defp unique_name, do: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+
+  defp sorted!(stdout) do
+    ["alpha", "zeta"] = String.split(stdout, ["\r\n", "\n"], trim: true)
     :ok
   end
 

@@ -15,6 +15,7 @@ defmodule Sub.Core.Client do
 
   alias Sub.Core.{Delivery, Metrics, Monitors}
   @max_cursor 18_446_744_073_709_551_615
+  @detach_reconnect_ms 1000
   @event_tags ~w(started attachment_changed stdin_closed stream_closed root_exited cancellation_stage containment_finalized finalized recovery_required gap monitor_overrun)a
 
   # Only client coordination is kept here. Process phase, final result, stream
@@ -144,7 +145,9 @@ defmodule Sub.Core.Client do
     s = %{s | flight: nil}
 
     case action do
-      {:connect, generation, _} ->
+      {:connect, generation, takeover} ->
+        {:connecting, next, retry_until} = next
+
         case result do
           {:ok, snapshot, epoch} when is_integer(epoch) and epoch > 0 ->
             s = %{
@@ -163,6 +166,9 @@ defmodule Sub.Core.Client do
                 {s, effects} = disconnect(s)
                 prepend(continue(s, next, error(:protocol_mismatch, :attach), f), effects)
             end
+
+          {:error, %Error{code: :attachment_busy, retry: :safe}} = e when not takeover ->
+            retry_detached_connect(stale(s), next, retry_until, e, f)
 
           {:error, _} = e ->
             continue(stale(s), next, e, f)
@@ -190,6 +196,16 @@ defmodule Sub.Core.Client do
   defp reduce(%{retry: %{token: token, request: req}} = s, {:retry, token}, f) do
     {kind, payload, next, policy} = req
     request(%{s | retry: nil}, kind, payload, next, policy, f)
+  end
+
+  defp reduce(%{retry: %{token: token, connect: {next, until, error}}} = s, {:retry, token}, f) do
+    s = %{s | retry: nil}
+
+    if f.now < until do
+      connect(s, false, next, until, f)
+    else
+      continue(s, next, error, f)
+    end
   end
 
   defp reduce(s, {:retry, _}, _f), do: {s, []}
@@ -372,7 +388,7 @@ defmodule Sub.Core.Client do
 
       true ->
         {s, pending} = invalidate_waiters(s)
-        {s, effects} = disconnect(%{s | delivered: %{}, detached?: false})
+        {s, effects} = disconnect(%{s | delivered: %{}})
         prepend(connect(s, takeover, {:attach_connected, owner}, f), pending ++ effects)
     end
   end
@@ -501,10 +517,38 @@ defmodule Sub.Core.Client do
   defp command(s, _, f), do: finish(s, error(:invalid_spec, :request), f)
 
   defp connect(s, takeover, next, f) do
+    # Closing a relay is local evidence only. Its guardian can still hold the
+    # previous controller epoch until it observes EOF. A fresh recovery actor
+    # must report a busy controller immediately; only a locally detached actor
+    # gets a short grace period, and never authorization to take over.
+    retry_until =
+      if s.lifetime == :recover and s.detached? and s.snapshot != nil and not takeover do
+        min(s.active.deadline, f.now + @detach_reconnect_ms)
+      end
+
+    connect(s, takeover, next, retry_until, f)
+  end
+
+  defp connect(s, takeover, next, retry_until, f) do
     if expired?(s, f) do
       finish(s, timeout_result(s), f)
     else
-      run(put_in(s.active.sent?, true), {:connect, s.serial + 1, takeover}, next)
+      run(
+        put_in(s.active.sent?, true),
+        {:connect, s.serial + 1, takeover},
+        {:connecting, next, retry_until}
+      )
+    end
+  end
+
+  defp retry_detached_connect(s, next, until, error, f) do
+    if is_integer(until) and f.now < until and not expired?(s, f) do
+      token = s.serial + 1
+      retry = %{token: token, connect: {next, until, error}}
+
+      {%{s | serial: token, retry: retry}, [{:schedule, {:retry, token}, min(10, until - f.now)}]}
+    else
+      continue(s, next, error, f)
     end
   end
 

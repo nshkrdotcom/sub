@@ -56,6 +56,76 @@ defmodule Sub.ClientTest do
     s
   end
 
+  defp locally_detached do
+    s = connected()
+    generation = s.connection.generation
+
+    {s, [{:watch_owner, nil, _}, {:io, token, {:detach, ^generation}, 100}]} =
+      command(s, :detach, :detach)
+
+    {s, [{:finish, :detach, :ok}]} = step(s, {:completed, token, :ok, :disconnected})
+    assert s.detached?
+    assert s.connection == nil
+    s
+  end
+
+  test "local detach retries only safe busy handshakes without takeover" do
+    s = locally_detached()
+    busy = {:error, Error.new(:attachment_busy, :attach, :safe)}
+
+    {s, [{:io, attempt, {:connect, attempt, false}, 2000}]} =
+      command(s, :attach, {:attach, [owner: nil]}, 2000)
+
+    {s, [{:schedule, {:retry, timer}, 10}]} =
+      step(s, {:completed, attempt, busy, :disconnected}, 1)
+
+    assert {^s, []} = step(s, {:retry, timer + 1}, 2)
+    assert {^s, []} = step(s, {:completed, attempt, busy, :disconnected}, 2)
+
+    {s, [{:io, next, {:connect, next, false}, 2000}]} = step(s, {:retry, timer}, 11)
+
+    {s, [{:watch_owner, nil, _}, {:io, token, {:request, ^next, :snapshot, %{}}, 2000}]} =
+      step(s, {:completed, next, {:ok, snapshot(2, 2), 2}, :connected}, 12)
+
+    {s, [{:finish, :attach, {:ok, %Status{attachment_epoch: 2}}}]} =
+      step(s, {:completed, token, {:ok, snapshot(2, 2), []}, :connected}, 13)
+
+    refute s.detached?
+    assert s.retry == nil
+  end
+
+  test "fresh, nonretryable and expired attachment attempts do not gain takeover" do
+    busy = {:error, Error.new(:attachment_busy, :attach, :safe)}
+    denied = {:error, Error.new(:attachment_busy, :attach, :never)}
+
+    for {s, result} <- [{new(), busy}, {locally_detached(), denied}] do
+      {s, [{:io, attempt, {:connect, attempt, false}, 2000}]} =
+        command(s, :attach, {:attach, [owner: nil]}, 2000)
+
+      assert {_, [{:finish, :attach, ^result}]} =
+               step(s, {:completed, attempt, result, :disconnected}, 1)
+    end
+
+    {s, [{:io, attempt, {:connect, attempt, false}, 2000}]} =
+      command(locally_detached(), :attach, {:attach, [owner: nil]}, 2000)
+
+    {s, [{:schedule, {:retry, timer}, 1}]} =
+      step(s, {:completed, attempt, busy, :disconnected}, 999)
+
+    assert {_, [{:finish, :attach, ^busy}]} = step(s, {:retry, timer}, 1000)
+
+    {s, [{:io, attempt, {:connect, attempt, false}, 5}]} =
+      command(locally_detached(), :attach, {:attach, [owner: nil]}, 5)
+
+    {s, [{:schedule, {:retry, timer}, 3}]} =
+      step(s, {:completed, attempt, busy, :disconnected}, 2)
+
+    assert {s, [{:finish, :attach, {:error, %Error{code: :timeout}}}]} =
+             step(s, {:retry, timer}, 5)
+
+    assert {^s, []} = step(s, {:retry, timer}, 6)
+  end
+
   test "native metrics are sampled by one fenced timer and redact unrecognized fields" do
     s = %{connected() | sample_metrics?: true}
     gen = s.connection.generation

@@ -53,17 +53,26 @@ true = final.output_complete?
 :ok = Sub.forget(handle)
 ```
 
-On Windows, an explicitly invoked shell can be used for this fixed command:
+On Windows, the standard sort executable can read a file directly, with no
+shell or script interpreter. For example:
 
 ```elixir
-cmd = Path.join(System.fetch_env!("SystemRoot"), "System32/cmd.exe")
-{:ok, final, output} = Sub.run(cmd, ["/d", "/c", "echo", "hello"])
-{:windows_code, 0} = final.root_exit
-{:confirmed, _} = final.cleanup
-true = final.output_complete?
-"hello" = String.trim(output.stdout)
-{:ok, handle} = Sub.lookup(final.id)
-:ok = Sub.forget(handle)
+sort = Path.join(System.fetch_env!("SystemRoot"), "System32/sort.exe")
+name = Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+path = Path.join(System.tmp_dir!(), "sub example #{name}.txt")
+File.write!(path, "zeta\r\nalpha\r\n", [:exclusive])
+
+try do
+  {:ok, final, output} = Sub.run(sort, [path])
+  {:windows_code, 0} = final.root_exit
+  {:confirmed, _} = final.cleanup
+  true = final.output_complete?
+  ["alpha", "zeta"] = String.split(output.stdout, ["\r\n", "\n"], trim: true)
+  {:ok, handle} = Sub.lookup(final.id)
+  :ok = Sub.forget(handle)
+after
+  File.rm!(path)
+end
 ```
 
 Prefer a normal executable and explicit argument vector over a shell. Windows

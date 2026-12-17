@@ -81,7 +81,15 @@ defmodule Sub do
   @doc "Attach to an existing incarnation; explicit takeover fences another controller."
   @spec attach(handle(), keyword()) :: outcome(Status.t())
   def attach(handle, opts \\ []), do: Runtime.attach(handle, opts)
-  @doc "Detach the current owner without implicitly cancelling the process."
+
+  @doc """
+  Detach the current owner without implicitly cancelling the process.
+
+  For recoverable sessions the local relay is closed. The guardian observes
+  that closure asynchronously; a subsequent local non-takeover reconnect
+  briefly retries a busy attachment within its deadline. Another controller
+  is never displaced without explicit takeover authorization.
+  """
   @spec detach(handle()) :: :ok | {:error, error()}
   def detach(handle), do: Runtime.call(handle, :detach)
   @doc "Submit bounded binary stdin bytes; a receipt means acceptance, not consumption."

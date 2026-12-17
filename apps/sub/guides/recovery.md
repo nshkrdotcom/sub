@@ -65,6 +65,13 @@ concurrent reconciliation tasks per scan, and exponential retry delays from
 recovery storage. Existing authenticated local controllers are observed without
 changing their owner. Explicit `Sub.recover/1` permits `takeover: true`.
 
+`Sub.detach/1` releases the local owner and relay, not the workload. The guardian
+may still be observing the old connection's EOF when the caller immediately
+reattaches. A locally detached actor retries an explicitly rejected, safe
+non-takeover handshake for up to one second within the caller's deadline. A
+fresh recovery actor reports an occupied controller as busy without that local
+grace period. Neither path silently requests takeover or replays an operation.
+
 Discovery also performs native expiry maintenance. A record is reclaimable only
 with the namespace admission lock and its lifetime lock, verified terminal cleanup,
 valid retention evidence, and verified retained allocation. Locked, unknown and
