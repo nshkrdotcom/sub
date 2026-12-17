@@ -201,14 +201,17 @@ pub fn check_handle(handle: &impl AsRawHandle) -> io::Result<()> {
     }
     Ok(())
 }
-pub fn check_directory(path: &Path) -> io::Result<()> {
+fn open_directory(path: &Path, private: bool) -> io::Result<File> {
     use std::os::windows::fs::MetadataExt;
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
-            READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            // Attribute-only handles do not enforce sharing restrictions. A
+            // directory read handle participates in the sharing check.
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | if private { READ_CONTROL } else { 0 },
+            // Denying delete sharing prevents renaming a traversed component.
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
             null(),
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -223,7 +226,36 @@ pub fn check_directory(path: &Path) -> io::Result<()> {
     if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(denied());
     }
-    check_handle(&file)
+    if private {
+        check_handle(&file)?;
+    }
+    Ok(file)
+}
+
+/// Hold directory handles from the volume root through the requested directory.
+/// Open each component without following reparse points before resolving the next.
+/// The private leaf is also owner/DACL checked. Callers keep this guard alive
+/// throughout path-based operations, including publication and enumeration.
+pub fn pin_directory(path: &Path, private: bool) -> io::Result<Vec<File>> {
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(denied());
+    }
+    check_local_drive(path)?;
+    let mut ancestors: Vec<_> = path.ancestors().filter(|p| p.has_root()).collect();
+    ancestors.reverse();
+    let mut pins = Vec::with_capacity(ancestors.len());
+    for ancestor in ancestors {
+        pins.push(open_directory(ancestor, private && ancestor == path)?);
+    }
+    if pins.is_empty() {
+        return Err(denied());
+    }
+    Ok(pins)
+}
+
+pub fn check_directory(path: &Path) -> io::Result<()> {
+    pin_directory(path, true).map(drop)
 }
 
 /// State roots must be on a local fixed volume, never a mapped network drive.
@@ -263,6 +295,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn pinned_ancestry_prevents_directory_rename_until_operation_finishes() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            Temp(std::env::temp_dir().join(format!("sub-pin-{}-{stamp}", std::process::id())));
+        create_directory(&root.0).unwrap();
+        let parent = root.0.join("parent");
+        let child = parent.join("child");
+        create_directory(&parent).unwrap();
+        create_directory(&child).unwrap();
+        let moved = root.0.join("moved");
+        let pins = pin_directory(&child, true).unwrap();
+        assert!(std::fs::rename(&parent, &moved).is_err());
+        assert!(child.is_dir());
+        drop(pins);
+        std::fs::rename(&parent, &moved).unwrap();
+        assert!(moved.join("child").is_dir());
     }
     #[test]
     fn private_directory_and_inherited_file_pass_but_world_access_is_rejected() {

@@ -18,6 +18,47 @@ const MAX_ACTIVE: usize = (DISK_QUOTA / RESERVATION) as usize;
 const MAX_SEGMENT_FILES: usize = 780;
 const MAX_TEMP_FILES: usize = 4;
 const MAX_MANIFEST_BYTES: u64 = 245_760;
+// Separate filesystem overhead from the advertised logical output allowance.
+// The upper bound covers record publication files and per-object allocation
+// rounding, plus directory/index metadata allowance. It is computed from the
+// actual allocation granularity of the namespace volume, never from a caller.
+const CONTROL_RECORDS: u64 = MAX_TEMP_FILES as u64 + 8;
+
+fn physical_overhead(unit: u64) -> io::Result<u64> {
+    if unit == 0 || !unit.is_power_of_two() {
+        return Err(invalid());
+    }
+    let objects = MAX_SEGMENT_FILES as u64 + CONTROL_RECORDS;
+    unit.checked_mul(objects * 2)
+        .and_then(|n| n.checked_add(MAX_MANIFEST_BYTES * (MAX_TEMP_FILES as u64 + 1)))
+        .ok_or_else(invalid)
+}
+
+#[derive(Debug, Default)]
+struct Accounting {
+    records: usize,
+    active: usize,
+    logical: u64,
+    physical: u64,
+}
+impl Accounting {
+    fn reserve(&mut self, overhead: u64) -> io::Result<()> {
+        self.active += 1;
+        self.charge(
+            RESERVATION,
+            RESERVATION.checked_add(overhead).ok_or_else(invalid)?,
+        )
+    }
+    fn charge(&mut self, logical: u64, physical: u64) -> io::Result<()> {
+        self.logical = self.logical.checked_add(logical).ok_or_else(invalid)?;
+        self.physical = self.physical.checked_add(physical).ok_or_else(invalid)?;
+        Ok(())
+    }
+    #[cfg(test)]
+    fn counts(&self) -> (usize, usize, u64) {
+        (self.records, self.active, self.logical)
+    }
+}
 fn err(s: &str) -> io::Error {
     io::Error::other(s)
 }
@@ -146,6 +187,10 @@ mod disk {
     }
     pub fn check_private_dir(p: &Path) -> io::Result<()> {
         check_local(&directory(p, true)?)
+    }
+    pub fn volume(p: &Path) -> io::Result<fs2::FsStats> {
+        let d = directory(p, true)?;
+        fs2::statvfs(fd_path(&d))
     }
     fn open_file_at(d: &File, n: &CString, create: bool, exclusive: bool) -> io::Result<File> {
         let flags = libc::O_RDWR
@@ -280,6 +325,9 @@ mod disk {
 
 #[cfg(not(target_os = "linux"))]
 fn private_dir(p: &Path, exclusive: bool) -> io::Result<()> {
+    #[cfg(windows)]
+    let _pins =
+        sub_platform::windows_security::pin_directory(p.parent().ok_or_else(invalid)?, false)?;
     if exclusive || !p.exists() {
         #[cfg(unix)]
         let result = {
@@ -344,20 +392,68 @@ fn options() -> fs::OpenOptions {
 mod disk {
     use super::check_private_dir;
     use super::{File, Path, checked_file, err, fs, io, options};
+    #[cfg(windows)]
+    fn pin_parent(p: &Path) -> io::Result<Vec<File>> {
+        sub_platform::windows_security::pin_directory(p.parent().ok_or_else(super::invalid)?, true)
+    }
     pub fn record(p: &Path, create: bool, exclusive: bool) -> io::Result<File> {
+        #[cfg(windows)]
+        let _pins = pin_parent(p)?;
         checked_file(options().create(create).create_new(exclusive).open(p)?)
     }
     pub fn exists(p: &Path) -> io::Result<bool> {
+        #[cfg(windows)]
+        let _pins = pin_parent(p)?;
         match fs::symlink_metadata(p) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
     }
+    #[cfg(windows)]
     pub fn remove_file(p: &Path) -> io::Result<()> {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_DISPOSITION_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FileDispositionInfo, READ_CONTROL, SetFileInformationByHandle,
+        };
+        let _pins = pin_parent(p)?;
+        // Authorize the actual opened object, then delete through that handle.
+        // A path-based unlink would reopen the name after validation.
+        let f = checked_file(
+            options()
+                .access_mode(DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(p)?,
+        )?;
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        if unsafe {
+            SetFileInformationByHandle(
+                f.as_raw_handle(),
+                FileDispositionInfo,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        drop(f);
+        // Keep the charge if a separate open handle delays physical deletion.
+        if exists(p)? {
+            return Err(err("retained file deletion pending"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    pub fn remove_file(p: &Path) -> io::Result<()> {
+        drop(record(p, false, false)?);
         fs::remove_file(p)
     }
     pub fn entries(p: &Path, limit: usize) -> io::Result<Vec<std::ffi::OsString>> {
+        #[cfg(windows)]
+        let _pins = sub_platform::windows_security::pin_directory(p, true)?;
+        #[cfg(not(windows))]
         check_private_dir(p)?;
         let v = fs::read_dir(p)?
             .take(limit + 1)
@@ -369,6 +465,11 @@ mod disk {
             Ok(v)
         }
     }
+    pub fn volume(p: &Path) -> io::Result<fs2::FsStats> {
+        #[cfg(windows)]
+        let _pins = sub_platform::windows_security::pin_directory(p, true)?;
+        fs2::statvfs(p)
+    }
     #[cfg(unix)]
     pub fn sync_dir(p: &Path) -> io::Result<()> {
         File::open(p)?.sync_all()
@@ -379,6 +480,8 @@ mod disk {
     }
     pub fn atomic(p: &Path, temp: &Path, data: &[u8]) -> io::Result<()> {
         use std::io::Write;
+        #[cfg(windows)]
+        let _pins = pin_parent(p)?;
         if exists(p)? {
             drop(record(p, false, false)?);
         }
@@ -391,15 +494,21 @@ mod disk {
             sync_dir(p.parent().ok_or_else(super::invalid)?)
         })();
         if result.is_err() {
-            let _ = fs::remove_file(temp);
+            let _ = remove_file(temp);
         }
         result
     }
     pub fn delete_tree(p: &Path, dst: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        let (_source_parent, _destination_parent) = (pin_parent(p)?, pin_parent(dst)?);
+        check_private_dir(p)?;
         if exists(dst)? {
             return Err(err("quota_exceeded"));
         }
+        // The parent directories remain pinned; the source itself must be
+        // closed before Windows can rename it. Both parents are private.
         fs::rename(p, dst)?;
+        check_private_dir(dst)?;
         fs::remove_dir_all(dst)
     }
 }
@@ -922,8 +1031,20 @@ impl Namespace {
         if disk::exists(&p)? {
             return Err(err("session_exists"));
         }
-        let (records, active, charge) = self.account(created_ms)?;
-        if records >= MAX_SESSIONS || active >= MAX_ACTIVE || charge > DISK_QUOTA - RESERVATION {
+        let charge = self.account(created_ms)?;
+        let volume = disk::volume(&self.root)?;
+        let overhead = physical_overhead(volume.allocation_granularity())?;
+        let live = RESERVATION.checked_add(overhead).ok_or_else(invalid)?;
+        let physical_limit = overhead
+            .checked_mul(MAX_SESSIONS as u64)
+            .and_then(|n| n.checked_add(DISK_QUOTA))
+            .ok_or_else(invalid)?;
+        if charge.records >= MAX_SESSIONS
+            || charge.active >= MAX_ACTIVE
+            || charge.logical > DISK_QUOTA - RESERVATION
+            || charge.physical > physical_limit - live
+            || volume.available_space() < live
+        {
             return Err(err("quota_exceeded"));
         }
         private_dir(&p, true)?;
@@ -955,15 +1076,15 @@ impl Namespace {
         session.publish()?;
         Ok(session)
     }
-    fn account(&self, now: u64) -> io::Result<(usize, usize, u64)> {
+    fn account(&self, now: u64) -> io::Result<Accounting> {
+        let unit = disk::volume(&self.root)?.allocation_granularity();
+        let overhead = physical_overhead(unit)?;
         // A failed deletion can contain an unknown amount of storage. Preserve
         // evidence and refuse admission rather than silently release its charge.
         if !disk::entries(&self.root.join(".deleting"), MAX_SESSIONS)?.is_empty() {
             return Err(err("quota_exceeded"));
         }
-        let mut records = 0;
-        let mut active = 0;
-        let mut charge = 0u64;
+        let mut charge = Accounting::default();
         for id in self.entries()? {
             let path = self.session(&id)?;
             check_private_dir(&path)?;
@@ -971,30 +1092,28 @@ impl Namespace {
                 Ok(lock) => {
                     let m = self.load(&id).map_err(|_| err("quota_exceeded"))?;
                     if m.cleanup_confirmed() {
-                        let bytes =
-                            retained_allocation(&path, &m).map_err(|_| err("quota_exceeded"))?;
+                        let (bytes, physical) = retained_allocation(&path, &m, unit)
+                            .map_err(|_| err("quota_exceeded"))?;
                         if m.expired(now) {
                             self.delete_locked(&id, lock)?;
                             continue;
                         }
-                        charge = charge.saturating_add(bytes);
+                        charge.charge(bytes, physical)?;
                     } else {
                         // No verified terminal cleanup: preserve the full reservation.
-                        active += 1;
-                        charge = charge.saturating_add(RESERVATION);
+                        charge.reserve(overhead)?;
                     }
                 }
                 Err(e) if is_contention(&e) => {
                     // A writer or retained reader holds this record. Never shrink
                     // its charge from a snapshot that could be changing.
-                    active += 1;
-                    charge = charge.saturating_add(RESERVATION);
+                    charge.reserve(overhead)?;
                 }
                 Err(_) => return Err(err("quota_exceeded")),
             }
-            records += 1;
+            charge.records += 1;
         }
-        Ok((records, active, charge))
+        Ok(charge)
     }
     pub fn inspect(&self, id: &str) -> io::Result<(Manifest, &'static str)> {
         let _a = locked(&self.root.join("admission.lock"), true)?;
@@ -1067,7 +1186,7 @@ impl Namespace {
 // Reconstruct terminal charge from actual segment files, including files left
 // behind by a crash after durable ACK publication. Charge entire files, not
 // just their unacknowledged suffix. Refuse unknown allocation or file layouts.
-fn retained_allocation(path: &Path, manifest: &Manifest) -> io::Result<u64> {
+fn retained_allocation(path: &Path, manifest: &Manifest, unit: u64) -> io::Result<(u64, u64)> {
     let output = path.join("output");
     check_private_dir(&output)?;
     let mut expected = BTreeMap::new();
@@ -1077,9 +1196,18 @@ fn retained_allocation(path: &Path, manifest: &Manifest) -> io::Result<u64> {
         }
     }
     let mut total = 0u64;
+    // Allow directory and filesystem index metadata in addition to each
+    // file's observed allocation. Resident/compressed data can report less
+    // than logical length; never use that to reduce the logical charge.
+    let mut physical = unit.checked_mul(CONTROL_RECORDS).ok_or_else(invalid)?;
     for entry in disk::entries(&output, MAX_SEGMENT_FILES)? {
         let name = entry.into_string().map_err(|_| invalid())?;
-        let metadata = disk::record(&output.join(&name), false, false)?.metadata()?;
+        let file = disk::record(&output.join(&name), false, false)?;
+        let metadata = file.metadata()?;
+        physical = physical
+            .checked_add(FileExt::allocated_size(&file)?.max(metadata.len()))
+            .and_then(|n| n.checked_add(unit))
+            .ok_or_else(invalid)?;
         if metadata.len() > SEGMENT as u64 {
             return Err(invalid());
         }
@@ -1110,7 +1238,12 @@ fn retained_allocation(path: &Path, manifest: &Manifest) -> io::Result<u64> {
         if name == "output" {
             continue;
         }
-        let metadata = disk::record(&path.join(&name), false, false)?.metadata()?;
+        let file = disk::record(&path.join(&name), false, false)?;
+        let metadata = file.metadata()?;
+        physical = physical
+            .checked_add(FileExt::allocated_size(&file)?.max(metadata.len()))
+            .and_then(|n| n.checked_add(unit))
+            .ok_or_else(invalid)?;
         if name == "lock" && metadata.len() == 0
             || name == "manifest.json" && metadata.len() <= MAX_MANIFEST_BYTES
         {
@@ -1126,7 +1259,13 @@ fn retained_allocation(path: &Path, manifest: &Manifest) -> io::Result<u64> {
         }
         return Err(invalid());
     }
-    Ok(total)
+    let bound = total
+        .checked_add(physical_overhead(unit)?)
+        .ok_or_else(invalid)?;
+    if physical > bound {
+        return Err(invalid());
+    }
+    Ok((total, physical))
 }
 pub struct Session {
     pub dir: PathBuf,
@@ -1299,7 +1438,7 @@ mod tests {
         let ns = Namespace::open(&root.0).unwrap();
         let mut live: Vec<_> = (0..MAX_ACTIVE).map(|_| create(&ns, 100).unwrap()).collect();
         assert_eq!(
-            ns.account(100).unwrap(),
+            ns.account(100).unwrap().counts(),
             (MAX_ACTIVE, MAX_ACTIVE, DISK_QUOTA)
         );
         assert_eq!(
@@ -1318,7 +1457,7 @@ mod tests {
         drop(finished);
         let expected = DISK_QUOTA - RESERVATION + 5;
         assert_eq!(
-            ns.account(300).unwrap(),
+            ns.account(300).unwrap().counts(),
             (MAX_ACTIVE, MAX_ACTIVE - 1, expected)
         );
         // One byte retained still prevents a new full reservation.
@@ -1334,7 +1473,7 @@ mod tests {
         finished.manifest.streams.insert(1, c.index.clone());
         finished.publish().unwrap();
         drop(finished);
-        assert_eq!(ns.account(300).unwrap().2, expected);
+        assert_eq!(ns.account(300).unwrap().logical, expected);
 
         let mut finished = ns.retained(&id).unwrap();
         c.index.state.acknowledge(5).unwrap();
@@ -1346,14 +1485,61 @@ mod tests {
         // Simulate death between ACK publication and deletion: the actual file
         // remains charged even though no current manifest descriptor names it.
         drop(finished);
-        assert_eq!(ns.account(300).unwrap().2, expected);
+        assert_eq!(ns.account(300).unwrap().logical, expected);
         assert!(create(&ns, 300).is_err());
         c.trim(5).unwrap();
-        assert_eq!(ns.account(300).unwrap().2, DISK_QUOTA - RESERVATION);
+        assert_eq!(ns.account(300).unwrap().logical, DISK_QUOTA - RESERVATION);
         live.push(create(&ns, 300).unwrap());
         assert_eq!(
-            ns.account(300).unwrap(),
+            ns.account(300).unwrap().counts(),
             (MAX_ACTIVE + 1, MAX_ACTIVE, DISK_QUOTA)
+        );
+    }
+
+    #[test]
+    fn physical_charge_includes_allocated_segments_and_publication_files() {
+        let root = TestRoot::new();
+        let ns = Namespace::open(&root.0).unwrap();
+        let mut session = create(&ns, 100).unwrap();
+        let mut c = Channel::new(1, Some(session.output()));
+        c.append(&[0x5a; 8193]).unwrap();
+        c.flush().unwrap();
+        session.manifest.streams.insert(1, c.index.clone());
+        finalize(&mut session, json!(["confirmed", "group"]), 1000);
+        let manifest_path = session.dir.join("manifest.json");
+        let temporary_path = session
+            .dir
+            .join(format!(".manifest.tmp-{}", hex_string(&random::<16>())));
+        let mut temporary = disk::record(&temporary_path, true, true).unwrap();
+        temporary.write_all(&[0x3a; 4097]).unwrap();
+        temporary.sync_all().unwrap();
+        let temporary_bytes = FileExt::allocated_size(&temporary).unwrap().max(4097);
+        drop(temporary);
+        let unit = disk::volume(&ns.root).unwrap().allocation_granularity();
+        let live_charge = ns.account(300).unwrap();
+        assert_eq!(
+            live_charge.physical,
+            RESERVATION + physical_overhead(unit).unwrap()
+        );
+        drop(session);
+        let segment = disk::record(&c.file(0), false, false).unwrap();
+        let manifest = disk::record(&manifest_path, false, false).unwrap();
+        let measured = FileExt::allocated_size(&segment).unwrap()
+            + FileExt::allocated_size(&manifest).unwrap();
+        drop(segment);
+        drop(manifest);
+        let terminal = ns.account(300).unwrap();
+        assert_eq!(terminal.active, 0);
+        assert_eq!(terminal.logical, 8193);
+        assert!(terminal.physical >= measured + temporary_bytes);
+        assert!(terminal.physical > terminal.logical);
+        assert!(terminal.physical < live_charge.physical);
+        disk::remove_file(&temporary_path).unwrap();
+        let reclaimed = ns.account(300).unwrap();
+        assert_eq!(reclaimed.logical, terminal.logical);
+        assert_eq!(
+            terminal.physical - reclaimed.physical,
+            temporary_bytes + unit
         );
     }
 
@@ -1384,7 +1570,7 @@ mod tests {
         drop(running);
 
         // Backward wall time must not be treated as expiry.
-        assert_eq!(ns.account(150).unwrap().0, 4);
+        assert_eq!(ns.account(150).unwrap().records, 4);
         assert!(ns.forget(&uncertain_id, &uncertain_inc).is_err());
         let fresh = create(&ns, 1000).unwrap();
         assert!(!ns.session(&expired_id).unwrap().exists());
@@ -1393,7 +1579,7 @@ mod tests {
         assert_eq!(ns.inspect(&running_id).unwrap().1, "lost");
         drop(held);
         drop(fresh);
-        assert_eq!(ns.account(1001).unwrap().0, 3);
+        assert_eq!(ns.account(1001).unwrap().records, 3);
         assert!(!ns.session(&held_id).unwrap().exists());
         assert!(ns.session(&uncertain_id).unwrap().exists());
     }
