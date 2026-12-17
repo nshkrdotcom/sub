@@ -922,6 +922,14 @@ impl Channel {
         if self.dir.is_none() {
             let n = (through - self.index.state.earliest).min(self.memory.len() as u64);
             self.memory.drain(..n as usize);
+            // Direct admission charges retained bytes, not a historical
+            // allocation high-water mark. Release an empty ring completely
+            // and amortize partial reductions to avoid copying on every ACK.
+            if self.memory.is_empty() {
+                self.memory = VecDeque::new();
+            } else if self.memory.capacity() > self.memory.len().saturating_mul(2) {
+                self.memory.shrink_to_fit();
+            }
         } else {
             let mut failure = None;
             while self
@@ -2590,6 +2598,16 @@ mod tests {
         c.trim(3).unwrap();
         assert!(c.read(0, 1).is_err());
         assert_eq!(c.read(3, 99).unwrap(), b"\0def");
+        c.trim(7).unwrap();
+        assert_eq!(c.memory.capacity(), 0);
+        c.append(&vec![b'x'; 1024 * 1024]).unwrap();
+        let original = c.memory.capacity();
+        c.trim(7 + 1024 * 1024 - 16).unwrap();
+        assert_eq!(c.read(7 + 1024 * 1024 - 16, 16).unwrap(), [b'x'; 16]);
+        assert_eq!(c.physical(), 16);
+        assert!(c.memory.capacity() < original);
+        c.trim(7 + 1024 * 1024).unwrap();
+        assert_eq!(c.memory.capacity(), 0);
     }
     #[test]
     fn native_manifest_lock_and_final() {

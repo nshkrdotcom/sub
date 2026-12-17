@@ -667,6 +667,16 @@ impl Store {
         }
         match c.read(cursor,bytes.min(CHUNK)){Ok(data)if !data.is_empty()=>{let end=cursor+data.len()as u64;let _=c.index.state.deliver(cursor,end);let mut p=vec![ch];p.extend(cursor.to_be_bytes());p.extend(data);vec![Frame{kind:OUTPUT,request:0,epoch:f.epoch,payload:p},f.reply(json!({"cursor":cursor.to_string(),"next_cursor":end.to_string(),"eof":false}))]},Ok(_)if c.index.state.eof=>vec![Frame::json(STREAM_END,0,f.epoch,json!({"channel":name(ch),"next_offset":cursor.to_string(),"status":if c.index.state.truncated{"truncated"}else{"eof"},"reason":c.index.state.reason})),f.reply(json!({"cursor":cursor.to_string(),"next_cursor":cursor.to_string(),"eof":true}))],Ok(_)=>vec![f.error("busy","read","safe")],Err(_)=>vec![f.error("output_gap","read","never")]}
     }
+    fn ack_reply(&self, f: &Frame, cursor: u64) -> Vec<Frame> {
+        let mut value = json!({"ack":cursor.to_string()});
+        // Only a frozen direct result can release the ephemeral live budget
+        // using this observation. A pre-final ACK must not advertise a charge
+        // that could be invalidated by subsequent output.
+        if self.session.is_none() && self.final_snapshot.is_some() {
+            value["terminal_retained_bytes"] = json!(self.physical());
+        }
+        vec![f.reply(value)]
+    }
     fn ack(&mut self, f: &Frame) -> Vec<Frame> {
         if self.pending_trim.is_some() {
             return vec![f.error("persistence_unavailable", "ack", "reconcile")];
@@ -681,7 +691,7 @@ impl Store {
             return vec![f.error("invalid_spec", "ack", "never")];
         }
         if cursor == c.index.state.ack {
-            return vec![f.reply(json!({"ack":cursor.to_string()}))];
+            return self.ack_reply(f, cursor);
         }
         let intent = Trim {
             channel: ch,
@@ -692,7 +702,7 @@ impl Store {
         if !self.trim(intent) {
             return vec![f.error("persistence_unavailable", "ack", "reconcile")];
         }
-        vec![f.reply(json!({"ack":cursor.to_string()}))]
+        self.ack_reply(f, cursor)
     }
 }
 
@@ -732,6 +742,42 @@ mod tests {
         let mut store = Store::new(Some(session), false, tx, Arc::new(Metrics::default()));
         store.channels.insert(1, channel);
         (root, ns, store, rx)
+    }
+
+    #[test]
+    fn direct_ack_reports_remaining_charge_only_after_finalization() {
+        let (tx, rx) = mpsc::sync_channel(16);
+        let mut store = Store::new(None, false, tx, Arc::new(Metrics::default()));
+        let mut channel = Channel::new(1, None);
+        channel.append(b"abcdefgh").unwrap();
+        channel.index.state.deliver(0, 8).unwrap();
+        store.channels.insert(1, channel);
+        let ack = |cursor: u64| {
+            let mut payload = vec![1];
+            payload.extend(cursor.to_be_bytes());
+            Frame {
+                kind: ACK,
+                request: 1,
+                epoch: 1,
+                payload,
+            }
+        };
+        let reply = store.ack(&ack(4))[0].value().unwrap();
+        assert_eq!(reply["ack"], "4");
+        assert!(reply.get("terminal_retained_bytes").is_none());
+        assert_eq!(store.physical(), 4);
+
+        store.channels.get_mut(&1).unwrap().index.state.eof = true;
+        store.handle(Command::Final(json!({
+            "phase":"finalized", "final":{"finished_at_wall_ms":10,"final_event_seq":1,"native_stats":{}}
+        })));
+        assert!(matches!(rx.try_recv().unwrap(), Event::Final(true, _)));
+        let reply = store.ack(&ack(4))[0].value().unwrap();
+        assert_eq!(reply["terminal_retained_bytes"], 4);
+        let reply = store.ack(&ack(8))[0].value().unwrap();
+        assert_eq!(reply["ack"], "8");
+        assert_eq!(reply["terminal_retained_bytes"], 0);
+        assert_eq!(store.physical(), 0);
     }
 
     #[test]

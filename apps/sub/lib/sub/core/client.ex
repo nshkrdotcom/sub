@@ -684,7 +684,21 @@ defmodule Sub.Core.Client do
     finish(s, value, f)
   end
 
-  defp continue(s, {:ack, _, _, _}, {:ok, _, _}, f), do: finish(s, :ok, f)
+  defp continue(s, {:ack, _, _, cursor}, {:ok, value, _}, f) do
+    effects =
+      with :terminate_on_vm_exit <- s.lifetime,
+           %Status{phase: :finalized, retained_bytes: retained} = snap <- s.snapshot,
+           true <- cleanup_confirmed?(snap),
+           true <- is_map(value) and value["ack"] == Integer.to_string(cursor),
+           bytes when is_integer(bytes) and bytes >= 0 <- value["terminal_retained_bytes"],
+           true <- is_integer(retained) and bytes <= retained do
+        [{:shrink, bytes}]
+      else
+        _ -> []
+      end
+
+    prepend(finish(s, :ok, f), effects)
+  end
 
   defp continue(s, {:ack, channel, ch, cursor}, {:error, %Error{code: code}} = e, f)
        when code in [:guardian_lost, :invalid_spec] do

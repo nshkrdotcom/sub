@@ -840,6 +840,8 @@ fn spawn_with_token(
     if console.is_some() {
         terminal_trace("CreateProcessW: begin");
     }
+    #[cfg(test)]
+    crate::launch_tests::windows_gate("before_create", 0);
     // SAFETY: argument buffers and attribute storage remain live until CreateProcessW returns.
     let created = unsafe {
         if let Some(token) = token {
@@ -888,6 +890,8 @@ fn spawn_with_token(
     } else {
         "strong"
     };
+    #[cfg(test)]
+    crate::launch_tests::windows_gate("created_suspended", pi.dwProcessId);
     let (root, thread) = suspended_handles(&job, pi, actual)?;
     if let Some(token) = token {
         super::windows_security::verify_process_token(&root, token)
@@ -906,9 +910,13 @@ fn spawn_with_token(
         terminal_trace("configure echo: returned");
         terminal_trace("ResumeThread: begin");
     }
+    #[cfg(test)]
+    crate::launch_tests::windows_gate("before_resume", pi.dwProcessId);
     if let Err(error) = resume(&thread) {
         return Err(rollback_launch(&job, &root, error, Some(actual)));
     }
+    #[cfg(test)]
+    crate::launch_tests::windows_gate("after_resume", pi.dwProcessId);
     drop(thread);
     if console.is_some() {
         terminal_trace("ResumeThread: returned");

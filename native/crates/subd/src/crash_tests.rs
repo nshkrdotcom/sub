@@ -134,6 +134,12 @@ fn guardian_death_at_publication_barriers() {
         let root = Scratch(
             std::env::temp_dir().join(format!("sub-crash-{}", hex::encode(random::<16>()))),
         );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
+        }
+        #[cfg(not(target_os = "linux"))]
         fs::create_dir(&root.0).unwrap();
         let id = hex::encode(random::<16>());
         let mut child = Process(

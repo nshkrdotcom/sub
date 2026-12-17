@@ -144,6 +144,25 @@ independent output hashes and monotonic cursors, and terminal cleanup must
 release the native namespace charges. The first-byte measurement includes the
 first write completion observation; it is not an isolated kernel latency.
 
+Before the timed echo batches, the workload runs a capacity scenario in each
+lifetime. It holds 31 real live workloads, races two independently identified
+callers for the last reservation, checks all 32 exact live roots, and verifies
+that an extra admission is rejected. Only explicitly safe bootstrap contention
+is retried, with the same session ID and a shared deadline. Finalizing one root
+with unacknowledged output must still prevent another full reservation; after
+ACK of both streams, a new root must be admitted without forgetting the
+terminal result. The remaining 31 roots must still exchange correct output.
+Recovery accounting and process quiescence are checked after cleanup. The
+2 GiB boundary is a logical reservation, not an attempt to allocate 2 GiB of
+actual payload. This scenario runs once per invocation, not per soak batch.
+
+A finalized direct session reports remaining retained bytes with a successful
+native ACK, allowing its local admission charge to shrink before the caller
+receives success. An older helper without that observation remains conservative.
+The direct memory ring releases empty allocations and compacts excess capacity
+on trimming; allocator and OS resident memory need not immediately fall by the
+same amount.
+
 The small default batch is a correctness-checked baseline, not a latency SLO,
 resource-leak certification or soak result. A longer run accepts `--seconds`
 (up to 259200) and repeats finite batches until the monotonic duration has
@@ -181,3 +200,16 @@ applicable and retained output for a confirmed final record. Unresolved records
 cannot be forgotten through the native store. These tests do not exercise the
 wire handshake, power failure, host reboot, the platform-internal creation or
 resume window, or every descendant containment condition.
+
+The platform test executable separately terminates a real creator process at
+actual native launch gates. Linux covers the fork child before the parent-death
+guard and immediately before exec after guard/parent validation. For the first
+case, the parent test releases the blocked child only after creator death, so
+it must reject authorization through the actual parent identity check rather
+than a closed pipe. Windows covers the boundary before process creation, after
+atomic suspended creation in the job, before resume, and after resume. The
+parent pins the exact child identity and observes its death; a separately
+written witness proves whether user code entered execution. These gates are
+compiled exclusively in the platform test binary. The tests cover ordinary
+headless group/job launches; they do not qualify all delegated cgroup,
+credential-transition, service, nested-job or descendant escape conditions.

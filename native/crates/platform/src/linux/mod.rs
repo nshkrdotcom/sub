@@ -824,9 +824,15 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
     let group = spec.containment != "root";
     let terminal = slave_fd.is_some();
     let guardian_pid = std::process::id() as libc::pid_t;
+    #[cfg(test)]
+    let launch_gate = crate::launch_tests::LinuxGate::new()?;
     // SAFETY: pre-exec path uses only async-signal-safe libc operations, preallocated data and static errors.
     unsafe {
         cmd.pre_exec(move || {
+            #[cfg(test)]
+            if let Some(gate) = &launch_gate {
+                gate.wait(b"before_parent_guard")?;
+            }
             // Establish the parent-death guard before any containment setup.
             cv(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0))?;
             if libc::getppid() != guardian_pid {
@@ -879,6 +885,10 @@ pub fn spawn(spec: &Spec, mut start_reader: impl FnMut(u8, Reader)) -> io::Resul
             cv(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0))?;
             if libc::getppid() != guardian_pid {
                 return Err(io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            #[cfg(test)]
+            if let Some(gate) = &launch_gate {
+                gate.wait(b"before_exec")?;
             }
             Ok(())
         });

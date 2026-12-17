@@ -277,6 +277,36 @@ defmodule Sub.ClientTest do
              command(s, :wait, {:wait, :final})
   end
 
+  test "only a native terminal direct ACK releases retained admission bytes" do
+    base = %{connected() | lifetime: :terminate_on_vm_exit}
+
+    snapshot = %{
+      base.snapshot
+      | phase: :finalized,
+        cleanup: {:confirmed, :group},
+        retained_bytes: 7
+    }
+
+    final = %{base | snapshot: snapshot, retention_scheduled?: true}
+    ack = %{"ack" => "7", "terminal_retained_bytes" => 0}
+
+    for {s, reply, shrink?} <- [
+          {final, ack, true},
+          {base, ack, false},
+          {final, %{"ack" => "7"}, false},
+          {final, %{ack | "ack" => "6"}, false},
+          {final, %{ack | "terminal_retained_bytes" => 8}, false},
+          {%{final | lifetime: :recover}, ack, false}
+        ] do
+      {s, [{:io, token, {:request, _, :ack, <<1, 7::64>>}, 100}]} =
+        command(s, :ack, {:ack, :stdout, 7})
+
+      {_, effects} = step(s, {:completed, token, {:ok, reply, []}, :connected})
+      assert {:finish, :ack, :ok} in effects
+      assert {:shrink, 0} in effects == shrink?
+    end
+  end
+
   test "direct retention expiry is local and generation-fenced" do
     s = %{connected() | lifetime: :terminate_on_vm_exit, spec: nil, retention_ms: 1200}
     gen = s.connection.generation

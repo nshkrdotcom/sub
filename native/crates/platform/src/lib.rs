@@ -424,3 +424,6 @@ pub mod windows_security;
 
 #[cfg(windows)]
 pub use backend::console_echo;
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod launch_tests;
