@@ -62,8 +62,18 @@ defmodule Sub.Runtime.RecoveryCoordinator do
 
   defp retryable?({:ok, report}) do
     Enum.any?(report.entries, fn entry ->
-      entry.attachment != :attached and
-        entry.reason in [:busy, :namespace_busy, :timeout, :unreachable, "inspection_unavailable"]
+      # An external controller can still be visible while its VM is shutting
+      # down. A bounded rescan observes its eventual detach without requesting
+      # takeover. Successful local observations have no busy reason.
+      entry.reason == :attachment_busy or
+        (entry.attachment != :attached and
+           entry.reason in [
+             :busy,
+             :namespace_busy,
+             :timeout,
+             :unreachable,
+             "inspection_unavailable"
+           ])
     end)
   end
 

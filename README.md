@@ -76,7 +76,11 @@ In the same project, build a production `mix release` with `MIX_ENV=prod` and
 on Windows) with `eval 'SubPortConsumer.release_smoke'` to exercise the installed
 runtime without Mix. The independent project has its own dependency lock and
 build directory. These checks are for local source integration, not a signed
-release or compiler-free package acceptance.
+release or compiler-free package acceptance. The consumer also exposes
+`release_restart_start/0` and `release_restart_resume/0` for a two-VM recovery
+smoke: the first release leaves a live `sort` process, and the next discovers
+it automatically in an isolated configured namespace and completes its I/O.
+See [the consumer guide](integration/port_only/README.md) for the procedure.
 
 See [the package README](apps/sub/README.md) for usage and [maintainer notes](docs/maintenance.md)
 for native design, release staging, and qualification.

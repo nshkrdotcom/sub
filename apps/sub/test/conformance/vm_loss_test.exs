@@ -64,6 +64,79 @@ defmodule Sub.VMLossTest do
     end
   end
 
+  test "startup recovery observes a departing external controller without takeover" do
+    dir = F.state_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    lock = Path.join(dir, "workload.lock")
+    state = Path.join(dir, "state")
+
+    {port, h} =
+      external_beam(lock, :halt, lifetime: :recover, state_dir: state, owner_death: :detach)
+
+    on_exit(fn -> F.cleanup(h, state_dir: state) end)
+
+    assert {:ok, [%{id: id, attachment: :attached, snapshot: snapshot}]} =
+             Sub.list(state_dir: state, read_only: true)
+
+    assert id == h.id
+    epoch = Sub.Contract.Cursor.parse(snapshot["attachment_epoch"])
+    pid = snapshot["pid"]
+    assert lock_status(lock) == "held"
+
+    coordinator = start_supervised!({Sub.Runtime.RecoveryCoordinator, state})
+    deadline = System.monotonic_time(:millisecond) + 10_000
+
+    # Wait for the actual completed busy scan, not a fixed delay or a
+    # speculative assertion that the external VM has disconnected.
+    await_observation(deadline, fn ->
+      if :sys.get_state(coordinator).delay > 100, do: {:ok, :busy}, else: :pending
+    end)
+
+    current =
+      await_observation(deadline, fn ->
+        case Sub.list(state_dir: state, read_only: true) do
+          {:ok, [%{attachment: :attached, snapshot: current}]} -> {:ok, current}
+          _ -> :pending
+        end
+      end)
+
+    assert current["attachment_epoch"] == snapshot["attachment_epoch"]
+    assert current["pid"] == pid
+    lose_vm(port, :halt)
+
+    recovered =
+      await_observation(System.monotonic_time(:millisecond) + 15_000, fn ->
+        # This internal observation cannot create an attachment itself.
+        Sub.Runtime.call(h, :recovery_observation, 1000)
+      end)
+
+    assert recovered.pid == pid
+    assert recovered.incarnation == h.incarnation
+    assert recovered.attachment_epoch == epoch + 1
+    assert lock_status(lock) == "held"
+    assert {_, _} = F.read_until(h, :stdout, "READY")
+    assert {:ok, _} = Sub.close_stdin(h)
+    assert {:ok, %{cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 20_000)
+    assert lock_status(lock) == "free"
+  end
+
+  defp await_observation(deadline, fun) do
+    case fun.() do
+      {:ok, observation} ->
+        observation
+
+      _ ->
+        assert System.monotonic_time(:millisecond) < deadline, "recovery observation deadline"
+
+        receive do
+        after
+          10 -> :ok
+        end
+
+        await_observation(deadline, fun)
+    end
+  end
+
   defp external_beam(lock, mode, opts) do
     payload = inspect({F.path(), lock, opts}, limit: :infinity, printable_limit: :infinity)
 

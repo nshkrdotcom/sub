@@ -63,7 +63,10 @@ or requests takeover. The startup scan has a 30-second budget, at most eight
 concurrent reconciliation tasks per scan, and exponential retry delays from
 100 ms to 5 seconds for transient failures. Direct work remains independent of
 recovery storage. Existing authenticated local controllers are observed without
-changing their owner. Explicit `Sub.recover/1` permits `takeover: true`.
+changing their owner. If a departing controller is still attached, startup
+retries observation within the same bounded budget without taking over. An
+active external controller retains its authority. Explicit `Sub.recover/1`
+permits `takeover: true`.
 
 `Sub.detach/1` releases the local owner and relay, not the workload. The guardian
 may still be observing the old connection's EOF when the caller immediately
