@@ -166,9 +166,7 @@ defmodule Sub.Runtime do
         {:ok, local}
 
       is_binary(dir) ->
-        with {:ok, %{"entries" => [e]}} <- Recover.inspect(dir, id),
-             {:ok, h, _secret} <- Recover.identity(e),
-             do: {:ok, h}
+        Recover.lookup(dir, id)
 
       true ->
         {:error, Error.new(:not_found, :recover)}

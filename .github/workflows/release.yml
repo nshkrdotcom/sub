@@ -284,4 +284,4 @@ jobs:
           mix release
           $bin = '_build/prod/rel/sub_port_consumer/bin/sub_port_consumer'
           if ($IsWindows) { $bin += '.bat' }
-          & (Resolve-Path $bin).Path eval 'SubPortConsumer.release_smoke!()'
+          & (Resolve-Path $bin).Path eval 'SubPortConsumer.release_smoke'

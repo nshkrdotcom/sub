@@ -35,6 +35,17 @@ defmodule Sub.RecoveryTest do
     assert after_recovery.cleanup == result.cleanup
   end
 
+  test "targeted native lookup exposes only the validated handle" do
+    dir = F.recovery_dir()
+    on_exit(fn -> File.rm_rf!(dir) end)
+    h = F.session(["exit", "0"], lifetime: :recover, state_dir: dir)
+    assert {:ok, ^h} = Recover.lookup(dir, h.id)
+    assert {:ok, %{cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 10_000)
+    assert {:ok, ^h} = Recover.lookup(dir, h.id)
+    assert :ok = Sub.forget(h)
+    assert {:error, %Error{code: :not_found}} = Recover.lookup(dir, h.id)
+  end
+
   test "final publication preserves reads and explicitly acknowledged prior delivery" do
     dir = F.recovery_dir()
     on_exit(fn -> File.rm_rf!(dir) end)

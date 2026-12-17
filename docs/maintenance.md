@@ -102,7 +102,7 @@ uses the base as a path dependency with `SUB_NATIVE_MODE=source` for checkout te
 
 For initial local integration, the independent consumer can be built and tested
 without signing or publishing a package. Compile it with `SUB_NATIVE_MODE=source`,
-then assemble its production OTP release and execute `SubPortConsumer.release_smoke!()`
+then assemble its production OTP release and execute `SubPortConsumer.release_smoke`
 through the release launcher from outside the checkout. This checks direct and
 recoverable execution, terminal replay, explicit forgetting and the release-local
 native installation. It does not establish the signed or compiler-free distribution

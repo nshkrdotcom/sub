@@ -11,7 +11,7 @@ defmodule SubPortConsumer do
       case :os.type() do
         {:win32, _} ->
           {Path.join(System.fetch_env!("SystemRoot"), "System32/cmd.exe"),
-           ["/d", "/c", "echo consumer"]}
+           ["/d", "/c", "echo", "consumer"]}
 
         _ ->
           {"/bin/echo", ["consumer"]}
@@ -26,6 +26,17 @@ defmodule SubPortConsumer do
     :ok = Sub.forget(direct_handle)
     {:error, %{code: :not_found}} = Sub.lookup(direct.id)
 
+    # A normal argv-aware executable consumes stdin until EOF. This tests
+    # interactive pipe execution without a shell, a fixture, or a build tool.
+    {sort, input} =
+      case :os.type() do
+        {:win32, _} ->
+          {Path.join(System.fetch_env!("SystemRoot"), "System32/sort.exe"), "zeta\r\nalpha\r\n"}
+
+        _ ->
+          {"/usr/bin/sort", "zeta\nalpha\n"}
+      end
+
     # An independent packaged consumer must also recover an immutable result
     # using only runtime APIs and the installed executable.
     dir =
@@ -34,19 +45,29 @@ defmodule SubPortConsumer do
         "sub-consumer-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
       )
 
-    {:ok, handle} =
-      Sub.spawn(executable, args, lifetime: :recover, state_dir: dir, stdin: :closed)
+    {:ok, handle} = Sub.spawn(sort, [], lifetime: :recover, state_dir: dir)
 
     try do
+      {:ok, receipt} = Sub.write(handle, input)
+
+      {:ok, %{state: :written, written_bytes: written}} =
+        Sub.await_write(handle, receipt.op_id, 15_000)
+
+      true = written == byte_size(input)
+      :ok = Sub.detach(handle)
+      {:ok, %{phase: :running}} = Sub.attach(handle, state_dir: dir, owner: nil)
+      {:ok, _} = Sub.close_stdin(handle)
       {:ok, final} = Sub.wait(handle, timeout: 15_000)
       true = final.output_complete?
+      true = final.root_exit in [{:code, 0}, {:windows_code, 0}]
       {:confirmed, _} = final.cleanup
       :ok = Sub.detach(handle)
       {:ok, _} = Sub.attach(handle, state_dir: dir, owner: nil)
       {:ok, ^final} = Sub.wait(handle, timeout: 15_000)
       deadline = System.monotonic_time(:millisecond) + 15_000
-      {stdout, cursor} = collect(handle, 0, <<>>, deadline)
-      "consumer" = String.trim(stdout)
+      {stdout, cursor} = collect(handle, :stdout, 0, <<>>, deadline)
+      {<<>>, 0} = collect(handle, :stderr, 0, <<>>, deadline)
+      ["alpha", "zeta"] = String.split(stdout, ["\r\n", "\n"], trim: true)
       :ok = Sub.ack(handle, :stdout, cursor)
       :ok = Sub.forget(handle)
 
@@ -72,7 +93,7 @@ defmodule SubPortConsumer do
   end
 
   @doc "Run the same consumer checks inside an assembled OTP release."
-  def release_smoke! do
+  def release_smoke do
     # The release must use its own installed bytes, not a checkout's build priv.
     false = Code.ensure_loaded?(Mix)
     root = System.fetch_env!("RELEASE_ROOT") |> Path.expand()
@@ -90,16 +111,16 @@ defmodule SubPortConsumer do
     :ok
   end
 
-  defp collect(handle, cursor, acc, deadline) do
+  defp collect(handle, channel, cursor, acc, deadline) do
     remaining = deadline - System.monotonic_time(:millisecond)
     if remaining <= 0, do: raise("consumer output deadline")
-    {:ok, result} = Sub.read(handle, :stdout, cursor, timeout: remaining)
+    {:ok, result} = Sub.read(handle, channel, cursor, timeout: remaining)
     nil = result.gap
     data = acc <> result.data
     if byte_size(data) > 1024, do: raise("unexpected consumer output size")
 
     if result.eof?,
       do: {data, result.next_cursor},
-      else: collect(handle, result.next_cursor, data, deadline)
+      else: collect(handle, channel, result.next_cursor, data, deadline)
   end
 end

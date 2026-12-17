@@ -212,8 +212,9 @@ actual target, containment, terminal, filesystem, recovery and packaging
 qualification is required. macOS and the separately packaged NIF transport remain
 unavailable. Explicit `transport: :nif` fails; `:auto` selects the port.
 
-The standalone guides in the ExDoc menu are reserved for later documentation.
-Public API documentation is in `Sub` and the individual contract modules, such as
-`Sub.Contract.Handle`, `Sub.Contract.Result`, and `Sub.Contract.Status`.
+The guides in the ExDoc menu cover local setup, I/O, lifecycle, containment,
+platform behavior, recovery and development. Public API documentation is in
+`Sub` and the individual contract modules, such as `Sub.Contract.Handle`,
+`Sub.Contract.Result`, and `Sub.Contract.Status`.
 
 [Repository](https://github.com/nshkrdotcom/sub) · MIT license

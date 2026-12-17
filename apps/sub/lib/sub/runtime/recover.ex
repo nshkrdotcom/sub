@@ -29,6 +29,19 @@ defmodule Sub.Runtime.Recover do
       {:error,
        Error.new(:invalid_spec, :recover, :never, %{field: :state_dir, reason: :required})}
 
+  # A targeted native reply contains bootstrap material. Only the validated
+  # handle may leave this lookup, including on malformed or missing entries.
+  def lookup(dir, id) do
+    with {:ok, %{"entries" => [entry]}} when is_map(entry) <- inspect(dir, id),
+         {:ok, %Handle{id: ^id} = handle, _secret} <- identity(entry) do
+      {:ok, handle}
+    else
+      {:ok, %{"entries" => []}} -> {:error, Error.new(:not_found, :recover)}
+      {:error, _} = error -> error
+      _ -> {:error, Error.new(:protocol_mismatch, :recover, :never)}
+    end
+  end
+
   def identity(e) do
     with {:ok, <<_::128>> = namespace} <- decode(e["namespace_id"]),
          {:ok, <<_::128>> = id} <- decode(e["session_id"]),

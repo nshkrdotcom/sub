@@ -88,6 +88,54 @@ defmodule Sub.IOTest do
     assert result.output_complete?
   end
 
+  test "run preserves the full collection budget and cancels on additional output" do
+    assert {:error,
+            %Error{
+              code: :quota_exceeded,
+              detail: %{handle: h, output: %{stdout: "REA", stderr: <<>>}}
+            }} =
+             Sub.run(F.path(), ["hold-no-stdin"],
+               collection_bytes: 3,
+               cancel_plan: [kill: 0],
+               timeout: 10_000
+             )
+
+    on_exit(fn -> F.cleanup(h) end)
+
+    assert {:ok, %{termination_reason: :cancelled, cleanup: {:confirmed, _}}} =
+             Sub.wait(h, timeout: 10_000)
+
+    assert {:ok, %{streams: %{"stdout" => %{"ack" => "3"}}}} = Sub.status(h)
+  end
+
+  test "run succeeds when both streams end at the exact shared collection limit" do
+    assert {:ok, result, %{stdout: stdout, stderr: stderr}} =
+             Sub.run(F.path(), ["flood", "64"], collection_bytes: 128)
+
+    assert {:ok, h} = Sub.lookup(result.id)
+    on_exit(fn -> F.cleanup(h) end)
+    assert stdout == :binary.copy("o", 64)
+    assert stderr == :binary.copy("e", 64)
+    assert result.output_complete?
+  end
+
+  test "run timeout returns a handle without cancelling unless requested" do
+    assert {:error, %Error{code: :timeout, detail: %{handle: h, output: _}}} =
+             Sub.run(F.path(), ["hold-no-stdin"], timeout: 50, cancel_plan: [kill: 0])
+
+    on_exit(fn -> F.cleanup(h) end)
+    assert {:ok, %{phase: :running}} = Sub.status(h)
+    assert {:ok, _} = Sub.cancel(h)
+    assert {:ok, %{termination_reason: :cancelled}} = Sub.wait(h, timeout: 10_000)
+
+    id = :crypto.strong_rand_bytes(16)
+
+    assert {:error, %Error{code: :invalid_spec}} =
+             Sub.run(F.path(), ["exit", "0"], session_id: id, cancel_on_timeout: :invalid)
+
+    assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+  end
+
   test "cancellation drains a saturated blocking spool without requiring ACK" do
     h =
       F.session(["blocked-output"],

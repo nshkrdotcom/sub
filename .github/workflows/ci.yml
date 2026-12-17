@@ -78,7 +78,7 @@ jobs:
         shell: pwsh
         run: |
           $release = if ($IsWindows) { '.\_build\prod\rel\sub_port_consumer\bin\sub_port_consumer.bat' } else { './_build/prod/rel/sub_port_consumer/bin/sub_port_consumer' }
-          & $release eval 'SubPortConsumer.release_smoke!()'
+          & $release eval 'SubPortConsumer.release_smoke'
           if ($LASTEXITCODE -ne 0) { throw "Independent consumer release failed: $LASTEXITCODE" }
       - name: Companion dependency isolation
         working-directory: apps/sub_nif

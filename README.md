@@ -73,7 +73,7 @@ mix test --warnings-as-errors
 
 In the same project, build a production `mix release` with `MIX_ENV=prod` and
 `SUB_NATIVE_MODE=source`. Run its `sub_port_consumer` launcher (the `.bat` launcher
-on Windows) with `eval 'SubPortConsumer.release_smoke!()'` to exercise the installed
+on Windows) with `eval 'SubPortConsumer.release_smoke'` to exercise the installed
 runtime without Mix. The independent project has its own dependency lock and
 build directory. These checks are for local source integration, not a signed
 release or compiler-free package acceptance.

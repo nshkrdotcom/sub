@@ -187,7 +187,18 @@ defmodule Sub do
   @doc "Reconcile and attach to native recovery records without launching a child; `read_only: true` inspects without attachment or expiry reclamation."
   @spec recover(keyword()) :: outcome(RecoveryReport.t())
   def recover(opts \\ []), do: Runtime.recover(opts)
-  @doc "Read both captured streams and await finalization with a bounded collection budget."
+
+  @doc """
+  Read both captured streams and await finalization with a bounded collection budget.
+
+  Stdin defaults to closed. Use `spawn/3` for interactive input. The collection
+  limit is shared by stdout and stderr (16 MiB by default). An exact-limit result
+  can succeed; additional output requests cancellation and returns `:quota_exceeded`.
+  A collection timeout does not cancel unless `cancel_on_timeout: true` is set.
+  Errors after spawn include the handle and partial output in the error's `detail` field.
+  A failed ACK can leave some returned bytes unacknowledged; reconcile the native
+  cursor before resuming consumption. A nonzero child exit is a result, not an API error.
+  """
   @spec run(binary(), [binary()], keyword()) :: {:ok, Result.t(), map()} | {:error, error()}
   def run(executable, args, opts \\ []) do
     {run_opts, spawn_opts} =
@@ -197,7 +208,8 @@ defmodule Sub do
     timeout = Keyword.get(run_opts, :timeout, 30_000)
 
     if is_integer(budget) and budget > 0 and budget <= 64 * 1024 * 1024 and
-         valid_timeout?(timeout) and Keyword.get(spawn_opts, :io, :pipes) == :pipes do
+         valid_timeout?(timeout) and is_boolean(Keyword.get(run_opts, :cancel_on_timeout, false)) and
+         Keyword.get(spawn_opts, :io, :pipes) == :pipes do
       with {:ok, h} <- spawn(executable, args, Keyword.put_new(spawn_opts, :stdin, :closed)) do
         channels =
           Enum.filter([:stdout, :stderr], &(Keyword.get(spawn_opts, &1, :capture) == :capture))
@@ -231,9 +243,13 @@ defmodule Sub do
         Enum.reduce_while(states, {:ok, states, out, count, false}, fn {channel, {cursor, chunks}},
                                                                        {:ok, current, finished, n,
                                                                         progress} ->
+          # At the exact budget, probe one byte to distinguish EOF from overflow.
+          # Never discard an entire delivered frame merely because it crossed the limit.
+          credit = max(1, min(65_536, budget - n))
+
           case Runtime.call(
                  h,
-                 {:read_once, channel, cursor, 65_536},
+                 {:read_once, channel, cursor, credit},
                  min(5000, finite_remaining(d))
                ) do
             {:ok, %ReadResult{eof?: true}} ->
@@ -248,14 +264,16 @@ defmodule Sub do
               if n + byte_size(data) > budget do
                 {:halt, {:error, Error.new(:quota_exceeded, :run), partial(current, finished)}}
               else
-                case ack(h, channel, next) do
+                # Keep the bytes even when ACK's outcome is uncertain. The
+                # durable cursor may have advanced before the reply was lost.
+                updated = Map.put(current, channel, {next, [data | chunks]})
+
+                case collection_ack(h, channel, next, d) do
                   :ok ->
-                    {:cont,
-                     {:ok, Map.put(current, channel, {next, [data | chunks]}), finished,
-                      n + byte_size(data), true}}
+                    {:cont, {:ok, updated, finished, n + byte_size(data), true}}
 
                   {:error, e} ->
-                    {:halt, {:error, e, partial(current, finished)}}
+                    {:halt, {:error, e, partial(updated, finished)}}
                 end
               end
 
@@ -276,6 +294,12 @@ defmodule Sub do
           error
       end
     end
+  end
+
+  defp collection_ack(h, channel, cursor, d) do
+    if remaining(d) == 0,
+      do: {:error, Error.new(:timeout, :run, :reconcile)},
+      else: Runtime.call(h, {:ack, channel, cursor}, min(5000, finite_remaining(d)))
   end
 
   defp partial(states, out),
