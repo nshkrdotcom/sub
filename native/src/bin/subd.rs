@@ -1,5 +1,4 @@
-//! One executable. Until the registered startup gate, expose only version and
-//! a diagnostic wire validation command; never simulate a running guardian.
+//! One executable. Direct startup uses the production SP1 transport.
 use futures_util::{SinkExt, TryStreamExt};
 use std::{
     io::{self, Read, Write},
@@ -11,10 +10,10 @@ use sub_native::{
 };
 use tokio::{runtime::Builder, time::timeout};
 
-fn version(receipt: bool) -> io::Result<()> {
+fn line(value: &str, receipt: bool) -> io::Result<()> {
     {
         let mut out = io::stdout().lock();
-        writeln!(out, "subd {} protocol 1.0", env!("CARGO_PKG_VERSION"))?;
+        writeln!(out, "{value}")?;
         out.flush()?;
     }
     if receipt {
@@ -69,8 +68,30 @@ fn main() -> io::Result<()> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["version"] => version(false),
-        ["version", "--await-receipt"] => version(true),
+        ["version"] | ["version", "--await-receipt"] => line(
+            concat!("subd ", env!("CARGO_PKG_VERSION"), " protocol 1.0"),
+            args.len() == 2,
+        ),
+        ["vm-identity", pid] | ["vm-identity", pid, "--await-receipt"] => line(
+            &sub_native::startup::vm_identity(pid.parse().map_err(|_| invalid())?)?,
+            args.len() == 3,
+        ),
+        ["probe"] | ["probe", "--await-receipt"] => line(
+            &sub_native::startup::capabilities().to_string(),
+            args.len() == 2,
+        ),
+        ["direct", namespace, session, incarnation, pid, identity] => Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(sub_native::startup::direct(
+                [
+                    namespace.to_string(),
+                    session.to_string(),
+                    incarnation.to_string(),
+                ],
+                pid.parse().map_err(|_| invalid())?,
+                identity,
+            )),
         ["wire-check", count] => wire_check(
             count
                 .parse::<u16>()

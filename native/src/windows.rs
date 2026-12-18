@@ -4,7 +4,7 @@ use crate::lifecycle::Population;
 use std::{
     fs::File,
     io,
-    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     process::ExitStatus,
     ptr::{null, null_mut},
 };
@@ -21,6 +21,23 @@ use windows_sys::Win32::System::{
 struct Watch {
     wait: PTP_WAIT,
     ready: Box<Notify>,
+}
+impl Watch {
+    fn new() -> io::Result<Self> {
+        let ready = Box::new(Notify::new());
+        // SAFETY: stable callback context until Watch disarms and drains the wait.
+        let wait = unsafe {
+            CreateThreadpoolWait(
+                Some(exited),
+                std::ptr::from_ref(&*ready).cast_mut().cast(),
+                null(),
+            )
+        };
+        if wait == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { wait, ready })
+    }
 }
 impl Drop for Watch {
     fn drop(&mut self) {
@@ -62,29 +79,27 @@ impl Root {
     }
 
     fn spawn(mut command: Command, options: SpawnOptions<'_>) -> io::Result<Self> {
-        let ready = Box::new(Notify::new());
-        // SAFETY: stable callback context until Watch disarms and drains the wait.
-        let wait = unsafe {
-            CreateThreadpoolWait(
-                Some(exited),
-                std::ptr::from_ref(&*ready).cast_mut().cast(),
-                null(),
-            )
-        };
-        if wait == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let watch = Watch { wait, ready };
+        let watch = Watch::new()?;
         let job = Job::create()?;
         job.set_kill_on_close(true)?;
         let process = command.spawn_with(options.job(&job))?;
         // SAFETY: process outlives the single registration, including on early drop.
-        unsafe { SetThreadpoolWait(wait, process.as_handle().as_raw_handle(), null()) }
+        unsafe { SetThreadpoolWait(watch.wait, process.as_handle().as_raw_handle(), null()) }
         Ok(Self {
             watch,
             process,
             job,
         })
+    }
+
+    pub(crate) fn pid(&self) -> io::Result<u32> {
+        // SAFETY: the owned process handle stays live during the query.
+        let pid = unsafe { GetProcessId(self.process.as_handle().as_raw_handle()) };
+        if pid == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(pid)
+        }
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -136,5 +151,88 @@ impl Root {
 impl AsHandle for Root {
     fn as_handle(&self) -> BorrowedHandle<'_> {
         self.process.as_handle()
+    }
+}
+
+fn vm_handle(pid: u32) -> io::Result<OwnedHandle> {
+    if pid == 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: transfer a successful, non-inheritable handle exactly once.
+    unsafe {
+        let h = OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(OwnedHandle::from_raw_handle(h))
+        }
+    }
+}
+fn identity(handle: &OwnedHandle) -> io::Result<String> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: all four outputs are writable, and the handle remains live.
+    if unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)).to_string())
+}
+fn vm_dead(handle: &OwnedHandle) -> io::Result<bool> {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    // SAFETY: the pinned handle is valid for the entire nonblocking wait.
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+pub fn vm_identity(pid: u32) -> io::Result<String> {
+    let handle = vm_handle(pid)?;
+    if vm_dead(&handle)? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    identity(&handle)
+}
+pub(crate) fn vm_watch_available() -> bool {
+    vm_handle(std::process::id()).is_ok()
+}
+
+pub(crate) struct VmWatch {
+    watch: Watch,
+    handle: OwnedHandle,
+}
+impl VmWatch {
+    pub(crate) fn open(pid: u32, expected: &str) -> io::Result<Self> {
+        let handle = vm_handle(pid)?;
+        let watch = Watch::new()?;
+        let this = Self { watch, handle };
+        if identity(&this.handle)? != expected || this.dead()? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // SAFETY: field order drains the registration before closing its handle.
+        unsafe { SetThreadpoolWait(this.watch.wait, this.handle.as_raw_handle(), null()) };
+        Ok(this)
+    }
+    pub(crate) fn dead(&self) -> io::Result<bool> {
+        vm_dead(&self.handle)
+    }
+    pub(crate) async fn wait(&self) -> io::Result<()> {
+        if !self.dead()? {
+            self.watch.ready.notified().await;
+        }
+        Ok(())
     }
 }

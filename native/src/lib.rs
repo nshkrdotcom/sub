@@ -88,6 +88,7 @@ pub mod lifecycle;
 pub mod linux;
 pub mod retention;
 pub mod spec;
+pub mod startup;
 #[cfg(windows)]
 pub mod windows;
 pub mod wire;

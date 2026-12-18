@@ -31,3 +31,6 @@ jobs:
       - run: cargo build --release --locked --bin subd
       - run: mix format --check-formatted tests/wire.exs
       - run: elixir tests/wire.exs target/release/subd${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: cargo build --release --locked --example startup_fixture
+      - run: mix format --check-formatted tests/startup.exs
+      - run: elixir tests/startup.exs target/release/subd${{ runner.os == 'Windows' && '.exe' || '' }} target/release/examples/startup_fixture${{ runner.os == 'Windows' && '.exe' || '' }}
