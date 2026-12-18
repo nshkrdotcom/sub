@@ -72,7 +72,22 @@ async fn input() -> io::Result<(impl AsyncWrite + Unpin, File)> {
     let (w, r) = tokio::net::unix::pipe::pipe()?;
     Ok((w, r.into_blocking_fd()?.into()))
 }
+fn image(mode: &str) -> io::Result<std::path::PathBuf> {
+    let mut path = env::current_exe()?;
+    if mode == "missing" {
+        path.push("impossible-child");
+    }
+    Ok(path)
+}
 fn child(mode: &str) -> E {
+    if mode == "tail" {
+        io::stdout().write_all(&std::process::id().to_le_bytes())?;
+        io::stdout().flush()?;
+        let mut token = [0];
+        io::stdin().read_exact(&mut token)?;
+        assert_eq!(token, [42]);
+        return io::stdout().write_all(b"!");
+    }
     if mode == "tree" || mode == "leaf" {
         io::stdout().write_all(&std::process::id().to_le_bytes())?;
         io::stdout().flush()?;
@@ -89,6 +104,11 @@ fn child(mode: &str) -> E {
         let mut bytes = vec![0; 16 * BLOCK];
         io::stdin().read_exact(&mut bytes)?;
         assert!(bytes.iter().all(|b| *b == 3));
+        // Deliberate orphan. The independent subreaper or Job owns its remaining lifetime.
+        let _tail = std::process::Command::new(env::current_exe()?)
+            .arg("tail")
+            .spawn()?;
+        std::process::exit(0);
     } else {
         io::stdout().write_all(b"!")?;
         io::stdout().flush()?;
@@ -104,7 +124,12 @@ async fn exercise(mode: &str) -> E {
     let (mut sentinel, extra) = output().await?;
     #[cfg(windows)]
     windows::inherit(&extra)?;
-    let held = w.try_clone()?;
+    if mode == "missing" {
+        assert!(Root::launch(mode, [r, w, e]).is_err());
+        assert_eq!(out.read(&mut [0; 1]).await?, 0);
+        assert_eq!(err.read(&mut [0; 1]).await?, 0);
+        return Ok(());
+    }
     let mut child = Root::launch(mode, [r, w, e])?;
     #[cfg(windows)]
     {
@@ -124,10 +149,18 @@ async fn exercise(mode: &str) -> E {
         assert!(a.iter().all(|b| *b == 1) && b.iter().all(|b| *b == 2));
         println!("exchange complete");
         assert!(child.success().await?);
+        let tail = out.read_u32_le().await?;
+        #[cfg(windows)]
+        let witness = windows::observe(tail)?;
         assert!(timeout(WAIT, out.read_u8()).await.is_err());
-        drop(held);
+        input.write_u8(42).await?;
+        assert_eq!(out.read_u8().await?, b'!');
+        #[cfg(windows)]
+        windows::wait(&[witness])?;
+        #[cfg(target_os = "linux")]
+        linux::reap_tail(tail)?;
         assert_eq!(out.read(&mut [0; 1]).await?, 0);
-        println!("1 MiB per stream verified; root observed before held stdout EOF");
+        println!("1 MiB per stream verified; root observed before descendant reply and EOF");
     } else {
         assert_eq!(out.read_u8().await?, b'!');
         assert!(timeout(WAIT, child.success()).await.is_err());
@@ -157,7 +190,7 @@ async fn exercise(mode: &str) -> E {
         assert!(count < 256);
         child.terminate()?;
         assert!(!child.success().await?);
-        drop(held);
+
         println!(
             "blocked stdin after {count} accepted chunks, both reads idle; timer and root kill/wait progressed"
         );
@@ -185,7 +218,10 @@ fn witness(delegated: bool) -> E {
     owner.kill()?;
     assert!(!owner.wait()?.success());
     #[cfg(windows)]
-    windows::verify_death(witnesses)?;
+    {
+        windows::wait(&witnesses)?;
+        println!("abrupt launcher death closed the Job and both processes exited");
+    }
     #[cfg(target_os = "linux")]
     linux::cleanup(root, leaf_pid, leaf)?;
     Ok(())
@@ -206,7 +242,7 @@ async fn owner() -> E {
 fn main() -> E {
     let arg = env::args().nth(1);
     match arg.as_deref() {
-        Some("leaf" | "tree" | "stall" | "flood") => return child(&arg.unwrap()),
+        Some("tail" | "leaf" | "tree" | "stall" | "flood") => return child(&arg.unwrap()),
         Some("owner") => (),
         _ => witness(arg.as_deref() == Some("--delegated"))?,
     }
@@ -217,7 +253,7 @@ fn main() -> E {
             if arg.as_deref() == Some("owner") {
                 return timeout(Duration::from_secs(6), owner()).await?;
             }
-            for mode in ["flood", "stall"] {
+            for mode in ["missing", "flood", "stall"] {
                 timeout(Duration::from_secs(5), exercise(mode)).await??;
             }
             Ok(())

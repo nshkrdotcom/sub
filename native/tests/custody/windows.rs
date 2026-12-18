@@ -1,5 +1,4 @@
 use std::{
-    env,
     fs::File,
     io,
     mem::{size_of, size_of_val},
@@ -64,7 +63,7 @@ impl Root {
     pub(super) fn launch(mode: &str, stdio: [File; 3]) -> io::Result<Self> {
         // Only the fixture itself and a fixed token. No shell or general argument encoder.
         assert!(mode.bytes().all(|b| b.is_ascii_lowercase()));
-        let exe: Vec<_> = env::current_exe()?
+        let exe: Vec<_> = super::image(mode)?
             .as_os_str()
             .encode_wide()
             .chain([0])
@@ -207,13 +206,13 @@ pub(super) fn observe(pid: u32) -> io::Result<OwnedHandle> {
         Ok(h)
     }
 }
-pub(super) fn verify_death(handles: [OwnedHandle; 2]) -> io::Result<()> {
+pub(super) fn wait<const N: usize>(handles: &[OwnedHandle; N]) -> io::Result<()> {
     let raw = handles.each_ref().map(AsRawHandle::as_raw_handle);
-    // SAFETY: this independent witness owns both handles for the entire finite wait.
+    // SAFETY: this independent witness owns all handles for the entire finite wait.
     assert_eq!(
-        unsafe { WaitForMultipleObjects(2, raw.as_ptr(), 1, 3000) },
+        unsafe { WaitForMultipleObjects(N as u32, raw.as_ptr(), 1, 3000) },
         WAIT_OBJECT_0
     );
-    println!("abrupt launcher death closed the Job and both processes exited");
+
     Ok(())
 }

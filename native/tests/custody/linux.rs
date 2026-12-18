@@ -5,7 +5,7 @@ use tokio::process::{Child, Command};
 pub(super) struct Root(Child);
 impl Root {
     pub(super) fn launch(mode: &str, [input, out, err]: [File; 3]) -> io::Result<Self> {
-        let mut cmd = Command::new(env::current_exe()?);
+        let mut cmd = Command::new(super::image(mode)?);
         cmd.arg(mode)
             .stdin(input)
             .stdout(out)
@@ -27,10 +27,10 @@ impl Root {
         // Check for loss of the creating process before the death signal was armed.
         unsafe {
             cmd.as_std_mut().pre_exec(move || {
-                if let Some(fd) = &membership {
-                    if rustix::io::write(fd, b"0")? != 1 {
-                        return Err(rustix::io::Errno::IO.into());
-                    }
+                if let Some(fd) = &membership
+                    && rustix::io::write(fd, b"0")? != 1
+                {
+                    return Err(rustix::io::Errno::IO.into());
                 }
                 process::set_parent_process_death_signal(Some(Signal::KILL))?;
                 if process::getppid() != Some(owner) {
@@ -140,5 +140,14 @@ pub(super) fn cleanup(root: u32, child: u32, leaf: Option<PathBuf>) -> io::Resul
             "parent death killed root only; external witness terminated remaining group and reaped orphan"
         );
     }
+    Ok(())
+}
+pub(super) fn reap_tail(id: u32) -> io::Result<()> {
+    let (_, status) = waitpid(
+        Some(Pid::from_raw(id as i32).unwrap()),
+        WaitOptions::empty(),
+    )?
+    .unwrap();
+    assert_eq!(status.exit_status(), Some(0));
     Ok(())
 }

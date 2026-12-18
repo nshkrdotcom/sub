@@ -21,6 +21,23 @@ starts real helper processes, verifies exact packet contents and checks shutdown
 Its echo and empty termination packet are test-only. The example does not
 authenticate or interpret Sub session frames.
 
+### Workload custody experiment
+
+The [custody integration target](native/tests/custody) runs during cargo test.
+It launches only itself. An independent witness kills the launcher and observes
+the root and descendant. Windows uses a kill-on-close Job. Linux uses a parent
+death signal for the root. The witness must clean up surviving descendants.
+The target also tests real pipe saturation, launch rejection and a descendant
+that replies after root exit. This branch exposes no workload API.
+
+For the separate Linux cgroup v2 case, run from native in a systemd user session
+with delegation enabled. This creates a fresh child cgroup inside a transient
+service and requires explicit cleanup by the witness.
+
+```sh
+systemd-run --user --pipe --wait --collect --working-directory="$PWD" -p Delegate=yes -p RuntimeMaxSec=45s --setenv=PATH="$PATH" "$(command -v cargo)" test --offline --locked --test custody -- --delegated
+```
+
 ### Run the transport checks
 
 Use Rust 1.98.0 and Elixir 1.20.5 compiled for OTP 29 with OTP 29.1.2.
