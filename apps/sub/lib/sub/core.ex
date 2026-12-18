@@ -4,6 +4,7 @@ defmodule Sub.Core do
   alias Sub.Core.Validate
   defdelegate validate(executable, args, opts, context), to: Validate
   defdelegate capacity(config), to: Validate
+  defdelegate operation(op), to: Validate
   defdelegate client(config), to: Sub.Core.Client, as: :new
   defdelegate client_step(state, input, facts), to: Sub.Core.Client, as: :step
 end

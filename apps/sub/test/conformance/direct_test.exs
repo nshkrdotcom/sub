@@ -81,6 +81,138 @@ defmodule Sub.DirectTest do
     forget(h)
   end
 
+  @tag :tmp_dir
+  test "unclaimed caller death cannot strand admission slots or transfer a stale token", %{
+    fixture: fixture,
+    dir: dir
+  } do
+    h = spawn!(fixture, dir, "hold", "lost-credit")
+    {pid, table} = admission(h)
+    stale = make_ref()
+    parent = self()
+
+    # Deterministically stop the submitter after the atomic insert, before
+    # notification. This is the formerly unrecoverable counter increment gap.
+    {caller, ref} =
+      spawn_monitor(fn ->
+        for slot <- 1..60 do
+          true = :ets.insert_new(table, {slot, stale, self(), now() + 15_000, :status})
+        end
+
+        send(parent, :reserved)
+
+        receive do
+          :never -> :ok
+        after
+          18_000 -> :ok
+        end
+      end)
+
+    assert_receive :reserved, 5000
+    Process.exit(caller, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^caller, :killed}, 5000
+    assert :ets.info(table, :size) == 60
+    assert {:ok, %Status{}} = Sub.status(h)
+    :sys.get_state(pid)
+    assert :ets.info(table, :size) == 0
+
+    # A delayed notification for a reaped slot may not acquire its replacement.
+    token = make_ref()
+    true = :ets.insert_new(table, {1, token, self(), now() + 5000, :status})
+
+    assert {:error, %Error{code: :timeout, retry: :safe}} =
+             GenServer.call(pid, {:admitted, 1, stale})
+
+    assert [{1, ^token, _, _, :status}] = :ets.lookup(table, 1)
+    assert {:ok, %Status{}} = GenServer.call(pid, {:admitted, 1, token})
+    :sys.get_state(pid)
+    assert :ets.info(table, :size) == 0
+
+    assert {:ok, _} = Sub.kill(h)
+    assert {:ok, %Result{}} = Sub.wait(h, timeout: 10_000)
+    forget(h)
+  end
+
+  @tag :tmp_dir
+  test "full ordinary admission cannot starve cancellation and dead parked callers release", %{
+    fixture: fixture,
+    dir: dir
+  } do
+    h = spawn!(fixture, dir, "hold", "full-admission")
+    {pid, table} = admission(h)
+    tasks = for _ <- 1..60, do: Task.async(fn -> Sub.wait(h, timeout: 15_000) end)
+    parked(pid, 60, now() + 5000)
+    assert :ets.info(table, :size) == 60
+    assert {:error, %Error{code: :busy, retry: :safe}} = Sub.status(h)
+
+    # Kill a caller after actor admission, not just before the notification.
+    [dead | live] = tasks
+    Process.unlink(dead.pid)
+    Process.exit(dead.pid, :kill)
+    dead_ref = dead.ref
+    assert_receive {:DOWN, ^dead_ref, :process, _, :killed}, 5000
+    parked(pid, 59, now() + 5000)
+    replacement = Task.async(fn -> Sub.wait(h, timeout: 15_000) end)
+    parked(pid, 60, now() + 5000)
+    assert :ets.info(table, :size) == 60
+
+    # Fill the three progress slots without delivering notifications. Even
+    # under that pressure the stop-only slot remains available.
+    {blocked, ref} =
+      spawn_monitor(fn ->
+        for slot <- 61..63 do
+          true = :ets.insert_new(table, {slot, make_ref(), self(), now() + 15_000, :forget})
+        end
+
+        receive do
+          :never -> :ok
+        after
+          18_000 -> :ok
+        end
+      end)
+
+    try do
+      await_size(table, 63, now() + 5000)
+      assert {:error, %Error{code: :busy}} = Sub.forget(h)
+      assert {:ok, _} = Sub.cancel(h, timeout: 5000)
+
+      for result <- Task.await_many([replacement | live], 15_000) do
+        assert {:ok, %Result{termination_reason: :cancelled}} = result
+      end
+    after
+      Process.exit(blocked, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^blocked, :killed}, 5000
+    end
+
+    assert {:ok, %Status{final: %Result{}}} = Sub.status(h)
+    :sys.get_state(pid)
+    assert :ets.info(table, :size) == 0
+    forget(h)
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+
+  defp admission(h) do
+    [{pid, {^h, table}}] = Registry.lookup(Sub.Runtime.Registry, {h.namespace, h.id})
+    {pid, table}
+  end
+
+  defp parked(pid, count, deadline) do
+    if map_size(:sys.get_state(pid).client.waiting) != count do
+      assert now() < deadline
+      Process.sleep(10)
+      parked(pid, count, deadline)
+    end
+  end
+
+  defp await_size(table, size, deadline) do
+    if :ets.info(table, :size) != size do
+      assert now() < deadline
+      Process.sleep(10)
+      await_size(table, size, deadline)
+    end
+  end
+
   defp spawn!(fixture, dir, mode, marker, opts \\ []) do
     env = %{"SUB_STARTUP_TOKEN" => "public-session"}
 

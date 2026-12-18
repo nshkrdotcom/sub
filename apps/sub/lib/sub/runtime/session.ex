@@ -5,16 +5,88 @@ defmodule Sub.Runtime.Session do
   alias Sub.Core
   alias Sub.Runtime.{Effects, Namespace}
   @registry Sub.Runtime.Registry
+  @ordinary_slots 1..60
+  @progress_slots 61..63
+  @stop_slot 64
+
+  # Each slot is either an unclaimed request {slot, token, caller, deadline, op}
+  # or an actor-owned reservation {slot, token}. Only the session removes rows.
+  # The mailbox carries tokens, not request payloads. A dead submitter cannot
+  # strand an anonymous credit: the next demand can reap its unclaimed row.
+  def submit(pid, table, op, timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    token = make_ref()
+    slots = slots_for(op)
+
+    slot = reserve_slot(table, slots, token, deadline, op)
+
+    slot =
+      if is_nil(slot) and reclaimable(table) != [] do
+        :ok = GenServer.call(pid, :reap_admission, remaining(deadline))
+        reserve_slot(table, slots, token, deadline, op)
+      else
+        slot
+      end
+
+    if slot do
+      GenServer.call(pid, {:admitted, slot, token}, remaining(deadline))
+    else
+      {:error, Error.new(:busy, :request, :safe)}
+    end
+  rescue
+    ArgumentError -> {:error, Error.new(:guardian_lost, :request, :reconcile)}
+  catch
+    :exit, {:timeout, _} -> {:error, Error.new(:timeout, :request, :reconcile)}
+    :exit, _ -> {:error, Error.new(:guardian_lost, :request, :reconcile)}
+  end
+
+  defp remaining(deadline), do: max(1, deadline - System.monotonic_time(:millisecond) + 1000)
+
+  defp reserve_slot(table, slots, token, deadline, op) do
+    Enum.find(slots, fn slot ->
+      :ets.insert_new(table, {slot, token, self(), deadline, op})
+    end)
+  end
+
+  # Keep one stop-only slot even if both ordinary and progress calls fill up.
+  # Progress calls can also use ordinary capacity, but never the stop slot.
+  defp slots_for({:control, _, _}), do: [@stop_slot | Enum.to_list(1..63)]
+
+  defp slots_for(op) do
+    if progress?(op),
+      do: Enum.to_list(@progress_slots) ++ Enum.to_list(@ordinary_slots),
+      else: @ordinary_slots
+  end
+
+  defp progress?({:ack, _, _}), do: true
+  defp progress?({:ack_monitor, _, _}), do: true
+  defp progress?({:demonitor, _}), do: true
+  defp progress?({:close_stdin, _}), do: true
+  defp progress?(:forget), do: true
+  defp progress?(_), do: false
+
+  defp reclaimable(table) do
+    now = System.monotonic_time(:millisecond)
+
+    # Project metadata only; do not copy unclaimed binary payloads into the actor.
+    for [slot, caller, deadline] <- :ets.match(table, {:"$1", :_, :"$2", :"$3", :_}),
+        deadline <= now or not Process.alive?(caller),
+        do: slot
+  end
+
+  defp reap(table) do
+    Enum.each(reclaimable(table), &:ets.delete(table, &1))
+  end
 
   def start_link(config), do: GenServer.start_link(__MODULE__, config)
 
   @impl true
   def init(config) do
     handle = config.handle
-    counter = :atomics.new(1, signed: false)
+    admission = :ets.new(:sub_admission, [:set, :public, write_concurrency: true])
 
     with {:ok, _} <-
-           Registry.register(@registry, {handle.namespace, handle.id}, {handle, counter}),
+           Registry.register(@registry, {handle.namespace, handle.id}, {handle, admission}),
          :ok <- reserve(config) do
       worker = Effects.start_link(self(), Map.drop(config, [:spec]))
 
@@ -28,7 +100,7 @@ defmodule Sub.Runtime.Session do
       {:ok,
        %{
          client: Core.client(config),
-         counter: counter,
+         admission: admission,
          worker: worker,
          spec_digest: config.spec_digest,
          start_deadline: config.start_deadline,
@@ -50,18 +122,41 @@ defmodule Sub.Runtime.Session do
     do: Namespace.reserve(self(), spec.native.output_bytes)
 
   @impl true
-  def handle_call({:admitted, :start, _}, _from, %{startup_timer: nil} = s) do
-    :atomics.sub(s.counter, 1, 1)
+  def handle_call(:reap_admission, _from, s) do
+    reap(s.admission)
+    {:reply, :ok, s}
+  end
+
+  def handle_call({:admitted, slot, token}, {caller, _} = from, s) do
+    reap(s.admission)
+
+    case :ets.lookup(s.admission, slot) do
+      [{^slot, ^token, ^caller, deadline, op}] ->
+        if deadline > System.monotonic_time(:millisecond) and Process.alive?(caller) do
+          :ets.insert(s.admission, {slot, token})
+          admit(s, from, slot, op, deadline)
+        else
+          :ets.delete(s.admission, slot)
+          {:reply, {:error, Error.new(:timeout, :request, :safe)}, s}
+        end
+
+      _ ->
+        {:reply, {:error, Error.new(:timeout, :request, :safe)}, s}
+    end
+  end
+
+  defp admit(%{startup_timer: nil} = s, _from, slot, :start, _deadline) do
+    :ets.delete(s.admission, slot)
     {:reply, {:error, Error.new(:session_exists, :start)}, s}
   end
 
-  def handle_call({:admitted, op, _}, _from, %{startup_timer: timer} = s)
-      when op != :start and not is_nil(timer) do
-    :atomics.sub(s.counter, 1, 1)
+  defp admit(%{startup_timer: timer} = s, _from, slot, op, _deadline)
+       when op != :start and not is_nil(timer) do
+    :ets.delete(s.admission, slot)
     {:reply, {:error, Error.new(:busy, :start, :safe)}, s}
   end
 
-  def handle_call({:admitted, op, deadline}, {caller, _} = from, s) do
+  defp admit(s, {caller, _} = from, slot, op, deadline) do
     {s, deadline} =
       if op == :start and s.startup_timer do
         Process.cancel_timer(s.startup_timer)
@@ -82,6 +177,7 @@ defmodule Sub.Runtime.Session do
 
     record = %{
       from: from,
+      slot: slot,
       mon: mon,
       timer: timer,
       operation: operation_name(op),
@@ -247,7 +343,7 @@ defmodule Sub.Runtime.Session do
       %{^id => %{from: from} = record} when not is_nil(from) ->
         GenServer.reply(from, result)
 
-        if record.operation not in [:read, :read_once, :write, :ack, :op_status, :status] do
+        if record.operation not in [:read, :write, :ack, :op_status, :status] do
           :telemetry.execute(
             [:sub, :operation, :stop],
             %{duration: System.monotonic_time() - record.started},
@@ -275,7 +371,7 @@ defmodule Sub.Runtime.Session do
 
       {record, calls} ->
         Process.cancel_timer(record.timer)
-        :atomics.sub(s.counter, 1, 1)
+        :ets.delete(s.admission, record.slot)
         unwatch(%{s | calls: calls}, record.mon)
     end
   end

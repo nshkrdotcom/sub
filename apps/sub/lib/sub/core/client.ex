@@ -81,7 +81,7 @@ defmodule Sub.Core.Client do
           sent?: false
         }
 
-        {%{s | queue: s.queue ++ [call]}, []}
+        {%{s | queue: enqueue(s.queue, call)}, []}
     end
   end
 
@@ -230,6 +230,16 @@ defmodule Sub.Core.Client do
     {%{s | monitors: monitors}, effects}
   end
 
+  # Stop intent may pass queued observation and input work, but never interrupts
+  # the one correlated native operation already in flight. Write/close order
+  # is unchanged, and repeated controls remain in arrival order.
+  defp enqueue(queue, %{op: {:control, _, _}} = call) do
+    {controls, rest} = Enum.split_while(queue, &match?({:control, _, _}, &1.op))
+    controls ++ [call | rest]
+  end
+
+  defp enqueue(queue, call), do: queue ++ [call]
+
   defp pump(%{stopping?: true} = s, _), do: {s, []}
   defp pump(%{active: active} = s, _) when not is_nil(active), do: {s, []}
   defp pump(%{flight: flight} = s, _) when not is_nil(flight), do: {s, []}
@@ -300,17 +310,11 @@ defmodule Sub.Core.Client do
   defp command(s, {:attach, opts}, f) do
     owner = Keyword.get(opts, :owner, s.active.caller)
 
-    cond do
-      not (is_pid(owner) or is_nil(owner)) or
-          Enum.any?(Keyword.keys(opts), &(&1 not in [:owner, :timeout])) ->
-        finish(s, error(:invalid_spec, :attach), f)
-
-      s.connection != nil ->
-        {s, effects} = adopt(s, owner)
-        prepend(request(s, :snapshot, %{}, {:status, :public}, :observe, f), effects)
-
-      true ->
-        finish(s, error(:guardian_lost, :attach), f)
+    if s.connection do
+      {s, effects} = adopt(s, owner)
+      prepend(request(s, :snapshot, %{}, {:status, :public}, :observe, f), effects)
+    else
+      finish(s, error(:guardian_lost, :attach), f)
     end
   end
 
@@ -350,54 +354,39 @@ defmodule Sub.Core.Client do
   defp command(s, {:write, bytes, opts}, f) do
     op = Keyword.get(opts, :op_id, s.active.op_id)
 
-    if is_binary(bytes) and byte_size(bytes) in 1..65_536 and match?(<<_::128>>, op),
-      do: request(s, :snapshot, %{}, {:write_offset, op, bytes, opts}, :observe, f),
-      else: finish(s, error(:invalid_spec, :write), f)
+    request(s, :snapshot, %{}, {:write_offset, op, bytes, opts}, :observe, f)
   end
 
   defp command(s, {:close_stdin, opts}, f) do
     op = Keyword.get(opts, :op_id, s.active.op_id)
 
-    if match?(<<_::128>>, op),
-      do: request(s, :close_stdin, %{op_id: hex(op)}, :value, :mutate, f),
-      else: finish(s, error(:invalid_spec, :close_stdin), f)
+    request(s, :close_stdin, %{op_id: hex(op)}, :value, :mutate, f)
   end
 
   defp command(s, {:op_status, <<_::128>> = op}, f),
     do: request(s, :op_status, %{op_id: hex(op)}, {:write_status, :once}, :observe, f)
 
-  defp command(s, {mode, channel, cursor, bytes}, f) when mode == :read do
+  defp command(s, {:read, channel, cursor, bytes}, f) do
     ch = Channel.code(channel)
 
-    if ch in 1..2 and cursor?(cursor) and is_integer(bytes) and bytes in 1..131_072,
-      do:
-        request(
-          s,
-          :credit,
-          <<ch, cursor::64, bytes::32>>,
-          {:read, channel, cursor, bytes, mode},
-          :observe,
-          f
-        ),
-      else: finish(s, error(:invalid_spec, :read), f)
+    request(
+      s,
+      :credit,
+      <<ch, cursor::64, bytes::32>>,
+      {:read, channel, cursor, bytes},
+      :observe,
+      f
+    )
   end
 
   defp command(s, {:ack, channel, cursor}, f) do
     ch = Channel.code(channel)
-
-    if ch in 1..2 and cursor?(cursor),
-      do: request(s, :ack, <<ch, cursor::64>>, {:ack, channel, ch, cursor}, :mutate, f),
-      else: finish(s, error(:invalid_spec, :ack), f)
+    request(s, :ack, <<ch, cursor::64>>, {:ack, cursor}, :mutate, f)
   end
 
   defp command(s, {:control, kind, opts}, f) do
     op = Keyword.get(opts, :op_id, s.active.op_id)
-    scope = Keyword.get(opts, :scope, :containment)
-
-    if kind in [:kill, :cancel] and match?(<<_::128>>, op) and
-         scope == :containment,
-       do: request(s, kind, %{op_id: hex(op), scope: scope}, :value, :mutate, f),
-       else: finish(s, error(:invalid_spec, :control), f)
+    request(s, kind, %{op_id: hex(op), scope: :containment}, :value, :mutate, f)
   end
 
   defp command(s, _, f), do: finish(s, error(:invalid_spec, :request), f)
@@ -491,20 +480,17 @@ defmodule Sub.Core.Client do
       {:ok, s, effects} ->
         offset = Keyword.get(opts, :expected_offset, s.snapshot.accepted_input)
 
-        if cursor?(offset),
-          do:
-            prepend(
-              request(
-                s,
-                :write,
-                <<op::binary, offset::64, bytes::binary>>,
-                {:write_result, op},
-                :mutate,
-                f
-              ),
-              effects
-            ),
-          else: prepend(finish(s, error(:invalid_spec, :write), f), effects)
+        prepend(
+          request(
+            s,
+            :write,
+            <<op::binary, offset::64, bytes::binary>>,
+            {:write_result, op},
+            :mutate,
+            f
+          ),
+          effects
+        )
 
       :error ->
         finish(s, error(:protocol_mismatch, :write), f)
@@ -541,16 +527,16 @@ defmodule Sub.Core.Client do
       else: finish(s, result, f)
   end
 
-  defp continue(s, {:read, _, _, _, :read}, {:error, %Error{code: :busy, retry: :safe}}, f),
+  defp continue(s, {:read, _, _, _}, {:error, %Error{code: :busy, retry: :safe}}, f),
     do: park(s, f)
 
-  defp continue(s, {:read, channel, cursor, bytes, _mode}, {:ok, r, frames}, f) do
+  defp continue(s, {:read, channel, cursor, bytes}, {:ok, r, frames}, f) do
     value = Delivery.parse(channel, cursor, bytes, r, frames)
 
     finish(s, value, f)
   end
 
-  defp continue(s, {:ack, _, _, cursor}, {:ok, value, _}, f) do
+  defp continue(s, {:ack, cursor}, {:ok, value, _}, f) do
     effects =
       with :terminate_on_vm_exit <- s.lifetime,
            %Status{phase: :finalized, retained_bytes: retained} = snap <- s.snapshot,

@@ -78,20 +78,7 @@ defmodule Sub do
   def detach(handle), do: Runtime.call(handle, :detach)
   @doc "Submit bounded binary stdin bytes; a receipt means acceptance, not consumption."
   @spec write(handle(), binary(), keyword()) :: outcome(WriteReceipt.t())
-  def write(handle, bytes, opts \\ []) do
-    if is_binary(bytes) and byte_size(bytes) in 1..65_536 do
-      # A small sub-binary must not keep an arbitrarily large parent alive in
-      # the bounded session queue. Validate before the cross-process call.
-      bytes =
-        if :binary.referenced_byte_size(bytes) > byte_size(bytes),
-          do: :binary.copy(bytes),
-          else: bytes
-
-      invoke(handle, {:write, bytes, opts}, opts)
-    else
-      {:error, Error.new(:invalid_spec, :write)}
-    end
-  end
+  def write(handle, bytes, opts \\ []), do: invoke(handle, {:write, bytes, opts}, opts)
 
   @doc "Reconcile an input operation ID without sending bytes again."
   @spec write_status(handle(), op_id()) :: outcome(WriteStatus.t())
@@ -107,12 +94,16 @@ defmodule Sub do
   @doc "Demand the next bounded bytes, a gap, or EOF at a channel cursor."
   @spec read(handle(), channel(), cursor(), keyword()) :: outcome(ReadResult.t())
   def read(handle, channel, cursor, opts \\ []) do
-    wait_request(
-      handle,
-      {:read, channel, cursor, Keyword.get(opts, :max_bytes, 65_536)},
-      Keyword.get(opts, :timeout, 5000),
-      :read
-    )
+    if Keyword.keyword?(opts) do
+      wait_request(
+        handle,
+        {:read, channel, cursor, Keyword.get(opts, :max_bytes, 65_536)},
+        Keyword.get(opts, :timeout, 5000),
+        :read
+      )
+    else
+      {:error, Error.new(:invalid_spec, :read)}
+    end
   end
 
   @doc "Acknowledge a delivered contiguous cursor. Acknowledgement permits memory reclamation."
@@ -161,11 +152,15 @@ defmodule Sub do
   @doc "Wait for root exit or immutable final result. A local timeout does not cancel."
   @spec wait(handle(), keyword()) :: outcome(Result.t() | Result.exit_status())
   def wait(handle, opts \\ []) do
-    scope = Keyword.get(opts, :scope, :final)
+    if Keyword.keyword?(opts) do
+      scope = Keyword.get(opts, :scope, :final)
 
-    if scope in [:root, :final],
-      do: wait_request(handle, {:wait, scope}, Keyword.get(opts, :timeout, 5000), :wait),
-      else: {:error, Error.new(:invalid_spec, :wait)}
+      if scope in [:root, :final],
+        do: wait_request(handle, {:wait, scope}, Keyword.get(opts, :timeout, 5000), :wait),
+        else: {:error, Error.new(:invalid_spec, :wait)}
+    else
+      {:error, Error.new(:invalid_spec, :wait)}
+    end
   end
 
   @doc "Request forceful termination of the owned scope."

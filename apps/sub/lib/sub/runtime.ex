@@ -107,40 +107,44 @@ defmodule Sub.Runtime do
     :exit, _ -> {:error, Error.new(:guardian_lost, :spawn, :reconcile)}
   end
 
-  def call(%Handle{} = h, op, timeout \\ @timeout) do
-    case Registry.lookup(@registry, {h.namespace, h.id}) do
-      [{pid, {^h, slots}}] ->
-        bounded_call(pid, slots, op, timeout)
+  def call(handle, op, timeout \\ @timeout)
 
-      [{_, _}] ->
-        {:error, Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
+  def call(
+        %Handle{namespace: <<_::128>>, id: <<_::128>>, incarnation: <<_::128>>} = h,
+        op,
+        timeout
+      ) do
+    with {:ok, op} <- Core.operation(op) do
+      case Registry.lookup(@registry, {h.namespace, h.id}) do
+        [{pid, {^h, slots}}] ->
+          Session.submit(pid, slots, op, timeout)
 
-      [] ->
-        {:error, Error.new(:not_found, :request)}
-    end
-  end
+        [{_, _}] ->
+          {:error, Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
 
-  defp bounded_call(pid, slots, op, timeout) do
-    if :atomics.add_get(slots, 1, 1) > 64 do
-      :atomics.sub(slots, 1, 1)
-      {:error, Error.new(:busy, :request, :safe)}
-    else
-      deadline = System.monotonic_time(:millisecond) + timeout
-
-      try do
-        GenServer.call(pid, {:admitted, op, deadline}, timeout + 1000)
-      catch
-        :exit, {:timeout, _} -> {:error, Error.new(:timeout, :request, :reconcile)}
-        :exit, _ -> {:error, Error.new(:guardian_lost, :request, :reconcile)}
+        [] ->
+          {:error, Error.new(:not_found, :request)}
       end
     end
+  rescue
+    ArgumentError -> unavailable()
+  catch
+    :exit, _ -> unavailable()
   end
+
+  def call(_, _, _), do: {:error, Error.new(:invalid_spec, :request)}
+
+  defp unavailable, do: {:error, Error.new(:guardian_lost, :request, :reconcile)}
 
   def lookup(<<_::128>> = id) do
     case Enum.find(local_handles(), &(&1.id == id)) do
       nil -> {:error, Error.new(:not_found, :request)}
       handle -> {:ok, handle}
     end
+  rescue
+    ArgumentError -> unavailable()
+  catch
+    :exit, _ -> unavailable()
   end
 
   def lookup(_), do: {:error, Error.new(:invalid_spec, :request)}
@@ -154,15 +158,21 @@ defmodule Sub.Runtime do
     |> Enum.filter(&is_struct(&1, Handle))
   end
 
-  def monitor_call(ref, op) do
+  def monitor_call(ref, op) when is_reference(ref) do
     case Registry.lookup(@registry, {:monitor, ref}) do
       [{_, h}] -> call(h, op)
       [] -> :ok
     end
+  rescue
+    ArgumentError -> unavailable()
+  catch
+    :exit, _ -> unavailable()
   end
 
+  def monitor_call(_, _), do: {:error, Error.new(:invalid_spec, :monitor)}
+
   def timeout(opts) when is_list(opts) do
-    t = Keyword.get(opts, :timeout, @timeout)
+    t = if Keyword.keyword?(opts), do: Keyword.get(opts, :timeout, @timeout)
 
     if is_integer(t) and t > 0 and t <= 60_000,
       do: {:ok, t},

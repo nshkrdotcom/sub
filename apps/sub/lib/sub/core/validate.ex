@@ -78,6 +78,82 @@ defmodule Sub.Core.Validate do
     end
   end
 
+  # Validate the bounded request representation before placing it in ETS.
+  # In particular do not retain arbitrary keyword values, or tiny sub-binaries
+  # referencing a caller's large allocation.
+  @max_cursor 18_446_744_073_709_551_615
+  def operation(op) when op in [:start, :status, :detach, :forget, :monitor],
+    do: {:ok, op}
+
+  def operation({:wait, scope} = op) when scope in [:root, :final], do: {:ok, op}
+
+  def operation({kind, <<_::128>> = id}) when kind in [:op_status, :await_write],
+    do: {:ok, {kind, :binary.copy(id)}}
+
+  def operation({:read, channel, cursor, size} = op)
+      when channel in [:stdout, :stderr] and is_integer(cursor) and cursor in 0..@max_cursor and
+             is_integer(size) and size in 1..131_072,
+      do: {:ok, op}
+
+  def operation({:ack, channel, cursor} = op)
+      when channel in [:stdout, :stderr] and is_integer(cursor) and cursor in 0..@max_cursor,
+      do: {:ok, op}
+
+  def operation({:ack_monitor, ref, seq} = op)
+      when is_reference(ref) and is_integer(seq) and seq in 0..@max_cursor,
+      do: {:ok, op}
+
+  def operation({:demonitor, ref} = op) when is_reference(ref), do: {:ok, op}
+
+  def operation({:attach, opts}) do
+    with {:ok, opts} <- request_options(opts, [:owner, :timeout]), do: {:ok, {:attach, opts}}
+  end
+
+  def operation({:write, bytes, opts})
+      when is_binary(bytes) and byte_size(bytes) in 1..65_536 do
+    with {:ok, opts} <- request_options(opts, [:op_id, :expected_offset, :timeout]),
+         do: {:ok, {:write, compact(bytes), opts}}
+  end
+
+  def operation({:write, _, _}), do: {:error, Error.new(:invalid_spec, :write)}
+
+  def operation({:close_stdin, opts}) do
+    with {:ok, opts} <- request_options(opts, [:op_id, :timeout]), do: {:ok, {:close_stdin, opts}}
+  end
+
+  def operation({:control, kind, opts}) when kind in [:kill, :cancel] do
+    with {:ok, opts} <- request_options(opts, [:op_id, :scope, :timeout]),
+         do: {:ok, {:control, kind, opts}}
+  end
+
+  def operation(_), do: {:error, Error.new(:invalid_spec, :request)}
+
+  defp request_options(opts, keys) do
+    if Keyword.keyword?(opts) and length(opts) <= length(keys) and
+         Enum.uniq(Keyword.keys(opts)) == Keyword.keys(opts) and
+         Enum.all?(opts, fn {key, value} -> key in keys and request_value?(key, value) end) do
+      {:ok,
+       Enum.map(opts, fn
+         {:op_id, id} -> {:op_id, :binary.copy(id)}
+         pair -> pair
+       end)}
+    else
+      {:error, Error.new(:invalid_spec, :request)}
+    end
+  end
+
+  defp request_value?(:owner, value), do: is_pid(value) or is_nil(value)
+  defp request_value?(:op_id, value), do: match?(<<_::128>>, value)
+  defp request_value?(:expected_offset, value), do: is_integer(value) and value in 0..@max_cursor
+  defp request_value?(:scope, value), do: value == :containment
+  defp request_value?(:timeout, value), do: is_integer(value) and value in 1..60_000
+
+  defp compact(bytes) do
+    if :binary.referenced_byte_size(bytes) > byte_size(bytes),
+      do: :binary.copy(bytes),
+      else: bytes
+  end
+
   defp text?(s), do: is_binary(s) and String.valid?(s) and :binary.match(s, <<0>>) == :nomatch
   defp choice(v, set), do: if(v in set, do: {:ok, v}, else: :error)
 

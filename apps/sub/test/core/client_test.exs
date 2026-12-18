@@ -92,6 +92,38 @@ defmodule Sub.ClientTest do
     assert s.connection == nil
   end
 
+  test "queued stop intent passes observations without interrupting a correlated request" do
+    {s, [{:io, token, {:request, 1, :credit, _}, 100}]} = read(connected())
+    {s, []} = step(s, {:command, :second, self(), {:read, :stderr, 0, 8}, 100})
+    {s, []} = step(s, {:command, :stopper, self(), {:control, :cancel, []}, 100})
+    assert Enum.map(s.queue, & &1.id) == [:stopper, :second]
+    {_, [{:io, _, {:request, 1, :cancel, _}, 100}]} = busy(s, token)
+  end
+
+  test "request normalization bounds values before crossing the actor boundary" do
+    big = :binary.copy(<<1>>, 1_048_576)
+    slice = binary_part(big, 10_000, 1024)
+
+    {:ok, {:write, compact, [op_id: id]}} =
+      Core.operation({:write, slice, [op_id: binary_part(big, 0, 16)]})
+
+    assert compact == slice
+    assert :binary.referenced_byte_size(compact) == byte_size(compact)
+    assert :binary.referenced_byte_size(id) == 16
+
+    for op <- [
+          {:write, <<1>>, [op_id: big]},
+          {:write, <<1>>, [unknown: big]},
+          {:write, <<1>>, [expected_offset: -1]},
+          {:write, <<1>>, [timeout: 1, timeout: 2]},
+          {:control, :kill, [scope: big]},
+          {:read, :stdout, 0, 131_073},
+          {:ack, :stdout, -1}
+        ] do
+      assert {:error, %Error{code: :invalid_spec}} = Core.operation(op)
+    end
+  end
+
   test "expired initial start retires an unengaged reservation" do
     s = %{new() | spec: %{}}
 

@@ -51,3 +51,14 @@ with `:namespace_unverifiable` for the rest of that VM. This is intentional
 fail-closed behavior, not automatic recovery. Restart the VM after investigating
 owned-process cleanup. A caller-abandoned START is closed instead of leaving an
 unclaimed live session. A startup reservation that never receives START expires.
+
+Per session, request admission has 60 ordinary slots, three progress slots and
+one stop-only slot. Progress and stop requests may also use ordinary capacity.
+A request rejected with `:busy` has not been submitted. A bounded request is
+stored in the session's ETS table before a small notification is sent; dead or
+expired unclaimed submissions are reclaimed on demand. Once claimed, only the
+session releases the slot, including after caller loss. Cancellation can pass
+queued observations and input work but cannot interrupt a native request
+already in flight. The local BEAM is a trusted boundary. These limits bound
+admitted request payloads, not arbitrary BEAM mailboxes, caller memory,
+pre-admission spawn configuration traffic, or total RSS.
