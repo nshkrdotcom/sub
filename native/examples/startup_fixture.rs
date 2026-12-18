@@ -25,6 +25,19 @@ fn main() -> io::Result<()> {
     )?;
     out.flush()?;
     drop(out);
+    #[cfg(target_os = "linux")]
+    if mode == "terminal" {
+        terminal_report("initial")?;
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        terminal_report("resized")?;
+        writeln!(
+            io::stderr(),
+            "INPUT={}",
+            line.trim_end_matches(['\r', '\n'])
+        )?;
+        std::process::exit(42);
+    }
     if mode == "linger" {
         // Finite independent witness: inherited output held after root exit.
         std::thread::sleep(Duration::from_secs(3));
@@ -85,4 +98,37 @@ fn main() -> io::Result<()> {
     // Bound even an orphaned test workload if the harness itself fails.
     std::thread::sleep(Duration::from_secs(20));
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_report(stage: &str) -> io::Result<()> {
+    use std::mem::MaybeUninit;
+    // SAFETY: stdio is expected to be the live controlling slave. The
+    // kernel initializes both output structs on successful calls.
+    let (term, size) = unsafe {
+        if libc::isatty(0) != 1
+            || libc::isatty(1) != 1
+            || libc::isatty(2) != 1
+            || libc::tcgetpgrp(0) != libc::getpgrp()
+            || libc::getsid(0) != libc::getpid()
+        {
+            return Err(io::Error::other("not controlling terminal"));
+        }
+        let mut term = MaybeUninit::<libc::termios>::uninit();
+        let mut size = MaybeUninit::<libc::winsize>::uninit();
+        if libc::tcgetattr(0, term.as_mut_ptr()) < 0
+            || libc::ioctl(0, libc::TIOCGWINSZ, size.as_mut_ptr()) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        (term.assume_init(), size.assume_init())
+    };
+    writeln!(
+        io::stdout(),
+        "PTY {stage} rows={} cols={} echo={} END",
+        size.ws_row,
+        size.ws_col,
+        u8::from(term.c_lflag & libc::ECHO != 0)
+    )?;
+    io::stdout().flush()
 }

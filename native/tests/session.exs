@@ -28,9 +28,21 @@ defmodule NativeSessionTest do
       saturated_cancel(fixture, dir)
       descendant(fixture, dir)
       deadline(fixture, dir)
+
+      if not @windows do
+        terminal(fixture, dir, true)
+        terminal(fixture, dir, false)
+        terminal_saturated(fixture, dir)
+      end
+
       artifact_rejection(dir)
       files = File.ls!(dir) |> Enum.sort()
-      ["cancel", "deadline", "descendant", "descendant.descendant", "duplex"] = files
+      expected = ["cancel", "deadline", "descendant", "descendant.descendant", "duplex"]
+
+      expected =
+        if @windows, do: expected, else: expected ++ ["pty-false", "pty-full", "pty-true"]
+
+      ^expected = files
       IO.puts("SESSION direct workload directory contains only independent witness markers")
     after
       :ok = Application.stop(:sub)
@@ -181,6 +193,79 @@ defmodule NativeSessionTest do
     {:ok, ^result} = Sub.wait(h)
     forget(h)
     IO.puts("SESSION passive wait timeout, independent total deadline and immutable result")
+  end
+
+  defp terminal(fixture, dir, echo) do
+    h =
+      spawn!(fixture, dir, "terminal", "pty-#{echo}",
+        io: {:terminal, %{rows: 24, columns: 80, echo: echo}}
+      )
+
+    flag = if echo, do: 1, else: 0
+    initial = "PTY initial rows=24 cols=80 echo=#{flag} END"
+    {prefix, cursor} = terminal_until(h, 0, "", initial)
+    true = String.contains?(prefix, initial)
+    {:error, %Error{code: :unsupported_capability}} = Sub.read(h, :stdout, 0)
+    {:error, %Error{code: :unsupported_capability}} = Sub.close_stdin(h)
+    :ok = Sub.resize(h, 31, 97)
+    :ok = Sub.ack(h, :terminal, cursor)
+    op = :crypto.strong_rand_bytes(16)
+    {:ok, %WriteReceipt{op_id: ^op, accepted_bytes: 8}} = Sub.write(h, "payload\n", op_id: op)
+    {:ok, %WriteStatus{state: :written, written_bytes: 8}} = Sub.await_write(h, op, 10_000)
+    output = read_all(h, :terminal, cursor, [])
+    true = String.contains?(output, "PTY resized rows=31 cols=97 echo=#{flag} END")
+    true = String.contains?(output, "INPUT=payload")
+    # Echo is observed on the actual master, independent of the child report.
+    ^echo = String.contains?(output, "payload\r\nPTY resized")
+
+    {:ok,
+     %Result{
+       root_exit: @exit,
+       output_complete?: true,
+       termination_reason: :natural,
+       stream_summaries: %{"terminal" => %{"end" => "eof"}} = streams
+     }} = Sub.wait(h, timeout: 10_000)
+
+    ["terminal"] = Map.keys(streams)
+    forget(h)
+
+    IO.puts(
+      "SESSION Linux controlling PTY initial/resize/echo=#{echo}, merged stderr, no half-close, EOF"
+    )
+  end
+
+  defp terminal_until(h, cursor, acc, needle) do
+    {:ok, %ReadResult{gap: nil, next_cursor: next, data: data, eof?: false}} =
+      Sub.read(h, :terminal, cursor, timeout: 10_000)
+
+    combined = acc <> data
+    true = byte_size(combined) <= 65_536
+
+    if String.contains?(combined, needle),
+      do: {combined, next},
+      else: terminal_until(h, next, combined, needle)
+  end
+
+  defp terminal_saturated(fixture, dir) do
+    h =
+      spawn!(fixture, dir, "flood", "pty-full",
+        io: {:terminal, %{rows: 24, columns: 80, echo: false}},
+        output: %{bytes: 1024, overflow: :block},
+        drain_timeout_ms: 500
+      )
+
+    {:ok, %Status{retained_bytes: 1024}} =
+      until_full(h, System.monotonic_time(:millisecond) + 10_000)
+
+    :ok = Sub.resize(h, 31, 97)
+    {:ok, _} = Sub.cancel(h, timeout: 10_000)
+
+    {:ok, %Result{termination_reason: :cancelled, stream_summaries: %{"terminal" => _}} = result} =
+      Sub.wait(h, timeout: 10_000)
+
+    check_cleanup(result.cleanup)
+    forget(h)
+    IO.puts("SESSION Linux PTY resize and cancellation while output is saturated")
   end
 
   defp artifact_rejection(dir) do

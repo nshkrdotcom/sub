@@ -68,6 +68,7 @@ defmodule NativeStartupTest do
       total_deadline(helper, fixture, dir, owner, identity)
       idle_activity(helper, fixture, dir, owner, identity)
       staged_cancel(helper, fixture, dir, owner, identity)
+      if @windows, do: unsupported_terminal(helper, fixture, dir, owner, identity)
     after
       File.rm_rf!(dir)
     end
@@ -115,7 +116,7 @@ defmodule NativeStartupTest do
       data = start(spec(fixture, dir, marker))
       send_frame(p, :start, 2, 1, %{data | spec_digest: String.duplicate("00", 32)})
       error(p, 2, "invalid_spec")
-      bad = %{data.spec | required_capabilities: [["terminal_resize", true]]}
+      bad = %{data.spec | required_capabilities: [["recoverable", true]]}
       send_frame(p, :start, 3, 1, start(bad))
       error(p, 3, "unsupported_capability")
       send_frame(p, :start, 4, 1, data)
@@ -124,6 +125,26 @@ defmodule NativeStartupTest do
     end)
 
     IO.puts("STARTUP raw digest and required capabilities checked before acquisition")
+  end
+
+  defp unsupported_terminal(helper, fixture, dir, owner, identity) do
+    marker = Path.join(dir, "unsupported-terminal")
+
+    attached(helper, owner, identity, fn p ->
+      data = %{
+        spec(fixture, dir, marker)
+        | terminal: %{rows: 24, columns: 80, echo: false},
+          stdin: "pipe",
+          stdout: "capture",
+          stderr: "capture"
+      }
+
+      send_frame(p, :start, 2, 1, start(data))
+      error(p, 2, "unsupported_capability")
+      false = File.exists?(marker)
+    end)
+
+    IO.puts("STARTUP Windows terminal remains explicitly unsupported before acquisition")
   end
 
   defp failed_launch(helper, fixture, dir, owner, identity) do

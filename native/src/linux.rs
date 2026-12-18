@@ -35,7 +35,13 @@ impl Root {
     /// Spawn on the long-lived guardian thread. Linux arms the parent-death
     /// signal against the creating thread. It protects the root only.
     pub fn group(command: Command, stdio: [File; 3]) -> io::Result<Self> {
-        Self::spawn(command, stdio, None)
+        Self::spawn(command, stdio, None, false)
+    }
+
+    /// The child becomes the session leader and acquires the blocking slave
+    /// as its controlling terminal before exec. Group custody stays best effort.
+    pub(crate) fn terminal(command: Command, stdio: [File; 3]) -> io::Result<Self> {
+        Self::spawn(command, stdio, None, true)
     }
 
     /// The caller supplies a fresh, exclusively delegated cgroup v2 directory
@@ -71,20 +77,23 @@ impl Root {
                 Ok(())
             });
         }
-        Self::spawn(command, stdio, Some(leaf))
+        Self::spawn(command, stdio, Some(leaf), false)
     }
 
     fn spawn(
         mut command: Command,
         [input, output, error]: [File; 3],
         leaf: Option<Leaf>,
+        terminal: bool,
     ) -> io::Result<Self> {
         command
             .stdin(input)
             .stdout(output)
             .stderr(error)
-            .process_group(0)
             .kill_on_drop(true);
+        if !terminal {
+            command.process_group(0);
+        }
         let owner = process::getpid();
         // SAFETY: only direct syscalls and stack values between fork and exec.
         unsafe {
@@ -92,6 +101,11 @@ impl Root {
                 process::set_parent_process_death_signal(Some(Signal::KILL))?;
                 if process::getppid() != Some(owner) {
                     return Err(rustix::io::Errno::SRCH.into());
+                }
+                // Stdio has already been installed by Command. A group
+                // leader cannot setsid, so skip process_group above.
+                if terminal && (libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0) {
+                    return Err(io::Error::last_os_error());
                 }
                 Ok(())
             });

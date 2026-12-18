@@ -46,7 +46,7 @@ pub fn capabilities() -> Value {
         "vm_death_watch":vm_watch_available(),
         "containment_available":if cfg!(windows) { vec!["group","strong"] } else { vec!["group"] },
         "pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,
-        "terminal":"none","terminal_resize":false,"recoverable":false,
+        "terminal":if cfg!(target_os = "linux") { "unix_pty" } else { "none" },"terminal_resize":cfg!(target_os = "linux"),"recoverable":false,
         "interrupt_modes":[],"terminate_modes":[],"resource_limits":[],"credentials":["current"],
         "limitations":["restricted_direct_candidate"]})
 }
@@ -54,13 +54,22 @@ pub fn capabilities() -> Value {
 fn actual() -> &'static str {
     if cfg!(windows) { "strong" } else { "group" }
 }
-fn supported(spec: &Spec) -> bool {
+fn profile_capabilities(terminal: bool) -> Value {
     let mut cap = capabilities();
+    if terminal {
+        cap["independent_stderr"] = json!(false);
+        cap["stdin_half_close"] = json!(false);
+        cap["pipe_binary"] = json!(false);
+    }
+    cap
+}
+fn supported(spec: &Spec) -> bool {
+    let mut cap = profile_capabilities(spec.terminal.is_some());
     cap["containment_actual"] = json!(actual());
     let containment = spec.containment == "group" || cfg!(windows) && spec.containment == "strong";
     containment
         && Path::new(&spec.executable).is_absolute()
-        && spec.terminal.is_none()
+        && (spec.terminal.is_none() || cfg!(target_os = "linux"))
         && spec.cgroup_dir.is_none()
         && spec.credentials == json!("current")
         && spec.limits.is_empty()
@@ -111,7 +120,11 @@ fn launch(spec: &Spec, stdio: [File; 3]) -> io::Result<Root> {
     }
     #[cfg(target_os = "linux")]
     {
-        Root::group(command, stdio)
+        if spec.terminal.is_some() {
+            Root::terminal(command, stdio)
+        } else {
+            Root::group(command, stdio)
+        }
     }
 }
 
@@ -409,7 +422,7 @@ impl Owner {
             "accepted_input":accepted.to_string(),"written_input":written.to_string(),"stdin_closed":closed,"event_seq":self.sequence,
             "stop_reason":self.stop_reason,
             "attachment_epoch":"1","attached":true,"freshness":"authoritative","streams":self.pipes.as_ref().map_or(json!({}),Pipes::streams),"retained_bytes":self.pipes.as_ref().map_or(0,Pipes::retained),
-            "durability_pending":false,"capabilities":capabilities(),"pending_controls":{"cancel":null,"outcomes":[]}})
+            "durability_pending":false,"capabilities":profile_capabilities(self.pipes.as_ref().is_some_and(Pipes::terminal)),"pending_controls":{"cancel":null,"outcomes":[]}})
     }
 }
 fn exit_value(status: ExitStatus) -> Value {
@@ -760,6 +773,14 @@ async fn serve(
                     reply(&f, value)?
                 } else {
                     f.reply_error("operation_expired", "op_status", "unknown_operation")?
+                }
+            }
+            RESIZE
+                if owner.status.is_none() && owner.cleanup.is_none() && owner.grace.is_none() =>
+            {
+                match &owner.pipes {
+                    Some(pipes) => pipes.resize(&f)?,
+                    None => f.reply_error("unsupported_capability", "resize", "not_started")?,
                 }
             }
             WRITE | CLOSE_STDIN | CREDIT | ACK => match owner.pipes.as_mut() {

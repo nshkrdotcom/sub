@@ -90,6 +90,8 @@ pub mod retention;
 pub mod spec;
 pub mod startup;
 mod streaming;
+#[cfg(target_os = "linux")]
+mod terminal;
 #[cfg(windows)]
 pub mod windows;
 pub mod wire;
