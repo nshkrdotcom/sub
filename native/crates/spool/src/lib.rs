@@ -12,7 +12,7 @@ use std::{
     time::Instant,
 };
 use sub_guardian_core::StreamState;
-use sub_protocol::{fixed, invalid, parse_json, random};
+use sub_protocol::{fixed_str, invalid, parse_json, random};
 const SEGMENT: usize = 256 * 1024;
 const RESERVATION: u64 = 64 * 1024 * 1024;
 const DISK_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
@@ -707,7 +707,7 @@ fn check_ancestry(p: &Path) -> io::Result<()> {
     }
 }
 fn safe_id(s: &str) -> io::Result<()> {
-    fixed::<16>(&Value::String(s.into())).map(|_| ())
+    fixed_str::<16>(s).map(|_| ())
 }
 fn atomic(p: &Path, data: &[u8]) -> io::Result<()> {
     let temp = p.with_file_name(format!(".manifest.tmp-{}", hex::encode(random::<16>())));
@@ -965,7 +965,7 @@ pub struct ArtifactIdentity {
 }
 impl ArtifactIdentity {
     pub fn validate(&self) -> io::Result<()> {
-        fixed::<32>(&json!(self.sha256))?;
+        fixed_str::<32>(&self.sha256)?;
         if self.version.is_empty()
             || self.version.len() > 64
             || !self
@@ -1036,7 +1036,7 @@ impl Manifest {
         safe_id(id)?;
         safe_id(ns)?;
         safe_id(&self.incarnation)?;
-        fixed::<32>(&Value::String(self.secret.clone()))?;
+        fixed_str::<32>(&self.secret)?;
         self.artifact.validate()?;
         if serde_json::to_vec(&self.metadata)
             .map_err(|_| invalid())?

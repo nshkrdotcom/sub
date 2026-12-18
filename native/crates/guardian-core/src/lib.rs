@@ -103,9 +103,7 @@ impl EventWindow {
         }
     }
 }
-#[derive(Debug, Clone)]
-pub struct Receipt {
-    id: String,
+struct Receipt {
     digest: [u8; 32],
     offset: u64,
     accepted: usize,
@@ -113,8 +111,8 @@ pub struct Receipt {
     state: &'static str,
 }
 impl Receipt {
-    pub fn value(&self) -> Value {
-        json!({"op_id":self.id,"input_offset":self.offset.to_string(),"accepted_bytes":self.accepted,"written_bytes":self.written,"state":self.state})
+    fn value(&self, id: &str) -> Value {
+        json!({"op_id":id,"input_offset":self.offset.to_string(),"accepted_bytes":self.accepted,"written_bytes":self.written,"state":self.state})
     }
 }
 #[derive(Default)]
@@ -134,11 +132,11 @@ impl Input {
         id: String,
         offset: u64,
         data: &[u8],
-    ) -> Result<(Receipt, bool), &'static str> {
+    ) -> Result<(Value, bool), &'static str> {
         let digest: [u8; 32] = Sha256::digest(data).into();
         if let Some(r) = self.records.get(&id) {
             return if r.digest == digest && r.offset == offset {
-                Ok((r.clone(), false))
+                Ok((r.value(&id), false))
             } else {
                 Err("invalid_spec")
             };
@@ -159,7 +157,6 @@ impl Input {
             return Err("busy");
         }
         let r = Receipt {
-            id: id.clone(),
             digest,
             offset,
             accepted: data.len(),
@@ -171,10 +168,11 @@ impl Input {
             .checked_add(data.len() as u64)
             .ok_or("quota_exceeded")?;
         self.pending += 1;
-        self.records.insert(id.clone(), r.clone());
+        let receipt = r.value(&id);
+        self.records.insert(id.clone(), r);
         self.order.push_back(id);
         self.evict();
-        Ok((r, true))
+        Ok((receipt, true))
     }
     fn evict(&mut self) {
         while self.order.len() > HISTORY + PENDING {
@@ -230,7 +228,7 @@ impl Input {
             .sum()
     }
     pub fn query(&self, id: &str) -> Option<Value> {
-        self.records.get(id).map(Receipt::value)
+        self.records.get(id).map(|r| r.value(id))
     }
     pub fn close(&mut self) -> bool {
         if self.closing || self.closed {
@@ -292,8 +290,11 @@ mod tests {
     #[test]
     fn input_retries_and_close() {
         let mut i = Input::default();
-        assert!(i.admit("x".into(), 0, b"abc").unwrap().1);
-        assert!(!i.admit("x".into(), 0, b"abc").unwrap().1);
+        let (receipt, new) = i.admit("x".into(), 0, b"abc").unwrap();
+        assert!(new);
+        assert_eq!(receipt["op_id"], "x");
+        assert_eq!(i.query("x").unwrap(), receipt);
+        assert_eq!(i.admit("x".into(), 0, b"abc").unwrap(), (receipt, false));
         assert!(i.admit("x".into(), 0, b"def").is_err());
         assert!(i.close());
         assert_eq!(i.admit("y".into(), 3, b"x").unwrap_err(), "stdin_closed");

@@ -73,26 +73,26 @@ defmodule Sub.Mix.Native do
           cargo.(["generate-lockfile"])
         end
 
-        packages =
-          if Mix.env() == :test and
-               File.regular?(Path.join(workspace, "crates/fixture/Cargo.toml")),
-             do: ["-p", "subd", "-p", "sub-fixture"],
-             else: ["-p", "subd"]
+        build_fixture? =
+          Mix.env() == :test and File.regular?(Path.join(workspace, "crates/fixture/Cargo.toml"))
 
         signing = report.signing
         target_dir = if signing, do: signing.target_dir, else: Path.join(workspace, "target")
         target_args = if signing, do: ["--target-dir", target_dir], else: []
-        cargo.(["build", "--release", "--locked", "--target", target] ++ target_args ++ packages)
+        build = ["build", "--release", "--locked", "--target", target] ++ target_args
+        # Keep fixture-only Cargo features out of the installed guardian.
+        cargo.(build ++ ["-p", "subd"])
+        if build_fixture?, do: cargo.(build ++ ["-p", "sub-fixture"])
         base = Path.join([target_dir, target, "release"])
         suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
         guardian = Path.join(base, "subd" <> suffix)
         fixture_source = Path.join(base, "sub-fixture" <> suffix)
         verify_development_artifact!(signing, guardian)
-        if length(packages) == 4, do: verify_development_artifact!(signing, fixture_source)
+        if build_fixture?, do: verify_development_artifact!(signing, fixture_source)
         provenance = if signing, do: "source-development-signed", else: "source"
         install!(File.read!(guardian), target, provenance, signing)
 
-        if length(packages) == 4 do
+        if build_fixture? do
           fixture = Path.join([priv(), "test-fixtures", "sub-fixture" <> suffix])
           File.mkdir_p!(Path.dirname(fixture))
           File.cp!(fixture_source, fixture)

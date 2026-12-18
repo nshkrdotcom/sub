@@ -266,7 +266,9 @@ pub fn digest_reader(mut reader: impl Read, limit: u64) -> io::Result<(String, u
     Ok((hex::encode(hash.finalize()), size))
 }
 pub fn fixed<const N: usize>(v: &Value) -> io::Result<[u8; N]> {
-    let s = v.as_str().ok_or_else(invalid)?;
+    fixed_str(v.as_str().ok_or_else(invalid)?)
+}
+pub fn fixed_str<const N: usize>(s: &str) -> io::Result<[u8; N]> {
     if s.len() != 2 * N || s.bytes().any(|c| !matches!(c,b'0'..=b'9'|b'a'..=b'f')) {
         return Err(invalid());
     }

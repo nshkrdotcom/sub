@@ -35,7 +35,7 @@ impl Identity {
             namespace: m.namespace_id.clone(),
             id: m.session_id.clone(),
             incarnation: m.incarnation.clone(),
-            secret: Some(fixed::<32>(&Value::String(m.secret.clone()))?),
+            secret: Some(fixed_str::<32>(&m.secret)?),
         })
     }
     fn public(&self) -> Value {
@@ -774,7 +774,7 @@ impl Engine {
                     one(r, f.error("stdin_closed", "write", "reconcile"));
                     return;
                 }
-                one(r, f.reply(rec.value()));
+                one(r, f.reply(rec));
             }
             Err(code) => one(
                 r,
@@ -1523,7 +1523,7 @@ fn identity_args(args: &[String]) -> io::Result<Identity> {
         return Err(invalid());
     }
     for a in &args[..3] {
-        fixed::<16>(&Value::String(a.clone()))?;
+        fixed_str::<16>(a)?;
     }
     Ok(Identity {
         namespace: args[0].clone(),
@@ -1772,8 +1772,8 @@ fn inspect_entry(ns: &Namespace, id: &str, targeted: bool, deadline: Instant) ->
 
 fn valid_record_key(key: &str) -> bool {
     match key.as_bytes().first() {
-        Some(b'0') => fixed::<16>(&json!(&key[1..])).is_ok(),
-        Some(b'1' | b'2') => fixed::<32>(&json!(&key[1..])).is_ok(),
+        Some(b'0') => fixed_str::<16>(&key[1..]).is_ok(),
+        Some(b'1' | b'2') => fixed_str::<32>(&key[1..]).is_ok(),
         _ => false,
     }
 }
