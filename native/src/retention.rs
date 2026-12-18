@@ -10,13 +10,11 @@ pub const MAX_CREDIT: usize = 2 * CHUNK;
 pub enum Channel {
     Stdout,
     Stderr,
-    Terminal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capture {
     Pipes { stdout: bool, stderr: bool },
-    Terminal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +157,7 @@ impl Stream {
 }
 
 pub struct Retention {
-    streams: [Option<Stream>; 3],
+    streams: [Option<Stream>; 2],
     limit: usize,
     page_size: usize,
     policy: Overflow,
@@ -173,7 +171,6 @@ impl Channel {
         match self {
             Self::Stdout => 0,
             Self::Stderr => 1,
-            Self::Terminal => 2,
         }
     }
 }
@@ -185,10 +182,9 @@ impl Retention {
         }
         let page_size = limit.min(CHUNK);
         let present = match capture {
-            Capture::Pipes { stdout, stderr } => [stdout, stderr, false],
-            Capture::Terminal => [false, false, true],
+            Capture::Pipes { stdout, stderr } => [stdout, stderr],
         };
-        let mut streams = [None, None, None];
+        let mut streams = [None, None];
         for (slot, present) in streams.iter_mut().zip(present) {
             if present {
                 let mut stream = Stream::default();
@@ -301,10 +297,10 @@ impl Retention {
             .streams
             .each_ref()
             .map(|s| s.as_ref().map_or(0, Stream::len));
-        let mut trims = [0; 3];
+        let mut trims = [0; 2];
         let mut excess = (self.retained() + data.len()).saturating_sub(self.limit);
         while excess != 0 {
-            let victim = (0..3).max_by_key(|&i| lengths[i]).unwrap();
+            let victim = (0..2).max_by_key(|&i| lengths[i]).unwrap();
             let n = lengths[victim].min(excess);
             trims[victim] = n;
             lengths[victim] -= n;

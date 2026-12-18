@@ -77,16 +77,16 @@ impl Frame {
             WRITE => (25..=24 + CHUNK).contains(&p.len()) && fits(16, (p.len() - 24) as u64),
             OUTPUT => {
                 (10..=9 + CHUNK).contains(&p.len())
-                    && (1..=3).contains(&p[0])
+                    && (1..=2).contains(&p[0])
                     && fits(1, (p.len() - 9) as u64)
             }
             CREDIT => {
-                p.len() == 13 && (1..=3).contains(&p[0]) && {
+                p.len() == 13 && (1..=2).contains(&p[0]) && {
                     let n = u32::from_be_bytes(p[9..13].try_into().unwrap());
                     (1..=131_072).contains(&n) && fits(1, u64::from(n))
                 }
             }
-            ACK => p.len() == 9 && (1..=3).contains(&p[0]),
+            ACK => p.len() == 9 && (1..=2).contains(&p[0]),
             _ => {
                 return Ok(Self {
                     kind,

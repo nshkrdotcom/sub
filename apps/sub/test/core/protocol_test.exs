@@ -42,7 +42,7 @@ defmodule Sub.ProtocolTest do
           {:credit, 0x20, <<1, max::64, 1::32>>, false},
           {:credit, 0x20, <<1, last::64, 1::32>>, true},
           {:ack, 0x22, <<0, max::64>>, false},
-          {:ack, 0x22, <<3, max::64>>, true}
+          {:ack, 0x22, <<3, max::64>>, false}
         ] do
       request = if kind == :output, do: 0, else: 1
       wire = <<1, code, 0::16, request::64, 9::64, 0::32, payload::binary>>
@@ -70,26 +70,5 @@ defmodule Sub.ProtocolTest do
       assert Base.encode16(wire, case: :lower) == expected
       assert {:ok, %{kind: ^kind, request: ^request, payload: ^payload}} = Frame.decode(wire)
     end
-  end
-
-  test "recovery authentication matches the frozen transcript" do
-    hello = %{
-      namespace_id: String.duplicate("01", 16),
-      session_id: String.duplicate("02", 16),
-      incarnation: String.duplicate("03", 16),
-      vm_identity: String.duplicate("04", 32),
-      client_nonce: String.duplicate("05", 32),
-      takeover: true
-    }
-
-    transcript = Sub.Wire.transcript(hello, :binary.copy(<<6>>, 32))
-    key = :binary.copy(<<7>>, 32)
-    assert byte_size(transcript) == 147
-
-    assert Base.encode16(Sub.Wire.proof(key, :server, transcript), case: :lower) ==
-             "963d75f9a6438fc7db30b4563e90e68380eb2908be6a6e0a80f589aa1459d8ad"
-
-    assert Base.encode16(Sub.Wire.proof(key, :client, transcript), case: :lower) ==
-             "7ab1b9d1c277e49d372642df48ceb97db02a3244485067cee6677c78ec839b6b"
   end
 end

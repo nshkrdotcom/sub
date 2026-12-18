@@ -24,13 +24,16 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --release --locked --lib
-      - run: cargo build --release --locked --example beam
+      - run: cargo build --release --locked --lib --bin subd --example beam --example startup_fixture
       - run: mix format --check-formatted examples/beam.exs
       - run: elixir examples/beam.exs target/release/examples/beam${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: cargo build --release --locked --bin subd
       - run: mix format --check-formatted tests/wire.exs
       - run: elixir tests/wire.exs target/release/subd${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: cargo build --release --locked --example startup_fixture
       - run: mix format --check-formatted tests/startup.exs
       - run: elixir tests/startup.exs target/release/subd${{ runner.os == 'Windows' && '.exe' || '' }} target/release/examples/startup_fixture${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: mix deps.get --only test
+        working-directory: apps/sub
+        env:
+          MIX_ENV: test
+      - run: mix test --warnings-as-errors
+        working-directory: apps/sub

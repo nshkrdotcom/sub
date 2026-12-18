@@ -1,52 +1,62 @@
-# Run in an isolated copy of apps/sub with its normal locked Elixir dependencies.
-# Only the obsolete source-build compiler is bypassed by the external runner.
-# The helper is installed by the real installer; all operations go through Sub,
-# Runtime.Session, Effects, PortClient, Artifacts and the production wire codec.
-defmodule NativeSessionTest do
+defmodule Sub.DirectTest do
+  use ExUnit.Case, async: false
+  @moduletag :conformance
   alias Sub.Contract.{Error, Event, ReadResult, Result, Status, WriteReceipt, WriteStatus}
   @windows match?({:win32, _}, :os.type())
   @exit if(@windows, do: {:windows_code, 42}, else: {:code, 42})
 
-  def run(helper, fixture) do
-    target = Sub.Mix.Native.target!()
-    binary = File.read!(helper)
-    provenance = if @windows, do: "source-development-signed", else: "source"
-    :ok = Sub.Mix.Native.install!(binary, target, provenance)
-    {:ok, _} = Application.ensure_all_started(:sub)
-    {:ok, %{supported: false, vm_death_watch: true, pipe_binary: true}} = Sub.capabilities()
+  setup %{tmp_dir: dir} do
+    suffix = if @windows, do: ".exe", else: ""
 
-    dir =
-      Path.join(
-        System.tmp_dir!(),
-        "sub-session-" <> Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
-      )
+    fixture =
+      Path.join([to_string(:code.priv_dir(:sub)), "test-fixtures", "startup_fixture" <> suffix])
 
-    File.mkdir!(dir)
+    {:ok, fixture: fixture, dir: dir}
+  end
 
-    try do
-      duplex(fixture, dir)
-      saturated_cancel(fixture, dir)
-      descendant(fixture, dir)
-      deadline(fixture, dir)
+  @tag :tmp_dir
+  test "direct duplex, write receipts, output acknowledgements and final monitor", %{
+    fixture: fixture,
+    dir: dir
+  } do
+    {:ok, %{supported: true, vm_death_watch: true, pipe_binary: true}} = Sub.capabilities()
+    duplex(fixture, dir)
+  end
 
-      if not @windows do
-        terminal(fixture, dir, true)
-        terminal(fixture, dir, false)
-        terminal_saturated(fixture, dir)
+  @tag :tmp_dir
+  test "saturated output cancellation and passive wait deadline", %{fixture: fixture, dir: dir} do
+    saturated_cancel(fixture, dir)
+    deadline(fixture, dir)
+  end
+
+  @tag :tmp_dir
+  test "root exit while descendants own inherited output", %{fixture: fixture, dir: dir} do
+    descendant(fixture, dir)
+  end
+
+  @tag :tmp_dir
+  test("artifact integrity", %{dir: dir}, do: artifact_rejection(dir))
+
+  @tag :tmp_dir
+  test "concurrent direct sessions and retirement", %{fixture: fixture, dir: dir} do
+    for wave <- 1..3 do
+      handles =
+        for i <- 1..8, do: spawn!(fixture, dir, "exit", "wave-#{wave}-#{i}", stdin: :closed)
+
+      for h <- handles do
+        {:ok, %Result{root_exit: @exit}} = Sub.wait(h, timeout: 10_000)
+        forget(h)
       end
+    end
+  end
 
-      artifact_rejection(dir)
-      files = File.ls!(dir) |> Enum.sort()
-      expected = ["cancel", "deadline", "descendant", "descendant.descendant", "duplex"]
+  @tag :tmp_dir
+  test "unsupported modes are rejected before launch", %{fixture: fixture, dir: dir} do
+    marker = Path.join(dir, "not-created")
 
-      expected =
-        if @windows, do: expected, else: expected ++ ["pty-false", "pty-full", "pty-true"]
-
-      ^expected = files
-      IO.puts("SESSION direct workload directory contains only independent witness markers")
-    after
-      :ok = Application.stop(:sub)
-      File.rm_rf!(dir)
+    for opts <- [[io: :terminal], [lifetime: :recover], [containment: :group]] do
+      {:error, %Error{code: :invalid_spec}} = Sub.spawn(fixture, ["hold", marker], opts)
+      refute File.exists?(marker)
     end
   end
 
@@ -64,7 +74,7 @@ defmodule NativeSessionTest do
       cancel_plan: [kill: 0],
       env_mode: :replace,
       env: env,
-      containment: :group,
+      containment: if(@windows, do: :strong, else: :root),
       output: %{bytes: 65_536, overflow: :block, retention_ms: 60_000},
       drain_timeout_ms: 2000,
       timeout: 10_000
@@ -169,7 +179,7 @@ defmodule NativeSessionTest do
     check_cleanup(final.cleanup)
     true = File.regular?(Path.join(dir, "descendant.descendant"))
 
-    if not @windows do
+    if match?({:unix, :linux}, :os.type()) do
       false = final.output_complete?
       %{"stdout" => %{"end" => "truncated", "reason" => "drain_timeout"}} = final.stream_summaries
     end
@@ -193,79 +203,6 @@ defmodule NativeSessionTest do
     {:ok, ^result} = Sub.wait(h)
     forget(h)
     IO.puts("SESSION passive wait timeout, independent total deadline and immutable result")
-  end
-
-  defp terminal(fixture, dir, echo) do
-    h =
-      spawn!(fixture, dir, "terminal", "pty-#{echo}",
-        io: {:terminal, %{rows: 24, columns: 80, echo: echo}}
-      )
-
-    flag = if echo, do: 1, else: 0
-    initial = "PTY initial rows=24 cols=80 echo=#{flag} END"
-    {prefix, cursor} = terminal_until(h, 0, "", initial)
-    true = String.contains?(prefix, initial)
-    {:error, %Error{code: :unsupported_capability}} = Sub.read(h, :stdout, 0)
-    {:error, %Error{code: :unsupported_capability}} = Sub.close_stdin(h)
-    :ok = Sub.resize(h, 31, 97)
-    :ok = Sub.ack(h, :terminal, cursor)
-    op = :crypto.strong_rand_bytes(16)
-    {:ok, %WriteReceipt{op_id: ^op, accepted_bytes: 8}} = Sub.write(h, "payload\n", op_id: op)
-    {:ok, %WriteStatus{state: :written, written_bytes: 8}} = Sub.await_write(h, op, 10_000)
-    output = read_all(h, :terminal, cursor, [])
-    true = String.contains?(output, "PTY resized rows=31 cols=97 echo=#{flag} END")
-    true = String.contains?(output, "INPUT=payload")
-    # Echo is observed on the actual master, independent of the child report.
-    ^echo = String.contains?(output, "payload\r\nPTY resized")
-
-    {:ok,
-     %Result{
-       root_exit: @exit,
-       output_complete?: true,
-       termination_reason: :natural,
-       stream_summaries: %{"terminal" => %{"end" => "eof"}} = streams
-     }} = Sub.wait(h, timeout: 10_000)
-
-    ["terminal"] = Map.keys(streams)
-    forget(h)
-
-    IO.puts(
-      "SESSION Linux controlling PTY initial/resize/echo=#{echo}, merged stderr, no half-close, EOF"
-    )
-  end
-
-  defp terminal_until(h, cursor, acc, needle) do
-    {:ok, %ReadResult{gap: nil, next_cursor: next, data: data, eof?: false}} =
-      Sub.read(h, :terminal, cursor, timeout: 10_000)
-
-    combined = acc <> data
-    true = byte_size(combined) <= 65_536
-
-    if String.contains?(combined, needle),
-      do: {combined, next},
-      else: terminal_until(h, next, combined, needle)
-  end
-
-  defp terminal_saturated(fixture, dir) do
-    h =
-      spawn!(fixture, dir, "flood", "pty-full",
-        io: {:terminal, %{rows: 24, columns: 80, echo: false}},
-        output: %{bytes: 1024, overflow: :block},
-        drain_timeout_ms: 500
-      )
-
-    {:ok, %Status{retained_bytes: 1024}} =
-      until_full(h, System.monotonic_time(:millisecond) + 10_000)
-
-    :ok = Sub.resize(h, 31, 97)
-    {:ok, _} = Sub.cancel(h, timeout: 10_000)
-
-    {:ok, %Result{termination_reason: :cancelled, stream_summaries: %{"terminal" => _}} = result} =
-      Sub.wait(h, timeout: 10_000)
-
-    check_cleanup(result.cleanup)
-    forget(h)
-    IO.puts("SESSION Linux PTY resize and cancellation while output is saturated")
   end
 
   defp artifact_rejection(dir) do
@@ -326,19 +263,12 @@ defmodule NativeSessionTest do
     if @windows do
       {:confirmed, :strong} = value
     else
-      {:unconfirmed, :observation_failed, %{"scope" => "group"}} = value
+      {:confirmed, :root} = value
     end
   end
 
   defp forget(h) do
-    if @windows do
-      :ok = Sub.forget(h)
-      {:error, %Error{code: :not_found}} = Sub.status(h)
-    else
-      {:error, %Error{code: :cleanup_unconfirmed}} = Sub.forget(h)
-    end
+    :ok = Sub.forget(h)
+    {:error, %Error{code: :not_found}} = Sub.status(h)
   end
 end
-
-[helper, fixture] = System.argv()
-NativeSessionTest.run(Path.expand(helper), Path.expand(fixture))

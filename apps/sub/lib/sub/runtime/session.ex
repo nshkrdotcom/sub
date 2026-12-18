@@ -25,7 +25,7 @@ defmodule Sub.Runtime.Session do
 
       {:ok,
        %{
-         client: Core.client(Map.put(config, :sample_metrics, true)),
+         client: Core.client(config),
          counter: counter,
          worker: worker,
          spec_digest: digest,
@@ -44,8 +44,6 @@ defmodule Sub.Runtime.Session do
 
   defp reserve(%{lifetime: :terminate_on_vm_exit, spec: spec}),
     do: Namespace.reserve(self(), spec.native.output_bytes)
-
-  defp reserve(_), do: :ok
 
   @impl true
   def handle_call({:admitted, op, deadline}, {caller, _} = from, s) do
@@ -124,6 +122,17 @@ defmodule Sub.Runtime.Session do
     {client, effects} = Core.client_step(s.client, input, facts)
     s = Enum.reduce(effects, %{s | client: client}, &interpret/2)
     if s.stop?, do: {:stop, :normal, s}, else: {:noreply, s}
+  end
+
+  defp interpret({:io, token, {:request, _, :start, _} = action, deadline}, s) do
+    :ok = Namespace.engage(self())
+    send(s.worker, {:run, token, action, deadline})
+    s
+  end
+
+  defp interpret(:release_unstarted, s) do
+    :ok = Namespace.release_unstarted(self())
+    s
   end
 
   defp interpret({:io, token, action, deadline}, s) do
@@ -208,7 +217,7 @@ defmodule Sub.Runtime.Session do
       %{^id => %{from: from} = record} when not is_nil(from) ->
         GenServer.reply(from, result)
 
-        if record.operation not in [:read, :read_once, :write, :ack, :op_status, :status, :stats] do
+        if record.operation not in [:read, :read_once, :write, :ack, :op_status, :status] do
           :telemetry.execute(
             [:sub, :operation, :stop],
             %{duration: System.monotonic_time() - record.started},
@@ -249,7 +258,7 @@ defmodule Sub.Runtime.Session do
   end
 
   defp operation_id({:command, _, _, op, _}) do
-    if operation_name(op) in [:start, :write, :close_stdin, :control, :resize],
+    if operation_name(op) in [:start, :write, :close_stdin, :control],
       do: :crypto.strong_rand_bytes(16)
   end
 
@@ -268,7 +277,7 @@ defmodule Sub.Runtime.Session do
   @impl true
   def terminate(_, s) do
     # PortClient monitors the executor. Closing it on either actor's death
-    # preserves the native direct/recoverable lifetime policy.
+    # preserves native direct lifetime policy.
     Process.exit(s.worker, :shutdown)
     :ok
   end

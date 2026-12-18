@@ -1,10 +1,9 @@
 defmodule Mix.Tasks.Sub.Doctor do
   use Mix.Task
   use Boundary, classify_to: Sub.Mix
-  @shortdoc "Report native capabilities and recovery evidence"
+  @shortdoc "Report direct native capabilities"
   @impl true
-  def run(args) do
-    {opts, [], []} = OptionParser.parse(args, strict: [state_dir: :string])
+  def run([]) do
     Mix.Task.run("compile")
     Mix.Task.run("app.config")
     {:ok, _} = Application.ensure_all_started(:crypto)
@@ -14,9 +13,7 @@ defmodule Mix.Tasks.Sub.Doctor do
       {:ok, caps} -> Mix.shell().info(inspect(caps, pretty: true))
       {:error, e} -> Mix.raise(Exception.message(e))
     end
-
-    if dir = Keyword.get(opts, :state_dir) || Application.get_env(:sub, :state_dir) do
-      Mix.Tasks.Sub.Recover.report(dir)
-    end
   end
+
+  def run(_args), do: Mix.raise("Usage: mix sub.doctor")
 end

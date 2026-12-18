@@ -5,18 +5,15 @@ defmodule Sub.Core.Client do
     Cursor,
     Error,
     Event,
-    ReadResult,
     Result,
-    Stats,
     Status,
     WriteReceipt,
     WriteStatus
   }
 
-  alias Sub.Core.{Delivery, Metrics, Monitors}
+  alias Sub.Core.{Delivery, Monitors}
   @max_cursor 18_446_744_073_709_551_615
-  @detach_reconnect_ms 1000
-  @event_tags ~w(started attachment_changed stdin_closed stream_closed root_exited cancellation_stage containment_finalized finalized recovery_required gap monitor_overrun)a
+  @event_tags ~w(snapshot finalized monitor_overrun)a
 
   # Only client coordination is kept here. Process phase, final result, stream
   # offsets and attachment epoch are observations, never locally advanced.
@@ -31,25 +28,17 @@ defmodule Sub.Core.Client do
       connection: nil,
       snapshot: nil,
       snapshot_generation: nil,
-      delivered: %{},
       queue: [],
       waiting: %{},
       active: nil,
       flight: nil,
       serial: 0,
-      retry: nil,
       monitors: %{},
-      poll: nil,
-      poll_due?: false,
-      sample_metrics?: config[:sample_metrics] == true,
-      metrics_timer: nil,
-      metrics_due?: false,
-      native_events?: false,
       event_ack: nil,
+      last_event: -1,
       cleanup_reported?: false,
       retention_scheduled?: false,
       retention_ms: retention_ms(config[:spec]),
-      detached?: false,
       stopping?: false
     }
   end
@@ -62,9 +51,7 @@ defmodule Sub.Core.Client do
   def step(s, input, facts) do
     {s, effects} = reduce(s, input, facts)
     {s, pending} = pump(s, facts)
-    {s, timers} = poll_timer(s)
-    {s, metrics} = metrics_timer(s)
-    {s, effects ++ pending ++ timers ++ metrics}
+    {s, effects ++ pending}
   end
 
   defp reduce(s, {:command, id, caller, op, deadline}, f) do
@@ -116,24 +103,14 @@ defmodule Sub.Core.Client do
         else: {:release, id}
 
     case Map.pop(s.waiting, id) do
-      {%{token: token}, waiting} ->
-        {%{s | waiting: waiting}, [{:cancel_timer, {:wake, id, token}}, effect]}
+      {%{}, waiting} ->
+        {%{s | waiting: waiting}, [effect]}
 
       {nil, _} ->
         case Enum.split_with(s.queue, &(&1.id == id)) do
           {[_], rest} -> {%{s | queue: rest}, [effect]}
           _ -> {s, []}
         end
-    end
-  end
-
-  defp reduce(s, {:wake, id, token}, _f) do
-    case s.waiting do
-      %{^id => %{token: ^token, call: call}} ->
-        {%{s | waiting: Map.delete(s.waiting, id), queue: s.queue ++ [call]}, []}
-
-      _ ->
-        {s, []}
     end
   end
 
@@ -145,17 +122,15 @@ defmodule Sub.Core.Client do
     s = %{s | flight: nil}
 
     case action do
-      {:connect, generation, takeover} ->
-        {:connecting, next, retry_until} = next
+      {:connect, generation, false} ->
+        {:connecting, next} = next
 
         case result do
           {:ok, snapshot, epoch} when is_integer(epoch) and epoch > 0 ->
             s = %{
               s
               | connection: %{generation: generation, epoch: epoch},
-                native_events?: false,
-                event_ack: nil,
-                detached?: false
+                event_ack: nil
             }
 
             case accept_snapshot(s, snapshot) do
@@ -166,9 +141,6 @@ defmodule Sub.Core.Client do
                 {s, effects} = disconnect(s)
                 prepend(continue(s, next, error(:protocol_mismatch, :attach), f), effects)
             end
-
-          {:error, %Error{code: :attachment_busy, retry: :safe}} = e when not takeover ->
-            retry_detached_connect(stale(s), next, retry_until, e, f)
 
           {:error, _} = e ->
             continue(stale(s), next, e, f)
@@ -182,36 +154,19 @@ defmodule Sub.Core.Client do
             do: error(:stale_attachment, :transport, :reconcile),
             else: result
 
-        s = if link == :disconnected, do: stale(s), else: s
-        continue(s, next, result, f)
+        {s, effects} = if link == :disconnected, do: disconnected_waiters(stale(s)), else: {s, []}
+        prepend(continue(s, next, result, f), effects)
 
       _ ->
-        s = if link == :disconnected, do: stale(s), else: s
-        continue(s, next, result, f)
+        {s, effects} = if link == :disconnected, do: disconnected_waiters(stale(s)), else: {s, []}
+        prepend(continue(s, next, result, f), effects)
     end
   end
 
   defp reduce(s, {:completed, _, _, _}, _f), do: {s, []}
 
-  defp reduce(%{retry: %{token: token, request: req}} = s, {:retry, token}, f) do
-    {kind, payload, next, policy} = req
-    request(%{s | retry: nil}, kind, payload, next, policy, f)
-  end
-
-  defp reduce(%{retry: %{token: token, connect: {next, until, error}}} = s, {:retry, token}, f) do
-    s = %{s | retry: nil}
-
-    if f.now < until do
-      connect(s, false, next, until, f)
-    else
-      continue(s, next, error, f)
-    end
-  end
-
-  defp reduce(s, {:retry, _}, _f), do: {s, []}
-
   defp reduce(%{connection: %{generation: gen}} = s, {:down, gen}, _f),
-    do: direct_retention(stale(s))
+    do: disconnected_waiters(stale(s))
 
   defp reduce(
          %{lifetime: :terminate_on_vm_exit, retention_scheduled?: true} = s,
@@ -240,10 +195,17 @@ defmodule Sub.Core.Client do
 
       event = %Event{tag: tag, snapshot: snap, detail: value["data"]}
       {monitors, notices} = Monitors.notify(s.monitors, seq, event)
-      telemetry = if tag == :cancellation_stage, do: cancel_telemetry(value["data"]), else: []
 
-      {%{s | monitors: monitors, native_events?: true, event_ack: {gen, seq}},
-       effects ++ notices ++ telemetry}
+      resumed = s.waiting |> Map.values() |> Enum.sort_by(& &1.deadline)
+
+      {%{
+         s
+         | monitors: monitors,
+           event_ack: {gen, seq},
+           last_event: seq,
+           waiting: %{},
+           queue: s.queue ++ resumed
+       }, effects ++ notices}
     else
       _ -> disconnect(s)
     end
@@ -264,20 +226,6 @@ defmodule Sub.Core.Client do
     {%{s | monitors: monitors}, effects}
   end
 
-  defp reduce(%{poll: token} = s, {:poll, token}, _f) when not is_nil(token),
-    do: {%{s | poll: nil, poll_due?: true}, []}
-
-  defp reduce(s, {:poll, _}, _f), do: {s, []}
-
-  defp reduce(
-         %{metrics_timer: {gen, token}, connection: %{generation: gen}} = s,
-         {:sample_metrics, gen, token},
-         _f
-       ),
-       do: {%{s | metrics_timer: nil, metrics_due?: true}, []}
-
-  defp reduce(s, {:sample_metrics, _, _}, _f), do: {s, []}
-
   defp pump(%{stopping?: true} = s, _), do: {s, []}
   defp pump(%{active: active} = s, _) when not is_nil(active), do: {s, []}
   defp pump(%{flight: flight} = s, _) when not is_nil(flight), do: {s, []}
@@ -287,13 +235,7 @@ defmodule Sub.Core.Client do
 
     case action do
       :detach ->
-        if s.lifetime == :recover do
-          {s, pending} = invalidate_waiters(s)
-          {s, effects} = disconnect(%{s | delivered: %{}, detached?: true})
-          prepend(pump(s, f), pending ++ effects)
-        else
-          pump(s, f)
-        end
+        pump(s, f)
 
       {:cancel, op} ->
         if s.connection do
@@ -327,26 +269,6 @@ defmodule Sub.Core.Client do
     prepend(pump(s, f), effects)
   end
 
-  defp pump(%{poll_due?: true} = s, f) do
-    s = %{s | poll_due?: false}
-
-    if needs_poll?(s) and not (s.connection != nil and s.native_events?) do
-      request(internal(s, :poll, f), :snapshot, %{}, {:status, :poll}, :observe, f)
-    else
-      pump(s, f)
-    end
-  end
-
-  defp pump(%{metrics_due?: true} = s, f) do
-    s = %{s | metrics_due?: false}
-
-    if needs_metrics?(s) do
-      request(internal(s, :metrics_sample, f), :stats, %{}, :metrics_sample, :local, f)
-    else
-      {s, []}
-    end
-  end
-
   defp pump(s, _), do: {s, []}
 
   defp internal(s, op, f),
@@ -372,50 +294,25 @@ defmodule Sub.Core.Client do
   end
 
   defp command(s, {:attach, opts}, f) do
-    takeover = Keyword.get(opts, :takeover, false)
     owner = Keyword.get(opts, :owner, s.active.caller)
 
     cond do
-      not (is_pid(owner) or is_nil(owner)) or not is_boolean(takeover) ->
+      not (is_pid(owner) or is_nil(owner)) or
+          Enum.any?(Keyword.keys(opts), &(&1 not in [:owner, :timeout])) ->
         finish(s, error(:invalid_spec, :attach), f)
 
-      s.connection != nil and (not takeover or s.lifetime == :terminate_on_vm_exit) ->
-        {s, effects} = adopt(%{s | detached?: false}, owner)
+      s.connection != nil ->
+        {s, effects} = adopt(s, owner)
         prepend(request(s, :snapshot, %{}, {:status, :public}, :observe, f), effects)
 
-      s.lifetime == :terminate_on_vm_exit ->
-        finish(s, error(:guardian_lost, :attach), f)
-
       true ->
-        {s, pending} = invalidate_waiters(s)
-        {s, effects} = disconnect(%{s | delivered: %{}})
-        prepend(connect(s, takeover, {:attach_connected, owner}, f), pending ++ effects)
+        finish(s, error(:guardian_lost, :attach), f)
     end
   end
 
   defp command(s, :detach, f) do
-    {s, owner_effects} = adopt(%{s | delivered: %{}, detached?: true}, nil)
-    {s, pending} = invalidate_waiters(s)
-    owner_effects = owner_effects ++ pending
-
-    if s.lifetime == :recover and s.connection != nil do
-      generation = s.connection.generation
-      prepend(run(stale(s), {:detach, generation}, :detached), owner_effects)
-    else
-      prepend(finish(s, :ok, f), owner_effects)
-    end
-  end
-
-  defp command(s, :recovery_observation, f) do
-    if s.lifetime == :recover and s.connection != nil,
-      do: request(s, :snapshot, %{}, {:status, :public}, :local, f),
-      else: finish(s, error(:not_found, :recover), f)
-  end
-
-  defp command(s, :list_observation, f) do
-    if s.connection,
-      do: request(s, :snapshot, %{}, {:status, :public}, :local, f),
-      else: finish(s, error(:unreachable, :recover, :safe), f)
+    {s, effects} = adopt(s, nil)
+    prepend(finish(s, :ok, f), effects)
   end
 
   defp command(s, :status, f), do: request(s, :snapshot, %{}, {:status, :public}, :observe, f)
@@ -426,7 +323,6 @@ defmodule Sub.Core.Client do
   defp command(s, {:await_write, <<_::128>> = op}, f),
     do: request(s, :op_status, %{op_id: hex(op)}, {:write_status, :wait}, :observe, f)
 
-  defp command(s, :stats, f), do: request(s, :stats, %{}, :stats, :observe, f)
   defp command(s, :forget, f), do: request(s, :snapshot, %{}, {:status, :forget}, :observe, f)
 
   defp command(s, :monitor, f) do
@@ -466,10 +362,10 @@ defmodule Sub.Core.Client do
   defp command(s, {:op_status, <<_::128>> = op}, f),
     do: request(s, :op_status, %{op_id: hex(op)}, {:write_status, :once}, :observe, f)
 
-  defp command(s, {mode, channel, cursor, bytes}, f) when mode in [:read, :read_once] do
+  defp command(s, {mode, channel, cursor, bytes}, f) when mode == :read do
     ch = Channel.code(channel)
 
-    if ch in 1..3 and cursor?(cursor) and is_integer(bytes) and bytes in 1..131_072,
+    if ch in 1..2 and cursor?(cursor) and is_integer(bytes) and bytes in 1..131_072,
       do:
         request(
           s,
@@ -485,7 +381,7 @@ defmodule Sub.Core.Client do
   defp command(s, {:ack, channel, cursor}, f) do
     ch = Channel.code(channel)
 
-    if ch in 1..3 and cursor?(cursor),
+    if ch in 1..2 and cursor?(cursor),
       do: request(s, :ack, <<ch, cursor::64>>, {:ack, channel, ch, cursor}, :mutate, f),
       else: finish(s, error(:invalid_spec, :ack), f)
   end
@@ -494,62 +390,19 @@ defmodule Sub.Core.Client do
     op = Keyword.get(opts, :op_id, s.active.op_id)
     scope = Keyword.get(opts, :scope, :containment)
 
-    if kind in [:interrupt, :terminate, :kill, :cancel] and match?(<<_::128>>, op) and
-         scope in [:root, :containment],
+    if kind in [:kill, :cancel] and match?(<<_::128>>, op) and
+         scope == :containment,
        do: request(s, kind, %{op_id: hex(op), scope: scope}, :value, :mutate, f),
        else: finish(s, error(:invalid_spec, :control), f)
   end
 
-  defp command(s, {:resize, rows, cols}, f) do
-    if is_integer(rows) and rows in 1..32767 and is_integer(cols) and cols in 1..32767,
-      do:
-        request(
-          s,
-          :resize,
-          %{op_id: hex(s.active.op_id), rows: rows, cols: cols},
-          :ok,
-          :mutate,
-          f
-        ),
-      else: finish(s, error(:invalid_spec, :resize), f)
-  end
-
   defp command(s, _, f), do: finish(s, error(:invalid_spec, :request), f)
 
-  defp connect(s, takeover, next, f) do
-    # Closing a relay is local evidence only. Its guardian can still hold the
-    # previous controller epoch until it observes EOF. A fresh recovery actor
-    # must report a busy controller immediately; only a locally detached actor
-    # gets a short grace period, and never authorization to take over.
-    retry_until =
-      if s.lifetime == :recover and s.detached? and s.snapshot != nil and not takeover do
-        min(s.active.deadline, f.now + @detach_reconnect_ms)
-      end
-
-    connect(s, takeover, next, retry_until, f)
-  end
-
-  defp connect(s, takeover, next, retry_until, f) do
-    if expired?(s, f) do
-      finish(s, timeout_result(s), f)
-    else
-      run(
-        put_in(s.active.sent?, true),
-        {:connect, s.serial + 1, takeover},
-        {:connecting, next, retry_until}
-      )
-    end
-  end
-
-  defp retry_detached_connect(s, next, until, error, f) do
-    if is_integer(until) and f.now < until and not expired?(s, f) do
-      token = s.serial + 1
-      retry = %{token: token, connect: {next, until, error}}
-
-      {%{s | serial: token, retry: retry}, [{:schedule, {:retry, token}, min(10, until - f.now)}]}
-    else
-      continue(s, next, error, f)
-    end
+  defp connect(s, false, next, f) do
+    if expired?(s, f),
+      do: finish(s, timeout_result(s), f),
+      else:
+        run(put_in(s.active.sent?, true), {:connect, s.serial + 1, false}, {:connecting, next})
   end
 
   defp request(s, kind, payload, next, policy, f) do
@@ -558,7 +411,9 @@ defmodule Sub.Core.Client do
         finish(s, timeout_result(s), f)
 
       s.connection != nil ->
-        s = put_in(s.active.sent?, true)
+        s =
+          s |> put_in([:active, :sent?], true) |> put_in([:active, :observed_event], s.last_event)
+
         s = if kind == :start, do: put_in(s.active.sent_start?, true), else: s
 
         run(
@@ -566,9 +421,6 @@ defmodule Sub.Core.Client do
           {:request, s.connection.generation, kind, payload},
           {:requested, kind, payload, next, policy}
         )
-
-      s.lifetime == :recover and policy != :local ->
-        connect(s, false, {:resume, kind, payload, next, policy}, f)
 
       true ->
         continue(s, next, error(:guardian_lost, :transport, :reconcile), f)
@@ -579,30 +431,6 @@ defmodule Sub.Core.Client do
     token = s.serial + 1
     flight = %{token: token, action: action, continuation: continuation}
     {%{s | serial: token, flight: flight}, [{:io, token, action, s.active.deadline}]}
-  end
-
-  defp continue(s, {:resume, kind, payload, next, policy}, {:ok, _}, f),
-    do: request(s, kind, payload, next, policy, f)
-
-  defp continue(s, {:resume, kind, payload, next, policy}, {:error, _} = e, f),
-    do: continue(s, {:requested, kind, payload, next, policy}, e, f)
-
-  defp continue(
-         s,
-         {:requested, kind, payload, next, :observe},
-         {:error, %Error{code: :guardian_lost}},
-         f
-       )
-       when s.lifetime == :recover do
-    if expired?(s, f) do
-      finish(s, timeout_result(s), f)
-    else
-      token = s.serial + 1
-      retry = %{token: token, request: {kind, payload, next, :observe}}
-
-      {%{s | serial: token, retry: retry},
-       [{:schedule, {:retry, token}, min(10, s.active.deadline - f.now)}]}
-    end
   end
 
   defp continue(s, {:requested, _, _, next, _}, result, f), do: continue(s, next, result, f)
@@ -634,16 +462,13 @@ defmodule Sub.Core.Client do
            :stale_attachment
          ], do: start_unknown(s), else: {:error, %{e | session_id: s.handle.id}}
 
-    finish(%{s | spec: nil}, result, f)
-  end
+    safe_rejection? =
+      e.stage == :start and
+        (code == :unsupported_capability or code == :invalid_spec or
+           (code == :spawn_failed and e.detail["reason"] == "no_root_acquired"))
 
-  defp continue(s, {:attach_connected, owner}, {:ok, _}, f) do
-    if expired?(s, f) do
-      finish(s, timeout_result(s), f)
-    else
-      {s, effects} = adopt(s, owner)
-      prepend(request(s, :snapshot, %{}, {:status, :public}, :observe, f), effects)
-    end
+    effects = if safe_rejection?, do: [:release_unstarted], else: []
+    prepend(finish(%{s | spec: nil}, result, f), effects)
   end
 
   defp continue(s, {:status, purpose}, {:ok, v, _}, f) do
@@ -656,8 +481,6 @@ defmodule Sub.Core.Client do
         prepend(finish(s, error(:protocol_mismatch, :transport, :reconcile), f), effects)
     end
   end
-
-  defp continue(s, {:status, :poll}, {:error, _}, f), do: finish(s, :ok, f)
 
   defp continue(s, {:write_offset, op, bytes, opts}, {:ok, snap, _}, f) do
     case accept_snapshot(s, snap) do
@@ -720,11 +543,6 @@ defmodule Sub.Core.Client do
   defp continue(s, {:read, channel, cursor, bytes, _mode}, {:ok, r, frames}, f) do
     value = Delivery.parse(channel, cursor, bytes, r, frames)
 
-    s =
-      if s.lifetime == :recover and not expired?(s, f),
-        do: %{s | delivered: Delivery.note(s.delivered, s.snapshot, channel, value)},
-        else: s
-
     finish(s, value, f)
   end
 
@@ -744,71 +562,17 @@ defmodule Sub.Core.Client do
     prepend(finish(s, :ok, f), effects)
   end
 
-  defp continue(s, {:ack, channel, ch, cursor}, {:error, %Error{code: code}} = e, f)
-       when code in [:guardian_lost, :invalid_spec] do
-    if s.lifetime == :recover and Map.get(s.delivered, channel, -1) >= cursor,
-      do: request(s, :snapshot, %{}, {:ack_snapshot, channel, ch, cursor, e}, :observe, f),
-      else: finish(s, e, f)
-  end
-
-  defp continue(s, {:ack_snapshot, channel, ch, cursor, original}, {:ok, v, _}, f) do
-    case accept_snapshot(s, v) do
-      {:ok, s, effects} ->
-        ack = Delivery.native_ack(s.snapshot, channel)
-
-        result =
-          cond do
-            s.snapshot.phase != :finalized or ack > cursor -> finish(s, original, f)
-            ack == cursor -> finish(s, :ok, f)
-            true -> redeliver(s, channel, ch, ack, cursor, f)
-          end
-
-        prepend(result, effects)
-
-      :error ->
-        finish(s, error(:protocol_mismatch, :ack), f)
-    end
-  end
-
-  defp continue(s, {:ack_credit, channel, ch, from, cursor, bytes}, {:ok, r, frames}, f) do
-    case Delivery.parse(channel, from, bytes, r, frames) do
-      {:ok, %ReadResult{next_cursor: next}} when next > from ->
-        redeliver(s, channel, ch, next, cursor, f)
-
-      _ ->
-        finish(s, error(:invalid_spec, :ack), f)
-    end
-  end
-
-  defp continue(s, :metrics_sample, {:ok, m, _}, f),
-    do: prepend(finish(s, :ok, f), Metrics.effects(m, s.lifetime))
-
-  defp continue(s, :metrics_sample, _, f), do: finish(s, :ok, f)
-
-  defp continue(s, :stats, {:ok, m, _}, f) when is_map(m) do
-    freshness = Enum.find([:sampled, :final], :stale, &(Atom.to_string(&1) == m["freshness"]))
-
-    finish(
-      s,
-      {:ok,
-       %Stats{
-         source: m["source"],
-         freshness: freshness,
-         fields: Map.drop(m, ["source", "freshness"])
-       }},
-      f
-    )
-  end
-
   defp continue(s, :value, {:ok, value, _}, f), do: finish(s, {:ok, value}, f)
   defp continue(s, :ok, {:ok, _, _}, f), do: finish(s, :ok, f)
 
-  defp continue(s, :event_ack, result, f),
-    do: finish(%{s | native_events?: match?({:ok, _, _}, result) and s.connection != nil}, :ok, f)
+  defp continue(s, :event_ack, {:ok, _, _}, f), do: finish(s, :ok, f)
+
+  defp continue(s, :event_ack, _, f) do
+    {s, effects} = disconnect(s)
+    prepend(finish(s, :ok, f), effects)
+  end
 
   defp continue(s, :internal, _, f), do: finish(s, :ok, f)
-  defp continue(s, :detached, result, f), do: finish(s, result, f)
-  defp continue(s, :forgot, result, f), do: finish(s, result, f, result == :ok)
   defp continue(s, _, {:error, _} = e, f), do: finish(s, e, f)
   defp continue(s, _, _, f), do: finish(s, error(:protocol_mismatch, :transport, :reconcile), f)
 
@@ -820,15 +584,6 @@ defmodule Sub.Core.Client do
 
   defp status_result(s, {:wait, :final}, f) do
     if s.snapshot.final, do: finish(s, {:ok, s.snapshot.final}, f), else: park(s, f)
-  end
-
-  defp status_result(s, :poll, f) do
-    tag = if s.snapshot.phase == :finalized, do: :finalized, else: :monitor_overrun
-
-    {monitors, effects} =
-      Monitors.notify(s.monitors, s.snapshot.event_seq, %Event{tag: tag, snapshot: s.snapshot})
-
-    prepend(finish(%{s | monitors: monitors}, :ok, f), effects)
   end
 
   defp status_result(s, :monitor, f) do
@@ -861,27 +616,9 @@ defmodule Sub.Core.Client do
       true ->
         {s, effects} = disconnect(s)
 
-        result =
-          if s.lifetime == :recover, do: run(s, :forget, :forgot), else: finish(s, :ok, f, true)
-
-        prepend(result, effects)
+        prepend(finish(s, :ok, f, true), effects)
     end
   end
-
-  defp redeliver(s, channel, ch, from, cursor, f) when from < cursor do
-    bytes = min(cursor - from, 65_536)
-
-    request(
-      s,
-      :credit,
-      <<ch, from::64, bytes::32>>,
-      {:ack_credit, channel, ch, from, cursor, bytes},
-      :local,
-      f
-    )
-  end
-
-  defp redeliver(s, _, ch, _, cursor, f), do: request(s, :ack, <<ch, cursor::64>>, :ok, :local, f)
 
   defp decode_snapshot(%{connection: %{epoch: epoch}} = s, v) when is_map(v) do
     with true <- v["namespace_id"] == hex(s.handle.namespace),
@@ -977,22 +714,6 @@ defmodule Sub.Core.Client do
 
   defp final_telemetry(s, _), do: {s, []}
 
-  defp cancel_telemetry(%{
-         "stage" => stage,
-         "scope" => scope,
-         "outcome" => outcome,
-         "elapsed_ms" => elapsed
-       })
-       when stage in ["interrupt", "terminate", "kill"] and scope in ["root", "containment"] and
-              outcome in ["delivered", "unsupported", "failed", "no_process"] and
-              is_integer(elapsed) and elapsed >= 0,
-       do: [
-         {:telemetry, [:sub, :cancel, :stage], %{elapsed_ms: elapsed},
-          %{stage: stage, scope: scope, outcome: outcome}}
-       ]
-
-  defp cancel_telemetry(_), do: []
-
   defp cleanup_confirmed?(%Status{cleanup: :not_requested}), do: true
   defp cleanup_confirmed?(%Status{cleanup: {:confirmed, _}}), do: true
   defp cleanup_confirmed?(_), do: false
@@ -1019,44 +740,38 @@ defmodule Sub.Core.Client do
 
   defp stale(s) do
     snapshot = if s.snapshot, do: %{s.snapshot | freshness: :stale}, else: nil
-    %{s | connection: nil, snapshot: snapshot, native_events?: false, event_ack: nil}
+    %{s | connection: nil, snapshot: snapshot, event_ack: nil}
   end
 
   defp disconnect(s) do
     effects = if s.connection, do: [{:close, s.connection.generation}], else: []
-    {stale(s), effects}
+    prepend(disconnected_waiters(stale(s)), effects)
   end
 
-  defp invalidate_waiters(s) do
+  defp disconnected_waiters(s) do
     effects =
-      Enum.flat_map(s.waiting, fn {id, %{token: token}} ->
-        [
-          {:cancel_timer, {:wake, id, token}},
-          {:finish, id, error(:stale_attachment, :attach, :reconcile)}
-        ]
+      Enum.map(s.waiting, fn {id, _} ->
+        {:finish, id, error(:guardian_lost, :transport, :reconcile)}
       end)
 
-    {resumed, queue} = Enum.split_with(s.queue, &Map.get(&1, :parked?, false))
-
-    resumed_effects =
-      Enum.map(resumed, &{:finish, &1.id, error(:stale_attachment, :attach, :reconcile)})
-
-    {%{s | waiting: %{}, queue: queue}, effects ++ resumed_effects}
+    {%{s | waiting: %{}}, effects}
   end
 
-  # A read without data or an unfinished wait yields the active transport
-  # slot. It retains its admitted call slot and deadline while other callers
-  # can write, close stdin, cancel or read the other channel.
+  # One outstanding event window wakes parked callers. If a newer event
+  # arrived during a request, retry once rather than losing that wakeup.
   defp park(s, f) do
-    if expired?(s, f) do
-      finish(s, timeout_result(s), f)
-    else
-      call = Map.put(s.active, :parked?, true)
-      token = s.serial + 1
-      waiter = %{call: call, token: token}
+    cond do
+      expired?(s, f) ->
+        finish(s, timeout_result(s), f)
 
-      {%{s | serial: token, active: nil, waiting: Map.put(s.waiting, call.id, waiter)},
-       [{:schedule, {:wake, call.id, token}, min(10, call.deadline - f.now)}]}
+      is_nil(s.connection) ->
+        finish(s, error(:guardian_lost, :transport, :reconcile), f)
+
+      s.last_event > Map.get(s.active, :observed_event, -1) ->
+        {%{s | active: nil, queue: s.queue ++ [s.active]}, []}
+
+      true ->
+        {%{s | active: nil, waiting: Map.put(s.waiting, s.active.id, s.active)}, []}
     end
   end
 
@@ -1083,8 +798,7 @@ defmodule Sub.Core.Client do
         true -> [{:finish, call.id, result}]
       end
 
-    effects = if s.retry, do: [{:cancel_timer, {:retry, s.retry.token}} | effects], else: effects
-    s = %{s | active: nil, retry: nil, stopping?: stop?}
+    s = %{s | active: nil, stopping?: stop?}
     {s, if(stop?, do: [:stop | effects], else: effects)}
   end
 
@@ -1096,7 +810,6 @@ defmodule Sub.Core.Client do
         {:write, _, opts} -> Keyword.get(opts, :op_id, call.op_id)
         {:close_stdin, opts} -> Keyword.get(opts, :op_id, call.op_id)
         {:control, _, opts} -> Keyword.get(opts, :op_id, call.op_id)
-        {:resize, _, _} -> call.op_id
         _ -> nil
       end
 
@@ -1112,56 +825,6 @@ defmodule Sub.Core.Client do
     do: {:error, %{Error.new(:outcome_unknown, :start, :reconcile) | session_id: s.handle.id}}
 
   defp expired?(s, f), do: s.active.abandoned? or s.active.deadline <= f.now
-
-  defp needs_poll?(s),
-    do:
-      map_size(s.monitors) > 0 and not s.detached? and
-        not match?(%Status{phase: :finalized}, s.snapshot)
-
-  defp poll_timer(s) do
-    cond do
-      s.stopping? ->
-        {s, []}
-
-      needs_poll?(s) and is_nil(s.poll) and not s.poll_due? ->
-        token = s.serial + 1
-        {%{s | serial: token, poll: token}, [{:schedule, {:poll, token}, 100}]}
-
-      not needs_poll?(s) and not is_nil(s.poll) ->
-        {%{s | poll: nil}, [{:cancel_timer, {:poll, s.poll}}]}
-
-      true ->
-        {s, []}
-    end
-  end
-
-  defp needs_metrics?(s),
-    do:
-      s.sample_metrics? and s.connection != nil and not s.stopping? and
-        match?(%Status{phase: phase} when phase in [:running, :finalizing], s.snapshot)
-
-  defp metrics_timer(s) do
-    generation = if s.connection, do: s.connection.generation
-
-    cond do
-      s.metrics_timer != nil and
-          (not needs_metrics?(s) or elem(s.metrics_timer, 0) != generation) ->
-        {gen, token} = s.metrics_timer
-
-        {%{s | metrics_timer: nil, metrics_due?: false},
-         [{:cancel_timer, {:sample_metrics, gen, token}}]}
-
-      needs_metrics?(s) and is_nil(s.metrics_timer) and not s.metrics_due? and
-          not match?(%{op: :metrics_sample}, s.active) ->
-        token = s.serial + 1
-
-        {%{s | serial: token, metrics_timer: {generation, token}},
-         [{:schedule, {:sample_metrics, generation, token}, 1000}]}
-
-      true ->
-        {s, []}
-    end
-  end
 
   defp prepend({s, effects}, previous), do: {s, previous ++ effects}
   defp cursor?(n), do: is_integer(n) and n >= 0 and n <= @max_cursor

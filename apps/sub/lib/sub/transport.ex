@@ -20,42 +20,20 @@ defmodule Sub.Transport do
     end
   end
 
-  def open(mode, args, hello, secret, timeout) do
+  def open(args, hello, timeout) do
     deadline = System.monotonic_time(:millisecond) + timeout
-    open_until(mode, args, hello, secret, deadline, 0)
-  end
 
-  # A live guardian can publish final and exit during HELLO/AUTH. A new
-  # bridge resolves the same incarnation again, including its retained reader.
-  # This is attachment-only: no START, input or control request is replayed.
-  # Never retry authentication rejection, protocol errors or attachment_busy.
-  defp open_until(mode, args, hello, secret, deadline, attempts) do
     with {:ok, _} <- remaining(deadline),
          {:ok, path} <- artifact(),
          {:ok, _} <- remaining(deadline),
-         {:ok, ref} <- PortClient.connect(self(), %{path: path, args: [mode | args]}) do
+         {:ok, ref} <- PortClient.connect(self(), %{path: path, args: ["direct" | args]}) do
       conn = %{ref: ref, request: 0, epoch: 0}
 
-      case handshake(conn, hello, secret, deadline) do
+      case handshake(conn, hello, deadline) do
         {:ok, snapshot, attached} ->
           {:ok, snapshot, attached}
 
-        {:error, %Error{code: :guardian_lost} = error, _conn}
-        when mode == "bridge" and attempts < 2 ->
-          PortClient.close(ref)
-
-          if System.monotonic_time(:millisecond) < deadline do
-            hello = %{
-              hello
-              | client_nonce: Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
-            }
-
-            open_until(mode, args, hello, secret, deadline, attempts + 1)
-          else
-            {:error, error}
-          end
-
-        {:error, error, _conn} ->
+        {:error, error, _} ->
           PortClient.close(ref)
           {:error, error}
       end
@@ -69,83 +47,18 @@ defmodule Sub.Transport do
     end
   end
 
-  def admin(mode, data, timeout \\ 5000) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-
-    with {:ok, _} <- remaining(deadline),
-         {:ok, path} <- artifact(),
-         {:ok, _} <- remaining(deadline),
-         {:ok, ref} <- PortClient.connect(self(), %{path: path, args: [mode]}) do
-      try do
-        with {:ok, remaining} <- remaining(deadline) do
-          case request(%{ref: ref, request: 0, epoch: 0}, :hello, data, remaining) do
-            {:ok, value, _frames, _} -> {:ok, value}
-            {:error, error, _} -> {:error, error}
-          end
-        end
-      after
-        PortClient.close(ref)
-      end
-    end
-  end
-
   def close(nil), do: :ok
   def close(%{ref: ref}), do: PortClient.close(ref)
 
-  defp handshake(conn, hello, secret, deadline) do
+  defp handshake(conn, hello, deadline) do
     with {:ok, timeout} <- remaining(deadline),
-         {:ok, value, frames, conn} <- request(conn, :hello, hello, timeout) do
-      case frames do
-        [%{kind: :attached, epoch: epoch}] when is_nil(secret) and epoch > 0 ->
-          {:ok, value["state_summary"], %{conn | epoch: epoch}}
-
-        [%{kind: :challenge}] when is_binary(secret) ->
-          with {:ok, nonce} <- Base.decode16(value["server_nonce"] || "", case: :lower),
-               true <- byte_size(nonce) == 32,
-               {:ok, server_proof} <- Base.decode16(value["server_proof"] || "", case: :lower),
-               true <- byte_size(server_proof) == 32,
-               true <- value["major"] == 1 and value["minor"] == 0 do
-            transcript = Wire.transcript(hello, nonce)
-            expected = Wire.proof(secret, :server, transcript)
-
-            if :crypto.hash_equals(expected, server_proof) do
-              proof =
-                Wire.proof(secret, :client, transcript)
-                |> Base.encode16(case: :lower)
-
-              case remaining(deadline) do
-                {:ok, timeout} ->
-                  authenticate(conn, proof, timeout)
-
-                {:error, error} ->
-                  {:error, error, conn}
-              end
-            else
-              {:error, Error.new(:auth_failed, :attach), conn}
-            end
-          else
-            _ -> {:error, Error.new(:auth_failed, :attach), conn}
-          end
-
-        _ ->
-          {:error, Error.new(:protocol_mismatch, :attach), conn}
-      end
+         {:ok, value, [%{kind: :attached, epoch: 1}], conn} <-
+           request(conn, :hello, hello, timeout) do
+      {:ok, value["state_summary"], %{conn | epoch: 1}}
     else
       {:error, error} -> {:error, error, conn}
       {:error, _, _} = error -> error
-    end
-  end
-
-  defp authenticate(conn, proof, timeout) do
-    case request(conn, :auth, %{client_proof: proof, role: "controller"}, timeout) do
-      {:ok, attached, [%{kind: :attached, epoch: epoch}], conn} when epoch > 0 ->
-        {:ok, attached["state_summary"], %{conn | epoch: epoch}}
-
-      {:error, error, conn} ->
-        {:error, error, conn}
-
-      _ ->
-        {:error, Error.new(:auth_failed, :attach), conn}
+      _ -> {:error, Error.new(:protocol_mismatch, :attach), conn}
     end
   end
 
@@ -224,7 +137,7 @@ defmodule Sub.Transport do
             {:error, Error.from_wire(error), conn}
 
           {:ok, %{request: ^req, kind: kind, payload: result} = f}
-          when kind in [:challenge, :attached] and conn.epoch == 0 ->
+          when kind == :attached and conn.epoch == 0 ->
             {:ok, result, Enum.reverse([f | frames]), conn}
 
           {:ok, %{request: ^req, epoch: epoch, kind: kind, payload: result} = f}

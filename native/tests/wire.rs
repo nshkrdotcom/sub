@@ -21,7 +21,7 @@ fn frozen_ping_and_raw_vectors() {
         (WRITE, [&[0; 16][..], &max, &[1]].concat(), false),
         (WRITE, [&[0; 16][..], &last, &[1]].concat(), true),
         (OUTPUT, [&[1][..], &max, &[1]].concat(), false),
-        (OUTPUT, [&[3][..], &last, &[1]].concat(), true),
+        (OUTPUT, [&[3][..], &last, &[1]].concat(), false),
         (OUTPUT, [&[4][..], &last, &[1]].concat(), false),
         (CREDIT, [&[2][..], &last, &one].concat(), true),
         (CREDIT, [&[2][..], &max, &one].concat(), false),
@@ -31,7 +31,7 @@ fn frozen_ping_and_raw_vectors() {
             false,
         ),
         (CREDIT, [&[1][..], &[0; 8], &[0; 4]].concat(), false),
-        (ACK, [&[3][..], &max].concat(), true),
+        (ACK, [&[3][..], &max].concat(), false),
         (ACK, [&[0][..], &max].concat(), false),
     ];
     for (kind, payload, valid) in cases {
@@ -138,24 +138,19 @@ fn strict_direct_hello() {
 fn start() -> Value {
     json!({"op_id":"06".repeat(16),"spec_digest":"07".repeat(32),"spec":{
         "executable":"test.exe", "args":["argument"], "cwd":std::env::current_dir().unwrap().to_str().unwrap(),
-        "env":[["PATH","example"]], "containment":"group", "stdin":"pipe", "stdout":"capture", "stderr":"capture",
-        "terminal":null, "deadline_ms":null, "idle_timeout_ms":null, "drain_timeout_ms":100,
-        "on_root_exit":"wait_containment", "limits":{}, "credentials":"current", "required_capabilities":[],
-        "cgroup_dir":null, "overflow":"block", "output_bytes":1, "retention_ms":1,
-        "cancel_plan":[["kill",0]], "metadata":{}}})
+        "env":[["PATH","example"]], "containment":"root", "stdin":"pipe", "stdout":"capture", "stderr":"capture",
+        "deadline_ms":null, "idle_timeout_ms":null, "drain_timeout_ms":100,
+        "required_capabilities":[],
+        "overflow":"block", "output_bytes":1, "retention_ms":1,
+        "cancel_plan":[["kill",0]]}})
 }
 
 #[test]
-fn start_pairs_metadata_and_constraints() {
+fn start_pairs_and_constraints() {
     let mut good = start();
     good["spec"]["env"] = json!((0..300).map(|n| (format!("K{n}"), "v")).collect::<Vec<_>>());
-    good["spec"]["metadata"] = json!({"x":"a".repeat(4088)});
     let parsed = Start::parse(&frame(START, 2, 1, &good)).unwrap();
     assert_eq!(parsed.spec.env.len(), 300);
-    assert_eq!(
-        serde_json::to_vec(&parsed.spec.metadata).unwrap().len(),
-        4096
-    );
     for (key, val) in [
         ("env", json!({"K":"v"})),
         ("env", json!([["K", "a"], ["K", "b"]])),

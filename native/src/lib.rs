@@ -82,7 +82,6 @@ fn inherited() -> io::Result<(impl AsyncRead + Unpin, impl AsyncWrite + Unpin)> 
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("Sub native currently supports Linux and Windows only");
 
-pub mod drain;
 pub mod lifecycle;
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -90,8 +89,6 @@ pub mod retention;
 pub mod spec;
 pub mod startup;
 mod streaming;
-#[cfg(target_os = "linux")]
-mod terminal;
 #[cfg(windows)]
 pub mod windows;
 pub mod wire;

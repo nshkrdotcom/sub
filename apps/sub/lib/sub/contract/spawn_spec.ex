@@ -7,14 +7,11 @@ defmodule Sub.Contract.SpawnSpec do
     :env,
     :session_id,
     :lifetime,
-    :state_dir,
-    :namespace_capacity,
     :transport,
     :owner,
     :owner_death,
     :native,
-    :required_capabilities,
-    :metadata
+    :required_capabilities
   ]
 
   @type t :: %__MODULE__{}

@@ -1,7 +1,6 @@
 defmodule Sub.Runtime.Effects do
   @moduledoc false
   alias Sub.Contract.Error
-  alias Sub.Runtime.Recover
   alias Sub.Transport
 
   # One linked I/O executor per session owns the transport handle. The session
@@ -48,30 +47,6 @@ defmodule Sub.Runtime.Effects do
         error = Error.new(:guardian_lost, :transport, :reconcile)
         send(owner, {:io_completed, self(), token, {:error, error}, :disconnected})
         loop(owner, config, conn, generation)
-
-      {:run, token, {:detach, ^generation}, _} ->
-        disconnect(conn, config.lifetime)
-        send(owner, {:io_completed, self(), token, :ok, :disconnected})
-        loop(owner, config, nil, nil)
-
-      {:run, token, {:detach, _}, _} ->
-        send(
-          owner,
-          {:io_completed, self(), token, :ok, if(conn, do: :connected, else: :disconnected)}
-        )
-
-        loop(owner, config, conn, generation)
-
-      {:run, token, :forget, deadline} ->
-        Transport.close(conn)
-
-        result =
-          before_deadline(deadline, fn timeout ->
-            Recover.forget(config.handle, config.state_dir, timeout)
-          end)
-
-        send(owner, {:io_completed, self(), token, result, :disconnected})
-        loop(owner, config, nil, nil)
 
       {:close, ^generation} ->
         disconnect(conn, config.lifetime)
@@ -161,24 +136,12 @@ defmodule Sub.Runtime.Effects do
     }
 
     result =
-      if config.lifetime == :recover do
+      with {:ok, identity} <- Transport.vm_identity() do
         Transport.open(
-          "bridge",
-          [config.state_dir, hex(h.id), hex(h.incarnation)],
+          [hex(h.namespace), hex(h.id), hex(h.incarnation), System.pid(), identity],
           hello,
-          config[:secret],
           timeout
         )
-      else
-        with {:ok, identity} <- Transport.vm_identity() do
-          Transport.open(
-            "direct",
-            [hex(h.namespace), hex(h.id), hex(h.incarnation), System.pid(), identity],
-            hello,
-            nil,
-            timeout
-          )
-        end
       end
 
     :telemetry.execute(

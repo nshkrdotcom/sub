@@ -9,7 +9,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use tokio::sync::Notify;
-use windows_spawn::{AsPseudoConsole, Child, Command, Job, SpawnOptions};
+use windows_spawn::{Child, Command, Job, SpawnOptions};
 use windows_sys::Win32::System::{
     JobObjects::{
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
@@ -71,11 +71,6 @@ impl Root {
     pub fn pipes(mut command: Command, [input, output, error]: [File; 3]) -> io::Result<Self> {
         command.stdin(input).stdout(output).stderr(error);
         Self::spawn(command, SpawnOptions::new())
-    }
-
-    /// The caller owns the console, including output drain and close.
-    pub fn terminal(command: Command, console: &impl AsPseudoConsole) -> io::Result<Self> {
-        Self::spawn(command, SpawnOptions::new().pseudoconsole(console))
     }
 
     fn spawn(mut command: Command, options: SpawnOptions<'_>) -> io::Result<Self> {

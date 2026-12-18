@@ -2,25 +2,6 @@ defmodule Sub.Core.Delivery do
   @moduledoc false
   # The only client cursor evidence is what was actually returned to a caller.
   # Native credit and ACK acceptance remain authoritative.
-  def native_ack(snapshot, channel) do
-    with %Sub.Contract.Status{streams: streams} when is_map(streams) <- snapshot,
-         %{"ack" => ack} <- Map.get(streams, Atom.to_string(channel)) do
-      Sub.Contract.Cursor.parse(ack)
-    else
-      _ -> 0
-    end
-  end
-
-  def note(delivered, snapshot, channel, {:ok, %Sub.Contract.ReadResult{} = r}) do
-    prefix = max(Map.get(delivered, channel, 0), native_ack(snapshot, channel))
-
-    if r.cursor <= prefix,
-      do: Map.put(delivered, channel, max(prefix, r.next_cursor)),
-      else: delivered
-  end
-
-  def note(delivered, _, _, _), do: delivered
-
   def parse(channel, cursor, limit, r, frames) do
     alias Sub.Contract.{Channel, Cursor, Error, ReadResult}
     ch = Channel.code(channel)

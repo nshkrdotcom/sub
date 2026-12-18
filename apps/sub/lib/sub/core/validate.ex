@@ -2,7 +2,7 @@ defmodule Sub.Core.Validate do
   @moduledoc false
   alias Sub.Contract.{Error, SpawnSpec}
 
-  @options ~w(session_id cwd env env_mode launcher io stdin stdout stderr lifetime state_dir namespace_capacity owner owner_death containment on_root_exit deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms limits credentials output transport required_capabilities metadata cgroup_dir timeout)a
+  @options ~w(session_id cwd env env_mode launcher stdin stdout stderr owner owner_death containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output transport required_capabilities timeout)a
   def validate(executable, args, opts, ctx) do
     with true <- Keyword.keyword?(opts),
          true <- Enum.all?(Keyword.keys(opts), &(&1 in @options)),
@@ -10,13 +10,6 @@ defmodule Sub.Core.Validate do
            text?(executable) and executable != "" and is_list(args) and length(args) <= 4096 and
              Enum.all?(args, &text?/1),
          {:ok, transport} <- transport(Keyword.get(opts, :transport, ctx.transport)),
-         {:ok, lifetime} <-
-           choice(Keyword.get(opts, :lifetime, :terminate_on_vm_exit), [
-             :terminate_on_vm_exit,
-             :recover
-           ]),
-         {:ok, dir} <- state_dir(lifetime, Keyword.get(opts, :state_dir, ctx.state_dir)),
-         {:ok, capacity} <- namespace_capacity(lifetime, opts, ctx),
          {:ok, env} <-
            environment(
              Keyword.get(opts, :env_mode, :overlay),
@@ -28,21 +21,12 @@ defmodule Sub.Core.Validate do
            launcher(Keyword.get(opts, :launcher, :direct), executable, args, ctx),
          {:ok, cwd} <- absolute(Keyword.get(opts, :cwd, ctx.cwd) || ctx.cwd, ctx),
          {:ok, containment} <-
-           choice(Keyword.get(opts, :containment, :group), [:root, :group, :strong]),
-         {:ok, policy} <-
-           choice(Keyword.get(opts, :on_root_exit, :terminate_containment), [
-             :terminate_containment,
-             :wait_containment
-           ]),
-         {:ok, owner_death} <-
            choice(
-             Keyword.get(
-               opts,
-               :owner_death,
-               if(lifetime == :recover, do: :detach, else: :terminate)
-             ),
-             [:detach, :terminate]
+             Keyword.get(opts, :containment, if(ctx.windows, do: :strong, else: :root)),
+             [if(ctx.windows, do: :strong, else: :root)]
            ),
+         {:ok, owner_death} <-
+           choice(Keyword.get(opts, :owner_death, :terminate), [:detach, :terminate]),
          {:ok, io} <- io_options(opts),
          {:ok, deadline} <- duration(Keyword.get(opts, :deadline_ms, :infinity)),
          {:ok, idle} <- duration(Keyword.get(opts, :idle_timeout_ms, :infinity)),
@@ -50,20 +34,13 @@ defmodule Sub.Core.Validate do
          {:ok, plan} <-
            cancel_plan(Keyword.get(opts, :cancel_plan, interrupt: 2000, terminate: 5000, kill: 0)),
          {:ok, output} <- output(Keyword.get(opts, :output, %{})),
-         {:ok, credentials} <- credentials(Keyword.get(opts, :credentials, :current), ctx),
-         :ok <- credential_io(credentials, io, opts),
-         {:ok, limits} <- limits(Keyword.get(opts, :limits, %{})),
          true <-
            is_nil(Keyword.get(opts, :session_id)) or
              match?(<<_::128>>, Keyword.get(opts, :session_id)),
          true <-
            is_pid(Keyword.get(opts, :owner, ctx.owner)) or
              is_nil(Keyword.get(opts, :owner, ctx.owner)),
-         {:ok, required} <- required_capabilities(Keyword.get(opts, :required_capabilities, [])),
-         true <- metadata?(Keyword.get(opts, :metadata, %{})),
-         true <-
-           is_nil(Keyword.get(opts, :cgroup_dir)) or
-             match?({:ok, _}, absolute(Keyword.get(opts, :cgroup_dir), ctx)) do
+         {:ok, required} <- required_capabilities(Keyword.get(opts, :required_capabilities, [])) do
       native =
         Map.merge(io, %{
           executable: executable,
@@ -71,7 +48,6 @@ defmodule Sub.Core.Validate do
           cwd: cwd,
           env: wire_environment(env),
           containment: containment,
-          on_root_exit: policy,
           deadline_ms: deadline,
           idle_timeout_ms: idle,
           drain_timeout_ms: drain,
@@ -79,11 +55,7 @@ defmodule Sub.Core.Validate do
           output_bytes: output.bytes,
           retention_ms: output.retention_ms,
           overflow: output.overflow,
-          credentials: credentials,
-          required_capabilities: required,
-          limits: limits,
-          cgroup_dir: Keyword.get(opts, :cgroup_dir),
-          metadata: Keyword.get(opts, :metadata, %{})
+          required_capabilities: required
         })
 
       {:ok,
@@ -93,15 +65,12 @@ defmodule Sub.Core.Validate do
          cwd: cwd,
          env: env,
          session_id: Keyword.get(opts, :session_id, ctx.id) || ctx.id,
-         lifetime: lifetime,
-         state_dir: dir,
-         namespace_capacity: capacity,
+         lifetime: :terminate_on_vm_exit,
          transport: transport,
          owner: Keyword.get(opts, :owner, ctx.owner),
          owner_death: owner_death,
          native: native,
-         required_capabilities: Keyword.get(opts, :required_capabilities, []),
-         metadata: Keyword.get(opts, :metadata, %{})
+         required_capabilities: Keyword.get(opts, :required_capabilities, [])
        }}
     else
       {:error, %Error{} = error} -> {:error, error}
@@ -112,24 +81,8 @@ defmodule Sub.Core.Validate do
   defp text?(s), do: is_binary(s) and String.valid?(s) and :binary.match(s, <<0>>) == :nomatch
   defp choice(v, set), do: if(v in set, do: {:ok, v}, else: :error)
 
-  defp transport(:nif),
-    do: {:error, Error.new(:nif_unavailable, :transport_selection, :never, %{reason: :deferred})}
-
-  defp transport(v) when v in [:port, :auto], do: {:ok, :port}
+  defp transport(:port), do: {:ok, :port}
   defp transport(_), do: {:error, Error.new(:invalid_spec, :transport_selection)}
-  defp state_dir(:terminate_on_vm_exit, _), do: {:ok, nil}
-
-  defp state_dir(:recover, s) when is_binary(s) do
-    if text?(s) and absolute_path?(s),
-      do: {:ok, s},
-      else: {:error, Error.new(:invalid_spec, :validation, :never, %{field: :state_dir})}
-  end
-
-  defp state_dir(:recover, _),
-    do:
-      {:error,
-       Error.new(:invalid_spec, :validation, :never, %{field: :state_dir, reason: :required})}
-
   defp absolute_path?(s), do: String.starts_with?(s, "/") or Regex.match?(~r/^[A-Za-z]:[\\\/]/, s)
   defp absolute(s, _ctx), do: if(text?(s) and absolute_path?(s), do: {:ok, s}, else: :error)
 
@@ -204,24 +157,7 @@ defmodule Sub.Core.Validate do
          {:ok, stderr} <-
            choice(Keyword.get(opts, :stderr, :capture), [:capture, :discard, :merge]),
          true <- stderr != :merge or stdout == :capture do
-      case Keyword.get(opts, :io, :pipes) do
-        :pipes ->
-          {:ok, %{stdin: stdin, stdout: stdout, stderr: stderr, terminal: nil}}
-
-        {:terminal, %{rows: r, columns: c, echo: e}}
-        when is_integer(r) and r in 1..32767 and is_integer(c) and c in 1..32767 and is_boolean(e) and
-               stdin == :pipe and stdout == :capture and stderr == :capture ->
-          {:ok,
-           %{
-             stdin: stdin,
-             stdout: stdout,
-             stderr: stderr,
-             terminal: %{rows: r, columns: c, echo: e}
-           }}
-
-        _ ->
-          :error
-      end
+      {:ok, %{stdin: stdin, stdout: stdout, stderr: stderr}}
     end
   end
 
@@ -229,7 +165,8 @@ defmodule Sub.Core.Validate do
     if Enum.all?(plan, fn
          {s, n} -> s in [:interrupt, :terminate, :kill] and is_integer(n) and n in 0..60_000
          _ -> false
-       end) and elem(List.last(plan), 0) == :kill do
+       end) and List.last(plan) == {:kill, 0} and
+         Enum.all?(Enum.drop(plan, -1), fn {stage, _} -> stage != :kill end) do
       {:ok, Enum.map(plan, fn {s, n} -> [s, n] end)}
     else
       :error
@@ -259,15 +196,6 @@ defmodule Sub.Core.Validate do
   def capacity(_),
     do: {:error, Error.new(:invalid_spec, :validation, :never, %{field: :namespace_capacity})}
 
-  defp namespace_capacity(:terminate_on_vm_exit, opts, _ctx) do
-    if Keyword.has_key?(opts, :namespace_capacity),
-      do: {:error, Error.new(:invalid_spec, :validation, :never, %{field: :namespace_capacity})},
-      else: {:ok, nil}
-  end
-
-  defp namespace_capacity(:recover, opts, ctx),
-    do: capacity(Keyword.get(opts, :namespace_capacity, Map.get(ctx, :recovery_capacity)))
-
   defp output(m) when is_map(m) do
     bytes = Map.get(m, :bytes, @reservation)
     overflow = Map.get(m, :overflow, :terminate)
@@ -282,65 +210,6 @@ defmodule Sub.Core.Validate do
   end
 
   defp output(_), do: :error
-  defp credentials(:current, _ctx), do: {:ok, :current}
-
-  defp credentials({:unix, %{uid: uid, gid: gid}, groups} = request, ctx)
-       when is_integer(uid) and uid in 0..4_294_967_294 and is_integer(gid) and
-              gid in 0..4_294_967_294 and is_list(groups) and length(groups) <= 65_536 do
-    cond do
-      not Enum.all?(groups, &(is_integer(&1) and &1 in 0..4_294_967_294)) ->
-        :error
-
-      ctx.windows or not is_list(Map.get(ctx, :unix_credentials, [])) or
-          request not in Map.get(ctx, :unix_credentials, []) ->
-        {:error, Error.new(:unsupported_capability, :validation, :never, %{field: :credentials})}
-
-      true ->
-        {:ok, %{uid: uid, gid: gid, groups: groups}}
-    end
-  end
-
-  defp credentials(
-         {:windows, %{pid: pid, creation_time: created, sid: sid} = identity} = request,
-         ctx
-       )
-       when map_size(identity) == 3 and is_integer(pid) and pid in 1..4_294_967_295 and
-              is_binary(created) and byte_size(created) in 1..20 and is_binary(sid) do
-    valid_creation =
-      case Integer.parse(created) do
-        {n, ""} when n in 1..18_446_744_073_709_551_615 -> Integer.to_string(n) == created
-        _ -> false
-      end
-
-    cond do
-      not valid_creation or byte_size(sid) > 184 or not String.valid?(sid) or
-          not Regex.match?(~r/\AS-1-[0-9]+(?:-[0-9]+){1,15}\z/, sid) ->
-        :error
-
-      not ctx.windows or not is_list(Map.get(ctx, :windows_credentials, [])) or
-          request not in Map.get(ctx, :windows_credentials, []) ->
-        {:error, Error.new(:unsupported_capability, :validation, :never, %{field: :credentials})}
-
-      true ->
-        {:ok, identity}
-    end
-  end
-
-  defp credentials(_, _ctx),
-    do: {:error, Error.new(:unsupported_capability, :validation, :never, %{field: :credentials})}
-
-  defp credential_io(%{pid: _}, io, opts) do
-    if is_nil(io.terminal) and Keyword.get(opts, :env_mode) == :replace,
-      do: :ok,
-      else:
-        {:error,
-         Error.new(:unsupported_capability, :validation, :never, %{
-           field: :credentials,
-           reason: :windows_token_requires_pipes_and_explicit_environment
-         })}
-  end
-
-  defp credential_io(_, _, _), do: :ok
 
   defp required_capabilities(entries) when is_list(entries) and length(entries) <= 32 do
     Enum.reduce_while(entries, {:ok, []}, fn
@@ -357,27 +226,4 @@ defmodule Sub.Core.Validate do
   end
 
   defp required_capabilities(_), do: :error
-
-  defp limits(m) when is_map(m) do
-    if Enum.all?(m, fn {k, v} ->
-         k in [:memory_bytes, :cpu_seconds, :pids] and is_integer(v) and
-           v in 1..9_007_199_254_740_991
-       end) do
-      {:ok, m}
-    else
-      :error
-    end
-  end
-
-  defp limits(_), do: :error
-
-  defp metadata?(m) when is_map(m) do
-    try do
-      byte_size(JSON.encode!(m)) <= 4096
-    rescue
-      _ -> false
-    end
-  end
-
-  defp metadata?(_), do: false
 end

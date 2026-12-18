@@ -22,9 +22,9 @@ use tokio::{
 };
 
 #[cfg(target_os = "linux")]
-type Reader = Box<dyn AsyncRead + Unpin>;
+type Reader = tokio::net::unix::pipe::Receiver;
 #[cfg(target_os = "linux")]
-type Writer = Box<dyn AsyncWrite + Unpin>;
+type Writer = tokio::net::unix::pipe::Sender;
 #[cfg(windows)]
 type Reader = tokio::net::windows::named_pipe::NamedPipeServer;
 #[cfg(windows)]
@@ -79,28 +79,27 @@ async fn output_pair() -> io::Result<(Reader, File)> {
 #[cfg(target_os = "linux")]
 async fn input_pair() -> io::Result<(Writer, File)> {
     let (w, r) = tokio::net::unix::pipe::pipe()?;
-    Ok((Box::new(w), r.into_blocking_fd()?.into()))
+    Ok((w, r.into_blocking_fd()?.into()))
 }
 #[cfg(target_os = "linux")]
 async fn output_pair() -> io::Result<(Reader, File)> {
     let (w, r) = tokio::net::unix::pipe::pipe()?;
-    Ok((Box::new(r), w.into_blocking_fd()?.into()))
+    Ok((r, w.into_blocking_fd()?.into()))
 }
 
-const CHANNELS: [Channel; 3] = [Channel::Stdout, Channel::Stderr, Channel::Terminal];
+const CHANNELS: [Channel; 2] = [Channel::Stdout, Channel::Stderr];
 const HISTORY: usize = 4096;
 fn name(ch: Channel) -> &'static str {
     match ch {
         Channel::Stdout => "stdout",
         Channel::Stderr => "stderr",
-        Channel::Terminal => "terminal",
     }
 }
 fn channel(code: u8) -> Channel {
     match code {
         1 => Channel::Stdout,
         2 => Channel::Stderr,
-        _ => Channel::Terminal,
+        _ => unreachable!("validated pipe channel"),
     }
 }
 fn cursor(bytes: &[u8]) -> u64 {
@@ -149,9 +148,6 @@ pub(crate) enum Progress {
 }
 pub(crate) struct Pipes {
     writer: Option<Writer>,
-    terminal: bool,
-    #[cfg(target_os = "linux")]
-    pty: Option<crate::terminal::Pty>,
     readers: [Option<Reader>; 2],
     retention: Retention,
     scratch: Vec<u8>,
@@ -167,13 +163,9 @@ pub(crate) struct Pipes {
 impl Pipes {
     pub(crate) async fn prepare(spec: &Spec) -> io::Result<(Self, [File; 3])> {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        let capture = if spec.terminal.is_some() {
-            Capture::Terminal
-        } else {
-            Capture::Pipes {
-                stdout: spec.stdout == "capture",
-                stderr: spec.stderr == "capture",
-            }
+        let capture = Capture::Pipes {
+            stdout: spec.stdout == "capture",
+            stderr: spec.stderr == "capture",
         };
         let policy = match spec.overflow.as_str() {
             "block" => Overflow::Block,
@@ -182,45 +174,6 @@ impl Pipes {
         };
         let retention =
             Retention::new(capture, spec.output_bytes as usize, policy).map_err(retention_error)?;
-        let mut pipes = Self {
-            writer: None,
-            readers: [None, None],
-            terminal: spec.terminal.is_some(),
-            #[cfg(target_os = "linux")]
-            pty: None,
-            retention,
-            scratch: vec![
-                0;
-                if spec.stdout == "capture" || spec.stderr == "capture" {
-                    retention::CHUNK
-                } else {
-                    0
-                }
-            ],
-            write: None,
-            history: VecDeque::new(),
-            closing: false,
-            accepted: 0,
-            written: 0,
-            turn: 0,
-            drain_duration: Duration::from_millis(spec.drain_timeout_ms),
-            drain: None,
-        };
-        if let Some(config) = &spec.terminal {
-            #[cfg(target_os = "linux")]
-            {
-                let (pty, stdio) = crate::terminal::Pty::open(config)?;
-                pipes.writer = Some(Box::new(pty.clone()));
-                pipes.readers[0] = Some(Box::new(pty.clone()));
-                pipes.pty = Some(pty);
-                return Ok((pipes, stdio));
-            }
-            #[cfg(windows)]
-            {
-                let _ = config;
-                return Err(io::ErrorKind::Unsupported.into());
-            }
-        }
         let (writer, input) = if spec.stdin == "pipe" {
             let (w, f) = input_pair().await?;
             (Some(w), f)
@@ -241,50 +194,30 @@ impl Pipes {
             "merge" => (None, output.try_clone()?),
             _ => (None, File::options().write(true).open(null)?),
         };
-        pipes.writer = writer;
-        pipes.readers = [stdout, stderr];
-        Ok((pipes, [input, output, error]))
-    }
-    pub(crate) fn terminal(&self) -> bool {
-        self.terminal
-    }
-    fn output_channel(&self, index: usize) -> Channel {
-        if self.terminal {
-            Channel::Terminal
-        } else {
-            CHANNELS[index]
-        }
-    }
-    pub(crate) fn resize(&self, f: &Frame) -> io::Result<Bytes> {
-        let value = f.value()?;
-        let dimension = |key: &str| {
-            value[key]
-                .as_u64()
-                .filter(|n| (1..=32767).contains(n))
-                .map(|n| n as u16)
-        };
-        let (Some(rows), Some(cols)) = (dimension("rows"), dimension("cols")) else {
-            return f.reply_error("invalid_spec", "resize", "dimensions");
-        };
-        if !value.as_object().is_some_and(|m| {
-            m.len() == 3
-                && m.get("op_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| fixed_hex(s, 16))
-        }) {
-            return f.reply_error("invalid_spec", "resize", "operation");
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(pty) = &self.pty {
-            return if pty.resize(rows, cols).is_ok() {
-                reply(f, json!({"rows":rows,"cols":cols}))
-            } else {
-                f.reply_error("unsupported_capability", "resize", "native_resize_failed")
-            };
-        }
-        #[cfg(windows)]
-        let _ = (rows, cols);
-        f.reply_error("unsupported_capability", "resize", "terminal_not_available")
+        Ok((
+            Self {
+                writer,
+                readers: [stdout, stderr],
+                retention,
+                scratch: vec![
+                    0;
+                    if spec.stdout == "capture" || spec.stderr == "capture" {
+                        retention::CHUNK
+                    } else {
+                        0
+                    }
+                ],
+                write: None,
+                history: VecDeque::new(),
+                closing: false,
+                accepted: 0,
+                written: 0,
+                turn: 0,
+                drain_duration: Duration::from_millis(spec.drain_timeout_ms),
+                drain: None,
+            },
+            [input, output, error],
+        ))
     }
     pub(crate) fn stop_input(&mut self) {
         self.writer = None;
@@ -312,16 +245,8 @@ impl Pipes {
     }
     fn end(&mut self, index: usize, reason: End) -> io::Result<()> {
         self.readers[index] = None;
-        if self.terminal {
-            self.stop_input();
-            #[cfg(target_os = "linux")]
-            {
-                self.pty = None;
-            }
-        }
-        let channel = self.output_channel(index);
         self.retention
-            .finish(channel, reason)
+            .finish(CHANNELS[index], reason)
             .map_err(retention_error)?;
         if self.readers.iter().all(Option::is_none) {
             self.drain = None;
@@ -383,7 +308,6 @@ impl Pipes {
             if allowance == 0 {
                 continue;
             }
-            let channel = self.output_channel(slot);
             let Some(reader) = &mut self.readers[slot] else {
                 continue;
             };
@@ -396,7 +320,7 @@ impl Pipes {
                 }
                 Poll::Ready(Ok(())) => match self
                     .retention
-                    .append(channel, buffer.filled())
+                    .append(CHANNELS[slot], buffer.filled())
                     .map_err(retention_error)?
                 {
                     Append::QuotaExceeded => Progress::Quota,
@@ -499,13 +423,6 @@ impl Pipes {
         reply(f, self.history.back().unwrap().value())
     }
     pub(crate) fn close(&mut self, f: &Frame) -> io::Result<Bytes> {
-        if self.terminal {
-            return f.reply_error(
-                "unsupported_capability",
-                "close_stdin",
-                "terminal_no_half_close",
-            );
-        }
         if !f.value()?.as_object().is_some_and(|m| {
             m.len() == 1
                 && m.get("op_id")
@@ -526,9 +443,6 @@ impl Pipes {
     pub(crate) fn credit(&mut self, f: &Frame, tx: &mut Outbox) -> io::Result<Bytes> {
         let p = f.payload();
         let ch = channel(p[0]);
-        if self.terminal != (ch == Channel::Terminal) {
-            return f.reply_error("unsupported_capability", "read", "channel_not_available");
-        }
         let from = cursor(&p[1..9]);
         let credit = u32::from_be_bytes(p[9..13].try_into().unwrap()) as usize;
         let ticket = match self.retention.prepare(ch, from, credit, &mut self.scratch) {
@@ -582,9 +496,6 @@ impl Pipes {
     }
     pub(crate) fn ack(&mut self, f: &Frame, terminal: bool) -> io::Result<Bytes> {
         let p = f.payload();
-        if self.terminal != (channel(p[0]) == Channel::Terminal) {
-            return f.reply_error("unsupported_capability", "ack", "channel_not_available");
-        }
         let through = cursor(&p[1..]);
         if self.retention.acknowledge(channel(p[0]), through).is_err() {
             return f.reply_error("invalid_spec", "ack", "undelivered_cursor");

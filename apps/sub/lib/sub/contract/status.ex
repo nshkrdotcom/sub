@@ -20,9 +20,7 @@ defmodule Sub.Contract.Status do
     :pid,
     :containment_actual,
     :capabilities,
-    :cleanup,
-    :pending_controls,
-    :durability_pending?
+    :cleanup
   ]
 
   @type t :: %__MODULE__{}
@@ -50,9 +48,7 @@ defmodule Sub.Contract.Status do
       pid: m["pid"],
       containment_actual: Result.atom(m["containment_actual"]),
       capabilities: if(is_map(m["capabilities"]), do: Capabilities.from_wire(m["capabilities"])),
-      cleanup: Result.cleanup(m["cleanup"]),
-      pending_controls: m["pending_controls"],
-      durability_pending?: m["durability_pending"]
+      cleanup: Result.cleanup(m["cleanup"])
     }
   end
 end

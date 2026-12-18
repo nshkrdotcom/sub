@@ -28,24 +28,18 @@ defmodule NativeWireTest do
       args: ["argument"],
       cwd: File.cwd!(),
       env: for(n <- 1..300, do: ["K#{n}", "v"]),
-      containment: "group",
+      containment: if(@windows, do: "strong", else: "root"),
       stdin: "pipe",
       stdout: "capture",
       stderr: "capture",
-      terminal: nil,
       deadline_ms: nil,
       idle_timeout_ms: nil,
       drain_timeout_ms: 100,
-      on_root_exit: "wait_containment",
-      limits: %{},
-      credentials: "current",
       required_capabilities: [],
-      cgroup_dir: nil,
       overflow: "block",
       output_bytes: 1,
       retention_ms: 1,
-      cancel_plan: [["kill", 0]],
-      metadata: %{x: String.duplicate("a", 4088)}
+      cancel_plan: [["kill", 0]]
     }
 
     start = %{
@@ -101,7 +95,7 @@ defmodule NativeWireTest do
       for s <- [
             %{spec | env: %{k: "v"}},
             %{spec | env: [["K", "a"], ["K", "b"]]},
-            %{spec | metadata: %{x: String.duplicate("a", 4089)}},
+            Map.put(spec, :metadata, %{x: "deferred"}),
             %{spec | output_bytes: 0}
           ],
           do: encode(:start, 10, 1, %{start | spec: s})

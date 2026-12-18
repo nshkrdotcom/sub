@@ -5,7 +5,6 @@ use sub_native::retention::{
 
 const OUT: Channel = Channel::Stdout;
 const ERR: Channel = Channel::Stderr;
-const TERM: Channel = Channel::Terminal;
 
 fn pipes(limit: usize, policy: Overflow) -> Retention {
     Retention::new(
@@ -156,31 +155,39 @@ fn terminate_notifies_once_and_keeps_original_prefix() {
 
 #[test]
 fn delivery_is_contiguous_and_settled_exactly_once() {
-    let mut s = Retention::new(Capture::Terminal, 32, Overflow::Block).unwrap();
+    let mut s = Retention::new(
+        Capture::Pipes {
+            stdout: false,
+            stderr: true,
+        },
+        32,
+        Overflow::Block,
+    )
+    .unwrap();
     assert_eq!(s.append(OUT, b"!"), Err(Error::Absent));
-    assert_eq!(s.summary(ERR), Err(Error::Absent));
-    s.append(TERM, b"abcdef").unwrap();
+    assert_eq!(s.summary(OUT), Err(Error::Absent));
+    s.append(ERR, b"abcdef").unwrap();
     let mut buf = [0; 8];
-    let late = s.prepare(TERM, 3, 3, &mut buf).unwrap().unwrap();
+    let late = s.prepare(ERR, 3, 3, &mut buf).unwrap().unwrap();
     assert_eq!(&buf[..3], b"def");
-    assert_eq!(s.prepare(TERM, 0, 3, &mut buf), Err(Error::Busy));
-    assert_eq!(s.acknowledge(TERM, 6), Err(Error::Invalid));
+    assert_eq!(s.prepare(ERR, 0, 3, &mut buf), Err(Error::Busy));
+    assert_eq!(s.acknowledge(ERR, 6), Err(Error::Invalid));
     s.settle(late, true).unwrap();
-    assert_eq!(s.acknowledge(TERM, 6), Err(Error::Invalid));
-    let aborted = s.prepare(TERM, 0, 6, &mut buf).unwrap().unwrap();
+    assert_eq!(s.acknowledge(ERR, 6), Err(Error::Invalid));
+    let aborted = s.prepare(ERR, 0, 6, &mut buf).unwrap().unwrap();
     s.settle(aborted, false).unwrap();
-    assert_eq!(s.acknowledge(TERM, 1), Err(Error::Invalid));
-    let again = s.prepare(TERM, 0, 6, &mut buf).unwrap().unwrap();
+    assert_eq!(s.acknowledge(ERR, 1), Err(Error::Invalid));
+    let again = s.prepare(ERR, 0, 6, &mut buf).unwrap().unwrap();
     assert_eq!(s.settle(aborted, true), Err(Error::Invalid));
-    assert_eq!(s.acknowledge(TERM, 1), Err(Error::Invalid));
+    assert_eq!(s.acknowledge(ERR, 1), Err(Error::Invalid));
     s.settle(again, true).unwrap();
-    s.acknowledge(TERM, 3).unwrap();
-    s.acknowledge(TERM, 3).unwrap();
-    assert_eq!(s.acknowledge(TERM, 2), Err(Error::Invalid));
-    assert_eq!(s.acknowledge(TERM, 7), Err(Error::Invalid));
-    s.acknowledge(TERM, 6).unwrap();
-    s.finish(TERM, End::Eof).unwrap();
-    assert!(s.summary(TERM).unwrap().complete());
+    s.acknowledge(ERR, 3).unwrap();
+    s.acknowledge(ERR, 3).unwrap();
+    assert_eq!(s.acknowledge(ERR, 2), Err(Error::Invalid));
+    assert_eq!(s.acknowledge(ERR, 7), Err(Error::Invalid));
+    s.acknowledge(ERR, 6).unwrap();
+    s.finish(ERR, End::Eof).unwrap();
+    assert!(s.summary(ERR).unwrap().complete());
     assert_eq!(s.retained(), 0);
 }
 
@@ -188,7 +195,14 @@ fn delivery_is_contiguous_and_settled_exactly_once() {
 fn malformed_limits_and_grants_do_not_change_state() {
     for limit in [0, MAX_RETAINED + 1] {
         assert!(matches!(
-            Retention::new(Capture::Terminal, limit, Overflow::Block),
+            Retention::new(
+                Capture::Pipes {
+                    stdout: false,
+                    stderr: true
+                },
+                limit,
+                Overflow::Block
+            ),
             Err(Error::Invalid)
         ));
     }
@@ -305,75 +319,6 @@ fn tiny_writes_wrap_pages_without_unbounded_descriptors() {
         3 * CHUNK + 11
     );
     assert!(max_tiny < 100_000);
-}
-
-#[test]
-fn independent_io_progress_and_cancelled_read_keep_completed_bytes() -> std::io::Result<()> {
-    use futures_util::FutureExt;
-    use std::time::Duration;
-    use sub_native::drain::{Drain, drain_until};
-    use tokio::io::{AsyncWriteExt, duplex};
-    use tokio::runtime::Builder;
-    use tokio::time::{Instant, timeout};
-    Builder::new_current_thread()
-        .enable_time()
-        .build()?
-        .block_on(async {
-            timeout(Duration::from_secs(5), async {
-                let mut s = pipes(4, Overflow::Block);
-                let (mut out_peer, mut out) = duplex(8);
-                let (mut err_peer, mut err) = duplex(8);
-                let mut output = Vec::with_capacity(4);
-                let mut error = Vec::with_capacity(4);
-                let deadline = Instant::now() + Duration::from_secs(2);
-                out_peer.write_all(b"ab").await?;
-                err_peer.write_all(b"XY").await?;
-                // Both futures yield without losing their completed bytes.
-                assert!(
-                    drain_until(&mut out, &mut output, deadline)
-                        .now_or_never()
-                        .is_none()
-                );
-                assert!(
-                    drain_until(&mut err, &mut error, deadline)
-                        .now_or_never()
-                        .is_none()
-                );
-                assert_eq!(s.append(OUT, &output), Ok(Append::Retained));
-                assert_eq!(s.append(ERR, &error), Ok(Append::Retained));
-                output.clear();
-                error.clear();
-                assert_eq!(s.read_allowance(), 0);
-                out_peer.write_all(b"cd").await?;
-                assert!(
-                    drain_until(&mut out, &mut output, deadline)
-                        .now_or_never()
-                        .is_none()
-                );
-                assert_eq!(s.append(OUT, &output), Ok(Append::Blocked));
-                read(&mut s, ERR, 0, 2, b"XY");
-                s.acknowledge(ERR, 2).unwrap();
-                assert_eq!(s.append(OUT, &output), Ok(Append::Retained));
-                output.clear();
-                s.begin_cancel_drain();
-                drop(out_peer);
-                drop(err_peer);
-                assert_eq!(
-                    drain_until(&mut out, &mut output, deadline).await?,
-                    Drain::Eof
-                );
-                assert_eq!(
-                    drain_until(&mut err, &mut error, deadline).await?,
-                    Drain::Eof
-                );
-                s.finish(OUT, End::Eof).unwrap();
-                s.finish(ERR, End::Eof).unwrap();
-                assert!(s.summary(OUT).unwrap().complete());
-                read(&mut s, OUT, 0, 4, b"abcd");
-                Ok::<(), std::io::Error>(())
-            })
-            .await?
-        })
 }
 
 #[test]

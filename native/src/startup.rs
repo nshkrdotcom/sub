@@ -42,38 +42,24 @@ fn digest(bytes: &[u8]) -> String {
 
 pub fn capabilities() -> Value {
     json!({"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
-        "protocol":[1,0],"transport":"port","supported":false,"startup_only":false,"streaming_candidate":true,
+        "protocol":[1,0],"transport":"port","supported":true,
         "vm_death_watch":vm_watch_available(),
-        "containment_available":if cfg!(windows) { vec!["group","strong"] } else { vec!["group"] },
+        "containment_available":if cfg!(windows) { vec!["strong"] } else { vec!["root"] },
         "pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,
-        "terminal":if cfg!(target_os = "linux") { "unix_pty" } else { "none" },"terminal_resize":cfg!(target_os = "linux"),"recoverable":false,
-        "interrupt_modes":[],"terminate_modes":[],"resource_limits":[],"credentials":["current"],
-        "limitations":["restricted_direct_candidate"]})
+        "terminal":"none","terminal_resize":false,"recoverable":false,
+        "interrupt_modes":if cfg!(windows) { vec![] } else { vec!["sigint"] },"terminate_modes":if cfg!(windows) { vec![] } else { vec!["sigterm"] },"resource_limits":[],"credentials":["current"],
+        "limitations":if cfg!(windows) { vec!["direct_pipes_only"] } else { vec!["direct_pipes_only","root_only_descendants_unowned"] }})
 }
 
 fn actual() -> &'static str {
-    if cfg!(windows) { "strong" } else { "group" }
-}
-fn profile_capabilities(terminal: bool) -> Value {
-    let mut cap = capabilities();
-    if terminal {
-        cap["independent_stderr"] = json!(false);
-        cap["stdin_half_close"] = json!(false);
-        cap["pipe_binary"] = json!(false);
-    }
-    cap
+    if cfg!(windows) { "strong" } else { "root" }
 }
 fn supported(spec: &Spec) -> bool {
-    let mut cap = profile_capabilities(spec.terminal.is_some());
+    let mut cap = capabilities();
     cap["containment_actual"] = json!(actual());
-    let containment = spec.containment == "group" || cfg!(windows) && spec.containment == "strong";
+    let containment = spec.containment == actual();
     containment
         && Path::new(&spec.executable).is_absolute()
-        && (spec.terminal.is_none() || cfg!(target_os = "linux"))
-        && spec.cgroup_dir.is_none()
-        && spec.credentials == json!("current")
-        && spec.limits.is_empty()
-        && spec.on_root_exit == "terminate_containment"
         && spec
             .cancel_plan
             .last()
@@ -120,11 +106,7 @@ fn launch(spec: &Spec, stdio: [File; 3]) -> io::Result<Root> {
     }
     #[cfg(target_os = "linux")]
     {
-        if spec.terminal.is_some() {
-            Root::terminal(command, stdio)
-        } else {
-            Root::group(command, stdio)
-        }
+        Root::spawn(command, stdio)
     }
 }
 
@@ -354,9 +336,6 @@ impl Owner {
         match self.cleanup_state() {
             CleanupState::Pending => Value::Null,
             CleanupState::Confirmed => json!(["confirmed", actual()]),
-            CleanupState::UnverifiedGroup => {
-                json!(["unconfirmed", "observation_failed", {"scope":"group", "reason":"group_emptiness_unverified"}])
-            }
             CleanupState::ObservationFailed => {
                 json!(["unconfirmed", "observation_failed", {"scope":actual(), "reason":"native_observation_or_force_failed"}])
             }
@@ -367,8 +346,8 @@ impl Owner {
     }
     // Freeze one result only after native root evidence, cleanup observation,
     // and every captured stream's terminal observation. ACKs may subsequently
-    // change live retention, never the frozen result. An unverified group is
-    // explicitly unresolved and cannot release namespace capacity.
+    // change live retention, never the frozen result. Unconfirmed custody
+    // cannot release namespace capacity.
     fn finalize(&mut self, id: &[String; 3]) {
         if self.final_result.is_some() || self.cleanup_state() == CleanupState::Pending {
             return;
@@ -390,7 +369,7 @@ impl Owner {
             "started_at_wall_ms":started,"finished_at_wall_ms":finished,"elapsed_ms":elapsed,
             "stream_summaries":pipes.streams(),"output_complete":pipes.output_complete(),
             "containment_requested":self.containment_requested,"containment_actual":actual(),
-            "cleanup":self.cleanup_value(),"native_stats":null,"final_event_seq":self.sequence}));
+            "cleanup":self.cleanup_value(),"final_event_seq":self.sequence}));
         if self.cleanup_state() == CleanupState::Confirmed {
             self.expires = Some(Instant::now() + Duration::from_millis(self.retention_ms));
         }
@@ -422,7 +401,7 @@ impl Owner {
             "accepted_input":accepted.to_string(),"written_input":written.to_string(),"stdin_closed":closed,"event_seq":self.sequence,
             "stop_reason":self.stop_reason,
             "attachment_epoch":"1","attached":true,"freshness":"authoritative","streams":self.pipes.as_ref().map_or(json!({}),Pipes::streams),"retained_bytes":self.pipes.as_ref().map_or(0,Pipes::retained),
-            "durability_pending":false,"capabilities":profile_capabilities(self.pipes.as_ref().is_some_and(Pipes::terminal)),"pending_controls":{"cancel":null,"outcomes":[]}})
+            "capabilities":capabilities()})
     }
 }
 fn exit_value(status: ExitStatus) -> Value {
@@ -520,7 +499,6 @@ async fn next(
     input: &mut (impl Stream<Item = io::Result<Bytes>> + Unpin),
     out: &mut (impl Sink<Bytes, Error = io::Error> + Unpin),
     tx: &mut Outbox,
-    accept_input: bool,
 ) -> Next {
     let observed = owner.status.is_some() || owner.root_wait_failed;
     let mut expiration = pin!(timer(owner.expires));
@@ -560,10 +538,7 @@ async fn next(
         if let Poll::Ready(result) = tx.poll(cx, out) {
             return Poll::Ready(Next::Sent(result));
         }
-        if accept_input
-            && !favor_pipe
-            && let Poll::Ready(result) = request.as_mut().poll(cx)
-        {
+        if !favor_pipe && let Poll::Ready(result) = request.as_mut().poll(cx) {
             return Poll::Ready(Next::Input(result));
         }
         if let Some(pipes) = pipes
@@ -571,10 +546,7 @@ async fn next(
         {
             return Poll::Ready(Next::Pipe(result));
         }
-        if accept_input
-            && favor_pipe
-            && let Poll::Ready(result) = request.as_mut().poll(cx)
-        {
+        if favor_pipe && let Poll::Ready(result) = request.as_mut().poll(cx) {
             return Poll::Ready(Next::Input(result));
         }
         Poll::Pending
@@ -604,20 +576,31 @@ async fn serve(
     let mut last = hello.request;
     send(&mut out,packet(ATTACHED,last,1,json!({"attachment_epoch":"1","guardian_build":env!("CARGO_PKG_VERSION"),"capabilities":capabilities(),"state_summary":owner.snapshot(id)}))?).await?;
     let mut held = None;
-    let mut control: Option<Frame> = None;
     let mut tx = Outbox::new();
+    let mut notified = 0;
+    let mut event_pending = None;
     loop {
         tokio::task::consume_budget().await;
         owner.finalize(id);
-        if (owner.cleanup_state() != CleanupState::Pending || owner.root.is_none())
-            && let Some(c) = control.take()
-        {
-            tx.push(reply(&c, owner.snapshot(id))?, None)?;
+        if owner.pid.is_some() && event_pending.is_none() && owner.sequence > notified {
+            notified = owner.sequence;
+            tx.push(
+                packet(
+                    EVENT,
+                    0,
+                    1,
+                    json!({"event_seq":notified,
+                "tag":if owner.final_result.is_some() {"finalized"} else {"snapshot"},
+                "snapshot":owner.snapshot(id),"data":null}),
+                )?,
+                None,
+            )?;
+            event_pending = Some(notified);
         }
         let f = if let Some(f) = held.take() {
             f
         } else {
-            match next(owner, &mut input, &mut out, &mut tx, control.is_none()).await {
+            match next(owner, &mut input, &mut out, &mut tx).await {
                 Next::Expired => return Ok(()),
                 Next::Root(status) => {
                     match status {
@@ -714,7 +697,14 @@ async fn serve(
                                 if owner.root.is_some() {
                                     owner.stop("spawn_error");
                                 }
-                                owner.failure = Some(("spawn_failed", "acquisition"));
+                                owner.failure = Some((
+                                    "spawn_failed",
+                                    if owner.root.is_none() {
+                                        "no_root_acquired"
+                                    } else {
+                                        "acquisition"
+                                    },
+                                ));
                             }
                             if vm.dead()? {
                                 owner.abort();
@@ -727,7 +717,7 @@ async fn serve(
                             owner.stop("cancelled");
                             tx.push(start_reply(owner, &f, id)?, None)?;
                             last = c.request;
-                            control = Some(c);
+                            tx.push(reply(&c, owner.snapshot(id))?, None)?;
                             continue;
                         }
                     }
@@ -750,16 +740,19 @@ async fn serve(
                     } else {
                         owner.cancel(reason);
                     }
-                    // During grace the control receipt is a snapshot, not a
-                    // completion claim. Keep the request reader available so
-                    // an explicit KILL can advance immediately.
-                    if owner.cleanup_state() == CleanupState::Pending && owner.grace.is_none() {
-                        control = Some(f);
-                        continue;
-                    }
                 }
+                // Acceptance, not completion. Final is observed separately.
                 owner.finalize(id);
                 reply(&f, owner.snapshot(id))?
+            }
+            EVENT_ACK => {
+                let seq = f.value()?["event_seq"].as_u64();
+                if seq.is_some() && seq == event_pending {
+                    event_pending = None;
+                    reply(&f, json!({"event_seq":seq}))?
+                } else {
+                    f.reply_error("invalid_spec", "request", "event_ack")?
+                }
             }
             OP_STATUS => {
                 let op = f.value()?["op_id"].as_str();
@@ -775,28 +768,22 @@ async fn serve(
                     f.reply_error("operation_expired", "op_status", "unknown_operation")?
                 }
             }
-            RESIZE
-                if owner.status.is_none() && owner.cleanup.is_none() && owner.grace.is_none() =>
-            {
-                match &owner.pipes {
-                    Some(pipes) => pipes.resize(&f)?,
-                    None => f.reply_error("unsupported_capability", "resize", "not_started")?,
-                }
-            }
             WRITE | CLOSE_STDIN | CREDIT | ACK => match owner.pipes.as_mut() {
                 Some(pipes) => match f.kind {
                     WRITE => pipes.write(&f, owner.intent.as_ref().map(|(op, _)| op.as_str()))?,
-                    CLOSE_STDIN => pipes.close(&f)?,
+                    CLOSE_STDIN => {
+                        owner.sequence += 1;
+                        pipes.close(&f)?
+                    }
                     CREDIT => pipes.credit(&f, &mut tx)?,
-                    _ => pipes.ack(&f, terminal_confirmed)?,
+                    _ => {
+                        owner.sequence += 1;
+                        pipes.ack(&f, terminal_confirmed)?
+                    }
                 },
                 None => f.reply_error("invalid_spec", "request", "not_started")?,
             },
-            _ => f.reply_error(
-                "unsupported_capability",
-                "request",
-                "restricted_direct_candidate",
-            )?,
+            _ => f.reply_error("unsupported_capability", "request", "direct_pipes_only")?,
         };
         tx.push(response, None)?;
     }
@@ -826,7 +813,20 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
     owner.stop(reason);
     owner.pipes = None;
     while let Some(at) = owner.cleanup.as_ref().and_then(Cleanup::next_probe) {
-        sleep_until(at).await;
+        if owner.status.is_none() && !owner.root_wait_failed {
+            let root = owner.root.as_mut().unwrap();
+            let observed = match select(pin!(root.wait()), pin!(sleep_until(at))).await {
+                Either::Left((result, _)) => Some(result),
+                Either::Right(_) => None,
+            };
+            match observed {
+                Some(Ok(status)) => owner.observe(status),
+                Some(Err(_)) => owner.root_wait_failed = true,
+                None => {}
+            }
+        } else {
+            sleep_until(at).await;
+        }
         owner.probe_cleanup();
     }
     result

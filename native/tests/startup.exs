@@ -43,9 +43,8 @@ defmodule NativeStartupTest do
       identity = line(helper, ["vm-identity", owner])
 
       %{
-        "supported" => false,
-        "startup_only" => false,
-        "streaming_candidate" => true,
+        "supported" => true,
+        "pipe_binary" => true,
         "vm_death_watch" => true
       } =
         JSON.decode!(line(helper, ["probe"]))
@@ -68,7 +67,6 @@ defmodule NativeStartupTest do
       total_deadline(helper, fixture, dir, owner, identity)
       idle_activity(helper, fixture, dir, owner, identity)
       staged_cancel(helper, fixture, dir, owner, identity)
-      if @windows, do: unsupported_terminal(helper, fixture, dir, owner, identity)
     after
       File.rm_rf!(dir)
     end
@@ -116,7 +114,7 @@ defmodule NativeStartupTest do
       data = start(spec(fixture, dir, marker))
       send_frame(p, :start, 2, 1, %{data | spec_digest: String.duplicate("00", 32)})
       error(p, 2, "invalid_spec")
-      bad = %{data.spec | required_capabilities: [["recoverable", true]]}
+      bad = %{data.spec | required_capabilities: [["terminal_resize", true]]}
       send_frame(p, :start, 3, 1, start(bad))
       error(p, 3, "unsupported_capability")
       send_frame(p, :start, 4, 1, data)
@@ -125,26 +123,6 @@ defmodule NativeStartupTest do
     end)
 
     IO.puts("STARTUP raw digest and required capabilities checked before acquisition")
-  end
-
-  defp unsupported_terminal(helper, fixture, dir, owner, identity) do
-    marker = Path.join(dir, "unsupported-terminal")
-
-    attached(helper, owner, identity, fn p ->
-      data = %{
-        spec(fixture, dir, marker)
-        | terminal: %{rows: 24, columns: 80, echo: false},
-          stdin: "pipe",
-          stdout: "capture",
-          stderr: "capture"
-      }
-
-      send_frame(p, :start, 2, 1, start(data))
-      error(p, 2, "unsupported_capability")
-      false = File.exists?(marker)
-    end)
-
-    IO.puts("STARTUP Windows terminal remains explicitly unsupported before acquisition")
   end
 
   defp failed_launch(helper, fixture, dir, owner, identity) do
@@ -184,13 +162,17 @@ defmodule NativeStartupTest do
       send_frame(p, :start, 6, 1, start(%{data.spec | args: ["exit", marker]}))
       error(p, 6, "session_exists")
       send_frame(p, :cancel, 7, 1, @cancel)
-      %{"root_exit" => root_exit, "cleanup" => cleanup} = ok(p, 7)
+      %{"stop_reason" => "cancelled"} = ok(p, 7)
+
+      {%{"root_exit" => root_exit, "cleanup" => cleanup}, req} =
+        snapshots_until(p, 8, fn s -> s["phase"] == "finalized" end)
+
       true = is_list(root_exit)
       expected_cleanup(cleanup)
       gone(helper, pid, original)
       ^pid = marker_pid(marker)
-      send_frame(p, :cancel, 8, 1, @cancel)
-      %{"root_exit" => ^root_exit} = ok(p, 8)
+      send_frame(p, :cancel, req, 1, @cancel)
+      %{"root_exit" => ^root_exit} = ok(p, req)
     end)
 
     IO.puts(
@@ -209,15 +191,18 @@ defmodule NativeStartupTest do
       %{"phase" => phase, "pid" => pid} = ok(p, 3)
       true = phase in ["finalizing", "finalized"]
 
-      if is_integer(pid) do
-        # Acquisition may have won the OS race, but rollback must observe it.
-        absent(helper, pid)
-      else
-        false = File.exists?(marker)
-      end
+      req =
+        if is_integer(pid) do
+          {_, next} = snapshots_until(p, 4, fn s -> s["phase"] == "finalized" end)
+          absent(helper, pid)
+          next
+        else
+          false = File.exists?(marker)
+          4
+        end
 
-      send_frame(p, :start, 4, 1, start(spec(fixture, dir, marker), @other_op))
-      error(p, 4, "session_exists")
+      send_frame(p, :start, req, 1, start(spec(fixture, dir, marker), @other_op))
+      error(p, req, "session_exists")
     end)
 
     IO.puts("STARTUP queued cancellation seals or rolls back the registered acquisition")
@@ -518,16 +503,20 @@ defmodule NativeStartupTest do
       send_frame(p, :cancel, req, 1, @cancel)
 
       %{
-        "root_exit" => root,
         "stdin_closed" => true,
         "stop_reason" => "cancelled",
         "retained_bytes" => retained
       } = ok(p, req)
 
-      true = is_list(root) and retained <= 1024
+      true = retained <= 1024
+
+      {%{"root_exit" => root}, next} =
+        snapshots_until(p, req + 1, fn s -> s["phase"] == "finalized" end)
+
+      true = is_list(root)
       gone(helper, pid, original)
-      send_frame(p, :op_status, req + 1, 1, %{op_id: Base.encode16(op, case: :lower)})
-      %{"state" => state, "written_bytes" => written} = ok(p, req + 1)
+      send_frame(p, :op_status, next, 1, %{op_id: Base.encode16(op, case: :lower)})
+      %{"state" => state, "written_bytes" => written} = ok(p, next)
       true = written in 0..65_536
       true = state in ["written", "partial"] or (@windows and state == "unknown")
     end)
@@ -669,7 +658,7 @@ defmodule NativeStartupTest do
       absent(helper, pid)
     end)
 
-    if not @windows do
+    if match?({:unix, :linux}, :os.type()) do
       marker = Path.join(dir, "preempt")
 
       profile = %{
@@ -693,10 +682,18 @@ defmodule NativeStartupTest do
         send_frame(p, :snapshot, 5, 1, %{})
         %{kind: :snapshot_reply, request: 5, payload: %{"root_exit" => nil}} = frame(p)
         send_frame(p, :kill, 6, 1, %{@cancel | op_id: @other_op})
-        %{"root_exit" => ["signal", 9, nil, false]} = ok(p, 6)
+        %{"stop_reason" => "cancelled"} = ok(p, 6)
         true = System.monotonic_time(:millisecond) - started < 6000
         snap = wait_snapshot(p, 7, System.monotonic_time(:millisecond) + 10_000)
-        %{"final" => %{"termination_reason" => "cancelled"}, "cleanup" => cleanup} = snap
+
+        %{
+          "final" => %{
+            "termination_reason" => "cancelled",
+            "root_exit" => ["signal", 9, nil, false]
+          },
+          "cleanup" => cleanup
+        } = snap
+
         expected_cleanup(cleanup)
         absent(helper, pid)
       end)
@@ -718,11 +715,7 @@ defmodule NativeStartupTest do
     if @windows do
       ["confirmed", "strong"] = cleanup
     else
-      [
-        "unconfirmed",
-        "observation_failed",
-        %{"scope" => "group", "reason" => "group_emptiness_unverified"}
-      ] = cleanup
+      ["confirmed", "root"] = cleanup
     end
   end
 
@@ -753,24 +746,18 @@ defmodule NativeStartupTest do
       args: [mode, marker],
       cwd: dir,
       env: env,
-      containment: "group",
+      containment: if(@windows, do: "strong", else: "root"),
       stdin: "closed",
       stdout: "discard",
       stderr: "discard",
-      terminal: nil,
       deadline_ms: nil,
       idle_timeout_ms: nil,
       drain_timeout_ms: 100,
-      on_root_exit: "terminate_containment",
-      limits: %{},
-      credentials: "current",
       required_capabilities: [["vm_death_watch", true]],
-      cgroup_dir: nil,
       overflow: "block",
       output_bytes: 1,
       retention_ms: 60_000,
-      cancel_plan: [["kill", 0]],
-      metadata: %{label: "quoted \\\" and unicode λ"}
+      cancel_plan: [["kill", 0]]
     }
   end
 
@@ -914,7 +901,7 @@ defmodule NativeStartupTest do
   defp frame(p) do
     {:data, bytes} = event(p)
     {:ok, f} = Frame.decode(bytes)
-    f
+    if f.kind == :event, do: frame(p), else: f
   end
 
   defp ok(p, req) do
@@ -935,8 +922,15 @@ defmodule NativeStartupTest do
 
   defp ended(p) do
     case event(p) do
-      :eof -> :ok
-      {:exit_status, _} -> :ok
+      :eof ->
+        :ok
+
+      {:exit_status, _} ->
+        :ok
+
+      {:data, bytes} ->
+        {:ok, %{kind: :event}} = Frame.decode(bytes)
+        ended(p)
     end
   end
 

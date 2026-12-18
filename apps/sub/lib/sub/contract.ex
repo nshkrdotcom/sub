@@ -13,15 +13,9 @@ defmodule Sub.Contract do
       Cursor,
       Channel,
       Transport,
-      Bootstrap,
-      Clock,
-      IdSource,
       ReadResult,
       WriteReceipt,
       WriteStatus,
-      Status,
-      RecoveryEntry,
-      RecoveryReport,
-      Stats
+      Status
     ]
 end

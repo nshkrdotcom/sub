@@ -14,7 +14,6 @@ defmodule Sub.Contract.Result do
     :containment_requested,
     :containment_actual,
     :cleanup,
-    :native_stats,
     :final_event_seq,
     :output_complete?
   ]
@@ -52,7 +51,6 @@ defmodule Sub.Contract.Result do
       containment_requested: atom(m["containment_requested"]),
       containment_actual: atom(m["containment_actual"]),
       cleanup: cleanup(m["cleanup"]),
-      native_stats: m["native_stats"],
       final_event_seq: m["final_event_seq"],
       output_complete?: m["output_complete"]
     }

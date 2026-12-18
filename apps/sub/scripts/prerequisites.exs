@@ -22,7 +22,7 @@ defmodule Sub.Dev.Prerequisites do
 
     Enum.find([checkout, package], fn dir ->
       File.regular?(Path.join(dir, "rust-toolchain.toml")) and
-        File.regular?(Path.join(dir, "crates/subd/Cargo.toml"))
+        File.regular?(Path.join(dir, "src/bin/subd.rs"))
     end)
   end
 
@@ -174,7 +174,7 @@ defmodule Sub.Dev.Prerequisites do
 
       "required" ->
         script = Path.expand("../scripts/sign.ps1", root)
-        signed_root = Path.join(root, "target/dev-signed")
+        signed_root = System.get_env("SUB_DEV_CACHE_ROOT") || Path.join(root, "target/dev-signed")
         target = System.get_env("CARGO_TARGET_DIR")
         wrapper = System.get_env("RUSTC_WRAPPER")
         thumb = System.get_env("SUB_DEV_SIGN_THUMBPRINT")
@@ -185,7 +185,7 @@ defmodule Sub.Dev.Prerequisites do
             "System32/WindowsPowerShell/v1.0/powershell.exe"
           )
 
-        if File.regular?(Path.join(root, "crates/fixture/Cargo.toml")) and
+        if File.regular?(Path.join(root, "examples/startup_fixture.rs")) and
              File.regular?(script) and Path.type(powershell) == :absolute and
              File.regular?(powershell) and
              same_path?(System.get_env("SUB_DEV_SIGN_SCRIPT"), script) and

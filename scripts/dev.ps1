@@ -37,7 +37,8 @@ try {
     $subDevSha = [Security.Cryptography.SHA256]::Create()
     try { $subDevKey = [BitConverter]::ToString($subDevSha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($subDevHashes -join "`n")))).Replace('-','').ToLowerInvariant() }
     finally { $subDevSha.Dispose() }
-    $subDevTarget = Join-Path $subDevNative ('target\dev-signed\' + $subDevKey.Substring(0,32))
+    $subDevCacheRoot = if ($env:SUB_DEV_CACHE_ROOT) { [IO.Path]::GetFullPath($env:SUB_DEV_CACHE_ROOT) } else { Join-Path $subDevNative 'target\dev-signed' }
+    $subDevTarget = Join-Path $subDevCacheRoot $subDevKey.Substring(0,32)
     New-Item -ItemType Directory -Path $subDevTarget -Force | Out-Null
     $subDevWrapper = Join-Path $subDevTarget 'rustc-sign-wrapper.exe'
     if (Test-Path -LiteralPath $subDevWrapper -PathType Leaf) {

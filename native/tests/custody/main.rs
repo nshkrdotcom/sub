@@ -2,13 +2,8 @@ use futures_util::future::{try_join, try_join3};
 use std::{
     env,
     fs::File,
-    future::{pending, ready},
     io::{self, Read, Write},
-    time::{Duration, Instant},
-};
-use sub_native::{
-    drain::{Drain, drain_until},
-    lifecycle::{Event, Execution, Population, Stop},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -148,62 +143,26 @@ async fn exercise(mode: &str) -> E {
     let (mut sentinel, extra) = output().await?;
     #[cfg(windows)]
     windows::inherit(&extra)?;
-    #[cfg(target_os = "linux")]
-    if mode == "invalid" {
-        assert!(matches!(launch(mode,[r,w,e]),Err(e) if e.kind()==io::ErrorKind::Unsupported));
-        return Ok(());
-    }
     if mode == "missing" {
         assert!(launch(mode, [r, w, e]).is_err());
         assert_eq!(out.read(&mut [0; 1]).await?, 0);
         assert_eq!(err.read(&mut [0; 1]).await?, 0);
         return Ok(());
     }
-    let start = Instant::now();
     let mut root = launch(mode, [r, w, e])?;
     #[cfg(windows)]
     {
         drop(extra);
         assert_eq!(sentinel.read(&mut [0; 1]).await?, 0);
     }
-    if mode == "code" {
+    if matches!(mode, "gate" | "idle" | "code") {
         assert_eq!(out.read_u8().await?, b'!');
+        assert!(timeout(WAIT, root.wait()).await.is_err());
         input.write_u8(42).await?;
-        // Both observations ready on the first poll. Status 124 is a real exit.
-        assert_eq!(root.wait().await?.code(), Some(124));
-        let mut child = Execution::new(root, start);
-        let exit = child.next(ready(Stop::TotalDeadline)).await?;
-        let Event::Exited {
-            status, stop: None, ..
-        } = exit
-        else {
-            panic!("{exit:?}")
-        };
-        assert_eq!(status.code(), Some(124));
-        return Ok(());
-    }
-    let mut child = Execution::new(root, start);
-    if mode == "gate" || mode == "idle" {
-        assert_eq!(out.read_u8().await?, b'!');
-        let reason = if mode == "gate" {
-            Stop::Cancel
-        } else {
-            Stop::IdleDeadline
-        };
-        assert_eq!(child.next(ready(reason)).await?, Event::Stopping(reason));
-        assert!(
-            timeout(WAIT, child.next(ready(Stop::TotalDeadline)))
-                .await
-                .is_err()
+        assert_eq!(
+            root.wait().await?.code(),
+            Some(if mode == "code" { 124 } else { 0 })
         );
-        assert_eq!(child.current(), Some(Event::Stopping(reason)));
-        input.write_u8(42).await?;
-        let exit = child.next(pending()).await?;
-        let Event::Exited { status, stop, .. } = exit else {
-            panic!("{exit:?}")
-        };
-        assert!(status.success());
-        assert_eq!(stop, Some(reason));
     } else if matches!(mode, "flood" | "force") {
         let mut a = vec![0; 16 * BLOCK];
         let mut b = vec![0; 16 * BLOCK];
@@ -214,82 +173,35 @@ async fn exercise(mode: &str) -> E {
             E::Ok(())
         };
         let (exit, _) = try_join(
-            child.next(pending()),
+            root.wait(),
             try_join3(feed, out.read_exact(&mut a), err.read_exact(&mut b)),
         )
         .await?;
         assert!(a.iter().all(|b| *b == 1) && b.iter().all(|b| *b == 2));
         println!("exchange complete");
-        let Event::Exited {
-            status,
-            stop: None,
-            elapsed,
-        } = exit
-        else {
-            panic!("{exit:?}")
-        };
-        assert!(status.success());
+        assert!(exit.success());
         let tail = out.read_u32_le().await?;
         #[cfg(windows)]
         let witness = windows::observe(tail)?;
         let forced = mode == "force";
-        let verified = cfg!(windows) || forced;
-        assert_eq!(
-            child.population()?,
-            if verified {
-                Population::Populated
-            } else {
-                Population::Unverified
-            }
-        );
-        let mut buf = Vec::with_capacity(2);
-        let deadline = tokio::time::Instant::now() + WAIT;
-        assert_eq!(
-            drain_until(&mut out, &mut buf, deadline).await?,
-            Drain::Expired
-        );
+        let mut buf = Vec::new();
+        assert!(timeout(WAIT, out.read_to_end(&mut buf)).await.is_err());
         assert!(buf.is_empty());
-        assert!(start.elapsed() > elapsed);
-        for late in [Stop::Cancel, Stop::TotalDeadline] {
-            assert_eq!(child.next(ready(late)).await?, exit);
-        }
         if forced {
-            child.terminate()?;
+            root.terminate()?;
         } else {
             input.write_u8(42).await?;
         }
-        // Separate teardown observation. EOF here cannot erase the drain expiry.
-        let until = tokio::time::Instant::now() + Duration::from_secs(2);
-        assert_eq!(drain_until(&mut out, &mut buf, until).await?, Drain::Eof);
+        timeout(Duration::from_secs(2), out.read_to_end(&mut buf)).await??;
         assert_eq!(buf.as_slice(), if forced { &b""[..] } else { b"!" });
         #[cfg(windows)]
         windows::wait(&[witness])?;
         #[cfg(target_os = "linux")]
         linux::reap_tail(tail, forced)?;
-        assert_eq!(
-            child.population()?,
-            if verified {
-                Population::Empty
-            } else {
-                Population::Unverified
-            }
-        );
-        assert_eq!(child.current(), Some(exit));
-        #[cfg(target_os = "linux")]
-        if forced {
-            linux::remove_leaf()?;
-            assert!(child.population().is_err());
-            assert_eq!(child.current(), Some(exit));
-        }
-        println!("1 MiB per stream, drain expiry then EOF, forced={forced}, verified={verified}");
+        println!("1 MiB per stream, held output then EOF, forced={forced}");
     } else {
         assert_eq!(out.read_u8().await?, b'!');
-        assert!(timeout(WAIT, child.next(pending())).await.is_err());
-        assert_eq!(child.current(), None);
-        assert_eq!(
-            child.terminate().unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert!(timeout(WAIT, root.wait()).await.is_err());
         let mut count = 0;
         let fill = async {
             for _ in 0..256 {
@@ -314,27 +226,8 @@ async fn exercise(mode: &str) -> E {
         .await;
         assert!(a.is_err() && b.is_err() && c.is_err());
         assert!(count < 256);
-        let deadline = async {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            Stop::TotalDeadline
-        };
-        assert_eq!(
-            child.next(deadline).await?,
-            Event::Stopping(Stop::TotalDeadline)
-        );
-        child.terminate()?;
-        let exit = child.next(ready(Stop::Cancel)).await?;
-        let Event::Exited {
-            status,
-            stop: Some(Stop::TotalDeadline),
-            ..
-        } = exit
-        else {
-            panic!("{exit:?}")
-        };
-        assert!(!status.success());
-        assert_eq!(child.next(pending()).await?, exit);
-
+        root.terminate()?;
+        assert!(!root.wait().await?.success());
         println!(
             "blocked stdin after {count} accepted chunks, both reads idle; timer and root kill/wait progressed"
         );
@@ -343,14 +236,12 @@ async fn exercise(mode: &str) -> E {
 }
 // A separate witness kills the launcher without running any of its destructors.
 // The root and descendant announce themselves using their actual workload stdout.
-fn witness(delegated: bool) -> E {
+fn witness() -> E {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(env::current_exe()?);
     cmd.arg("owner").stdout(Stdio::piped());
     #[cfg(target_os = "linux")]
-    let leaf = linux::prepare(&mut cmd, delegated)?;
-    #[cfg(windows)]
-    assert!(!delegated);
+    linux::prepare()?;
     let mut owner = cmd.spawn()?;
     let mut data = [0; 8];
     owner.stdout.take().unwrap().read_exact(&mut data)?;
@@ -358,7 +249,7 @@ fn witness(delegated: bool) -> E {
     #[cfg(windows)]
     let witnesses = [windows::observe(root)?, windows::observe(leaf_pid)?];
     #[cfg(target_os = "linux")]
-    linux::verify(root, leaf_pid, leaf.as_deref())?;
+    linux::verify(root, leaf_pid)?;
     owner.kill()?;
     assert!(!owner.wait()?.success());
     #[cfg(windows)]
@@ -367,7 +258,7 @@ fn witness(delegated: bool) -> E {
         println!("abrupt launcher death closed the Job and both processes exited");
     }
     #[cfg(target_os = "linux")]
-    linux::cleanup(root, leaf_pid, leaf)?;
+    linux::cleanup(root, leaf_pid)?;
     Ok(())
 }
 
@@ -390,7 +281,7 @@ fn main() -> E {
             return child(&arg.unwrap());
         }
         Some("owner") => (),
-        _ => witness(arg.as_deref() == Some("--delegated"))?,
+        _ => witness()?,
     }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -399,9 +290,7 @@ fn main() -> E {
             if arg.as_deref() == Some("owner") {
                 return timeout(Duration::from_secs(6), owner()).await?;
             }
-            #[cfg(target_os = "linux")]
-            exercise("invalid").await?;
-            if cfg!(windows) || arg.as_deref() == Some("--delegated") {
+            if cfg!(windows) {
                 timeout(Duration::from_secs(5), exercise("force")).await??;
             }
             for mode in ["missing", "gate", "idle", "code", "flood", "stall"] {

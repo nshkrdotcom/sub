@@ -260,7 +260,6 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
- "libc",
  "rustix",
  "serde",
  "serde_json",

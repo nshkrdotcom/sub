@@ -5,9 +5,8 @@ defmodule Mix.Tasks.Compile.SubNative do
   alias Sub.Mix.Native
   @impl true
   def run(_args) do
-    if Native.mode() == "source",
-      do: Native.source!(),
-      else: Native.install!(Native.fetch!(Native.target!()), Native.target!(), "release")
+    "source" = Native.mode()
+    Native.source!()
 
     {:ok, []}
   end
