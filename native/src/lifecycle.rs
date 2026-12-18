@@ -105,6 +105,54 @@ impl Execution {
     }
 }
 
+// Grace and force share one absolute upper bound. A skipped/failed stage
+// consumes no grace; an explicit kill never restarts the schedule.
+pub(crate) struct Grace {
+    stages: std::vec::IntoIter<(String, u64)>,
+    at: tokio::time::Instant,
+    end: tokio::time::Instant,
+    force_budget: Duration,
+}
+
+impl Grace {
+    pub(crate) fn new(
+        plan: Vec<(String, u64)>,
+        now: tokio::time::Instant,
+        force_budget: Duration,
+    ) -> Self {
+        // START validation bounds the number and duration of stages.
+        let grace = Duration::from_millis(
+            plan.iter()
+                .filter(|(stage, _)| stage != "kill")
+                .map(|(_, ms)| ms)
+                .sum(),
+        );
+        Self {
+            stages: plan.into_iter(),
+            at: now,
+            end: now + grace + force_budget,
+            force_budget,
+        }
+    }
+    pub(crate) fn at(&self) -> tokio::time::Instant {
+        self.at
+    }
+    pub(crate) fn next_stage(&mut self, now: tokio::time::Instant) -> Option<(String, u64)> {
+        if now >= self.end - self.force_budget {
+            return None;
+        }
+        self.stages.next()
+    }
+    pub(crate) fn defer(&mut self, now: tokio::time::Instant, ms: u64) {
+        self.at = (now + Duration::from_millis(ms)).min(self.end - self.force_budget);
+    }
+    pub(crate) fn remaining_force(&self, now: tokio::time::Instant) -> Duration {
+        self.end
+            .saturating_duration_since(now)
+            .min(self.force_budget)
+    }
+}
+
 // Cleanup is independent of the execution decision and drain. Only native
 // evidence can confirm it. A budget expiry publishes uncertainty, not a new
 // force attempt or permission to release the original custody object.
@@ -173,6 +221,37 @@ impl Cleanup {
 mod cleanup_tests {
     use super::*;
     use tokio::time::Instant;
+
+    #[test]
+    fn grace_does_not_extend_force_budget() {
+        let t = Instant::now();
+        let force = Duration::from_secs(5);
+        let mut g = Grace::new(
+            vec![
+                ("interrupt".into(), 100),
+                ("terminate".into(), 200),
+                ("kill".into(), 0),
+            ],
+            t,
+            force,
+        );
+        assert_eq!(g.at(), t);
+        assert_eq!(g.next_stage(t).unwrap().0, "interrupt");
+        // First signal failed; no wait. Second signal received late.
+        assert_eq!(g.next_stage(t).unwrap().0, "terminate");
+        g.defer(t + Duration::from_millis(250), 200);
+        assert_eq!(g.at(), t + Duration::from_millis(300));
+        assert!(g.next_stage(g.at()).is_none());
+        assert_eq!(
+            g.remaining_force(t + Duration::from_secs(1)),
+            Duration::from_millis(4300)
+        );
+        assert_eq!(g.remaining_force(t), force);
+        assert_eq!(
+            g.remaining_force(t + Duration::from_secs(6)),
+            Duration::ZERO
+        );
+    }
 
     #[test]
     fn cleanup_budget_does_not_release_custody_or_reset_on_observation() {

@@ -138,6 +138,11 @@ impl Root {
         })
     }
 
+    // Pipe-mode Jobs have no general cooperative containment signal.
+    pub(crate) fn grace_signal(&self, _stage: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Request termination of the whole Job. Success does not establish emptiness.
     pub fn terminate(&self) -> io::Result<()> {
         self.job.terminate(1)

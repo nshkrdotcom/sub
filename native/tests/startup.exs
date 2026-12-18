@@ -66,6 +66,8 @@ defmodule NativeStartupTest do
       saturated_cancel(helper, fixture, dir, owner, identity)
       quota_stop(helper, fixture, dir, owner, identity)
       total_deadline(helper, fixture, dir, owner, identity)
+      idle_activity(helper, fixture, dir, owner, identity)
+      staged_cancel(helper, fixture, dir, owner, identity)
     after
       File.rm_rf!(dir)
     end
@@ -571,6 +573,117 @@ defmodule NativeStartupTest do
     end)
 
     IO.puts("LIFECYCLE total deadline forces once and late cancel cannot change the final result")
+  end
+
+  defp idle_activity(helper, fixture, dir, owner, identity) do
+    marker = Path.join(dir, "idle")
+
+    attached(helper, owner, identity, fn p ->
+      profile = %{
+        spec(fixture, dir, marker, "pulse")
+        | stdout: "capture",
+          output_bytes: 1024,
+          idle_timeout_ms: 800
+      }
+
+      send_frame(p, :start, 2, 1, start(profile))
+      %{"pid" => pid} = ok(p, 2)
+      ^pid = marker_pid(marker)
+      snap = wait_snapshot(p, 3, System.monotonic_time(:millisecond) + 10_000)
+
+      %{
+        "final" => %{"termination_reason" => "deadline", "elapsed_ms" => elapsed},
+        "streams" => %{"stdout" => %{"next" => "5"}},
+        "cleanup" => cleanup
+      } = snap
+
+      # Five pulses at 100ms intervals extend the 800ms idle window.
+      # Snapshot traffic does not extend it further.
+      true = elapsed >= 1100
+      expected_cleanup(cleanup)
+      absent(helper, pid)
+    end)
+
+    IO.puts("LIFECYCLE native output extends idle deadline; snapshots do not")
+  end
+
+  defp staged_cancel(helper, fixture, dir, owner, identity) do
+    marker = Path.join(dir, "stages")
+    plan = [["interrupt", 100], ["terminate", 2000], ["kill", 0]]
+    base = %{spec(fixture, dir, marker) | cancel_plan: plan}
+
+    profile =
+      if @windows do
+        base
+      else
+        # Ignore INT before exec, leaving TERM available. The fixture marker
+        # witnesses that the dispositions are installed and exec has happened.
+        %{
+          base
+          | executable: "/bin/sh",
+            args: ["-c", "trap '' INT; exec \"$1\" hold \"$2\"", "sh", fixture, marker]
+        }
+      end
+
+    attached(helper, owner, identity, fn p ->
+      send_frame(p, :start, 2, 1, start(profile))
+      %{"pid" => pid} = ok(p, 2)
+      ^pid = marker_pid(marker)
+      send_frame(p, :cancel, 3, 1, @cancel)
+      _ = ok(p, 3)
+      snap = wait_snapshot(p, 4, System.monotonic_time(:millisecond) + 10_000)
+
+      %{
+        "final" => %{"termination_reason" => "cancelled", "root_exit" => exit},
+        "cleanup" => cleanup
+      } = snap
+
+      if @windows do
+        ["windows_code", 1] = exit
+      else
+        ["signal", 15, nil, false] = exit
+      end
+
+      expected_cleanup(cleanup)
+      absent(helper, pid)
+    end)
+
+    if not @windows do
+      marker = Path.join(dir, "preempt")
+
+      profile = %{
+        spec(fixture, dir, marker)
+        | executable: "/bin/sh",
+          args: ["-c", "trap '' INT TERM; exec \"$1\" hold \"$2\"", "sh", fixture, marker],
+          cancel_plan: [["interrupt", 6000], ["terminate", 6000], ["kill", 0]]
+      }
+
+      attached(helper, owner, identity, fn p ->
+        send_frame(p, :start, 2, 1, start(profile))
+        %{"pid" => pid} = ok(p, 2)
+        ^pid = marker_pid(marker)
+        started = System.monotonic_time(:millisecond)
+
+        for req <- [3, 4] do
+          send_frame(p, :cancel, req, 1, @cancel)
+          %{"phase" => "finalizing", "root_exit" => nil} = ok(p, req)
+        end
+
+        send_frame(p, :snapshot, 5, 1, %{})
+        %{kind: :snapshot_reply, request: 5, payload: %{"root_exit" => nil}} = frame(p)
+        send_frame(p, :kill, 6, 1, %{@cancel | op_id: @other_op})
+        %{"root_exit" => ["signal", 9, nil, false]} = ok(p, 6)
+        true = System.monotonic_time(:millisecond) - started < 6000
+        snap = wait_snapshot(p, 7, System.monotonic_time(:millisecond) + 10_000)
+        %{"final" => %{"termination_reason" => "cancelled"}, "cleanup" => cleanup} = snap
+        expected_cleanup(cleanup)
+        absent(helper, pid)
+      end)
+    end
+
+    IO.puts(
+      "LIFECYCLE staged cancel, unsupported Windows stages skipped; Linux explicit kill preempts grace"
+    )
   end
 
   defp ready(p, acc) do

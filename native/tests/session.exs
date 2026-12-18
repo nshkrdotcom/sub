@@ -121,6 +121,7 @@ defmodule NativeSessionTest do
     h =
       spawn!(fixture, dir, "flood", "cancel",
         output: %{bytes: 1024, overflow: :block},
+        cancel_plan: [interrupt: 200, terminate: 400, kill: 0],
         drain_timeout_ms: 500
       )
 

@@ -126,13 +126,24 @@ impl Root {
                 _ => Err(io::ErrorKind::WriteZero.into()),
             };
         }
-        // Never signal a numeric group after reaping the leader.
-        let pid = self
-            .child
-            .id()
-            .and_then(|id| Pid::from_raw(id as i32))
-            .ok_or(io::ErrorKind::NotFound)?;
-        process::kill_process_group(pid, Signal::KILL)?;
+        self.signal_group(Signal::KILL)
+    }
+
+    // Only group mode uses these cooperative stages. Tokio retains the child
+    // PID until its exit is observed; never signal a numeric group afterwards.
+    pub(crate) fn grace_signal(&self, stage: &str) -> io::Result<()> {
+        if self.leaf.is_some() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.signal_group(match stage {
+            "interrupt" => Signal::INT,
+            "terminate" => Signal::TERM,
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        })
+    }
+    fn signal_group(&self, signal: Signal) -> io::Result<()> {
+        let group = pid(self.child.id().ok_or(io::ErrorKind::NotFound)?)?;
+        process::kill_process_group(group, signal)?;
         Ok(())
     }
 }

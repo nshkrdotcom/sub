@@ -4,7 +4,7 @@ use crate::linux::{Root, VmWatch, vm_watch_available};
 #[cfg(windows)]
 use crate::windows::{Root, VmWatch, vm_watch_available};
 use crate::{
-    lifecycle::{Cleanup, CleanupState, Population},
+    lifecycle::{Cleanup, CleanupState, Grace, Population},
     spec::{Spec, Start},
     streaming::{Outbox, Pipes, Progress, packet, reply},
     wire::*,
@@ -64,13 +64,14 @@ fn supported(spec: &Spec) -> bool {
         && spec.cgroup_dir.is_none()
         && spec.credentials == json!("current")
         && spec.limits.is_empty()
-        && spec.idle_timeout_ms.is_none()
         && spec.on_root_exit == "terminate_containment"
-        && spec.cancel_plan.len() == 1
         && spec
             .cancel_plan
-            .first()
+            .last()
             .is_some_and(|(stage, ms)| stage == "kill" && *ms == 0)
+        && spec.cancel_plan[..spec.cancel_plan.len() - 1]
+            .iter()
+            .all(|(stage, _)| stage != "kill")
         && spec.required_capabilities.iter().all(|(key, want)| {
             cap.get(key).is_some_and(|got| {
                 got == want || got.as_array().is_some_and(|items| items.contains(want))
@@ -127,6 +128,10 @@ struct Owner {
     failure: Option<(&'static str, &'static str)>,
     cleanup: Option<Cleanup>,
     deadline: Option<Instant>,
+    idle_duration: Option<Duration>,
+    idle_at: Option<Instant>,
+    cancel_plan: Vec<(String, u64)>,
+    grace: Option<Grace>,
     root_wait_failed: bool,
     sequence: u64,
     favor_pipe: bool,
@@ -175,9 +180,16 @@ impl Owner {
                     .ok_or_else(invalid)
             })
             .transpose()?;
+        let idle_duration = spec.idle_timeout_ms.map(Duration::from_millis);
+        let idle_at = idle_duration
+            .map(|duration| now.checked_add(duration).ok_or_else(invalid))
+            .transpose()?;
         // Store custody before any fallible query, response or await.
         self.root = Some(launch(spec, stdio)?);
         self.deadline = deadline;
+        self.idle_duration = idle_duration;
+        self.idle_at = idle_at;
+        self.cancel_plan = spec.cancel_plan.clone();
         self.started = Some((Instant::now(), wall_ms()));
         self.containment_requested = Some(spec.containment.clone());
         self.retention_ms = spec.retention_ms;
@@ -189,6 +201,7 @@ impl Owner {
     fn observe(&mut self, status: ExitStatus) {
         self.status = Some(status);
         self.deadline = None;
+        self.idle_at = None;
         self.root_wait_failed = false;
         record_root_time(self.started, &mut self.finished);
         if let Some(pipes) = &mut self.pipes {
@@ -210,6 +223,60 @@ impl Owner {
         }
         self.begin_cleanup();
     }
+    // A CANCEL is accepted once. Later CANCELs return the current state;
+    // KILL, transport failure and owner loss can advance force immediately.
+    fn cancel(&mut self, reason: &'static str) {
+        if self.root.is_none() || self.cleanup.is_some() || self.grace.is_some() {
+            return;
+        }
+        self.sample_root();
+        if self.status.is_some() || self.root_wait_failed || self.cancel_plan.len() <= 1 {
+            self.stop(reason);
+            return;
+        }
+        self.stop_reason.get_or_insert(reason);
+        self.deadline = None;
+        self.idle_at = None;
+        if let Some(pipes) = &mut self.pipes {
+            pipes.prepare_cancel();
+        }
+        self.grace = Some(Grace::new(
+            std::mem::take(&mut self.cancel_plan),
+            Instant::now(),
+            CLEANUP_LIMIT,
+        ));
+        self.sequence += 1;
+        self.advance_grace();
+    }
+    fn advance_grace(&mut self) {
+        self.sample_root();
+        if self.status.is_none() && !self.root_wait_failed {
+            while let Some((stage, ms)) = self.grace.as_mut().unwrap().next_stage(Instant::now()) {
+                if stage == "kill" {
+                    break;
+                }
+                let sent = self.root.as_ref().unwrap().grace_signal(&stage).is_ok();
+                self.sequence += 1;
+                if sent && ms != 0 {
+                    self.grace.as_mut().unwrap().defer(Instant::now(), ms);
+                    return;
+                }
+                // Unsupported/failed/zero-duration stages do not add a wait.
+                self.sample_root();
+                if self.status.is_some() || self.root_wait_failed {
+                    break;
+                }
+            }
+        }
+        self.begin_cleanup();
+    }
+    fn activity(&mut self) {
+        if self.idle_at.is_some() {
+            self.idle_at = self
+                .idle_duration
+                .and_then(|d| Instant::now().checked_add(d));
+        }
+    }
     fn sample_root(&mut self) {
         if self.status.is_none() {
             match self.root.as_mut().unwrap().try_wait() {
@@ -224,10 +291,16 @@ impl Owner {
             return;
         }
         self.deadline = None;
+        self.idle_at = None;
         if let Some(pipes) = &mut self.pipes {
             pipes.begin_drain(self.stop_reason.is_some());
         }
-        let mut cleanup = Cleanup::new(Instant::now(), CLEANUP_LIMIT);
+        let now = Instant::now();
+        let budget = self
+            .grace
+            .take()
+            .map_or(CLEANUP_LIMIT, |g| g.remaining_force(now));
+        let mut cleanup = Cleanup::new(now, budget);
         let root = self.root.as_ref().unwrap();
         // Never use a numeric group after reaping its leader. A Job retains
         // its native identity even after the root exits. One force attempt.
@@ -312,7 +385,11 @@ impl Owner {
     fn snapshot(&self, id: &[String; 3]) -> Value {
         let phase = if self.final_result.is_some() {
             "finalized"
-        } else if self.status.is_some() || self.failure.is_some() || self.cleanup.is_some() {
+        } else if self.status.is_some()
+            || self.failure.is_some()
+            || self.cleanup.is_some()
+            || self.grace.is_some()
+        {
             "finalizing"
         } else if self.pid.is_some() {
             "running"
@@ -413,6 +490,7 @@ enum Next {
     Root(io::Result<ExitStatus>),
     Expired,
     Deadline,
+    Grace,
     Cleanup,
     Input(io::Result<Option<Bytes>>),
     Pipe(io::Result<Progress>),
@@ -433,7 +511,9 @@ async fn next(
 ) -> Next {
     let observed = owner.status.is_some() || owner.root_wait_failed;
     let mut expiration = pin!(timer(owner.expires));
-    let mut deadline = pin!(timer(owner.deadline));
+    let deadline_at = owner.deadline.into_iter().chain(owner.idle_at).min();
+    let mut deadline = pin!(timer(deadline_at));
+    let mut grace = pin!(timer(owner.grace.as_ref().map(Grace::at)));
     let mut cleanup = pin!(timer(owner.cleanup.as_ref().and_then(Cleanup::next_probe)));
     let root_slot = &mut owner.root;
     let pipes = &mut owner.pipes;
@@ -457,6 +537,9 @@ async fn next(
         }
         if deadline.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Next::Deadline);
+        }
+        if grace.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Next::Grace);
         }
         if cleanup.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Next::Cleanup);
@@ -540,7 +623,11 @@ async fn serve(
                     continue;
                 }
                 Next::Deadline => {
-                    owner.stop("deadline");
+                    owner.cancel("deadline");
+                    continue;
+                }
+                Next::Grace => {
+                    owner.advance_grace();
                     continue;
                 }
                 Next::Cleanup => {
@@ -557,6 +644,7 @@ async fn serve(
                     owner.favor_pipe = false;
                     owner.sequence += 1;
                     match result? {
+                        Progress::Activity => owner.activity(),
                         Progress::Changed => {}
                         Progress::Quota | Progress::Failed if owner.status.is_some() => {}
                         progress => {
@@ -639,12 +727,20 @@ async fn serve(
                 if owner.root.is_none() {
                     owner.abort();
                 } else {
-                    owner.stop(if f.value()?["reason"] == "owner_down" {
+                    let reason = if f.value()?["reason"] == "owner_down" {
                         "owner_down"
                     } else {
                         "cancelled"
-                    });
-                    if owner.cleanup_state() == CleanupState::Pending {
+                    };
+                    if f.kind == KILL {
+                        owner.stop(reason);
+                    } else {
+                        owner.cancel(reason);
+                    }
+                    // During grace the control receipt is a snapshot, not a
+                    // completion claim. Keep the request reader available so
+                    // an explicit KILL can advance immediately.
+                    if owner.cleanup_state() == CleanupState::Pending && owner.grace.is_none() {
                         control = Some(f);
                         continue;
                     }

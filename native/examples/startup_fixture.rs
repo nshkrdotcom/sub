@@ -46,6 +46,15 @@ fn main() -> io::Result<()> {
         child.wait()?;
         return Err(io::Error::other("descendant did not become ready"));
     }
+    if mode == "pulse" {
+        for _ in 0..5 {
+            io::stdout().write_all(b"p")?;
+            io::stdout().flush()?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_secs(20));
+        return Ok(());
+    }
     if mode == "echo" {
         let mut data = Vec::new();
         io::stdin().take(128 * 1024).read_to_end(&mut data)?;

@@ -142,6 +142,7 @@ impl WriteRecord {
 }
 
 pub(crate) enum Progress {
+    Activity,
     Changed,
     Quota,
     Failed,
@@ -229,10 +230,15 @@ impl Pipes {
             record.completion_unconfirmed = cfg!(windows);
         }
     }
-    pub(crate) fn begin_drain(&mut self, cancelled: bool) {
+    pub(crate) fn prepare_cancel(&mut self) {
         self.stop_input();
+        self.retention.begin_cancel_drain();
+    }
+    pub(crate) fn begin_drain(&mut self, cancelled: bool) {
         if cancelled {
-            self.retention.begin_cancel_drain();
+            self.prepare_cancel();
+        } else {
+            self.stop_input();
         }
         if self.drain.is_none() && self.readers.iter().any(Option::is_some) {
             self.drain = Some(Box::pin(sleep(self.drain_duration)));
@@ -277,7 +283,7 @@ impl Pipes {
                     continue;
                 };
                 let record = self.history.back_mut().unwrap();
-                match Pin::new(w).poll_write(cx, &data[record.written..]) {
+                let progress = match Pin::new(w).poll_write(cx, &data[record.written..]) {
                     Poll::Pending => continue,
                     Poll::Ready(Ok(n)) if n > 0 => {
                         record.written += n;
@@ -289,11 +295,15 @@ impl Pipes {
                                 self.writer = None;
                             }
                         }
+                        Progress::Activity
                     }
-                    Poll::Ready(_) => self.stop_input(),
-                }
+                    Poll::Ready(_) => {
+                        self.stop_input();
+                        Progress::Changed
+                    }
+                };
                 self.turn = 0;
-                return Poll::Ready(Ok(Progress::Changed));
+                return Poll::Ready(Ok(progress));
             }
             let allowance = self.retention.read_allowance();
             if allowance == 0 {
@@ -318,7 +328,7 @@ impl Pipes {
                     Append::Blocked => {
                         return Poll::Ready(Err(io::Error::other("read exceeded reserved credit")));
                     }
-                    _ => Progress::Changed,
+                    _ => Progress::Activity,
                 },
                 Poll::Ready(Err(e)) => {
                     // Windows broken pipe is EOF, not an arbitrary read failure.
