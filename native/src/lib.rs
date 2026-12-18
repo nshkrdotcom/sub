@@ -89,6 +89,7 @@ pub mod linux;
 pub mod retention;
 pub mod spec;
 pub mod startup;
+mod streaming;
 #[cfg(windows)]
 pub mod windows;
 pub mod wire;

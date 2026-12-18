@@ -25,6 +25,27 @@ fn main() -> io::Result<()> {
     )?;
     out.flush()?;
     drop(out);
+    if mode == "echo" {
+        let mut data = Vec::new();
+        io::stdin().take(128 * 1024).read_to_end(&mut data)?;
+        io::stdout().write_all(&data)?;
+        io::stdout().flush()?;
+        io::stderr().write_all(b"\x00\xff\r\nerr")?;
+        io::stderr().flush()?;
+        std::process::exit(42);
+    }
+    if mode == "burst" || mode == "flood" || mode == "small_burst" {
+        let chunk = [0xa5; 16 * 1024];
+        for _ in 0..if mode == "small_burst" { 1 } else { 128 } {
+            io::stdout().write_all(&chunk)?;
+        }
+        io::stdout().flush()?;
+        if mode != "flood" {
+            std::process::exit(42);
+        }
+        std::thread::sleep(Duration::from_secs(20));
+        return Ok(());
+    }
     if mode == "exit" {
         std::process::exit(42);
     }

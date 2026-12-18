@@ -2,7 +2,20 @@
 # overlapped executable ports. No Mix dependencies or test-only helper mode.
 root = Path.expand("../..", __DIR__)
 
-for name <- ["contract/channel", "wire/codec", "wire/frame"] do
+for name <- [
+      "contract/channel",
+      "contract/cursor",
+      "contract/error",
+      "contract/read_result",
+      "contract/write_receipt",
+      "contract/write_status",
+      "contract/capabilities",
+      "contract/result",
+      "contract/status",
+      "core/delivery",
+      "wire/codec",
+      "wire/frame"
+    ] do
   Code.require_file(Path.join(root, "apps/sub/lib/sub/#{name}.ex"))
 end
 
@@ -29,7 +42,12 @@ defmodule NativeStartupTest do
       owner = System.pid()
       identity = line(helper, ["vm-identity", owner])
 
-      %{"supported" => false, "startup_only" => true, "vm_death_watch" => true} =
+      %{
+        "supported" => false,
+        "startup_only" => false,
+        "streaming_candidate" => true,
+        "vm_death_watch" => true
+      } =
         JSON.decode!(line(helper, ["probe"]))
 
       invalid_attach(helper, owner, identity)
@@ -42,6 +60,11 @@ defmodule NativeStartupTest do
       watched_exit(helper, fixture, dir)
       controller_loss(helper, fixture, dir, owner, identity)
       natural_exit(helper, fixture, dir, owner, identity)
+      duplex(helper, fixture, dir, owner, identity)
+      block_resume(helper, fixture, dir, owner, identity)
+      drop_oldest(helper, fixture, dir, owner, identity)
+      saturated_cancel(helper, fixture, dir, owner, identity)
+      quota_stop(helper, fixture, dir, owner, identity)
     after
       File.rm_rf!(dir)
     end
@@ -252,6 +275,267 @@ defmodule NativeStartupTest do
     end)
 
     IO.puts("STARTUP natural root code 42 preserved; no fabricated final result")
+  end
+
+  defp duplex(helper, fixture, dir, owner, identity) do
+    marker = Path.join(dir, "duplex")
+    data = :binary.copy(<<0, 255, 13, 10, 128, 65>>, 4096)
+    op = :binary.copy(<<8>>, 16)
+
+    attached(helper, owner, identity, fn p ->
+      profile = %{
+        spec(fixture, dir, marker, "echo")
+        | stdin: "pipe",
+          stdout: "capture",
+          stderr: "capture",
+          output_bytes: 131_072,
+          drain_timeout_ms: 5000
+      }
+
+      send_frame(p, :start, 2, 1, start(profile))
+      %{"phase" => "running", "stdin_closed" => false} = ok(p, 2)
+      send_frame(p, :ack, 3, 1, <<1, 1::64>>)
+      error(p, 3, "invalid_spec")
+      request = <<op::binary, 0::64, data::binary>>
+      send_frame(p, :write, 4, 1, request)
+
+      %Sub.Contract.WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: n} =
+        Sub.Contract.WriteReceipt.from_wire(ok(p, 4))
+
+      true = n == byte_size(data)
+      send_frame(p, :write, 5, 1, request)
+      %{"input_offset" => "0", "accepted_bytes" => ^n} = ok(p, 5)
+      send_frame(p, :write, 6, 1, <<op::binary, 0::64, 9>>)
+      error(p, 6, "invalid_spec")
+      send_frame(p, :close_stdin, 7, 1, %{op_id: String.duplicate("09", 16)})
+      _ = ok(p, 7)
+
+      {^data, req} =
+        read_all(p, 8, :stdout, 0, <<>>, System.monotonic_time(:millisecond) + 10_000)
+
+      {<<0, 255, 13, 10, "err">>, req} =
+        read_all(p, req, :stderr, 0, <<>>, System.monotonic_time(:millisecond) + 10_000)
+
+      send_frame(p, :op_status, req, 1, %{op_id: Base.encode16(op, case: :lower)})
+
+      %Sub.Contract.WriteStatus{state: :written, written_bytes: ^n} =
+        Sub.Contract.WriteStatus.from_wire(ok(p, req))
+
+      snap = wait_snapshot(p, req + 1, System.monotonic_time(:millisecond) + 5000)
+      exit_kind = if @windows, do: "windows_code", else: "code"
+
+      %{
+        "root_exit" => [^exit_kind, 42],
+        "retained_bytes" => 0,
+        "stdin_closed" => true,
+        "streams" => streams
+      } = snap
+
+      %{"stdout" => %{"complete" => true}, "stderr" => %{"complete" => true}} = streams
+    end)
+
+    IO.puts(
+      "STREAMING byte-exact duplex, duplicate input receipt, ordered EOF, independent stderr, ACK release"
+    )
+  end
+
+  defp read_all(p, req, channel, cursor, acc, deadline) do
+    true = System.monotonic_time(:millisecond) < deadline
+    {result, req} = read_once(p, req, channel, cursor, 8192)
+
+    case result do
+      :busy ->
+        Process.sleep(5)
+        read_all(p, req, channel, cursor, acc, deadline)
+
+      %Sub.Contract.ReadResult{eof?: true, next_cursor: ^cursor} ->
+        {acc, req}
+
+      %Sub.Contract.ReadResult{data: bytes, next_cursor: next, gap: nil}
+      when byte_size(bytes) > 0 ->
+        true = byte_size(acc) + byte_size(bytes) <= 131_072
+        send_frame(p, :ack, req, 1, <<Frame.channel(channel), next::64>>)
+        _ = ok(p, req)
+        read_all(p, req + 1, channel, next, acc <> bytes, deadline)
+    end
+  end
+
+  defp read_once(p, req, channel, cursor, limit) do
+    send_frame(p, :credit, req, 1, <<Frame.channel(channel), cursor::64, limit::32>>)
+
+    case frame(p) do
+      %{
+        kind: :reply,
+        request: ^req,
+        payload: %{"status" => "error", "error" => %{"code" => "busy", "retry" => "safe"}}
+      } ->
+        {:busy, req + 1}
+
+      %{kind: kind, request: 0} = data when kind in [:output, :gap, :stream_end] ->
+        %{kind: :reply, request: ^req, payload: %{"status" => "ok", "result" => value}} =
+          reply = frame(p)
+
+        {:ok, result} = Sub.Core.Delivery.parse(channel, cursor, limit, value, [data, reply])
+        {result, req + 1}
+    end
+  end
+
+  defp block_resume(helper, fixture, dir, owner, identity) do
+    marker = Path.join(dir, "block_resume")
+
+    attached(helper, owner, identity, fn p ->
+      profile = %{
+        spec(fixture, dir, marker, "small_burst")
+        | stdout: "capture",
+          output_bytes: 1024,
+          drain_timeout_ms: 5000
+      }
+
+      send_frame(p, :start, 2, 1, start(profile))
+      _ = ok(p, 2)
+      {_, req} = snapshots_until(p, 3, fn s -> s["retained_bytes"] == 1024 end)
+
+      {bytes, req} =
+        read_all(p, req, :stdout, 0, <<>>, System.monotonic_time(:millisecond) + 10_000)
+
+      true = bytes == :binary.copy(<<0xA5>>, 16_384)
+      snap = wait_snapshot(p, req, System.monotonic_time(:millisecond) + 5000)
+
+      %{
+        "retained_bytes" => 0,
+        "stop_reason" => nil,
+        "streams" => %{"stdout" => %{"complete" => true}}
+      } = snap
+    end)
+
+    IO.puts("STREAMING block window resumes repeatedly only after ACK")
+  end
+
+  defp drop_oldest(helper, fixture, dir, owner, identity) do
+    marker = Path.join(dir, "drop")
+
+    attached(helper, owner, identity, fn p ->
+      profile = %{
+        spec(fixture, dir, marker, "burst")
+        | stdout: "capture",
+          overflow: "drop_oldest",
+          output_bytes: 1024,
+          drain_timeout_ms: 5000
+      }
+
+      send_frame(p, :start, 2, 1, start(profile))
+      _ = ok(p, 2)
+
+      {snap, req} =
+        snapshots_until(p, 3, fn s -> get_in(s, ["streams", "stdout", "closed"]) == true end)
+
+      %{
+        "retained_bytes" => 1024,
+        "streams" => %{
+          "stdout" => %{"next" => "2097152", "earliest" => earliest, "dropped_oldest" => true}
+        }
+      } = snap
+
+      from = String.to_integer(earliest)
+      true = from == 2_097_152 - 1024
+
+      {%Sub.Contract.ReadResult{gap: {0, ^from, "drop_oldest"}}, req} =
+        read_once(p, req, :stdout, 0, 1024)
+
+      send_frame(p, :ack, req, 1, <<1, from::64>>)
+      _ = ok(p, req)
+
+      {%Sub.Contract.ReadResult{data: bytes, next_cursor: 2_097_152}, req} =
+        read_once(p, req + 1, :stdout, from, 1024)
+
+      true = bytes == :binary.copy(<<0xA5>>, 1024)
+      send_frame(p, :ack, req, 1, <<1, 2_097_152::64>>)
+      _ = ok(p, req)
+      {%Sub.Contract.ReadResult{eof?: true}, _} = read_once(p, req + 1, :stdout, 2_097_152, 1024)
+    end)
+
+    IO.puts("STREAMING drop-oldest retains newest suffix and explicit acknowledged gap")
+  end
+
+  defp saturated_cancel(helper, fixture, dir, owner, identity) do
+    marker = Path.join(dir, "saturated")
+
+    attached(helper, owner, identity, fn p ->
+      profile = %{
+        spec(fixture, dir, marker, "flood")
+        | stdin: "pipe",
+          stdout: "capture",
+          output_bytes: 1024,
+          drain_timeout_ms: 1000
+      }
+
+      send_frame(p, :start, 2, 1, start(profile))
+      %{"pid" => pid} = ok(p, 2)
+      original = line(helper, ["vm-identity", Integer.to_string(pid)])
+      op = :binary.copy(<<10>>, 16)
+      send_frame(p, :write, 3, 1, <<op::binary, 0::64, :binary.copy(<<65>>, 65_536)::binary>>)
+      %{"accepted_bytes" => 65_536} = ok(p, 3)
+      {_, req} = snapshots_until(p, 4, fn s -> s["retained_bytes"] == 1024 end)
+      send_frame(p, :cancel, req, 1, @cancel)
+
+      %{
+        "root_exit" => root,
+        "stdin_closed" => true,
+        "stop_reason" => "cancelled",
+        "retained_bytes" => retained
+      } = ok(p, req)
+
+      true = is_list(root) and retained <= 1024
+      gone(helper, pid, original)
+      send_frame(p, :op_status, req + 1, 1, %{op_id: Base.encode16(op, case: :lower)})
+      %{"state" => state, "written_bytes" => written} = ok(p, req + 1)
+      true = written in 0..65_536
+      true = state in ["written", "partial"] or (@windows and state == "unknown")
+    end)
+
+    IO.puts("STREAMING cancellation with blocked output credit and pending input")
+  end
+
+  defp quota_stop(helper, fixture, dir, owner, identity) do
+    marker = Path.join(dir, "quota")
+
+    attached(helper, owner, identity, fn p ->
+      profile = %{
+        spec(fixture, dir, marker, "flood")
+        | stdout: "capture",
+          overflow: "terminate",
+          output_bytes: 1024,
+          drain_timeout_ms: 1000
+      }
+
+      send_frame(p, :start, 2, 1, start(profile))
+      _ = ok(p, 2)
+      {snap, _req} = snapshots_until(p, 3, fn s -> is_list(s["root_exit"]) end)
+
+      %{
+        "stop_reason" => "output_quota",
+        "retained_bytes" => retained,
+        "streams" => %{"stdout" => %{"discarded" => true}}
+      } = snap
+
+      true = retained <= 1024
+    end)
+
+    IO.puts("STREAMING output quota forces workload and records discarded tail")
+  end
+
+  defp snapshots_until(p, req, predicate, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 10_000
+    true = System.monotonic_time(:millisecond) < deadline
+    send_frame(p, :snapshot, req, 1, %{})
+    %{kind: :snapshot_reply, request: ^req, payload: snap} = frame(p)
+
+    if predicate.(snap) do
+      {snap, req + 1}
+    else
+      Process.sleep(5)
+      snapshots_until(p, req + 1, predicate, deadline)
+    end
   end
 
   defp ready(p, acc) do
