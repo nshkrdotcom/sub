@@ -8,90 +8,59 @@
 
 # sub
 
-Native subprocess ownership for Elixir, with binary streams, explicit containment,
-monotonic cancellation, and opt-in recovery across a controller restart.
+## Native reboot branch
 
-`sub` is a port-based OTP application backed by the Rust `subd` executable.
-The native owner is authoritative for process state, input acceptance, output
-retention and cleanup. A default session is tied to the original BEAM; recovery
-is a separate, explicitly requested lifetime profile.
+This branch builds a standalone OTP packet transport. It cannot launch or
+recover a workload yet. The Elixir applications and consumer describe the
+target contract. Use main for the complete pre-reboot system. Do not use
+old installed helpers to qualify this branch.
 
-## Repository
+The [native package](native) wraps inherited pipe handles with Tokio and
+frames binary packets with tokio-util. The [OTP example](native/examples/beam.exs)
+starts real helper processes, verifies exact packet contents and checks shutdown.
+Its echo and empty termination packet are test-only. The example does not
+authenticate or interpret Sub session frames.
 
-| Directory | Purpose |
-| --- | --- |
-| [`apps/sub`](apps/sub) | Independent base Mix project and Hex package |
-| [`apps/sub_nif`](apps/sub_nif) | Independent future NIF companion; intentionally inactive |
-| [`native`](native) | Shared Rust workspace, executable and platform adapters |
-| [`integration/port_only`](integration/port_only) | Independent port-only consumer |
-| [`docs`](docs) | Maintainer architecture and operational notes |
+### Run the transport checks
 
-There is no root Mix project or umbrella. The base package has no companion
-or Rustler dependency. Linux x86-64 GNU and Windows x86-64 MSVC are the initial
-native targets. macOS and NIF transport are not implemented. Native execution and
-distribution must be qualified on actual target hosts before any production release.
-
-## Development
-
-The supported developer runtime floor is Elixir 1.20 and OTP 29. The checked-in
-pins select Elixir 1.20.5, OTP 29.1.2, and Rust 1.98.0 on the native host.
-
-Windows developers whose existing App Control policy requires local Authenticode
-signatures can enter the optional signed development environment with
-`.\scripts\dev.ps1` (from the repository root). See
-[Windows development signing](docs/windows-signing.md) for onboarding,
-certificate configuration, ordinary unsigned development, and policy diagnostics.
-No Windows policy changes are required by Sub. Local signing is separate from
-the protected future public-release/Hex workflow.
-
-From `apps/sub`:
+Use Rust 1.98.0 and Elixir 1.20.5 compiled for OTP 29 with OTP 29.1.2.
+On Linux, from `native` run
 
 ```sh
-mix deps.get
-mix test
-mix format --check-formatted
-mix compile --warnings-as-errors
-mix docs
-```
-
-`mix test` runs a dependency-free prerequisite check before native compilation and
-ExUnit. `mix sub.prereqs` runs the same check directly. Missing or invalid native
-build prerequisites fail the command rather than excluding tests. The checkout
-compiler locates `../../native` relative to the project, never the caller's shell.
-
-From `native`:
-
-```sh
-cargo test --workspace --locked
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release --example beam
+elixir examples/beam.exs target/release/examples/beam
 ```
 
-If a new checkout has no generated lockfile, resolve it with `cargo generate-lockfile`
-and commit the genuine lockfile. Commit the independent Mix lockfiles after
-`mix deps.get`. Never use fabricated digests or binaries in a release manifest.
+On Windows with an existing Sub development signing configuration, run
+from the repository root in Windows PowerShell
 
-For an independent source consumer, run the following from
-`integration/port_only` with `SUB_NATIVE_MODE=source` set in the build environment:
-
-```sh
-mix deps.get
-mix test --warnings-as-errors
+```powershell
+.\scripts\dev.ps1 -Run {
+    Push-Location native
+    try {
+        cargo fmt --all --check
+        if ($LASTEXITCODE) { throw 'Formatting failed' }
+        cargo clippy --locked --all-targets -- -D warnings
+        if ($LASTEXITCODE) { throw 'Clippy failed' }
+        cargo test --locked
+        if ($LASTEXITCODE) { throw 'Tests failed' }
+        cargo build --locked --release --example beam
+        if ($LASTEXITCODE) { throw 'Build failed' }
+        $exe = Join-Path $env:CARGO_TARGET_DIR 'release\examples\beam.exe'
+        & $env:SUB_DEV_SIGN_SCRIPT -Path $exe -VerifyOnly
+        elixir examples/beam.exs $exe
+        if ($LASTEXITCODE) { throw 'Port check failed' }
+    } finally { Pop-Location }
+}
 ```
 
-In the same project, build a production `mix release` with `MIX_ENV=prod` and
-`SUB_NATIVE_MODE=source`. Run its `sub_port_consumer` launcher (the `.bat` launcher
-on Windows) with `eval 'SubPortConsumer.release_smoke'` to exercise the installed
-runtime without Mix. The independent project has its own dependency lock and
-build directory. These checks are for local source integration, not a signed
-release or compiler-free package acceptance. The consumer also exposes
-`release_restart_start/0` and `release_restart_resume/0` for a two-VM recovery
-smoke: the first release leaves a live `sort` process, and the next discovers
-it automatically in an isolated configured namespace and completes its I/O.
-See [the consumer guide](integration/port_only/README.md) for the procedure.
-
-See [the package README](apps/sub/README.md) for usage and [maintainer notes](docs/maintenance.md)
-for native design, release staging, and qualification.
+The negative tests intentionally emit a length error and, on Windows, an
+invalid-parameter error for a synchronous pipe. The driver requires those
+children to fail and the valid concurrent exchanges to succeed. The CI
+workflow covers this transport milestone only.
 
 ## License
 
