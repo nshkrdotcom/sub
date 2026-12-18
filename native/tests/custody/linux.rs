@@ -75,7 +75,7 @@ fn leaf_path(pid: Pid) -> io::Result<PathBuf> {
     }
     Ok(Path::new("/sys/fs/cgroup")
         .join(relative)
-        .join(format!("custody-{}", pid.as_raw())))
+        .join(format!("custody-{}", pid.as_raw_pid())))
 }
 
 pub(super) fn prepare(
@@ -96,7 +96,7 @@ pub(super) fn prepare(
 pub(super) fn verify(root: u32, child: u32, leaf: Option<&Path>) -> io::Result<()> {
     for id in [root, child] {
         assert_eq!(
-            process::getpgid(Pid::from_raw(id as i32))?.as_raw() as u32,
+            process::getpgid(Pid::from_raw(id as i32))?.as_raw_pid() as u32,
             root
         );
         if let Some(dir) = leaf {
