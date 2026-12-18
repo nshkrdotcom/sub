@@ -52,6 +52,14 @@ fail-closed behavior, not automatic recovery. Restart the VM after investigating
 owned-process cleanup. A caller-abandoned START is closed instead of leaving an
 unclaimed live session. A startup reservation that never receives START expires.
 
+Before validation, spawn acquires one of 32 transient startup slots. Only a
+bounded validated configuration can enter its slot; the supervisor receives
+an identity ticket instead of the configuration. Dead callers are reclaimed
+on demand, and stale tickets cannot launch a replacement caller's workload.
+Expired tickets cannot start a new workload. A stalled OTP supervisor can
+still delay the caller returning; the deadline does not interrupt its call.
+Namespace custody/output quotas remain separate from these transient slots.
+
 Per session, request admission has 60 ordinary slots, three progress slots and
 one stop-only slot. Progress and stop requests may also use ordinary capacity.
 A request rejected with `:busy` has not been submitted. A bounded request is
@@ -65,5 +73,5 @@ than resending a possibly committed operation. The linked I/O executor directly
 owns the linked OTP port; there is no separate forwarding actor. Native
 transport loss does not prove cleanup and cannot release uncertain custody.
 The local BEAM is a trusted boundary. These limits bound
-admitted request payloads, not arbitrary BEAM mailboxes, caller memory,
-pre-admission spawn configuration traffic, or total RSS.
+admitted payloads, not arbitrary BEAM mailboxes, stale ticket traffic,
+caller memory, or total RSS.

@@ -34,12 +34,9 @@ defmodule Sub.Runtime do
     started = System.monotonic_time()
 
     result =
-      with {:ok, timeout} <- timeout(opts),
-           {:ok, spec} <- Core.validate(exe, args, opts, context()),
-           {:ok, digest} <- start_digest(spec),
-           {:ok, config} <- config(spec, digest, timeout),
-           {:ok, _pid} <- start_session(config) do
-        call(config.handle, :start, timeout)
+      with {:ok, timeout} <- timeout(opts) do
+        deadline = System.monotonic_time(:millisecond) + timeout
+        Namespace.with_start(&prepare_start(&1, exe, args, opts, deadline))
       end
 
     {outcome, stage} =
@@ -57,13 +54,17 @@ defmodule Sub.Runtime do
     result
   end
 
-  defp start_digest(spec) do
-    # Leave space for the START envelope (fixed-size operation ID and digest).
-    bytes = JSON.encode!(spec.native)
+  defp prepare_start(ticket, exe, args, opts, deadline) do
+    with {:ok, spec, digest} <- Core.validate(exe, args, opts, context()),
+         {:ok, config} <- config(spec, digest, deadline),
+         :ok <- Namespace.put_start(ticket, config),
+         {:ok, _pid} <- start_session(ticket) do
+      remaining = deadline - System.monotonic_time(:millisecond)
 
-    if byte_size(bytes) <= 245_504,
-      do: {:ok, :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)},
-      else: {:error, Error.new(:invalid_spec, :validation, :never, %{field: :start_size})}
+      if remaining > 0,
+        do: call(config.handle, :start, remaining),
+        else: {:error, Error.new(:timeout, :spawn, :safe)}
+    end
   end
 
   defp context do
@@ -77,7 +78,7 @@ defmodule Sub.Runtime do
     }
   end
 
-  defp config(%{lifetime: :terminate_on_vm_exit} = spec, digest, timeout) do
+  defp config(%{lifetime: :terminate_on_vm_exit} = spec, digest, deadline) do
     handle = %Handle{
       namespace: Namespace.id(),
       id: spec.session_id,
@@ -91,15 +92,17 @@ defmodule Sub.Runtime do
        spec: spec,
        spec_digest: digest,
        owner_death: spec.owner_death,
-       start_deadline: System.monotonic_time(:millisecond) + timeout
+       start_deadline: deadline
      }}
   catch
     :exit, _ -> {:error, Error.new(:guardian_lost, :spawn, :reconcile)}
   end
 
-  defp start_session(config) do
-    case DynamicSupervisor.start_child(@supervisor, {Session, config}) do
-      {:ok, p} -> {:ok, p}
+  defp start_session(ticket) do
+    case DynamicSupervisor.start_child(@supervisor, {Session, ticket}) do
+      {:ok, p} when is_pid(p) -> {:ok, p}
+      {:ok, :undefined} -> {:error, Error.new(:timeout, :spawn, :safe)}
+      :ignore -> {:error, Error.new(:timeout, :spawn, :safe)}
       {:error, %Error{} = e} -> {:error, e}
       {:error, _} -> {:error, Error.new(:busy, :spawn, :safe)}
     end

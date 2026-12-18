@@ -9,7 +9,7 @@ defmodule Sub.Core.Validate do
          true <-
            text?(executable) and executable != "" and is_list(args) and length(args) <= 4096 and
              Enum.all?(args, &text?/1),
-         {:ok, transport} <- transport(Keyword.get(opts, :transport, ctx.transport)),
+         {:ok, :port} <- transport(Keyword.get(opts, :transport, ctx.transport)),
          {:ok, env} <-
            environment(
              Keyword.get(opts, :env_mode, :overlay),
@@ -58,25 +58,48 @@ defmodule Sub.Core.Validate do
           required_capabilities: required
         })
 
-      {:ok,
-       %SpawnSpec{
-         executable: executable,
-         args: args,
-         cwd: cwd,
-         env: env,
-         session_id: Keyword.get(opts, :session_id, ctx.id) || ctx.id,
-         lifetime: :terminate_on_vm_exit,
-         transport: transport,
-         owner: Keyword.get(opts, :owner, ctx.owner),
-         owner_death: owner_death,
-         native: native,
-         required_capabilities: Keyword.get(opts, :required_capabilities, [])
-       }}
+      with {:ok, native, digest} <- bounded_native(native) do
+        {:ok,
+         %SpawnSpec{
+           session_id: compact(Keyword.get(opts, :session_id, ctx.id) || ctx.id),
+           lifetime: :terminate_on_vm_exit,
+           owner: Keyword.get(opts, :owner, ctx.owner),
+           owner_death: owner_death,
+           native: native
+         }, digest}
+      end
     else
       {:error, %Error{} = error} -> {:error, error}
       _ -> {:error, Error.new(:invalid_spec, :validation)}
     end
   end
+
+  # Leave space for the START envelope. Count raw strings before encoding,
+  # then reject the actual encoded size. Compact accepted sub-binaries so an
+  # admitted config cannot retain an arbitrarily large caller allocation.
+  @max_start_bytes 245_504
+  defp bounded_native(native) do
+    if text_bytes(native) <= @max_start_bytes do
+      encoded = JSON.encode!(native)
+
+      if byte_size(encoded) <= @max_start_bytes do
+        digest = :crypto.hash(:sha256, encoded) |> Base.encode16(case: :lower)
+        {:ok, compact(native), digest}
+      else
+        start_size_error()
+      end
+    else
+      start_size_error()
+    end
+  end
+
+  defp start_size_error,
+    do: {:error, Error.new(:invalid_spec, :validation, :never, %{field: :start_size})}
+
+  defp text_bytes(value) when is_binary(value), do: byte_size(value)
+  defp text_bytes(value) when is_map(value), do: text_bytes(Map.values(value))
+  defp text_bytes(value) when is_list(value), do: Enum.reduce(value, 0, &(&2 + text_bytes(&1)))
+  defp text_bytes(_), do: 0
 
   # Validate the bounded request representation before placing it in ETS.
   # In particular do not retain arbitrary keyword values, or tiny sub-binaries
@@ -148,11 +171,15 @@ defmodule Sub.Core.Validate do
   defp request_value?(:scope, value), do: value == :containment
   defp request_value?(:timeout, value), do: is_integer(value) and value in 1..60_000
 
-  defp compact(bytes) do
+  defp compact(bytes) when is_binary(bytes) do
     if :binary.referenced_byte_size(bytes) > byte_size(bytes),
       do: :binary.copy(bytes),
       else: bytes
   end
+
+  defp compact(value) when is_map(value), do: Map.new(value, fn {k, v} -> {k, compact(v)} end)
+  defp compact(value) when is_list(value), do: Enum.map(value, &compact/1)
+  defp compact(value), do: value
 
   defp text?(s), do: is_binary(s) and String.valid?(s) and :binary.match(s, <<0>>) == :nomatch
   defp choice(v, set), do: if(v in set, do: {:ok, v}, else: :error)
@@ -168,8 +195,15 @@ defmodule Sub.Core.Validate do
       else: {:ok, exe, args}
   end
 
-  defp launcher({:interpreter, path, template}, exe, args, ctx) when is_list(template) do
-    with {:ok, path} <- absolute(path, ctx),
+  defp launcher({:interpreter, path, template}, exe, args, ctx)
+       when is_list(template) and length(template) <= 4096 do
+    arg_count = length(args)
+
+    expanded =
+      Enum.reduce(template, 0, fn item, n -> n + if(item == :args, do: arg_count, else: 1) end)
+
+    with true <- expanded <= 4096,
+         {:ok, path} <- absolute(path, ctx),
          true <- Enum.all?(template, &(text?(&1) or &1 in [:executable, :args])) do
       {:ok, path,
        Enum.flat_map(template, fn
@@ -183,7 +217,7 @@ defmodule Sub.Core.Validate do
   defp launcher(_, _, _, _), do: :error
 
   defp environment(mode, env, inherited, windows)
-       when is_map(env) and mode in [:inherit, :overlay, :replace] do
+       when is_map(env) and map_size(env) <= 4096 and mode in [:inherit, :overlay, :replace] do
     norm = fn k -> if windows, do: String.upcase(k), else: k end
 
     valid =
@@ -289,9 +323,11 @@ defmodule Sub.Core.Validate do
 
   defp required_capabilities(entries) when is_list(entries) and length(entries) <= 32 do
     Enum.reduce_while(entries, {:ok, []}, fn
-      {key, value}, {:ok, acc}
-      when is_atom(key) and (is_atom(value) or is_binary(value) or is_integer(value)) ->
-        {:cont, {:ok, [[key, value] | acc]}}
+      {key, value}, {:ok, acc} when is_atom(key) ->
+        if is_atom(value) or text?(value) or
+             (is_integer(value) and value in -9_223_372_036_854_775_808..@max_cursor),
+           do: {:cont, {:ok, [[key, value] | acc]}},
+           else: {:halt, :error}
 
       key, {:ok, acc} when is_atom(key) ->
         {:cont, {:ok, [[key, true] | acc]}}

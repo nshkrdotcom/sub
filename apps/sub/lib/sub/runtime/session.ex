@@ -81,7 +81,14 @@ defmodule Sub.Runtime.Session do
   def start_link(config), do: GenServer.start_link(__MODULE__, config)
 
   @impl true
-  def init(config) do
+  def init(ticket) do
+    case Namespace.start_config(ticket) do
+      {:ok, config} -> initialize(config)
+      :error -> :ignore
+    end
+  end
+
+  defp initialize(config) do
     handle = config.handle
     admission = :ets.new(:sub_admission, [:set, :public, write_concurrency: true])
 
