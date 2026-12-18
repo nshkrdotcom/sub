@@ -19,7 +19,6 @@ defmodule Sub do
       Contract.Event,
       Contract.Result,
       Contract.Cursor,
-      Contract.Transport,
       Contract.ReadResult,
       Contract.WriteReceipt,
       Contract.WriteStatus,

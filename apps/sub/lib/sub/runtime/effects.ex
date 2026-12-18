@@ -8,14 +8,26 @@ defmodule Sub.Runtime.Effects do
   # The pure client issues at most one native operation at a time. Local caller
   # expiry does not abort a native request or permit a second credit in flight.
   def start_link(owner, config) do
-    spawn_link(fn -> loop(owner, config, nil, nil) end)
+    spawn_link(fn ->
+      Process.flag(:trap_exit, true)
+      loop(owner, config, nil, nil)
+    end)
   end
 
   defp loop(owner, config, conn, generation) do
+    # Do not acquire new work after controller loss, even if a command was
+    # already queued ahead of its EXIT signal.
+    if not Process.alive?(owner), do: exit(:shutdown)
+
     receive do
+      {:EXIT, ^owner, _} ->
+        exit(:shutdown)
+
       {:run, token, {:connect, gen, takeover}, deadline} ->
         Transport.close(conn)
-        result = before_deadline(deadline, fn timeout -> connect(config, takeover, timeout) end)
+
+        result =
+          before_deadline(deadline, fn timeout -> connect(owner, config, takeover, timeout) end)
 
         case result do
           {:ok, snapshot, new_conn} ->
@@ -55,42 +67,43 @@ defmodule Sub.Runtime.Effects do
       {:close, _} ->
         loop(owner, config, conn, generation)
 
-      {:transport, ref, {:down, _}} when not is_nil(conn) and ref == conn.ref ->
-        Transport.close(conn)
-        send(owner, {:io_down, self(), generation})
-        loop(owner, config, nil, nil)
-
-      {:transport, ref, {:frame, frame}} when not is_nil(conn) and ref == conn.ref ->
-        case Transport.event(frame, conn.epoch) do
-          {:ok, value} ->
+      {port, {:data, frame}} when not is_nil(conn) and port == conn.port ->
+        case Transport.event(conn, frame) do
+          {:ok, value, conn} ->
             send(owner, {:io_event, self(), generation, conn.epoch, value})
             loop(owner, config, conn, generation)
 
-          :error ->
-            # A frame left outside a correlated request cannot be attributed
-            # to a future credit. Treat it as an invalid transport response.
-            Transport.close(conn)
-            send(owner, {:io_down, self(), generation})
-            loop(owner, config, nil, nil)
+          _ ->
+            lost(owner, config, conn, generation)
         end
 
-      {:sub_native_event, ref, epoch, value}
-      when not is_nil(conn) and ref == conn.ref and epoch == conn.epoch ->
-        send(owner, {:io_event, self(), generation, epoch, value})
+      {port, :eof} when not is_nil(conn) and port == conn.port ->
+        lost(owner, config, conn, generation)
+
+      {port, {:exit_status, _}} when not is_nil(conn) and port == conn.port ->
+        lost(owner, config, conn, generation)
+
+      {:EXIT, port, _} when not is_nil(conn) and port == conn.port ->
+        lost(owner, config, conn, generation)
+
+      {port, _} when is_port(port) ->
         loop(owner, config, conn, generation)
 
-      {:sub_native_event, _, _, _} ->
-        loop(owner, config, conn, generation)
-
-      {:transport, _, _} ->
+      {:EXIT, port, _} when is_port(port) ->
         loop(owner, config, conn, generation)
     end
+  end
+
+  defp lost(owner, config, conn, generation) do
+    Transport.close(conn)
+    send(owner, {:io_down, self(), generation})
+    loop(owner, config, nil, nil)
   end
 
   # The transport deadline is separate from the caller's wait deadline. A
   # short application timeout cannot interrupt the reply/credit sequence, but a
   # failed transport is closed when its own deadline expires.
-  defp transport_timeout(deadline), do: max(5000, deadline - System.monotonic_time(:millisecond))
+  defp transport_timeout(_deadline), do: 5000
   defp expired?(deadline), do: deadline <= System.monotonic_time(:millisecond)
 
   defp before_deadline(deadline, fun) do
@@ -121,7 +134,7 @@ defmodule Sub.Runtime.Effects do
     end
   end
 
-  defp connect(config, takeover, timeout) do
+  defp connect(owner, config, takeover, timeout) do
     started = System.monotonic_time()
     h = config.handle
 
@@ -136,11 +149,14 @@ defmodule Sub.Runtime.Effects do
     }
 
     result =
-      with {:ok, identity} <- Transport.vm_identity() do
+      with {:ok, identity} <- Transport.vm_identity(owner) do
+        if not Process.alive?(owner), do: exit(:shutdown)
+
         Transport.open(
           [hex(h.namespace), hex(h.id), hex(h.incarnation), System.pid(), identity],
           hello,
-          timeout
+          timeout,
+          owner
         )
       end
 

@@ -12,7 +12,6 @@ defmodule Sub.Contract do
       Result,
       Cursor,
       Channel,
-      Transport,
       ReadResult,
       WriteReceipt,
       WriteStatus,

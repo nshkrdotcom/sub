@@ -2,39 +2,54 @@ defmodule Sub.Transport do
   @moduledoc false
   use Boundary, type: :strict, deps: [Sub.Contract, Sub.Wire, Sub.NativeCommand], exports: []
   alias Sub.Contract.Error
-  alias Sub.Transport.{Artifacts, PortClient}
+  alias Sub.Transport.Artifacts
   alias Sub.Wire
   defdelegate artifact(), to: Artifacts, as: :executable
   defdelegate probe(), to: Artifacts
-  defdelegate vm_identity(), to: Artifacts
+  defdelegate vm_identity(controller), to: Artifacts
   defdelegate target(), to: Artifacts
   defdelegate channel(c), to: Wire
 
-  def event(frame, epoch) do
-    case Wire.decode(frame) do
-      {:ok, %{kind: :event, request: 0, epoch: ^epoch, payload: value}} ->
-        {:ok, value}
+  # Keep the Port.open link: controller -> executor -> port is the custody
+  # chain. The executor traps exits to distinguish port failure from controller
+  # death; a hard-killed executor must still close its linked port.
+  def open_port(path, args, controller) do
+    platform_options =
+      if match?({:win32, _}, :os.type()),
+        do: [:eof, :overlapped_io],
+        else: [:exit_status]
 
-      _ ->
-        :error
-    end
+    port =
+      Port.open(
+        {:spawn_executable, String.to_charlist(path)},
+        platform_options ++
+          [
+            :binary,
+            {:packet, 4},
+            :use_stdio,
+            :hide,
+            args: Enum.map(args, &String.to_charlist/1)
+          ]
+      )
+
+    {:ok, %{port: port, controller: controller, request: 0, epoch: 0, event_pending: nil}}
+  rescue
+    _ -> {:error, Error.new(:artifact_missing, :transport)}
   end
 
-  def open(args, hello, timeout) do
+  def open(args, hello, timeout, controller) do
     deadline = System.monotonic_time(:millisecond) + timeout
 
     with {:ok, _} <- remaining(deadline),
          {:ok, path} <- artifact(),
          {:ok, _} <- remaining(deadline),
-         {:ok, ref} <- PortClient.connect(self(), %{path: path, args: ["direct" | args]}) do
-      conn = %{ref: ref, request: 0, epoch: 0}
-
+         {:ok, conn} <- open_port(path, ["direct" | args], controller) do
       case handshake(conn, hello, deadline) do
         {:ok, snapshot, attached} ->
           {:ok, snapshot, attached}
 
-        {:error, error, _} ->
-          PortClient.close(ref)
+        {:error, error, conn} ->
+          close(conn)
           {:error, error}
       end
     end
@@ -48,121 +63,158 @@ defmodule Sub.Transport do
   end
 
   def close(nil), do: :ok
-  def close(%{ref: ref}), do: PortClient.close(ref)
+
+  def close(%{port: port}) do
+    Port.close(port)
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
 
   defp handshake(conn, hello, deadline) do
     with {:ok, timeout} <- remaining(deadline),
          {:ok, value, [%{kind: :attached, epoch: 1}], conn} <-
-           request(conn, :hello, hello, timeout) do
+           request(conn, :hello, hello, timeout, nil) do
       {:ok, value["state_summary"], %{conn | epoch: 1}}
     else
       {:error, error} -> {:error, error, conn}
       {:error, _, _} = error -> error
-      _ -> {:error, Error.new(:protocol_mismatch, :attach), conn}
+      _ -> mismatch(conn)
     end
   end
 
-  def request(conn, kind, payload, timeout, event_target \\ nil)
+  # Exactly one unsolicited event is permitted until its ACK is sent. A
+  # second event cannot be credited by a future operation or inflate queues.
+  def event(conn, frame) when is_binary(frame) do
+    with {:ok, decoded} <- Wire.decode(frame), do: event(conn, decoded)
+  end
 
-  def request(conn, kind, payload, timeout, event_target) do
+  def event(
+        %{event_pending: nil, epoch: epoch} = conn,
+        %{kind: :event, request: 0, epoch: epoch, payload: %{"event_seq" => seq} = value}
+      )
+      when epoch > 0 and is_integer(seq) and seq >= 0 do
+    {:ok, value, %{conn | event_pending: seq}}
+  end
+
+  def event(_, _), do: :error
+
+  def request(conn, kind, payload, timeout, event_target \\ nil) do
+    deadline = System.monotonic_time(:millisecond) + timeout
     req = conn.request + 1
     conn = %{conn | request: req}
 
     with {:ok, frame} <- Wire.encode(kind, req, conn.epoch, payload),
-         :ok <- PortClient.send_frame(conn.ref, frame) do
-      receive_response(
-        conn,
-        req,
-        System.monotonic_time(:millisecond) + timeout,
-        [],
-        0,
-        event_target
-      )
+         true <-
+           kind != :event_ack or
+             (is_integer(conn.event_pending) and payload[:event_seq] == conn.event_pending),
+         {:ok, _} <- remaining(deadline),
+         :ok <- send_frame(conn.port, frame) do
+      conn = if kind == :event_ack, do: %{conn | event_pending: nil}, else: conn
+      receive_response(conn, kind, deadline, [], event_target)
     else
+      false -> mismatch(conn)
       {:error, :busy} -> {:error, Error.new(:busy, :transport, :safe), conn}
-      {:error, :closed} -> {:error, Error.new(:guardian_lost, :transport, :reconcile), conn}
+      {:error, :closed} -> down(conn, :closed)
+      {:error, %Error{} = e} -> {:error, e, conn}
       _ -> {:error, Error.new(:invalid_spec, :transport), conn}
     end
   end
 
-  defp receive_response(conn, req, deadline, frames, bytes, event_target) do
-    ref = conn.ref
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+  defp send_frame(port, frame) do
+    if Port.command(port, frame, [:nosuspend]), do: :ok, else: {:error, :busy}
+  rescue
+    ArgumentError -> {:error, :closed}
+  end
 
-    receive do
-      {:transport, ^ref, {:frame, frame}} ->
-        case Wire.decode(frame) do
-          {:ok, %{request: 0, epoch: epoch, kind: :event, payload: event}}
-          when epoch == conn.epoch and epoch > 0 ->
-            # Keep lifecycle frames out of request-correlated read results.
-            # The native event window permits at most one outstanding frame.
-            forward_event(event_target, ref, epoch, event)
+  defp receive_response(conn, kind, deadline, frames, target) do
+    %{port: port, controller: controller} = conn
 
-            receive_response(conn, req, deadline, frames, bytes, event_target)
+    # A receive-after-zero still consumes queued messages. Test the absolute
+    # deadline BEFORE every receive, not just when the mailbox is empty.
+    case remaining(deadline) do
+      {:ok, left} ->
+        receive do
+          {^port, {:data, frame}} ->
+            case Wire.decode(frame) do
+              {:ok, %{kind: :event} = decoded} ->
+                with {owner, generation} <- target,
+                     {:ok, value, conn} <- event(conn, decoded) do
+                  send(owner, {:io_event, self(), generation, conn.epoch, value})
+                  receive_response(conn, kind, deadline, frames, target)
+                else
+                  _ -> mismatch(conn)
+                end
 
-          {:ok, %{request: 0, epoch: epoch, kind: kind} = f}
-          when epoch == conn.epoch and kind in [:output, :gap, :stream_end] and
-                 bytes + byte_size(frame) <= 262_144 and length(frames) < 8 ->
-            receive_response(
-              conn,
-              req,
-              deadline,
-              [f | frames],
-              bytes + byte_size(frame),
-              event_target
-            )
+              {:ok, %{request: 0, epoch: epoch, kind: channel_kind} = f}
+              when kind == :credit and epoch == conn.epoch and frames == [] and
+                     channel_kind in [:output, :gap, :stream_end] ->
+                receive_response(conn, kind, deadline, [f], target)
 
-          {:ok,
-           %{
-             request: ^req,
-             kind: :reply,
-             epoch: epoch,
-             payload: %{"status" => "ok", "result" => result}
-           } = f}
-          when epoch == conn.epoch ->
-            {:ok, result, Enum.reverse([f | frames]), conn}
+              {:ok, f} ->
+                response(conn, kind, frames, f)
 
-          {:ok,
-           %{
-             request: ^req,
-             kind: :reply,
-             epoch: epoch,
-             payload: %{"status" => "error", "error" => error}
-           }}
-          when epoch == conn.epoch ->
-            {:error, Error.from_wire(error), conn}
+              _ ->
+                mismatch(conn)
+            end
 
-          {:ok, %{request: ^req, kind: :error, epoch: epoch, payload: error}}
-          when epoch == conn.epoch ->
-            {:error, Error.from_wire(error), conn}
+          {^port, {:exit_status, status}} ->
+            down(conn, status)
 
-          {:ok, %{request: ^req, kind: kind, payload: result} = f}
-          when kind == :attached and conn.epoch == 0 ->
-            {:ok, result, Enum.reverse([f | frames]), conn}
+          {^port, :eof} ->
+            down(conn, :stdout_eof)
 
-          {:ok, %{request: ^req, epoch: epoch, kind: kind, payload: result} = f}
-          when epoch == conn.epoch and kind in [:snapshot_reply, :pong] ->
-            {:ok, result, Enum.reverse([f | frames]), conn}
+          {:EXIT, ^port, _} ->
+            down(conn, :closed)
 
-          {:ok, %{request: old}} when old > 0 and old < req ->
-            receive_response(conn, req, deadline, frames, bytes, event_target)
-
-          _ ->
-            close(conn)
-            {:error, Error.new(:protocol_mismatch, :transport, :reconcile), conn}
+          {:EXIT, ^controller, _} ->
+            exit(:shutdown)
+        after
+          left -> {:error, Error.new(:timeout, :transport, :reconcile), conn}
         end
 
-      {:transport, ^ref, {:down, reason}} ->
-        detail = if is_integer(reason), do: %{exit_status: reason}, else: %{reason: reason}
-        {:error, Error.new(:guardian_lost, :transport, :reconcile, detail), conn}
-    after
-      remaining -> {:error, Error.new(:timeout, :transport, :reconcile), conn}
+      {:error, error} ->
+        {:error, error, conn}
     end
   end
 
-  defp forward_event({owner, generation}, _ref, epoch, event),
-    do: send(owner, {:io_event, self(), generation, epoch, event})
+  # No retired request can have a reply pending: exactly one flight is sent,
+  # and any uncertain flight closes the port. Do not silently discard stale,
+  # wrong-kind, or wrong-epoch frames.
+  defp response(conn, kind, frames, %{request: req, epoch: epoch} = f)
+       when req == conn.request do
+    case {kind, f.kind, f.payload} do
+      {:hello, :attached, value} when epoch == 1 and frames == [] and is_map(value) ->
+        {:ok, value, [f], conn}
 
-  defp forward_event(nil, ref, epoch, event),
-    do: send(self(), {:sub_native_event, ref, epoch, event})
+      {:snapshot, :snapshot_reply, value} when epoch == conn.epoch and is_map(value) ->
+        {:ok, value, [f], conn}
+
+      {:ping, :pong, value} when epoch == conn.epoch ->
+        {:ok, value, [f], conn}
+
+      {_, :reply, %{"status" => "error", "error" => error}}
+      when epoch == conn.epoch and frames == [] and is_map(error) ->
+        {:error, Error.from_wire(error), conn}
+
+      {_, :error, error} when epoch == conn.epoch and frames == [] and is_map(error) ->
+        {:error, Error.from_wire(error), conn}
+
+      {kind, :reply, %{"status" => "ok", "result" => value}}
+      when kind not in [:hello, :snapshot, :ping] and epoch == conn.epoch and is_map(value) and
+             (kind != :credit or length(frames) == 1) ->
+        {:ok, value, frames ++ [f], conn}
+
+      _ ->
+        mismatch(conn)
+    end
+  end
+
+  defp response(conn, _, _, _), do: mismatch(conn)
+  defp mismatch(conn), do: {:error, Error.new(:protocol_mismatch, :transport, :reconcile), conn}
+
+  defp down(conn, reason) do
+    detail = if is_integer(reason), do: %{exit_status: reason}, else: %{reason: reason}
+    {:error, Error.new(:guardian_lost, :transport, :reconcile, detail), conn}
+  end
 end

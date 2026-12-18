@@ -8,10 +8,15 @@ use std::{
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if let [mode, pid] = args.as_slice()
-        && mode == "watch"
+        && matches!(mode.as_str(), "watch" | "kill")
     {
         let pid = pid.parse::<u32>().map_err(io::Error::other)?;
-        return watch(pid);
+        return watch(pid, mode == "kill");
+    }
+    if let [mode, fault] = args.as_slice()
+        && mode == "transport"
+    {
+        return transport(fault);
     }
     if args == ["vm"] {
         io::stdout().write_all(b"ready\n")?;
@@ -96,7 +101,7 @@ fn main() -> io::Result<()> {
 // Independent death witness. Pin identity before allowing the test to inject
 // a failure, and require a real OS wait result rather than a missing PID.
 #[cfg(target_os = "linux")]
-fn watch(pid: u32) -> io::Result<()> {
+fn watch(pid: u32, kill: bool) -> io::Result<()> {
     use rustix::{
         event::{PollFd, PollFlags, Timespec, poll},
         process::{Pid, PidfdFlags, pidfd_open},
@@ -118,6 +123,10 @@ fn watch(pid: u32) -> io::Result<()> {
         return Err(io::Error::other("root already exited"));
     }
     witness_ready()?;
+    if kill {
+        io::stdin().read_exact(&mut [0])?;
+        rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::KILL)?;
+    }
     let mut fds = [PollFd::new(&fd, PollFlags::IN)];
     if poll(&mut fds, Some(&limit))? == 0 || !fds[0].revents().contains(PollFlags::IN) {
         return Err(io::ErrorKind::TimedOut.into());
@@ -126,15 +135,19 @@ fn watch(pid: u32) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn watch(pid: u32) -> io::Result<()> {
+fn watch(pid: u32, kill: bool) -> io::Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{
         Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
-        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+            WaitForSingleObject,
+        },
     };
-    // SAFETY: retain a non-inheritable wait-only handle; never signal by PID.
+    // SAFETY: retain a non-inheritable handle; never signal by PID.
     let handle = unsafe {
-        let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        let access = PROCESS_SYNCHRONIZE | if kill { PROCESS_TERMINATE } else { 0 };
+        let raw = OpenProcess(access, 0, pid);
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -145,6 +158,13 @@ fn watch(pid: u32) -> io::Result<()> {
         return Err(io::Error::other("root already exited or wait failed"));
     }
     witness_ready()?;
+    if kill {
+        io::stdin().read_exact(&mut [0])?;
+        // SAFETY: the caller has acknowledged the pinned, live handle.
+        if unsafe { TerminateProcess(handle.as_raw_handle(), 99) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     if unsafe { WaitForSingleObject(handle.as_raw_handle(), 8000) } != WAIT_OBJECT_0 {
         return Err(io::Error::other("root exit was not observed"));
     }
@@ -161,4 +181,71 @@ fn witness_exited() -> io::Result<()> {
     io::stdout().flush()?;
     // Keep the witness alive until the controller receives its stdout on Windows.
     io::stdin().read_exact(&mut [0])
+}
+
+// Test-only peer: real packet framing, deliberately invalid responses. No
+// test switches or fault injection in the installed helper.
+fn transport(fault: &str) -> io::Result<()> {
+    use bytes::Bytes;
+    use sub_native::wire::{EVENT, Frame, PONG, REPLY, SNAPSHOT_REPLY};
+    let mut input = io::stdin().lock();
+    let mut size = [0; 4];
+    input.read_exact(&mut size)?;
+    let size = u32::from_be_bytes(size) as usize;
+    if size > 262_144 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut request = vec![0; size];
+    input.read_exact(&mut request)?;
+    let request = Frame::decode(Bytes::from(request))?;
+    let mut output = io::stdout().lock();
+    let mut packet = |bytes: &[u8]| -> io::Result<()> {
+        output.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        output.write_all(bytes)?;
+        output.flush()
+    };
+    match fault {
+        "valid" => packet(&Frame::encode(PONG, request.request, request.epoch, b"{}")?)?,
+        "wrong_kind" => packet(&Frame::encode(
+            SNAPSHOT_REPLY,
+            request.request,
+            request.epoch,
+            b"{}",
+        )?)?,
+        "wrong_epoch" => packet(&Frame::encode(
+            PONG,
+            request.request,
+            request.epoch + 1,
+            b"{}",
+        )?)?,
+        "stale" => packet(&Frame::encode(
+            PONG,
+            request.request - 1,
+            request.epoch,
+            b"{}",
+        )?)?,
+        "malformed" => packet(b"not SP1")?,
+        "bad_error" => packet(&Frame::encode(
+            REPLY,
+            request.request,
+            request.epoch,
+            br#"{"status":"error","error":7}"#,
+        )?)?,
+        "double_event" => {
+            let event = Frame::encode(EVENT, 0, request.epoch, br#"{"event_seq":1}"#)?;
+            packet(&event)?;
+            packet(&event)?;
+        }
+        "partial" => {
+            output.write_all(&100_u32.to_be_bytes())?;
+            output.write_all(&[1, PONG])?;
+            output.flush()?;
+        }
+        "silent" => {}
+        "exit" => return Ok(()),
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    }
+    // All fault peers are finite even if their test controller dies.
+    std::thread::sleep(Duration::from_secs(3));
+    Ok(())
 }

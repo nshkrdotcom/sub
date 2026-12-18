@@ -8,6 +8,7 @@ defmodule Sub.NativeCommand do
   def run(path, args, timeout, opts \\ []) do
     deadline = System.monotonic_time(:millisecond) + timeout
     max_bytes = Keyword.get(opts, :max_bytes, 16_384)
+    controller = Keyword.get(opts, :controller)
 
     port =
       Port.open({:spawn_executable, String.to_charlist(path)}, [
@@ -20,30 +21,46 @@ defmodule Sub.NativeCommand do
       ])
 
     monitor = :erlang.monitor(:port, port)
-    :erlang.unlink(port)
+    if is_nil(controller), do: :erlang.unlink(port)
 
     try do
-      read(port, monitor, <<>>, false, deadline, max_bytes)
+      read(port, monitor, <<>>, false, deadline, max_bytes, controller)
     after
       close(port)
       :erlang.demonitor(monitor, [:flush])
+
+      receive do
+        {:EXIT, ^port, _} -> :ok
+      after
+        0 -> :ok
+      end
     end
   rescue
     _ -> {:error, %{reason: :probe_failed}}
   end
 
-  defp read(port, monitor, acc, received?, deadline, max_bytes) do
+  defp read(port, monitor, acc, received?, deadline, max_bytes, controller) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {:error, %{reason: :probe_timeout}}
+    else
+      read_next(port, monitor, acc, received?, deadline, max_bytes, remaining, controller)
+    end
+  end
+
+  defp read_next(port, monitor, acc, received?, deadline, max_bytes, remaining, controller) do
     receive do
       {^port, {:data, data}} when byte_size(acc) + byte_size(data) <= max_bytes ->
         response = acc <> data
 
         if not received? and :binary.match(response, "\n") != :nomatch do
           case receipt(port) do
-            :ok -> read(port, monitor, response, true, deadline, max_bytes)
+            :ok -> read(port, monitor, response, true, deadline, max_bytes, controller)
             :busy -> {:error, %{reason: :probe_receipt_busy}}
           end
         else
-          read(port, monitor, response, received?, deadline, max_bytes)
+          read(port, monitor, response, received?, deadline, max_bytes, controller)
         end
 
       {^port, {:data, _}} ->
@@ -60,8 +77,14 @@ defmodule Sub.NativeCommand do
 
       {:DOWN, ^monitor, :port, ^port, _} ->
         {:error, %{reason: :probe_closed}}
+
+      {:EXIT, ^port, _} ->
+        {:error, %{reason: :probe_closed}}
+
+      {:EXIT, ^controller, _} when is_pid(controller) ->
+        exit(:shutdown)
     after
-      max(deadline - System.monotonic_time(:millisecond), 0) ->
+      remaining ->
         {:error, %{reason: :probe_timeout}}
     end
   end

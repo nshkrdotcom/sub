@@ -402,8 +402,7 @@ defmodule Sub.Runtime.Session do
 
   @impl true
   def terminate(_, s) do
-    # PortClient monitors the executor. Closing it on either actor's death
-    # preserves native direct lifetime policy.
+    # The executor owns the port. Its death closes the native transport.
     Process.exit(s.worker, :shutdown)
     :ok
   end

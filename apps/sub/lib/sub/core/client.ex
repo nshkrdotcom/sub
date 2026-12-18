@@ -271,7 +271,7 @@ defmodule Sub.Core.Client do
 
   defp pump(%{event_ack: {gen, seq}, connection: %{generation: gen}} = s, f) do
     s = internal(%{s | event_ack: nil}, :native_ack, f)
-    request(s, :event_ack, %{event_seq: seq}, :event_ack, :local, f)
+    request(s, :event_ack, %{event_seq: seq}, {:event_ack, seq}, :local, f)
   end
 
   defp pump(%{queue: [call | rest]} = s, f) do
@@ -537,11 +537,31 @@ defmodule Sub.Core.Client do
   end
 
   defp continue(s, {:ack, cursor}, {:ok, value, _}, f) do
+    if is_map(value) and value["ack"] == Integer.to_string(cursor) do
+      acknowledge(s, value, f)
+    else
+      finish(s, error(:protocol_mismatch, :ack, :reconcile), f)
+    end
+  end
+
+  defp continue(s, :value, {:ok, value, _}, f), do: finish(s, {:ok, value}, f)
+  defp continue(s, :ok, {:ok, _, _}, f), do: finish(s, :ok, f)
+
+  defp continue(s, {:event_ack, seq}, {:ok, %{"event_seq" => seq}, _}, f),
+    do: finish(s, :ok, f)
+
+  defp continue(s, {:event_ack, _}, _, f),
+    do: finish(s, error(:protocol_mismatch, :transport, :reconcile), f)
+
+  defp continue(s, :internal, _, f), do: finish(s, :ok, f)
+  defp continue(s, _, {:error, _} = e, f), do: finish(s, e, f)
+  defp continue(s, _, _, f), do: finish(s, error(:protocol_mismatch, :transport, :reconcile), f)
+
+  defp acknowledge(s, value, f) do
     effects =
       with :terminate_on_vm_exit <- s.lifetime,
            %Status{phase: :finalized, retained_bytes: retained} = snap <- s.snapshot,
            true <- cleanup_confirmed?(snap),
-           true <- is_map(value) and value["ack"] == Integer.to_string(cursor),
            bytes when is_integer(bytes) and bytes >= 0 <- value["terminal_retained_bytes"],
            true <- is_integer(retained) and bytes <= retained do
         [{:shrink, bytes}]
@@ -551,20 +571,6 @@ defmodule Sub.Core.Client do
 
     prepend(finish(s, :ok, f), effects)
   end
-
-  defp continue(s, :value, {:ok, value, _}, f), do: finish(s, {:ok, value}, f)
-  defp continue(s, :ok, {:ok, _, _}, f), do: finish(s, :ok, f)
-
-  defp continue(s, :event_ack, {:ok, _, _}, f), do: finish(s, :ok, f)
-
-  defp continue(s, :event_ack, _, f) do
-    {s, effects} = disconnect(s)
-    prepend(finish(s, :ok, f), effects)
-  end
-
-  defp continue(s, :internal, _, f), do: finish(s, :ok, f)
-  defp continue(s, _, {:error, _} = e, f), do: finish(s, e, f)
-  defp continue(s, _, _, f), do: finish(s, error(:protocol_mismatch, :transport, :reconcile), f)
 
   defp status_result(s, :public, f), do: finish(s, {:ok, s.snapshot}, f)
 
@@ -766,6 +772,16 @@ defmodule Sub.Core.Client do
   end
 
   defp finish(s, result, f, stop? \\ false) do
+    {s, effects} =
+      case result do
+        {:error, %Error{code: :protocol_mismatch}} -> disconnect(s)
+        _ -> {s, []}
+      end
+
+    prepend(finish_call(s, result, f, stop?), effects)
+  end
+
+  defp finish_call(s, result, f, stop?) do
     call = s.active
 
     # A native launch rejection with cleanup evidence belongs to an existing

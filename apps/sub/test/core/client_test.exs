@@ -69,7 +69,7 @@ defmodule Sub.ClientTest do
     {s, [{:io, ack, {:request, 1, :event_ack, %{event_seq: 2}}, _}]} = event(s, 2)
 
     {s, [{:io, _, {:request, 1, :credit, _}, 100}]} =
-      step(s, {:completed, ack, {:ok, %{}, []}, :connected})
+      step(s, {:completed, ack, {:ok, %{"event_seq" => 2}, []}, :connected})
 
     assert s.waiting == %{}
   end
@@ -81,7 +81,7 @@ defmodule Sub.ClientTest do
     assert s.waiting == %{}
 
     {_, [{:io, _, {:request, 1, :credit, _}, 100}]} =
-      step(s, {:completed, ack, {:ok, %{}, []}, :connected})
+      step(s, {:completed, ack, {:ok, %{"event_seq" => 2}, []}, :connected})
   end
 
   test "transport loss finishes a parked caller without reconnect or timer" do
@@ -90,6 +90,30 @@ defmodule Sub.ClientTest do
     {s, [{:finish, :reader, {:error, %Error{code: :guardian_lost}}}]} = step(s, {:down, 1})
     assert s.waiting == %{}
     assert s.connection == nil
+  end
+
+  test "malformed credit receipt closes the connection rather than accepting later work" do
+    {s, [{:io, token, _, _}]} = read(connected())
+    {s, effects} = step(s, {:completed, token, {:ok, %{}, []}, :connected})
+    assert s.connection == nil
+    assert {:close, 1} in effects
+    assert {:finish, :reader, {:error, %Error{code: :protocol_mismatch, stage: :read}}} in effects
+  end
+
+  test "acknowledgements must identify the exact cursor and event" do
+    {s, [{:io, token, _, _}]} =
+      step(connected(), {:command, :ack, self(), {:ack, :stdout, 3}, 100})
+
+    {s, effects} = step(s, {:completed, token, {:ok, %{"ack" => "2"}, []}, :connected})
+    assert s.connection == nil
+
+    assert {:finish, :ack,
+            {:error, %Error{code: :protocol_mismatch, stage: :ack, retry: :reconcile}}} in effects
+
+    {s, [{:io, token, _, _}]} = event(connected(), 2)
+    {s, effects} = step(s, {:completed, token, {:ok, %{"event_seq" => 1}, []}, :connected})
+    assert s.connection == nil
+    assert {:close, 1} in effects
   end
 
   test "queued stop intent passes observations without interrupting a correlated request" do

@@ -78,9 +78,12 @@ defmodule Sub.Transport.Artifacts do
     end
   end
 
-  def vm_identity do
+  def vm_identity(controller) do
     with {:ok, path} <- executable(),
-         {:ok, raw} <- command(path, ["vm-identity", System.pid()]),
+         {:ok, raw} <-
+           Sub.NativeCommand.run(path, ["vm-identity", System.pid()], 5000,
+             controller: controller
+           ),
          id = String.trim(raw),
          true <- byte_size(id) in 1..128 do
       {:ok, id}
@@ -120,55 +123,6 @@ defmodule Sub.Transport.Artifacts do
     end
   end
 
-  # This policy is for the native helper, not the child's environment. Only
-  # configured identities may be selected by a spawn request.
-  def helper_env do
-    policy =
-      case Application.get_env(:sub, :unix_credentials, []) do
-        entries when is_list(entries) ->
-          Enum.flat_map(entries, fn
-            {:unix, %{uid: uid, gid: gid}, groups}
-            when is_integer(uid) and is_integer(gid) and is_list(groups) ->
-              [%{uid: uid, gid: gid, groups: groups}]
-
-            _ ->
-              []
-          end)
-
-        _ ->
-          []
-      end
-
-    windows_policy =
-      case Application.get_env(:sub, :windows_credentials, []) do
-        entries when is_list(entries) ->
-          Enum.flat_map(entries, fn
-            {:windows, %{pid: pid, creation_time: created, sid: sid} = identity}
-            when map_size(identity) == 3 and is_integer(pid) and is_binary(created) and
-                   is_binary(sid) ->
-              [identity]
-
-            _ ->
-              []
-          end)
-
-        _ ->
-          []
-      end
-
-    [
-      {~c"SUB_UNIX_CREDENTIAL_POLICY", encode_policy(policy)},
-      {~c"SUB_WINDOWS_CREDENTIAL_POLICY", encode_policy(windows_policy)}
-    ]
-  rescue
-    _ -> [{~c"SUB_UNIX_CREDENTIAL_POLICY", ~c"[]"}, {~c"SUB_WINDOWS_CREDENTIAL_POLICY", ~c"[]"}]
-  end
-
-  defp encode_policy(policy) do
-    encoded = JSON.encode!(policy)
-    String.to_charlist(if(byte_size(encoded) <= 16_384, do: encoded, else: "[]"))
-  end
-
   defp command(path, args, timeout \\ 5000),
-    do: Sub.NativeCommand.run(path, args, timeout, env: helper_env())
+    do: Sub.NativeCommand.run(path, args, timeout)
 end

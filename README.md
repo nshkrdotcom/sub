@@ -59,6 +59,11 @@ stored in the session's ETS table before a small notification is sent; dead or
 expired unclaimed submissions are reclaimed on demand. Once claimed, only the
 session releases the slot, including after caller loss. Cancellation can pass
 queued observations and input work but cannot interrupt a native request
-already in flight. The local BEAM is a trusted boundary. These limits bound
+already in flight. A correlated native round trip has an independent five-second
+transport deadline. A missing or invalid receipt closes that connection rather
+than resending a possibly committed operation. The linked I/O executor directly
+owns the linked OTP port; there is no separate forwarding actor. Native
+transport loss does not prove cleanup and cannot release uncertain custody.
+The local BEAM is a trusted boundary. These limits bound
 admitted request payloads, not arbitrary BEAM mailboxes, caller memory,
 pre-admission spawn configuration traffic, or total RSS.
