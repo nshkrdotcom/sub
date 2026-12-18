@@ -35,18 +35,24 @@ defmodule Sub.Transport.PortClient do
     # On Windows OTP may report process exit before delivering the final
     # pending stdout read. Actual pipe EOF, not process exit, ends this stream.
     # Workload exit status is carried by the native protocol on both platforms.
-    end_of_stream = if match?({:win32, _}, :os.type()), do: :eof, else: :exit_status
+    platform_options =
+      if match?({:win32, _}, :os.type()),
+        do: [:eof, :overlapped_io],
+        else: [:exit_status]
 
     port =
-      Port.open({:spawn_executable, String.to_charlist(path)}, [
-        :binary,
-        end_of_stream,
-        {:packet, 4},
-        :use_stdio,
-        :hide,
-        env: Sub.Transport.Artifacts.helper_env(),
-        args: Enum.map(args, &String.to_charlist/1)
-      ])
+      Port.open(
+        {:spawn_executable, String.to_charlist(path)},
+        platform_options ++
+          [
+            :binary,
+            {:packet, 4},
+            :use_stdio,
+            :hide,
+            env: Sub.Transport.Artifacts.helper_env(),
+            args: Enum.map(args, &String.to_charlist/1)
+          ]
+      )
 
     {:ok, %{owner: owner, monitor: mon, port: port}}
   rescue

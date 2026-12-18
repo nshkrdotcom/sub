@@ -25,6 +25,27 @@ fn main() -> io::Result<()> {
     )?;
     out.flush()?;
     drop(out);
+    if mode == "linger" {
+        // Finite independent witness: inherited output held after root exit.
+        std::thread::sleep(Duration::from_secs(3));
+        return Ok(());
+    }
+    if mode == "descendant" {
+        let ready = format!("{marker}.descendant");
+        let mut child = std::process::Command::new(env::current_exe()?)
+            .args(["linger", &ready])
+            .spawn()?;
+        for _ in 0..200 {
+            if std::path::Path::new(&ready).is_file() {
+                // Intentionally exit before the child, as the drain witness.
+                std::process::exit(42);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill()?;
+        child.wait()?;
+        return Err(io::Error::other("descendant did not become ready"));
+    }
     if mode == "echo" {
         let mut data = Vec::new();
         io::stdin().take(128 * 1024).read_to_end(&mut data)?;

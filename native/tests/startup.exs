@@ -182,7 +182,8 @@ defmodule NativeStartupTest do
       send_frame(p, :cancel, 3, 1, @cancel)
       %{kind: :reply, request: 2, epoch: 1, payload: first} = frame(p)
       true = first["status"] in ["ok", "error"]
-      %{"phase" => "finalizing", "pid" => pid} = ok(p, 3)
+      %{"phase" => phase, "pid" => pid} = ok(p, 3)
+      true = phase in ["finalizing", "finalized"]
 
       if is_integer(pid) do
         # Acquisition may have won the OS race, but rollback must observe it.
@@ -270,11 +271,25 @@ defmodule NativeStartupTest do
       ^pid = marker_pid(marker)
       snapshot = wait_snapshot(p, 3, System.monotonic_time(:millisecond) + 5000)
       exit_kind = if @windows, do: "windows_code", else: "code"
-      %{"root_exit" => [^exit_kind, 42], "final" => nil, "cleanup" => cleanup} = snapshot
+
+      %{
+        "phase" => "finalized",
+        "root_exit" => [^exit_kind, 42],
+        "final" => final,
+        "cleanup" => cleanup
+      } = snapshot
+
+      %{
+        "root_exit" => [^exit_kind, 42],
+        "termination_reason" => "natural",
+        "cleanup" => ^cleanup,
+        "output_complete" => true
+      } = final
+
       expected_cleanup(cleanup)
     end)
 
-    IO.puts("STARTUP natural root code 42 preserved; no fabricated final result")
+    IO.puts("STARTUP natural root code 42 preserved in immutable final result")
   end
 
   defp duplex(helper, fixture, dir, owner, identity) do
@@ -561,7 +576,7 @@ defmodule NativeStartupTest do
     send_frame(p, :snapshot, req, 1, %{})
     %{kind: :snapshot_reply, request: ^req, payload: snapshot} = frame(p)
 
-    if snapshot["root_exit"] && snapshot["cleanup"] do
+    if snapshot["phase"] == "finalized" do
       snapshot
     else
       true = System.monotonic_time(:millisecond) < deadline
@@ -599,7 +614,7 @@ defmodule NativeStartupTest do
       cgroup_dir: nil,
       overflow: "block",
       output_bytes: 1,
-      retention_ms: 1,
+      retention_ms: 60_000,
       cancel_plan: [["kill", 0]],
       metadata: %{label: "quoted \\\" and unicode λ"}
     }

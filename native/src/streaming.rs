@@ -339,6 +339,15 @@ impl Pipes {
     pub(crate) fn input_status(&self) -> (u64, u64, bool) {
         (self.accepted, self.written, self.writer.is_none())
     }
+    pub(crate) fn drained(&self) -> bool {
+        self.readers.iter().all(Option::is_none) && self.writer.is_none()
+    }
+    pub(crate) fn output_complete(&self) -> bool {
+        CHANNELS
+            .iter()
+            .filter_map(|ch| self.retention.summary(*ch).ok())
+            .all(|s| s.complete())
+    }
     pub(crate) fn retained(&self) -> usize {
         self.retention.retained()
     }
@@ -476,14 +485,17 @@ impl Pipes {
     pub(crate) fn settle(&mut self, ticket: Delivery) -> io::Result<()> {
         self.retention.settle(ticket, true).map_err(retention_error)
     }
-    pub(crate) fn ack(&mut self, f: &Frame) -> io::Result<Bytes> {
+    pub(crate) fn ack(&mut self, f: &Frame, terminal: bool) -> io::Result<Bytes> {
         let p = f.payload();
         let through = cursor(&p[1..]);
         if self.retention.acknowledge(channel(p[0]), through).is_err() {
             return f.reply_error("invalid_spec", "ack", "undelivered_cursor");
         }
-        // Do not advertise a terminal capacity release until final settlement.
-        reply(f, json!({"ack":through.to_string()}))
+        let mut value = json!({"ack":through.to_string()});
+        if terminal {
+            value["terminal_retained_bytes"] = json!(self.retained());
+        }
+        reply(f, value)
     }
 }
 

@@ -1006,6 +1006,11 @@ defmodule Sub.Core.Client do
 
   # Expiry is local retention policy, not a process lifecycle transition. The
   # direct guardian also enforces a native monotonic expiry after finalization.
+  defp direct_retention(
+         %{snapshot: %Status{final: %Result{}, cleanup: {:unconfirmed, _, _}}} = s
+       ),
+       do: {s, []}
+
   defp direct_retention(%{lifetime: :terminate_on_vm_exit, retention_scheduled?: false} = s) do
     {%{s | retention_scheduled?: true}, [{:schedule, :expire_direct, s.retention_ms}]}
   end
