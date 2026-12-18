@@ -73,7 +73,17 @@ async fn input() -> io::Result<(impl AsyncWrite + Unpin, File)> {
     Ok((w, r.into_blocking_fd()?.into()))
 }
 fn child(mode: &str) -> E {
-    if mode == "flood" {
+    if mode == "tree" || mode == "leaf" {
+        io::stdout().write_all(&std::process::id().to_le_bytes())?;
+        io::stdout().flush()?;
+        if mode == "tree" {
+            std::process::Command::new(env::current_exe()?)
+                .arg("leaf")
+                .status()?;
+        } else {
+            std::thread::sleep(Duration::from_secs(8));
+        }
+    } else if mode == "flood" {
         io::stdout().write_all(&vec![1; 16 * BLOCK])?;
         io::stderr().write_all(&vec![2; 16 * BLOCK])?;
         let mut bytes = vec![0; 16 * BLOCK];
@@ -90,8 +100,17 @@ async fn exercise(mode: &str) -> E {
     let (mut input, r) = input().await?;
     let (mut out, w) = output().await?;
     let (mut err, e) = output().await?;
+    #[cfg(windows)]
+    let (mut sentinel, extra) = output().await?;
+    #[cfg(windows)]
+    windows::inherit(&extra)?;
     let held = w.try_clone()?;
     let mut child = Root::launch(mode, [r, w, e])?;
+    #[cfg(windows)]
+    {
+        drop(extra);
+        assert_eq!(sentinel.read(&mut [0; 1]).await?, 0);
+    }
     if mode == "flood" {
         let mut a = vec![0; 16 * BLOCK];
         let mut b = vec![0; 16 * BLOCK];
@@ -145,14 +164,59 @@ async fn exercise(mode: &str) -> E {
     }
     Ok(())
 }
+// A separate witness kills the launcher without running any of its destructors.
+// The root and descendant announce themselves using their actual workload stdout.
+fn witness(delegated: bool) -> E {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(env::current_exe()?);
+    cmd.arg("owner").stdout(Stdio::piped());
+    #[cfg(target_os = "linux")]
+    let leaf = linux::prepare(&mut cmd, delegated)?;
+    #[cfg(windows)]
+    assert!(!delegated);
+    let mut owner = cmd.spawn()?;
+    let mut data = [0; 8];
+    owner.stdout.take().unwrap().read_exact(&mut data)?;
+    let [root, leaf_pid] = [0, 4].map(|i| u32::from_le_bytes(data[i..i + 4].try_into().unwrap()));
+    #[cfg(windows)]
+    let witnesses = [windows::observe(root)?, windows::observe(leaf_pid)?];
+    #[cfg(target_os = "linux")]
+    linux::verify(root, leaf_pid, leaf.as_deref())?;
+    owner.kill()?;
+    assert!(!owner.wait()?.success());
+    #[cfg(windows)]
+    windows::verify_death(witnesses)?;
+    #[cfg(target_os = "linux")]
+    linux::cleanup(root, leaf_pid, leaf)?;
+    Ok(())
+}
+
+async fn owner() -> E {
+    let (_input, r) = input().await?;
+    let (mut out, w) = output().await?;
+    let (_err, e) = output().await?;
+    let mut tree = Root::launch("tree", [r, w, e])?;
+    let mut data = [0; 8];
+    out.read_exact(&mut data).await?;
+    io::stdout().write_all(&data)?;
+    io::stdout().flush()?;
+    tree.success().await?;
+    Err(io::Error::other("owner survived the witness"))
+}
 fn main() -> E {
-    if let Some(mode) = env::args().nth(1) {
-        return child(&mode);
+    let arg = env::args().nth(1);
+    match arg.as_deref() {
+        Some("leaf" | "tree" | "stall" | "flood") => return child(&arg.unwrap()),
+        Some("owner") => (),
+        _ => witness(arg.as_deref() == Some("--delegated"))?,
     }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
+            if arg.as_deref() == Some("owner") {
+                return timeout(Duration::from_secs(6), owner()).await?;
+            }
             for mode in ["flood", "stall"] {
                 timeout(Duration::from_secs(5), exercise(mode)).await??;
             }

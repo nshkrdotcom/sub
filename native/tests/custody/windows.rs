@@ -64,8 +64,13 @@ impl Root {
     pub(super) fn launch(mode: &str, stdio: [File; 3]) -> io::Result<Self> {
         // Only the fixture itself and a fixed token. No shell or general argument encoder.
         assert!(mode.bytes().all(|b| b.is_ascii_lowercase()));
+        let exe: Vec<_> = env::current_exe()?
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
         let mut cmd = vec![b'"' as u16];
-        cmd.extend(env::current_exe()?.as_os_str().encode_wide());
+        cmd.extend_from_slice(&exe[..exe.len() - 1]);
         cmd.extend(format!("\" {mode}\0").encode_utf16());
         let ready = Box::new(Notify::new());
         // SAFETY: stable context, single registration, drained by Watch before handle close.
@@ -142,7 +147,7 @@ impl Root {
             };
             let mut pi = PROCESS_INFORMATION::default();
             check(CreateProcessW(
-                null(),
+                exe.as_ptr(),
                 cmd.as_mut_ptr(),
                 null(),
                 null(),
@@ -178,4 +183,37 @@ impl Root {
         // SAFETY: this private job covers only the fixture tree.
         check(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) })
     }
+}
+pub(super) fn inherit(file: &File) -> io::Result<()> {
+    // SAFETY: the test keeps this extra pipe alive across launch.
+    check(unsafe {
+        SetHandleInformation(
+            file.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    })
+}
+
+pub(super) fn observe(pid: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: retain wait-only handles before the owner is killed, never signal by PID.
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let h = OwnedHandle::from_raw_handle(h);
+        assert_eq!(WaitForSingleObject(h.as_raw_handle(), 0), WAIT_TIMEOUT);
+        Ok(h)
+    }
+}
+pub(super) fn verify_death(handles: [OwnedHandle; 2]) -> io::Result<()> {
+    let raw = handles.each_ref().map(AsRawHandle::as_raw_handle);
+    // SAFETY: this independent witness owns both handles for the entire finite wait.
+    assert_eq!(
+        unsafe { WaitForMultipleObjects(2, raw.as_ptr(), 1, 3000) },
+        WAIT_OBJECT_0
+    );
+    println!("abrupt launcher death closed the Job and both processes exited");
+    Ok(())
 }
