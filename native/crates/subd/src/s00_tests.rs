@@ -293,13 +293,73 @@ fn late_case(deadline: bool) {
     assert_ne!(outcome, "unexpected");
     stop_worker(&mut engine);
 }
+// The Linux native reaper assumes one guardian owns the process's children.
+// A fork in an unrelated libtest case can also inherit the lifetime lock until
+// exec, even if this case models the OS boundary instead of launching a root.
+// Keep each diagnostic's custody inside its own process.
+fn native_case(name: &str, body: impl FnOnce()) {
+    const ROLE: &str = "SUB_QC56_NATIVE_CASE";
+    match std::env::var(ROLE) {
+        Ok(role) => {
+            assert_eq!(role, name);
+            body();
+            println!("QC56 NATIVE_CASE_ISOLATED {name}");
+            return;
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(error) => panic!("QC56 invalid native case role: {error}"),
+    }
+
+    // A private working directory also keeps unexpected fixture artifacts out
+    // of the source tree. Preserve it on failure; remove only an empty directory.
+    let root = std::env::temp_dir().join(format!("qc56-native-{}", hex::encode(random::<16>())));
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    }
+    #[cfg(not(target_os = "linux"))]
+    fs::create_dir(&root).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(ROLE, name)
+        .current_dir(&root)
+        .stdin(Stdio::null())
+        .output()
+        .expect("QC56 isolated native case launch");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let marker = format!("QC56 NATIVE_CASE_ISOLATED {name}");
+    assert!(
+        output.status.success()
+            && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;")
+            && stdout.contains(&marker),
+        "QC56 isolated case {name} failed: {}\n{stdout}\n{stderr}\nprivate scratch: {root:?}",
+        output.status
+    );
+    // Forward evidence, not the nested libtest summary (which is not another
+    // workspace test). The parent still owns the exact test's pass/fail status.
+    for line in stdout.lines() {
+        if let Some(index) = line.find("QC55 ") {
+            println!("{}", &line[index..]);
+        }
+    }
+    for line in stderr.lines() {
+        if line.starts_with("QC55 synthetic uncertain namespace retained: ") {
+            eprintln!("{line}");
+        }
+    }
+    println!("{marker}");
+    fs::remove_dir(&root).expect("QC56 native case left an unexpected scratch artifact");
+}
+
 #[test]
 fn a3_late_cancel() {
-    late_case(false);
+    native_case("s00_tests::a3_late_cancel", || late_case(false));
 }
 #[test]
 fn a4_deadline_during_drain() {
-    late_case(true);
+    native_case("s00_tests::a4_deadline_during_drain", || late_case(true));
 }
 
 // A test-only OS boundary model. It never creates or signals a real PID.
@@ -372,6 +432,13 @@ fn modeled_running(engine: &mut Engine, config: Value, child: GatedChild) {
 }
 #[test]
 fn a4_deadline_before_root_control() {
+    native_case(
+        "s00_tests::a4_deadline_before_root_control",
+        deadline_before_root_control,
+    );
+}
+
+fn deadline_before_root_control() {
     let (_control, controls) = mpsc::sync_channel(1);
     let mut engine = Engine::new(direct_identity(), None, false, controls, None);
     let _events = attach(&mut engine);
@@ -513,6 +580,13 @@ fn final_event(engine: &mut Engine) -> (bool, Value) {
 }
 #[test]
 fn a7_stuck_force_and_final_publication() {
+    native_case(
+        "s00_tests::a7_stuck_force_and_final_publication",
+        stuck_force_and_final_publication,
+    );
+}
+
+fn stuck_force_and_final_publication() {
     let (root, ns, session) = namespace();
     let identity = Identity::from_manifest(&session.manifest).unwrap();
     let id = identity.id.clone();
@@ -620,7 +694,11 @@ fn a7_stuck_force_and_final_publication() {
     assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
     stop_worker(&mut engine);
     let (record, outcome) = ns.inspect(&id).unwrap();
-    assert_eq!(outcome, "finished");
+    assert_eq!(
+        outcome, "finished",
+        "QC55 final inspection: phase={} revision={}",
+        record.phase, record.revision
+    );
     assert_eq!(record.snapshot["final"], final_snapshot["final"]);
     ns.forget(&id, &inc).unwrap();
     let settled = ns
@@ -639,6 +717,10 @@ fn a7_stuck_force_and_final_publication() {
 }
 #[test]
 fn a7_worker_loss_vs_full() {
+    native_case("s00_tests::a7_worker_loss_vs_full", worker_loss_vs_full);
+}
+
+fn worker_loss_vs_full() {
     for loss in [1, 2] {
         let (root, ns, session) = namespace();
         let id = session.manifest.session_id.clone();
