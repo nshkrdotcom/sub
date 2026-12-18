@@ -1,0 +1,73 @@
+use super::*;
+use futures_util::{SinkExt, TryStreamExt};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+use tokio::runtime::Builder;
+use tokio::time::timeout;
+
+fn run(test: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+    Builder::new_current_thread()
+        .enable_time()
+        .build()?
+        .block_on(async { timeout(Duration::from_secs(5), test).await? })
+}
+
+#[test]
+fn partial_frames_survive_interrupted_reads() -> io::Result<()> {
+    run(async {
+        let (mut peer, input) = duplex(32);
+        let mut rx = packets(input);
+        for part in [&[0, 0][..], &[0, 3, 1]] {
+            peer.write_all(part).await?;
+            assert!(timeout(Duration::ZERO, rx.try_next()).await.is_err());
+        }
+        peer.write_all(&[2, 3, 0, 0, 0, 1, 4]).await?;
+        drop(peer);
+        assert_eq!(rx.try_next().await?.unwrap(), &[1, 2, 3][..]);
+        assert_eq!(rx.try_next().await?.unwrap(), &[4][..]);
+        assert!(rx.try_next().await?.is_none());
+        Ok(())
+    })
+}
+
+#[test]
+fn truncated_and_oversized_frames_are_errors() -> io::Result<()> {
+    run(async {
+        for prefix in [&[0][..], &[0, 0, 0, 2], &[0, 0, 0, 2, 1]] {
+            assert!(packets(prefix).try_next().await.is_err());
+        }
+        let (mut peer, input) = duplex(4);
+        peer.write_all(&(MAX_PACKET as u32 + 1).to_be_bytes())
+            .await?;
+        // No body and no EOF. The header alone must trigger rejection.
+        assert_eq!(
+            packets(input).try_next().await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(
+            writer(tokio::io::sink())
+                .send(Bytes::from(vec![0; MAX_PACKET + 1]))
+                .await
+                .is_err()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn stalled_write_retains_exact_progress() -> io::Result<()> {
+    run(async {
+        let (mut peer, output) = duplex(3);
+        let mut tx = writer(output);
+        tx.feed(Bytes::from_static(b"abc")).await?;
+        let mut bytes = [0; 7];
+        for part in bytes[..6].chunks_mut(3) {
+            assert!(timeout(Duration::ZERO, tx.flush()).await.is_err());
+            peer.read_exact(part).await?;
+        }
+        tx.flush().await?;
+        peer.read_exact(&mut bytes[6..]).await?;
+        assert_eq!(&bytes, b"\0\0\0\x03abc");
+        Ok(())
+    })
+}
