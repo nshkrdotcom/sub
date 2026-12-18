@@ -16,19 +16,23 @@ defmodule Sub.Runtime.Session do
     with {:ok, _} <-
            Registry.register(@registry, {handle.namespace, handle.id}, {handle, counter}),
          :ok <- reserve(config) do
-      digest =
-        if config[:spec],
-          do:
-            :crypto.hash(:sha256, JSON.encode!(config.spec.native)) |> Base.encode16(case: :lower)
-
       worker = Effects.start_link(self(), Map.drop(config, [:spec]))
+
+      startup_timer =
+        Process.send_after(
+          self(),
+          :unclaimed_start,
+          max(0, config.start_deadline - System.monotonic_time(:millisecond))
+        )
 
       {:ok,
        %{
          client: Core.client(config),
          counter: counter,
          worker: worker,
-         spec_digest: digest,
+         spec_digest: config.spec_digest,
+         start_deadline: config.start_deadline,
+         startup_timer: startup_timer,
          calls: %{},
          watchers: %{},
          owner_ref: nil,
@@ -46,7 +50,26 @@ defmodule Sub.Runtime.Session do
     do: Namespace.reserve(self(), spec.native.output_bytes)
 
   @impl true
+  def handle_call({:admitted, :start, _}, _from, %{startup_timer: nil} = s) do
+    :atomics.sub(s.counter, 1, 1)
+    {:reply, {:error, Error.new(:session_exists, :start)}, s}
+  end
+
+  def handle_call({:admitted, op, _}, _from, %{startup_timer: timer} = s)
+      when op != :start and not is_nil(timer) do
+    :atomics.sub(s.counter, 1, 1)
+    {:reply, {:error, Error.new(:busy, :start, :safe)}, s}
+  end
+
   def handle_call({:admitted, op, deadline}, {caller, _} = from, s) do
+    {s, deadline} =
+      if op == :start and s.startup_timer do
+        Process.cancel_timer(s.startup_timer)
+        {%{s | startup_timer: nil}, min(deadline, s.start_deadline)}
+      else
+        {s, deadline}
+      end
+
     id = make_ref()
     mon = Process.monitor(caller)
 
@@ -82,6 +105,13 @@ defmodule Sub.Runtime.Session do
 
   def handle_info({:io_event, worker, gen, epoch, value}, %{worker: worker} = s),
     do: transition(s, {:event, gen, epoch, value})
+
+  # The caller can die after start_child succeeds but before sending :start.
+  # No native acquisition is possible yet, so retire that reservation.
+  def handle_info(:unclaimed_start, %{startup_timer: timer} = s) when not is_nil(timer) do
+    :ok = Namespace.release_unstarted(self())
+    {:stop, :normal, s}
+  end
 
   def handle_info({:call_expired, id}, s), do: transition(s, {:expire, id, :timeout})
 

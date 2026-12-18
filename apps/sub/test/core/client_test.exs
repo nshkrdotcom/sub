@@ -91,4 +91,33 @@ defmodule Sub.ClientTest do
     assert s.waiting == %{}
     assert s.connection == nil
   end
+
+  test "expired initial start retires an unengaged reservation" do
+    s = %{new() | spec: %{}}
+
+    {s, [:release_unstarted, :stop, {:finish, :starter, {:error, %Error{code: :timeout}}}]} =
+      step(s, {:command, :starter, self(), :start, 10}, 10)
+
+    assert s.stopping?
+  end
+
+  test "a successful START receipt after caller abandonment closes the session" do
+    s = %{new() | spec: %{owner: nil, native: %{}}}
+    {s, effects} = step(s, {:command, :starter, self(), :start, 100})
+    {:io, token, {:connect, gen, false}, _} = List.last(effects)
+
+    {s, effects} =
+      step(s, {:completed, token, {:ok, snapshot(0, 1, %{"phase" => "prepared"}), 1}, :connected})
+
+    {:io, start_token, {:request, ^gen, :start, _}, _} = List.last(effects)
+    {s, []} = step(s, {:expire, :starter, :down}, 1)
+
+    {s, effects} =
+      step(s, {:completed, start_token, {:ok, snapshot(1, 1), []}, :connected}, 2)
+
+    assert s.stopping?
+    assert :stop in effects
+    assert {:release, :starter} in effects
+    refute :release_unstarted in effects
+  end
 end

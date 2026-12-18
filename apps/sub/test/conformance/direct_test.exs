@@ -60,6 +60,27 @@ defmodule Sub.DirectTest do
     end
   end
 
+  @tag :tmp_dir
+  test "oversized input is rejected before launch or session admission", %{
+    fixture: fixture,
+    dir: dir
+  } do
+    marker = Path.join(dir, "oversized-start")
+
+    {:error, %Error{code: :invalid_spec, stage: :validation, detail: %{field: :start_size}}} =
+      Sub.spawn(fixture, ["hold", marker, :binary.copy("x", 246_000)])
+
+    refute File.exists?(marker)
+    h = spawn!(fixture, dir, "hold", "oversized-write")
+
+    {:error, %Error{code: :invalid_spec, stage: :write}} =
+      Sub.write(h, :binary.copy(<<0>>, 65_537))
+
+    {:ok, _} = Sub.kill(h)
+    {:ok, %Result{}} = Sub.wait(h, timeout: 10_000)
+    forget(h)
+  end
+
   defp spawn!(fixture, dir, mode, marker, opts \\ []) do
     env = %{"SUB_STARTUP_TOKEN" => "public-session"}
 

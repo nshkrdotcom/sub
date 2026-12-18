@@ -15,7 +15,9 @@ defmodule Sub.Runtime do
       {DynamicSupervisor, strategy: :one_for_one, name: @supervisor}
     ]
 
-    Supervisor.start_link(children, strategy: :one_for_one, name: Sub.Runtime.Supervisor)
+    # Registry, admission and sessions are one failure domain. A fresh
+    # registry or admission ledger must never coexist with old session actors.
+    Supervisor.start_link(children, strategy: :one_for_all, name: Sub.Runtime.Supervisor)
   end
 
   def capabilities(opts) do
@@ -34,7 +36,8 @@ defmodule Sub.Runtime do
     result =
       with {:ok, timeout} <- timeout(opts),
            {:ok, spec} <- Core.validate(exe, args, opts, context()),
-           {:ok, config} <- config(spec, timeout),
+           {:ok, digest} <- start_digest(spec),
+           {:ok, config} <- config(spec, digest, timeout),
            {:ok, _pid} <- start_session(config) do
         call(config.handle, :start, timeout)
       end
@@ -54,6 +57,15 @@ defmodule Sub.Runtime do
     result
   end
 
+  defp start_digest(spec) do
+    # Leave space for the START envelope (fixed-size operation ID and digest).
+    bytes = JSON.encode!(spec.native)
+
+    if byte_size(bytes) <= 245_504,
+      do: {:ok, :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)},
+      else: {:error, Error.new(:invalid_spec, :validation, :never, %{field: :start_size})}
+  end
+
   defp context do
     %{
       owner: self(),
@@ -65,7 +77,7 @@ defmodule Sub.Runtime do
     }
   end
 
-  defp config(%{lifetime: :terminate_on_vm_exit} = spec, _) do
+  defp config(%{lifetime: :terminate_on_vm_exit} = spec, digest, timeout) do
     handle = %Handle{
       namespace: Namespace.id(),
       id: spec.session_id,
@@ -77,8 +89,12 @@ defmodule Sub.Runtime do
        handle: handle,
        lifetime: spec.lifetime,
        spec: spec,
-       owner_death: spec.owner_death
+       spec_digest: digest,
+       owner_death: spec.owner_death,
+       start_deadline: System.monotonic_time(:millisecond) + timeout
      }}
+  catch
+    :exit, _ -> {:error, Error.new(:guardian_lost, :spawn, :reconcile)}
   end
 
   defp start_session(config) do
@@ -87,6 +103,8 @@ defmodule Sub.Runtime do
       {:error, %Error{} = e} -> {:error, e}
       {:error, _} -> {:error, Error.new(:busy, :spawn, :safe)}
     end
+  catch
+    :exit, _ -> {:error, Error.new(:guardian_lost, :spawn, :reconcile)}
   end
 
   def call(%Handle{} = h, op, timeout \\ @timeout) do

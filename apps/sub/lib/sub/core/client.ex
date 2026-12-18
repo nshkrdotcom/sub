@@ -58,6 +58,10 @@ defmodule Sub.Core.Client do
     active_count = if s.active && s.active.id, do: 1, else: 0
 
     cond do
+      op == :start and not is_nil(s.spec) and deadline <= f.now ->
+        {%{s | stopping?: true},
+         [:release_unstarted, :stop, {:finish, id, error(:timeout, :request, :safe)}]}
+
       deadline <= f.now ->
         {s, [{:finish, id, error(:timeout, :request, :safe)}]}
 
@@ -788,7 +792,7 @@ defmodule Sub.Core.Client do
     stop? =
       stop? or
         (call.op == :start and s.lifetime == :terminate_on_vm_exit and
-           match?({:error, _}, result) and not retain_launch_failure?)
+           (expired?(s, f) or (match?({:error, _}, result) and not retain_launch_failure?)))
 
     effects =
       cond do

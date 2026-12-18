@@ -42,3 +42,12 @@ not total RSS. Unknown acquisition/custody can retain admission debt until VM
 restart; a lost controller is not a confirmed cleanup. Larger-scale resource,
 fault-injection and chaos qualification is outstanding. See the external reboot
 journal 00117 and deferred-work register for remaining requirements and decisions.
+
+### Admission failure boundary
+
+The registry, admission ledger and session supervisor restart together. If the
+admission ledger is lost while any reservation is outstanding, new spawns fail
+with `:namespace_unverifiable` for the rest of that VM. This is intentional
+fail-closed behavior, not automatic recovery. Restart the VM after investigating
+owned-process cleanup. A caller-abandoned START is closed instead of leaving an
+unclaimed live session. A startup reservation that never receives START expires.
