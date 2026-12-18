@@ -80,6 +80,10 @@ fn image(mode: &str) -> io::Result<std::path::PathBuf> {
     Ok(path)
 }
 fn child(mode: &str) -> E {
+    #[cfg(target_os = "linux")]
+    if mode == "leaf" && env::var_os("SUB_TEST_ESCAPE_SESSION").is_some() {
+        rustix::process::setsid()?;
+    }
     if mode == "tail" {
         io::stdout().write_all(&std::process::id().to_le_bytes())?;
         io::stdout().flush()?;
@@ -227,15 +231,33 @@ fn witness(delegated: bool) -> E {
     Ok(())
 }
 
+fn report(data: [u8; 8]) -> E {
+    io::stdout().write_all(&data)?;
+    io::stdout().flush()
+}
+
 async fn owner() -> E {
+    #[cfg(target_os = "linux")]
+    let mut service = if env::args().nth(2).as_deref() == Some("service") {
+        Some(linux::authorize_service().await?)
+    } else {
+        None
+    };
     let (_input, r) = input().await?;
     let (mut out, w) = output().await?;
     let (_err, e) = output().await?;
     let mut tree = Root::launch("tree", [r, w, e])?;
     let mut data = [0; 8];
     out.read_exact(&mut data).await?;
-    io::stdout().write_all(&data)?;
-    io::stdout().flush()?;
+    #[cfg(target_os = "linux")]
+    if let Some(output) = service.as_mut() {
+        use futures_util::SinkExt;
+        output.send(data.to_vec().into()).await?;
+    } else {
+        report(data)?;
+    }
+    #[cfg(windows)]
+    report(data)?;
     tree.success().await?;
     Err(io::Error::other("owner survived the witness"))
 }

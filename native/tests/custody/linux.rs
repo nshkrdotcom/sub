@@ -13,16 +13,26 @@ impl Root {
             .process_group(0)
             .kill_on_drop(true);
         let owner = process::getpid();
-        let membership = if mode == "tree" && env::args().nth(2).as_deref() == Some("delegated") {
-            let parent = process::getppid().ok_or(io::ErrorKind::NotFound)?;
-            Some(
-                File::options()
-                    .write(true)
-                    .open(leaf_path(parent)?.join("cgroup.procs"))?,
-            )
+        cmd.env_remove("SUB_TEST_ESCAPE_SESSION");
+        let membership = if mode == "tree" {
+            match env::args().nth(2).as_deref() {
+                Some("delegated") => Some(leaf_path(
+                    process::getppid().ok_or(io::ErrorKind::NotFound)?,
+                )?),
+                Some("service") => {
+                    let leaf = leaf_path(owner)?;
+                    fs::create_dir(&leaf)?;
+                    cmd.env("SUB_TEST_ESCAPE_SESSION", "1");
+                    Some(leaf)
+                }
+                _ => None,
+            }
         } else {
             None
         };
+        let membership = membership
+            .map(|dir| File::options().write(true).open(dir.join("cgroup.procs")))
+            .transpose()?;
         // SAFETY: between fork and exec use only direct syscalls and stack values.
         // Check for loss of the creating process before the death signal was armed.
         unsafe {
@@ -150,4 +160,22 @@ pub(super) fn reap_tail(id: u32) -> io::Result<()> {
     .unwrap();
     assert_eq!(status.exit_status(), Some(0));
     Ok(())
+}
+
+// Test-only startup gate before any workload exists. The independent requester
+// checks the actual service properties, even when an undelegated dir is writable.
+pub(super) async fn authorize_service()
+-> io::Result<impl futures_util::Sink<bytes::Bytes, Error = io::Error> + Unpin> {
+    use futures_util::{SinkExt, TryStreamExt};
+    let (mut input, mut output) = sub_native::open()?;
+    output
+        .send(std::process::id().to_le_bytes().to_vec().into())
+        .await?;
+    if input.try_next().await?.as_deref() != Some(&[1][..]) {
+        output
+            .send(bytes::Bytes::from_static(b"unsupported"))
+            .await?;
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(output)
 }
