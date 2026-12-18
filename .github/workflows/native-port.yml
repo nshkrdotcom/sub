@@ -28,3 +28,6 @@ jobs:
       - run: cargo build --release --locked --example beam
       - run: mix format --check-formatted examples/beam.exs
       - run: elixir examples/beam.exs target/release/examples/beam${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: cargo build --release --locked --bin subd
+      - run: mix format --check-formatted tests/wire.exs
+      - run: elixir tests/wire.exs target/release/subd${{ runner.os == 'Windows' && '.exe' || '' }}

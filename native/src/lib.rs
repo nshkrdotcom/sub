@@ -87,8 +87,10 @@ pub mod lifecycle;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod retention;
+pub mod spec;
 #[cfg(windows)]
 pub mod windows;
+pub mod wire;
 
 #[cfg(test)]
 mod tests;
