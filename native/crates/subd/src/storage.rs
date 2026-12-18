@@ -10,6 +10,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use sub_guardian_core::StreamState;
 use sub_platform::Spec;
 use sub_protocol::*;
 use sub_spool::{Channel, Retained, Session, StreamPublication};
@@ -40,7 +41,7 @@ pub enum Event {
     Prepared(bool),
     Running(bool),
     State {
-        streams: Value,
+        streams: Box<Streams>,
         physical: u64,
         pending: usize,
         durability_pending: bool,
@@ -103,19 +104,51 @@ impl Metrics {
             "manifest":barriers})
     }
 }
+// Only recoverable sessions own a filesystem worker. Direct sessions share
+// the stream rules but own their bytes and progress on the reactor thread.
+pub enum Storage {
+    Direct(Box<Store>),
+    Durable(Worker),
+}
+impl Storage {
+    pub fn new(session: Option<Session>, retained: bool) -> Self {
+        match session {
+            Some(session) => Self::Durable(Worker::new(session, retained)),
+            None => Self::Direct(Box::new(Store::direct())),
+        }
+    }
+    pub fn metrics(&self) -> Value {
+        match self {
+            Self::Direct(store) => store.metrics.value(),
+            Self::Durable(worker) => worker.metrics.value(),
+        }
+    }
+    pub fn worker(&self) -> Option<&Worker> {
+        match self {
+            Self::Durable(worker) => Some(worker),
+            Self::Direct(_) => None,
+        }
+    }
+}
 pub struct Worker {
     tx: SyncSender<Command>,
     pub events: Receiver<Event>,
     metrics: Arc<Metrics>,
 }
 impl Worker {
-    pub fn new(session: Option<Session>, retained: bool) -> Self {
+    pub fn new(session: Session, retained: bool) -> Self {
         let (tx, rx) = mpsc::sync_channel(16);
         let (et, events) = mpsc::sync_channel(16);
         let metrics = Arc::new(Metrics::default());
         let worker_metrics = Arc::clone(&metrics);
+        #[cfg(all(test, any(target_os = "linux", windows)))]
+        let faults = crate::s00_tests::take_faults();
         thread::spawn(move || {
-            let mut s = Store::new(session, retained, et, worker_metrics);
+            let mut s = Store::new(Some(session), retained, Some(et), worker_metrics);
+            #[cfg(all(test, any(target_os = "linux", windows)))]
+            {
+                s.faults = faults;
+            }
             s.update_metrics();
             loop {
                 let next = if let Some(pending) = &s.pending_trim {
@@ -125,7 +158,20 @@ impl Worker {
                 };
                 match next {
                     Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                    Ok(c) => s.handle(c),
+                    Ok(c) => {
+                        #[cfg(all(test, any(target_os = "linux", windows)))]
+                        if s.faults.as_ref().is_some_and(|f| f.before(&c)) {
+                            break;
+                        }
+                        s.handle(c);
+                        #[cfg(all(test, any(target_os = "linux", windows)))]
+                        if s.faults
+                            .as_ref()
+                            .is_some_and(|f| f.lost.load(Ordering::Acquire))
+                        {
+                            break;
+                        }
+                    }
                     Err(RecvTimeoutError::Timeout) => {}
                 }
                 s.retry_trim();
@@ -137,8 +183,13 @@ impl Worker {
             metrics,
         }
     }
-    pub fn metrics(&self) -> Value {
-        self.metrics.value()
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    pub(super) fn test_send_status(&self) -> &'static str {
+        match self.tx.try_send(Command::Reset) {
+            Ok(()) => "admitted",
+            Err(TrySendError::Full(_)) => "full",
+            Err(TrySendError::Disconnected(_)) => "disconnected",
+        }
     }
     pub fn send(&self, c: Command) -> Result<(), Command> {
         self.tx.try_send(c).map_err(|e| match e {
@@ -158,7 +209,9 @@ struct PendingTrim {
     retry_at: Instant,
     delay: Duration,
 }
-struct Store {
+pub struct Store {
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    faults: Option<Arc<crate::s00_tests::Faults>>,
     session: Option<Session>,
     channels: BTreeMap<u8, Channel>,
     budget: u64,
@@ -167,12 +220,13 @@ struct Store {
     pending: VecDeque<Output>,
     pending_trim: Option<PendingTrim>,
     final_snapshot: Option<Value>,
-    event: SyncSender<Event>,
+    event: Option<SyncSender<Event>>,
+    overflow_notice: Option<&'static str>,
     discarding: bool,
     cancellation_drain: bool,
     metrics: Arc<Metrics>,
 }
-fn name(c: u8) -> &'static str {
+pub fn name(c: u8) -> &'static str {
     match c {
         1 => "stdout",
         2 => "stderr",
@@ -185,11 +239,31 @@ fn stream_indexes(channels: &BTreeMap<u8, Channel>) -> BTreeMap<u8, Retained> {
         .map(|(k, c)| (*k, c.index.clone()))
         .collect()
 }
+// Attachment delivery is not part of the observable stream snapshot. Keep
+// a typed view for change detection; serialize only at the wire boundary.
+pub type Streams = [Option<StreamState>; 3];
+pub fn observed(state: &StreamState) -> StreamState {
+    let mut state = state.clone();
+    state.delivered = 0;
+    state
+}
+pub fn stream_value(streams: &Streams) -> Value {
+    Value::Object(
+        [1, 2, 3]
+            .into_iter()
+            .zip(streams)
+            .filter_map(|(ch, state)| state.as_ref().map(|s| (name(ch).into(), s.value())))
+            .collect(),
+    )
+}
 impl Store {
+    fn direct() -> Self {
+        Self::new(None, false, None, Arc::new(Metrics::default()))
+    }
     fn new(
         session: Option<Session>,
         retained: bool,
-        event: SyncSender<Event>,
+        event: Option<SyncSender<Event>>,
         metrics: Arc<Metrics>,
     ) -> Self {
         let mut channels = BTreeMap::new();
@@ -201,6 +275,8 @@ impl Store {
             }
         }
         Self {
+            #[cfg(all(test, any(target_os = "linux", windows)))]
+            faults: None,
             session,
             channels,
             budget: 64 * 1024 * 1024,
@@ -210,23 +286,42 @@ impl Store {
             pending_trim: None,
             final_snapshot: None,
             event,
+            overflow_notice: None,
             discarding: false,
             cancellation_drain: false,
             metrics,
         }
     }
-    fn state(&self) -> Value {
-        Value::Object(
-            self.channels
-                .iter()
-                .map(|(k, c)| (name(*k).into(), c.index.state.value()))
-                .collect(),
-        )
+    pub fn streams(&self) -> Streams {
+        [1, 2, 3].map(|ch| self.channels.get(&ch).map(|c| observed(&c.index.state)))
     }
-    fn physical(&self) -> u64 {
+    pub fn done(&self) -> bool {
+        self.channels.values().all(|c| c.index.state.eof)
+    }
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+    fn emit(&self, event: Event) {
+        let _ = self
+            .event
+            .as_ref()
+            .expect("durable storage worker")
+            .send(event);
+    }
+    fn overflow(&mut self, reason: &'static str) {
+        if self.session.is_some() {
+            self.emit(Event::Overflow(reason));
+        } else {
+            self.overflow_notice = Some(reason);
+        }
+    }
+    pub fn take_overflow(&mut self) -> Option<&'static str> {
+        self.overflow_notice.take()
+    }
+    pub fn physical(&self) -> u64 {
         self.channels.values().map(Channel::physical).sum()
     }
-    fn update_metrics(&self) {
+    pub fn update_metrics(&self) {
         let ack = self
             .channels
             .values()
@@ -246,39 +341,45 @@ impl Store {
     }
     fn notify(&self, completion: Option<(Reply, Vec<Frame>)>) {
         self.update_metrics();
-        let _ = self.event.send(Event::State {
-            streams: self.state(),
+        self.emit(Event::State {
+            streams: Box::new(self.streams()),
             physical: self.physical(),
-            pending: self.pending.len(),
+            pending: self.pending(),
             durability_pending: self.pending_trim.is_some(),
-            done: self.channels.values().all(|c| c.index.state.eof),
+            done: self.done(),
             completion,
         });
     }
     fn publish(&mut self, kind: usize) -> bool {
         let started = Instant::now();
-        let ok = (self.session.is_none() || self.channels.values().all(|c| c.flush().is_ok()))
-            && self.publish_unmeasured();
-        if self.session.is_some() {
-            self.metrics.barriers[kind].record(started, ok);
-        }
+        let ok = self.channels.values().all(|c| c.flush().is_ok()) && self.publish_unmeasured();
+        self.metrics.barriers[kind].record(started, ok);
         ok
     }
     fn publish_unmeasured(&mut self) -> bool {
+        #[cfg(all(test, any(target_os = "linux", windows)))]
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.manifest.phase == "finalized")
+            && self
+                .faults
+                .as_ref()
+                .is_some_and(|f| f.fail_final.load(Ordering::Acquire))
+        {
+            return false;
+        }
         if self.pending_trim.is_some() {
             return false;
         }
-        if let Some(s) = &mut self.session {
-            s.manifest.streams = stream_indexes(&self.channels);
-            s.publish().is_ok()
-        } else {
-            true
-        }
+        let s = self.session.as_mut().expect("durable publication");
+        s.manifest.streams = stream_indexes(&self.channels);
+        s.publish().is_ok()
     }
-    fn prepare(&mut self, op: String, digest: String, spec: Spec) -> bool {
+    pub fn configure(&mut self, spec: &Spec) {
         self.budget = spec.output_bytes;
         self.retention_ms = spec.retention_ms;
-        self.overflow = spec.overflow;
+        self.overflow.clone_from(&spec.overflow);
         let dir = self.session.as_ref().map(Session::output);
         if spec.terminal.is_some() {
             self.channels.insert(3, Channel::new(3, dir));
@@ -290,12 +391,14 @@ impl Store {
                 self.channels.insert(2, Channel::new(2, dir));
             }
         }
-        if let Some(s) = &mut self.session {
-            s.manifest.phase = "starting".into();
-            s.manifest.start_op = Some(op);
-            s.manifest.spec_digest = Some(digest);
-            s.manifest.metadata = spec.metadata;
-        }
+    }
+    fn prepare(&mut self, op: String, digest: String, spec: Spec) -> bool {
+        self.configure(&spec);
+        let s = self.session.as_mut().expect("durable prepare");
+        s.manifest.phase = "starting".into();
+        s.manifest.start_op = Some(op);
+        s.manifest.spec_digest = Some(digest);
+        s.manifest.metadata = spec.metadata;
         self.publish(0)
     }
     fn handle(&mut self, c: Command) {
@@ -309,88 +412,55 @@ impl Store {
                     crate::crash_tests::gate("starting_published", None);
                 }
                 self.notify(None);
-                let _ = self.event.send(Event::Prepared(ok));
+                self.emit(Event::Prepared(ok));
             }
             Command::Running(snapshot) => {
                 if self.pending_trim.is_some() {
-                    let _ = self.event.send(Event::Running(false));
+                    self.emit(Event::Running(false));
                     return;
                 }
-                if let Some(s) = &mut self.session {
-                    s.manifest.phase = "running".into();
-                    s.manifest.snapshot = snapshot;
-                }
+                let s = self.session.as_mut().expect("durable running publication");
+                s.manifest.phase = "running".into();
+                s.manifest.snapshot = snapshot;
                 let ok = self.publish(1);
                 #[cfg(test)]
                 if ok {
                     crate::crash_tests::gate("running_published", None);
                 }
-                let _ = self.event.send(Event::Running(ok));
+                #[cfg(all(test, any(target_os = "linux", windows)))]
+                if self.faults.as_ref().is_some_and(|f| f.after_running(ok)) {
+                    return;
+                }
+                self.emit(Event::Running(ok));
             }
             Command::Data(d) => {
                 self.data(d);
                 self.notify(None);
             }
             Command::Read(f, r) => {
-                let frames = self.read(&f);
-                let credit = u32::from_be_bytes(f.payload[9..13].try_into().unwrap());
-                self.metrics
-                    .credit_bytes
-                    .fetch_add(u64::from(credit), Ordering::Relaxed);
-                for frame in &frames {
-                    if frame.kind == OUTPUT {
-                        self.metrics
-                            .delivered_bytes
-                            .fetch_add((frame.payload.len() - 9) as u64, Ordering::Relaxed);
-                    } else if frame.kind == GAP
-                        && let Ok(v) = frame.value()
-                    {
-                        let from = v["from"].as_str().and_then(|s| s.parse::<u64>().ok());
-                        let to = v["to"].as_str().and_then(|s| s.parse::<u64>().ok());
-                        if let Some((from, to)) = from.zip(to) {
-                            self.metrics
-                                .reported_gap_bytes
-                                .fetch_add(to.saturating_sub(from), Ordering::Relaxed);
-                        }
-                    }
-                }
+                let frames = self.read_counted(&f);
                 let _ = r.send(frames);
             }
             Command::Ack(f, r) => {
-                let frames = self.ack(&f);
+                let frames = self.ack(&f, false);
                 self.notify(Some((r, frames)));
-                if !self.pending.is_empty() {
+                if self.pending() != 0 {
                     self.drain_pending();
                     self.notify(None);
                 }
             }
-            Command::Reset => {
-                for c in self.channels.values_mut() {
-                    c.index.state.reset_attachment();
-                }
-            }
+            Command::Reset => self.reset(),
             Command::Unblock => {
-                self.cancellation_drain = true;
-                self.drain_pending();
+                self.unblock();
                 self.notify(None);
             }
             Command::Truncate => {
-                self.discarding = true;
-                for c in self.channels.values_mut() {
-                    if !c.index.state.eof {
-                        c.index.state.eof = true;
-                        c.index.state.truncated = true;
-                        c.index.state.reason = Some("drain_timeout".into());
-                    }
-                }
-                while let Some(o) = self.pending.pop_front() {
-                    let _ = o.permit.try_send(());
-                }
+                self.truncate();
                 self.notify(None);
             }
             Command::Final(mut snapshot) => {
                 if self.pending_trim.is_some() {
-                    let _ = self.event.send(Event::Final(false, snapshot));
+                    self.emit(Event::Final(false, snapshot));
                     return;
                 }
                 let barrier_started = Instant::now();
@@ -398,44 +468,87 @@ impl Store {
                 if let Some(frozen) = &self.final_snapshot {
                     snapshot = frozen.clone();
                 } else {
-                    snapshot["event_seq"] = snapshot["final"]["final_event_seq"].clone();
-                    self.update_metrics();
-                    snapshot["final"]["native_stats"]["final_guardian_output"] =
-                        self.metrics.value();
-                    let streams = self.state();
-                    snapshot["streams"] = streams.clone();
-                    snapshot["final"]["stream_summaries"] = streams;
-                    snapshot["final"]["output_complete"] = json!(
-                        self.channels
-                            .values()
-                            .all(|c| c.index.state.eof && !c.index.state.truncated)
-                    );
+                    self.complete_snapshot(&mut snapshot);
                     // Even an unconfirmed replacement may be visible to a
                     // later reader. Never change terminal facts on retry.
                     self.final_snapshot = Some(snapshot.clone());
                 }
-                if let Some(s) = &mut self.session {
-                    s.manifest.phase = "finalized".into();
-                    s.manifest.snapshot = snapshot.clone();
-                    s.manifest.retention_until = snapshot["final"]["finished_at_wall_ms"]
-                        .as_u64()
-                        .and_then(|finished| finished.checked_add(self.retention_ms));
-                }
-                let ok = if self.session.is_some() {
-                    let ok = ok && self.publish_unmeasured();
-                    self.metrics.barriers[2].record(barrier_started, ok);
-                    ok
-                } else {
-                    ok
-                };
+                let s = self.session.as_mut().expect("durable final publication");
+                s.manifest.phase = "finalized".into();
+                s.manifest.snapshot = snapshot.clone();
+                s.manifest.retention_until = snapshot["final"]["finished_at_wall_ms"]
+                    .as_u64()
+                    .and_then(|finished| finished.checked_add(self.retention_ms));
+                let ok = ok && self.publish_unmeasured();
+                self.metrics.barriers[2].record(barrier_started, ok);
                 #[cfg(test)]
                 if ok {
                     crate::crash_tests::gate("final_published", None);
                 }
-                let _ = self.event.send(Event::Final(ok, snapshot));
+                self.emit(Event::Final(ok, snapshot));
             }
             Command::Stop => {}
         }
+    }
+    pub fn read_counted(&mut self, f: &Frame) -> Vec<Frame> {
+        let frames = self.read(f);
+        let credit = u32::from_be_bytes(f.payload[9..13].try_into().unwrap());
+        self.metrics
+            .credit_bytes
+            .fetch_add(u64::from(credit), Ordering::Relaxed);
+        for frame in &frames {
+            if frame.kind == OUTPUT {
+                self.metrics
+                    .delivered_bytes
+                    .fetch_add((frame.payload.len() - 9) as u64, Ordering::Relaxed);
+            } else if frame.kind == GAP
+                && let Ok(v) = frame.value()
+            {
+                let from = v["from"].as_str().and_then(|s| s.parse::<u64>().ok());
+                let to = v["to"].as_str().and_then(|s| s.parse::<u64>().ok());
+                if let Some((from, to)) = from.zip(to) {
+                    self.metrics
+                        .reported_gap_bytes
+                        .fetch_add(to.saturating_sub(from), Ordering::Relaxed);
+                }
+            }
+        }
+        frames
+    }
+    pub fn reset(&mut self) {
+        for c in self.channels.values_mut() {
+            c.index.state.reset_attachment();
+        }
+    }
+    pub fn unblock(&mut self) {
+        self.cancellation_drain = true;
+        self.drain_pending();
+    }
+    pub fn truncate(&mut self) {
+        self.discarding = true;
+        for c in self.channels.values_mut() {
+            if !c.index.state.eof {
+                c.index.state.eof = true;
+                c.index.state.truncated = true;
+                c.index.state.reason = Some("drain_timeout".into());
+            }
+        }
+        while let Some(o) = self.pending.pop_front() {
+            let _ = o.permit.try_send(());
+        }
+    }
+    pub fn complete_snapshot(&self, snapshot: &mut Value) {
+        snapshot["event_seq"] = snapshot["final"]["final_event_seq"].clone();
+        self.update_metrics();
+        snapshot["final"]["native_stats"]["final_guardian_output"] = self.metrics.value();
+        let streams = stream_value(&self.streams());
+        snapshot["streams"] = streams.clone();
+        snapshot["final"]["stream_summaries"] = streams;
+        snapshot["final"]["output_complete"] = json!(
+            self.channels
+                .values()
+                .all(|c| c.index.state.eof && !c.index.state.truncated)
+        );
     }
     fn apply_trim(
         &mut self,
@@ -486,11 +599,12 @@ impl Store {
         let c = self.channels.get_mut(&intent.channel).unwrap();
         // Publication precedes deletion. Failed physical reclamation cannot
         // resurrect a descriptor or release its conservative charge.
-        if c.trim(intent.through).is_err() {
-            self.discarding = true;
-            let _ = self.event.send(Event::Overflow("spool_failure"));
-        }
+        let failed = c.trim(intent.through).is_err();
         c.index.state = planned.state;
+        if failed {
+            self.discarding = true;
+            self.overflow("spool_failure");
+        }
         StreamPublication::Confirmed
     }
     fn trim(&mut self, intent: Trim) -> bool {
@@ -566,7 +680,7 @@ impl Store {
         }
         true
     }
-    fn data(&mut self, o: Output) {
+    pub fn data(&mut self, o: Output) {
         let ch = o.channel;
         let Some(c) = self.channels.get(&ch) else {
             let _ = o.permit.try_send(());
@@ -596,7 +710,7 @@ impl Store {
                     self.discarding = true;
                     let committed = (c.index.state.next - before) as usize;
                     c.discard(data.len() - committed, "spool_failure");
-                    let _ = self.event.send(Event::Overflow("spool_failure"));
+                    self.overflow("spool_failure");
                 }
             } else {
                 let reason = if c.index.state.reason.as_deref() == Some("spool_failure") {
@@ -610,7 +724,7 @@ impl Store {
                     // An already accepted cancellation may drain/discard a full
                     // blocking spool without replacing its escalation plan.
                     if !(self.cancellation_drain && self.overflow == "block") {
-                        let _ = self.event.send(Event::Overflow("output_quota"));
+                        self.overflow("output_quota");
                     }
                 }
             }
@@ -624,7 +738,7 @@ impl Store {
         }
         let _ = o.permit.try_send(());
     }
-    fn drain_pending(&mut self) {
+    pub fn drain_pending(&mut self) {
         let n = self.pending.len();
         for _ in 0..n {
             if let Some(d) = self.pending.pop_front() {
@@ -675,17 +789,17 @@ impl Store {
         }
         match c.read(cursor,bytes.min(CHUNK)){Ok(data)if !data.is_empty()=>{let end=cursor+data.len()as u64;let _=c.index.state.deliver(cursor,end);let mut p=vec![ch];p.extend(cursor.to_be_bytes());p.extend(data);vec![Frame{kind:OUTPUT,request:0,epoch:f.epoch,payload:p},f.reply(json!({"cursor":cursor.to_string(),"next_cursor":end.to_string(),"eof":false}))]},Ok(_)if c.index.state.eof=>vec![Frame::json(STREAM_END,0,f.epoch,json!({"channel":name(ch),"next_offset":cursor.to_string(),"status":if c.index.state.truncated{"truncated"}else{"eof"},"reason":c.index.state.reason})),f.reply(json!({"cursor":cursor.to_string(),"next_cursor":cursor.to_string(),"eof":true}))],Ok(_)=>vec![f.error("busy","read","safe")],Err(_)=>vec![f.error("output_gap","read","never")]}
     }
-    fn ack_reply(&self, f: &Frame, cursor: u64) -> Vec<Frame> {
+    fn ack_reply(&self, f: &Frame, cursor: u64, terminal_direct: bool) -> Vec<Frame> {
         let mut value = json!({"ack":cursor.to_string()});
         // Only a frozen direct result can release the ephemeral live budget
         // using this observation. A pre-final ACK must not advertise a charge
         // that could be invalidated by subsequent output.
-        if self.session.is_none() && self.final_snapshot.is_some() {
+        if terminal_direct {
             value["terminal_retained_bytes"] = json!(self.physical());
         }
         vec![f.reply(value)]
     }
-    fn ack(&mut self, f: &Frame) -> Vec<Frame> {
+    pub fn ack(&mut self, f: &Frame, terminal_direct: bool) -> Vec<Frame> {
         if self.pending_trim.is_some() {
             return vec![f.error("persistence_unavailable", "ack", "reconcile")];
         }
@@ -699,7 +813,7 @@ impl Store {
             return vec![f.error("invalid_spec", "ack", "never")];
         }
         if cursor == c.index.state.ack {
-            return self.ack_reply(f, cursor);
+            return self.ack_reply(f, cursor, terminal_direct);
         }
         let intent = Trim {
             channel: ch,
@@ -710,7 +824,7 @@ impl Store {
         if !self.trim(intent) {
             return vec![f.error("persistence_unavailable", "ack", "reconcile")];
         }
-        self.ack_reply(f, cursor)
+        self.ack_reply(f, cursor, terminal_direct)
     }
 }
 
@@ -747,15 +861,14 @@ mod tests {
         session.manifest.streams.insert(1, channel.index.clone());
         session.publish().unwrap();
         let (tx, rx) = mpsc::sync_channel(16);
-        let mut store = Store::new(Some(session), false, tx, Arc::new(Metrics::default()));
+        let mut store = Store::new(Some(session), false, Some(tx), Arc::new(Metrics::default()));
         store.channels.insert(1, channel);
         (root, ns, store, rx)
     }
 
     #[test]
     fn direct_ack_reports_remaining_charge_only_after_finalization() {
-        let (tx, rx) = mpsc::sync_channel(16);
-        let mut store = Store::new(None, false, tx, Arc::new(Metrics::default()));
+        let mut store = Store::direct();
         let mut channel = Channel::new(1, None);
         channel.append(b"abcdefgh").unwrap();
         channel.index.state.deliver(0, 8).unwrap();
@@ -770,7 +883,7 @@ mod tests {
                 payload,
             }
         };
-        let reply = store.ack(&ack(4))[0].value().unwrap();
+        let reply = store.ack(&ack(4), false)[0].value().unwrap();
         assert_eq!(reply["status"], "ok");
         let reply = &reply["result"];
         assert_eq!(reply["ack"], "4");
@@ -778,20 +891,215 @@ mod tests {
         assert_eq!(store.physical(), 4);
 
         store.channels.get_mut(&1).unwrap().index.state.eof = true;
-        store.handle(Command::Final(json!({
-            "phase":"finalized", "final":{"finished_at_wall_ms":10,"final_event_seq":1,"native_stats":{}}
-        })));
-        assert!(matches!(rx.try_recv().unwrap(), Event::Final(true, _)));
-        let reply = store.ack(&ack(4))[0].value().unwrap();
+        let mut snapshot = json!({"phase":"finalized", "final":{"finished_at_wall_ms":10,"final_event_seq":1,"native_stats":{}}});
+        store.complete_snapshot(&mut snapshot);
+        assert_eq!(snapshot["final"]["output_complete"], true);
+        let reply = store.ack(&ack(4), true)[0].value().unwrap();
         assert_eq!(reply["status"], "ok");
         assert_eq!(reply["result"]["ack"], "4");
         assert_eq!(reply["result"]["terminal_retained_bytes"], 4);
-        let reply = store.ack(&ack(8))[0].value().unwrap();
+        let reply = store.ack(&ack(8), true)[0].value().unwrap();
         assert_eq!(reply["status"], "ok");
         let reply = &reply["result"];
         assert_eq!(reply["ack"], "8");
         assert_eq!(reply["terminal_retained_bytes"], 0);
         assert_eq!(store.physical(), 0);
+    }
+
+    fn memory_store(budget: u64, overflow: &str) -> Store {
+        let Storage::Direct(store) = Storage::new(None, false) else {
+            panic!("direct session must not create a worker");
+        };
+        let mut store = *store;
+        assert!(store.session.is_none() && store.event.is_none());
+        store.budget = budget;
+        store.overflow = overflow.into();
+        store.channels.insert(1, Channel::new(1, None));
+        store.channels.insert(2, Channel::new(2, None));
+        store
+    }
+    fn put(store: &mut Store, channel: u8, data: Option<Vec<u8>>) -> Receiver<()> {
+        let (permit, received) = mpsc::sync_channel(1);
+        store.data(Output {
+            channel,
+            data,
+            error: false,
+            permit,
+        });
+        received
+    }
+    fn credit(ch: u8, cursor: u64, bytes: u32) -> Frame {
+        let mut payload = vec![ch];
+        payload.extend(cursor.to_be_bytes());
+        payload.extend(bytes.to_be_bytes());
+        Frame {
+            kind: CREDIT,
+            request: 1,
+            epoch: 1,
+            payload,
+        }
+    }
+    fn acknowledge(ch: u8, cursor: u64) -> Frame {
+        let mut payload = vec![ch];
+        payload.extend(cursor.to_be_bytes());
+        Frame {
+            kind: ACK,
+            request: 1,
+            epoch: 1,
+            payload,
+        }
+    }
+    fn retained_bytes(store: &mut Store, ch: u8, offset: u64, n: u32) -> Vec<u8> {
+        let reply = store.read_counted(&credit(ch, offset, n));
+        assert_eq!(reply[0].kind, OUTPUT);
+        reply[0].payload[9..].to_vec()
+    }
+    #[test]
+    fn direct_owner_shared_stream_rules() {
+        let mut block = memory_store(8, "block");
+        put(&mut block, 1, Some(b"abcdefgh".to_vec()))
+            .try_recv()
+            .unwrap();
+        let pending = put(&mut block, 2, Some(b"XY".to_vec()));
+        assert_eq!(pending.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!((block.physical(), block.pending()), (8, 1));
+        assert_eq!(retained_bytes(&mut block, 1, 0, 4), b"abcd");
+        assert_eq!(
+            block.ack(&acknowledge(1, 2), false)[0].value().unwrap()["status"],
+            "ok"
+        );
+        block.drain_pending();
+        pending.try_recv().unwrap();
+        assert_eq!((block.physical(), block.pending()), (8, 0));
+        assert_eq!(retained_bytes(&mut block, 1, 2, 6), b"cdefgh");
+        assert_eq!(retained_bytes(&mut block, 2, 0, 2), b"XY");
+        block.reset();
+        assert_eq!(
+            block.ack(&acknowledge(1, 8), false)[0].value().unwrap()["status"],
+            "error"
+        );
+        // The second outstanding reader remains charged until cancellation
+        // explicitly switches the full blocking buffer to drain/discard.
+        let held = put(&mut block, 1, Some(b"z".to_vec()));
+        assert_eq!(held.try_recv(), Err(mpsc::TryRecvError::Empty));
+        block.unblock();
+        held.try_recv().unwrap();
+        assert_eq!(block.pending(), 0);
+        assert_eq!(block.physical(), 8);
+        assert_eq!(block.take_overflow(), None);
+        let gap = block.read_counted(&credit(1, 8, 8));
+        assert_eq!(gap[0].kind, GAP);
+        assert_eq!(gap[0].value().unwrap()["to"], "9");
+
+        let mut drop = memory_store(8, "drop_oldest");
+        put(&mut drop, 1, Some(b"abcdefgh".to_vec()))
+            .try_recv()
+            .unwrap();
+        put(&mut drop, 1, Some(b"XYZ".to_vec())).try_recv().unwrap();
+        assert_eq!(drop.physical(), 8);
+        let gap = drop.read_counted(&credit(1, 0, 8));
+        assert_eq!(gap[0].kind, GAP);
+        assert_eq!(gap[0].value().unwrap()["to"], "3");
+        assert_eq!(gap[0].value().unwrap()["reason"], "drop_oldest");
+        assert_eq!(retained_bytes(&mut drop, 1, 3, 8), b"defghXYZ");
+        assert_eq!(
+            drop.ack(&acknowledge(1, 6), false)[0].value().unwrap()["status"],
+            "ok"
+        );
+        assert_eq!(drop.physical(), 5);
+        assert_eq!(drop.take_overflow(), None);
+        put(&mut drop, 1, None).try_recv().unwrap();
+        put(&mut drop, 2, None).try_recv().unwrap();
+        assert!(drop.done());
+        let eof = drop.read_counted(&credit(1, 11, 8));
+        assert_eq!(eof[0].kind, STREAM_END);
+        assert_eq!(eof[0].value().unwrap()["status"], "truncated");
+
+        let mut terminate = memory_store(8, "terminate");
+        put(&mut terminate, 1, Some(b"abcdefgh".to_vec()))
+            .try_recv()
+            .unwrap();
+        put(&mut terminate, 1, Some(b"XYZ".to_vec()))
+            .try_recv()
+            .unwrap();
+        assert_eq!(terminate.take_overflow(), Some("output_quota"));
+        assert_eq!(terminate.take_overflow(), None);
+        assert_eq!(terminate.physical(), 8);
+        assert_eq!(retained_bytes(&mut terminate, 1, 0, 8), b"abcdefgh");
+        let gap = terminate.read_counted(&credit(1, 8, 8));
+        assert_eq!(gap[0].kind, GAP);
+        assert_eq!(gap[0].value().unwrap()["to"], "11");
+        terminate.truncate();
+        assert!(terminate.done());
+        assert_eq!(terminate.pending(), 0);
+        terminate.update_metrics();
+        let metrics = terminate.metrics.value();
+        assert_eq!(metrics["logical_retained_bytes"], 8);
+        for barrier in BARRIER_KINDS {
+            assert_eq!(metrics["manifest"][barrier]["count"], 0);
+        }
+        println!("QC56 DIRECT_POLICY_COMPLETE");
+    }
+
+    #[test]
+    fn direct_memory_maximum_trim_and_tiny_writes() {
+        let budget = 64 * 1024 * 1024u64;
+        let mut store = memory_store(budget, "block");
+        let mut max_append_us = 0;
+        for _ in 0..budget / CHUNK as u64 {
+            let data = vec![b'x'; CHUNK];
+            let now = Instant::now();
+            put(&mut store, 1, Some(data)).try_recv().unwrap();
+            max_append_us = max_append_us.max(now.elapsed().as_micros());
+        }
+        assert_eq!(store.physical(), budget);
+        assert_eq!(store.pending(), 0);
+        // Only the delivery watermark is modeled for the large ACK. The
+        // actual retained data, memory allocation, read, trim and ACK run.
+        store
+            .channels
+            .get_mut(&1)
+            .unwrap()
+            .index
+            .state
+            .deliver(0, budget)
+            .unwrap();
+        let through = budget * 3 / 4;
+        let now = Instant::now();
+        let reply = store.ack(&acknowledge(1, through), false);
+        let trim_us = now.elapsed().as_micros();
+        assert_eq!(reply[0].value().unwrap()["status"], "ok");
+        assert_eq!(store.physical(), budget - through);
+        assert_eq!(retained_bytes(&mut store, 1, through, 8), b"xxxxxxxx");
+        let mut max_tiny_us = 0;
+        for _ in 0..4096 {
+            let now = Instant::now();
+            put(&mut store, 2, Some(vec![b'y'])).try_recv().unwrap();
+            max_tiny_us = max_tiny_us.max(now.elapsed().as_micros());
+        }
+        assert_eq!(store.physical(), budget - through + 4096);
+        assert_eq!(retained_bytes(&mut store, 2, 0, 4096), vec![b'y'; 4096]);
+        assert_eq!(
+            store.ack(&acknowledge(2, 4096), false)[0].value().unwrap()["status"],
+            "ok"
+        );
+        assert_eq!(
+            store.ack(&acknowledge(1, budget), false)[0]
+                .value()
+                .unwrap()["status"],
+            "ok"
+        );
+        assert_eq!(store.physical(), 0);
+        assert_eq!(store.pending(), 0);
+        println!(
+            "QC56 DIRECT_MAXIMUM {{\"bytes\":{budget},\"trim_bytes\":{through},\"max_append_us\":{max_append_us},\"trim_us\":{trim_us},\"max_tiny_write_us\":{max_tiny_us},\"mode\":\"debug_store_modelled_delivery\"}}"
+        );
+        // Provisional rejection gate for this isolated comparison, not an S04
+        // or product latency guarantee. Investigate any long local operation.
+        assert!(
+            max_append_us.max(trim_us).max(max_tiny_us) < 100_000,
+            "QC56 local memory operation exceeded 100 ms"
+        );
     }
 
     #[test]

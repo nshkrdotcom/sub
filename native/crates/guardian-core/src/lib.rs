@@ -239,7 +239,7 @@ impl Input {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, Default)]
 pub struct StreamState {
     pub earliest: u64,
     pub next: u64,

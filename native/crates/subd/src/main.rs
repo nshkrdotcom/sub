@@ -2,6 +2,8 @@
 mod connection;
 #[cfg(test)]
 mod crash_tests;
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod s00_tests;
 mod storage;
 use serde_json::{Value, json};
 use std::{
@@ -16,7 +18,9 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use storage::{Output, Reply, Worker};
+#[cfg(all(test, any(target_os = "linux", windows)))]
+use storage::Worker;
+use storage::{Output, Reply, Storage};
 use sub_guardian_core::{EventWindow, Input, Lifecycle, Phase, Transition};
 use sub_platform::{ManagedChild, Spec, VmWatch};
 use sub_protocol::*;
@@ -109,7 +113,7 @@ struct Engine {
     cancel_outcomes: std::collections::VecDeque<Value>,
     custody_lost: bool,
     last_request: Instant,
-    storage: Worker,
+    storage: Storage,
     controls: Receiver<Control>,
     io_rx: Receiver<IoEvent>,
     io_tx: SyncSender<IoEvent>,
@@ -126,7 +130,7 @@ struct Engine {
     running_inflight: bool,
     running_retry: Instant,
     running_retry_delay: Duration,
-    stream_snapshot: Value,
+    stream_snapshot: storage::Streams,
     physical: u64,
     pending_output: usize,
     trim_pending: bool,
@@ -251,7 +255,7 @@ impl Engine {
             stats.is_object().then(|| stats.clone())
         });
         let mut life = Lifecycle::default();
-        let mut streams = json!({});
+        let mut streams: storage::Streams = Default::default();
         if retained {
             let m = &session.as_ref().unwrap().manifest;
             life.phase = Phase::Finalized;
@@ -261,7 +265,7 @@ impl Engine {
                 .as_u64()
                 .unwrap_or(0)
                 .max(m.snapshot["final"]["final_event_seq"].as_u64().unwrap_or(0));
-            streams = retained_snapshot.as_ref().unwrap()["streams"].clone();
+            streams = [1, 2, 3].map(|ch| m.streams.get(&ch).map(|r| storage::observed(&r.state)));
         }
         let physical = session
             .as_ref()
@@ -274,7 +278,7 @@ impl Engine {
                     .sum()
             })
             .unwrap_or(0);
-        let storage = Worker::new(session, retained);
+        let storage = Storage::new(session, retained);
         let (io_tx, io_rx) = mpsc::sync_channel(8);
         let now = Instant::now();
         Self {
@@ -339,6 +343,114 @@ impl Engine {
             controls_history: std::collections::VecDeque::new(),
         }
     }
+    fn streams(&self) -> Value {
+        match &self.storage {
+            Storage::Direct(store) => storage::stream_value(&store.streams()),
+            Storage::Durable(_) => storage::stream_value(&self.stream_snapshot),
+        }
+    }
+    fn retained_bytes(&self) -> u64 {
+        match &self.storage {
+            Storage::Direct(store) => store.physical(),
+            Storage::Durable(_) => self.physical,
+        }
+    }
+    fn blocked_output(&self) -> usize {
+        match &self.storage {
+            Storage::Direct(store) => store.pending(),
+            Storage::Durable(_) => self.pending_output,
+        }
+    }
+    fn output_done(&self) -> bool {
+        match &self.storage {
+            Storage::Direct(store) => store.done(),
+            Storage::Durable(_) => self.streams_done,
+        }
+    }
+    fn note_stream_change(
+        life: &mut Lifecycle,
+        events: &mut EventWindow,
+        old: &storage::Streams,
+        new: &storage::Streams,
+    ) {
+        if old == new {
+            return;
+        }
+        life.sequence += 1;
+        // Match the old wire-object ordering for simultaneous changes.
+        for ch in [2u8, 1, 3] {
+            let index = usize::from(ch - 1);
+            let Some(state) = &new[index] else { continue };
+            let old = old[index].as_ref();
+            if state.eof && !old.is_some_and(|s| s.eof) {
+                events.offer("stream_closed", json!({"channel":storage::name(ch)}));
+            } else if state.truncated && !old.is_some_and(|s| s.truncated) {
+                events.offer(
+                    "gap",
+                    json!({"channel":storage::name(ch),"reason":state.reason}),
+                );
+            }
+        }
+    }
+    // The direct owner keeps only the authoritative store. Compare transient
+    // typed observations around a bounded mutation, never enqueue state JSON.
+    fn direct_change<T>(&mut self, f: impl FnOnce(&mut storage::Store) -> T) -> T {
+        let Storage::Direct(store) = &mut self.storage else {
+            unreachable!("direct store")
+        };
+        let before = store.streams();
+        let result = f(store);
+        store.update_metrics();
+        let after = store.streams();
+        let overflow = store.take_overflow();
+        if let Some(reason) = overflow {
+            self.begin_cancel("containment", reason, true);
+        }
+        Self::note_stream_change(&mut self.life, &mut self.events, &before, &after);
+        result
+    }
+    // Common output operations complete inline for memory, and transfer
+    // ownership to the existing bounded mailbox for durable sessions.
+    fn submit_output(&mut self, command: storage::Command) -> Result<(), storage::Command> {
+        if let Some(worker) = self.storage.worker() {
+            return worker.send(command);
+        }
+        use storage::Command as C;
+        match command {
+            C::Data(o) => self.direct_change(|store| store.data(o)),
+            C::Read(f, reply) => {
+                let Storage::Direct(store) = &mut self.storage else {
+                    unreachable!()
+                };
+                respond(reply, store.read_counted(&f));
+            }
+            C::Ack(f, reply) => {
+                let terminal = self.life.phase == Phase::Finalized;
+                let frames = self.direct_change(|store| store.ack(&f, terminal));
+                respond(reply, frames);
+                if self.blocked_output() != 0 {
+                    self.direct_change(storage::Store::drain_pending);
+                }
+            }
+            C::Reset => {
+                let Storage::Direct(store) = &mut self.storage else {
+                    unreachable!()
+                };
+                store.reset();
+            }
+            C::Unblock => self.direct_change(storage::Store::unblock),
+            C::Truncate => self.direct_change(storage::Store::truncate),
+            C::Stop => {}
+            C::Prepare { .. } | C::Running(_) | C::Final(_) => {
+                unreachable!("durable-only operation")
+            }
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    fn worker(&self) -> &storage::Worker {
+        self.storage.worker().expect("durable test engine")
+    }
     fn snapshot(&self) -> Value {
         let mut v = if let Some(original) = &self.retained_snapshot {
             original.clone()
@@ -368,8 +480,8 @@ impl Engine {
         v["attachment_epoch"] = json!(self.epoch.to_string());
         v["attached"] = json!(self.attached);
         v["freshness"] = json!("authoritative");
-        v["streams"] = self.stream_snapshot.clone();
-        v["retained_bytes"] = json!(self.physical);
+        v["streams"] = self.streams();
+        v["retained_bytes"] = json!(self.retained_bytes());
         v["durability_pending"] = json!(if self.retained_snapshot.is_some() {
             self.trim_pending
         } else {
@@ -466,7 +578,7 @@ impl Engine {
             );
             return;
         };
-        if self.storage.send(storage::Command::Reset).is_err() {
+        if self.submit_output(storage::Command::Reset).is_err() {
             one(
                 r,
                 Frame::json(
@@ -529,8 +641,19 @@ impl Engine {
         }
         let op = v["op_id"].as_str().unwrap().to_owned();
         let dg = v["spec_digest"].as_str().unwrap().to_owned();
+        if !self.recover {
+            self.direct_change(|store| store.configure(&spec));
+            self.launch(Start {
+                spec,
+                frame: f,
+                reply: r,
+            });
+            return;
+        }
         if self
             .storage
+            .worker()
+            .expect("durable prepare")
             .send(storage::Command::Prepare {
                 op,
                 digest: dg,
@@ -547,18 +670,23 @@ impl Engine {
             reply: r,
         });
     }
-    fn launch(&mut self, ok: bool) {
-        let Some(Start { spec, frame, reply }) = self.start.take() else {
+    fn prepared(&mut self, ok: bool) {
+        let Some(start) = self.start.take() else {
             return;
         };
         if !ok {
             one(
-                reply,
-                frame.error("persistence_unavailable", "start", "safe"),
+                start.reply,
+                start
+                    .frame
+                    .error("persistence_unavailable", "start", "safe"),
             );
             self.terminate = true;
             return;
         }
+        self.launch(start);
+    }
+    fn launch(&mut self, Start { spec, frame, reply }: Start) {
         let _ = self.life.step(Transition::StartAuthorized);
         if !self.recover && self.transport_lost {
             self.terminate = true;
@@ -582,9 +710,13 @@ impl Engine {
                     self.spawn_writer(writer);
                 }
                 let _ = self.life.step(Transition::LaunchObserved);
-                self.running_reply = Some((frame, reply));
-                self.running_snapshot = Some(self.snapshot());
-                self.try_running_publication();
+                if self.recover {
+                    self.running_reply = Some((frame, reply));
+                    self.running_snapshot = Some(self.snapshot());
+                    self.try_running_publication();
+                } else {
+                    self.started_reply(Some((frame, reply)));
+                }
             }
             Err(e) => {
                 self.reason = "spawn_error".into();
@@ -604,7 +736,7 @@ impl Engine {
                 self.input.writer_closed();
                 self.writer_done = true;
                 self.life.observe_exit(json!(["unknown", "spawn_failed"]));
-                let _ = self.storage.send(storage::Command::Truncate);
+                let _ = self.submit_output(storage::Command::Truncate);
                 let _ = self.life.step(Transition::BeginFinal);
                 one(reply, native_error(&frame, &e, "spawn"));
             }
@@ -617,6 +749,8 @@ impl Engine {
         if let Some(snapshot) = &self.running_snapshot {
             self.running_inflight = self
                 .storage
+                .worker()
+                .expect("durable running publication")
                 .send(storage::Command::Running(snapshot.clone()))
                 .is_ok();
             if !self.running_inflight {
@@ -629,11 +763,7 @@ impl Engine {
         let reply = self.running_reply.take();
         if ok {
             self.running_snapshot = None;
-            self.life.sequence += 1;
-            if let Some((f, r)) = reply {
-                one(r, f.reply(self.snapshot()));
-            }
-            self.events.offer("started", json!({}));
+            self.started_reply(reply);
         } else {
             if let Some((f, r)) = reply {
                 one(
@@ -649,6 +779,13 @@ impl Engine {
             self.events
                 .offer("recovery_required", json!({"reason":"persistence_failure"}));
         }
+    }
+    fn started_reply(&mut self, reply: Option<(Frame, Reply)>) {
+        self.life.sequence += 1;
+        if let Some((f, r)) = reply {
+            one(r, f.reply(self.snapshot()));
+        }
+        self.events.offer("started", json!({}));
     }
     fn abort_prepared(&mut self) {
         if self.life.phase != Phase::Prepared || self.start.is_some() {
@@ -1049,7 +1186,7 @@ impl Engine {
                     storage::Command::Ack(f, r)
                 };
                 if let Err(storage::Command::Read(f, r) | storage::Command::Ack(f, r)) =
-                    self.storage.send(command)
+                    self.submit_output(command)
                 {
                     one(r, f.error("busy", "storage", "safe"));
                 }
@@ -1091,8 +1228,8 @@ impl Engine {
                     v["accepted_input"] = json!(self.input.accepted.to_string());
                     v["written_input"] = json!(self.input.written.to_string());
                 }
-                v["retained_bytes"] = json!(self.physical);
-                v["blocked_output_chunks"] = json!(self.pending_output);
+                v["retained_bytes"] = json!(self.retained_bytes());
+                v["blocked_output_chunks"] = json!(self.blocked_output());
                 v["metrics_scope"] = json!(if self.retained {
                     "retained_reader"
                 } else {
@@ -1138,7 +1275,7 @@ impl Engine {
     }
     fn event(&mut self, e: storage::Event) {
         match e {
-            storage::Event::Prepared(ok) => self.launch(ok),
+            storage::Event::Prepared(ok) => self.prepared(ok),
             storage::Event::Running(ok) => self.running_publication(ok),
             storage::Event::State {
                 streams,
@@ -1148,24 +1285,13 @@ impl Engine {
                 done,
                 completion,
             } => {
-                if self.stream_snapshot != streams {
-                    self.life.sequence += 1;
-                    if let Some(channels) = streams.as_object() {
-                        for (channel, state) in channels {
-                            let old = &self.stream_snapshot[channel];
-                            if state["eof"] == true && old["eof"] != true {
-                                self.events
-                                    .offer("stream_closed", json!({"channel":channel}));
-                            } else if state["truncated"] == true && old["truncated"] != true {
-                                self.events.offer(
-                                    "gap",
-                                    json!({"channel":channel,"reason":state["reason"]}),
-                                );
-                            }
-                        }
-                    }
-                }
-                self.stream_snapshot = streams;
+                Self::note_stream_change(
+                    &mut self.life,
+                    &mut self.events,
+                    &self.stream_snapshot,
+                    streams.as_ref(),
+                );
+                self.stream_snapshot = *streams;
                 self.physical = physical;
                 self.pending_output = pending;
                 self.trim_pending = durability_pending;
@@ -1176,30 +1302,32 @@ impl Engine {
                     respond(reply, frames);
                 }
             }
-            storage::Event::Final(ok, v) => {
-                self.final_pending = false;
-                if ok {
-                    self.final_stats = Some(v["final"]["native_stats"].clone());
-                    self.life.result = Some(v["final"].clone());
-                    let _ = self.life.step(Transition::FinalPublished);
-                    self.events.offer("finalized", json!({}));
-                    if self.recover && !self.retained {
-                        self.terminate = true;
-                    } else if !self.recover {
-                        let retention_ms = self
-                            .spec
-                            .as_ref()
-                            .map_or(sub_platform::DEFAULT_RETENTION_MS, |spec| spec.retention_ms);
-                        self.direct_expiry =
-                            Some(Instant::now() + Duration::from_millis(retention_ms));
-                    }
-                } else {
-                    self.final_retry = Instant::now() + self.final_retry_delay;
-                    self.final_retry_delay =
-                        (self.final_retry_delay * 2).min(Duration::from_secs(5));
-                }
-            }
+            storage::Event::Final(ok, v) => self.finish_finalization(ok, v),
             storage::Event::Overflow(reason) => self.begin_cancel("containment", reason, true),
+        }
+    }
+    fn finish_finalization(&mut self, ok: bool, v: Value) {
+        self.final_pending = false;
+        if ok {
+            self.accept_final(v);
+        } else {
+            self.final_retry = Instant::now() + self.final_retry_delay;
+            self.final_retry_delay = (self.final_retry_delay * 2).min(Duration::from_secs(5));
+        }
+    }
+    fn accept_final(&mut self, v: Value) {
+        self.final_stats = Some(v["final"]["native_stats"].clone());
+        self.life.result = Some(v["final"].clone());
+        let _ = self.life.step(Transition::FinalPublished);
+        self.events.offer("finalized", json!({}));
+        if self.recover && !self.retained {
+            self.terminate = true;
+        } else if !self.recover {
+            let retention_ms = self
+                .spec
+                .as_ref()
+                .map_or(sub_platform::DEFAULT_RETENTION_MS, |spec| spec.retention_ms);
+            self.direct_expiry = Some(Instant::now() + Duration::from_millis(retention_ms));
         }
     }
     fn tick(&mut self) {
@@ -1264,7 +1392,7 @@ impl Engine {
             }
         }
         if self.cancel.is_some() && !self.unblock_requested {
-            self.unblock_requested = self.storage.send(storage::Command::Unblock).is_ok();
+            self.unblock_requested = self.submit_output(storage::Command::Unblock).is_ok();
         }
         let due = self
             .cancel
@@ -1391,8 +1519,8 @@ impl Engine {
                     self.life.sequence += 1;
                     self.events.offer("containment_finalized", json!({}));
                 }
-                if !self.streams_done {
-                    let _ = self.storage.send(storage::Command::Truncate);
+                if !self.output_done() {
+                    let _ = self.submit_output(storage::Command::Truncate);
                 }
                 self.abort_output();
                 self.abort_input();
@@ -1400,7 +1528,7 @@ impl Engine {
         }
         if self.life.root.is_some()
             && self.cleanup.is_some()
-            && self.streams_done
+            && self.output_done()
             && self.writer_done
             && self.output_workers.is_empty()
             && self.running_snapshot.is_none()
@@ -1421,7 +1549,7 @@ impl Engine {
             let actual = v["containment_actual"].clone();
             v["phase"] = json!("finalized");
             v["durability_pending"] = json!(false);
-            v["final"] = json!({"id":self.identity.id,"incarnation":self.identity.incarnation,"root_exit":self.life.root,"termination_reason":self.reason,"started_at_wall_ms":self.started_wall,"finished_at_wall_ms":wall_ms(),"elapsed_ms":self.started.map(|t|t.elapsed().as_millis()as u64).unwrap_or(0),"containment_requested":self.spec.as_ref().map(|s|&s.containment),"containment_actual":actual,"cleanup":self.cleanup,"final_event_seq":self.life.sequence+1,"stream_summaries":self.stream_snapshot,"output_complete":false});
+            v["final"] = json!({"id":self.identity.id,"incarnation":self.identity.incarnation,"root_exit":self.life.root,"termination_reason":self.reason,"started_at_wall_ms":self.started_wall,"finished_at_wall_ms":wall_ms(),"elapsed_ms":self.started.map(|t|t.elapsed().as_millis()as u64).unwrap_or(0),"containment_requested":self.spec.as_ref().map(|s|&s.containment),"containment_actual":actual,"cleanup":self.cleanup,"final_event_seq":self.life.sequence+1,"stream_summaries":self.streams(),"output_complete":false});
             v["final"]["native_stats"] = self
                 .final_stats
                 .clone()
@@ -1433,7 +1561,16 @@ impl Engine {
                 "busy_count":self.input.busy_count,
                 "failure_os_error":self.input_failure_os_error
             });
-            if self.storage.send(storage::Command::Final(v)).is_ok() {
+            if let Storage::Direct(store) = &self.storage {
+                store.complete_snapshot(&mut v);
+                self.accept_final(v);
+            } else if self
+                .storage
+                .worker()
+                .expect("durable final publication")
+                .send(storage::Command::Final(v))
+                .is_ok()
+            {
                 self.final_pending = true;
             }
         }
@@ -1461,7 +1598,10 @@ impl Engine {
                 Err(_) => {}
             }
             for _ in 0..16 {
-                match self.storage.events.try_recv() {
+                let Some(worker) = self.storage.worker() else {
+                    break;
+                };
+                match worker.events.try_recv() {
                     Ok(e) => self.event(e),
                     Err(_) => break,
                 }
@@ -1472,7 +1612,13 @@ impl Engine {
                         if o.data.is_some() {
                             self.last_activity = Instant::now()
                         }
-                        pending.push_back(o);
+                        if self.recover {
+                            pending.push_back(o);
+                        } else {
+                            // The reader owns one charged chunk until the local
+                            // store retains it, blocks it, or records its loss.
+                            let _ = self.submit_output(storage::Command::Data(o));
+                        }
                     }
                     Ok(IoEvent::Written(id, n, ok, failure)) => {
                         self.input_failure_os_error = self.input_failure_os_error.or(failure);
@@ -1499,7 +1645,8 @@ impl Engine {
                 }
             }
             while let Some(o) = pending.pop_front() {
-                if let Err(storage::Command::Data(o)) = self.storage.send(storage::Command::Data(o))
+                if let Err(storage::Command::Data(o)) =
+                    self.submit_output(storage::Command::Data(o))
                 {
                     pending.push_front(o);
                     break;
@@ -1510,7 +1657,7 @@ impl Engine {
         }
         self.abort_input();
         self.abort_output();
-        let _ = self.storage.send(storage::Command::Stop);
+        let _ = self.submit_output(storage::Command::Stop);
         if self.life.phase != Phase::Finalized
             && let Some(p) = &mut self.child
         {
@@ -2155,9 +2302,9 @@ mod inspection_tests {
     }
 
     fn stop_storage(engine: &Engine) {
-        assert!(engine.storage.send(storage::Command::Stop).is_ok());
+        assert!(engine.worker().send(storage::Command::Stop).is_ok());
         assert!(matches!(
-            engine.storage.events.recv_timeout(Duration::from_secs(5)),
+            engine.worker().events.recv_timeout(Duration::from_secs(5)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
     }
@@ -2181,7 +2328,7 @@ mod inspection_tests {
         assert_eq!(reply[0].value().unwrap()["error"]["code"], "session_exists");
         engine.tick();
         let event = engine
-            .storage
+            .worker()
             .events
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
@@ -2222,13 +2369,16 @@ mod inspection_tests {
         engine.epoch = 2;
         engine.attached = true;
         engine.physical = 8;
-        engine.stream_snapshot = json!({"stdout":{"ack":"4"}});
+        engine.stream_snapshot[0] = Some(sub_guardian_core::StreamState {
+            ack: 4,
+            ..Default::default()
+        });
         engine.trim_pending = true;
         original["event_seq"] = json!(15);
         original["attachment_epoch"] = json!("2");
         original["attached"] = json!(true);
         original["retained_bytes"] = json!(8);
-        original["streams"] = engine.stream_snapshot.clone();
+        original["streams"] = storage::stream_value(&engine.stream_snapshot);
         original["durability_pending"] = json!(true);
         assert_eq!(engine.snapshot(), original);
         stop_storage(&engine);
@@ -2263,7 +2413,7 @@ mod inspection_tests {
         engine.running_retry = Instant::now();
         engine.tick();
         let event = engine
-            .storage
+            .worker()
             .events
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
