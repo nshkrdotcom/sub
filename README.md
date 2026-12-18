@@ -10,12 +10,17 @@
 
 ## Native reboot branch
 
-This branch builds an OTP packet transport and a Windows launch library.
-The library uses one kill-on-close Job for either three supplied pipes or
-a caller-owned ConPTY. Waiting for the root preserves its exit status and
-leaves descendants under Job control. The Elixir applications and consumer
-describe the target contract. Use main for the pre-reboot system. Do not use
-old installed helpers to qualify this branch.
+This branch builds an OTP packet transport and a native execution library.
+Each execution owns a Linux process group or a Windows kill-on-close Job.
+Windows accepts three supplied pipes or a caller-owned ConPTY. The Elixir
+applications and consumer still describe the target contract. Use main for
+the pre-reboot system. Do not use old installed helpers to qualify this branch.
+
+The [execution owner](native/src/lifecycle.rs) observes root exit concurrently
+with a caller-supplied stop future. A stop decision is preserved independently
+of native status. An observed exit freezes execution time even while a
+descendant holds output open. The caller controls grace, force and drain.
+Root exit alone cannot establish containment cleanup or final publication.
 
 The [native package](native) wraps inherited pipe handles with Tokio and
 frames binary packets with tokio-util. The [OTP example](native/examples/beam.exs)

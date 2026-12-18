@@ -27,6 +27,6 @@ harness = false
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_System_Pipes"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", features = ["process"] }
 tokio = { version = "1.54.2", features = ["process"] }

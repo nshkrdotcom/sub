@@ -1,10 +1,12 @@
-use futures_util::future::try_join3;
+use futures_util::future::{try_join, try_join3};
 use std::{
     env,
     fs::File,
+    future::{pending, ready},
     io::{self, Read, Write},
-    time::Duration,
+    time::{Duration, Instant},
 };
+use sub_native::lifecycle::{Event, Execution, Stop};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
@@ -80,6 +82,12 @@ fn image(mode: &str) -> io::Result<std::path::PathBuf> {
     Ok(path)
 }
 fn child(mode: &str) -> E {
+    if matches!(mode, "gate" | "code" | "idle") {
+        io::stdout().write_all(b"!")?;
+        io::stdout().flush()?;
+        io::stdin().read_exact(&mut [0])?;
+        std::process::exit(if mode == "code" { 124 } else { 0 });
+    }
     if mode == "tail" {
         io::stdout().write_all(&std::process::id().to_le_bytes())?;
         io::stdout().flush()?;
@@ -139,13 +147,52 @@ async fn exercise(mode: &str) -> E {
         assert_eq!(err.read(&mut [0; 1]).await?, 0);
         return Ok(());
     }
-    let mut child = launch(mode, [r, w, e])?;
+    let start = Instant::now();
+    let mut root = launch(mode, [r, w, e])?;
     #[cfg(windows)]
     {
         drop(extra);
         assert_eq!(sentinel.read(&mut [0; 1]).await?, 0);
     }
-    if mode == "flood" {
+    if mode == "code" {
+        assert_eq!(out.read_u8().await?, b'!');
+        input.write_u8(42).await?;
+        // Both observations ready on the first poll. Status 124 is a real exit.
+        assert_eq!(root.wait().await?.code(), Some(124));
+        let mut child = Execution::new(root, start);
+        let exit = child.next(ready(Stop::TotalDeadline)).await?;
+        let Event::Exited {
+            status, stop: None, ..
+        } = exit
+        else {
+            panic!("{exit:?}")
+        };
+        assert_eq!(status.code(), Some(124));
+        return Ok(());
+    }
+    let mut child = Execution::new(root, start);
+    if mode == "gate" || mode == "idle" {
+        assert_eq!(out.read_u8().await?, b'!');
+        let reason = if mode == "gate" {
+            Stop::Cancel
+        } else {
+            Stop::IdleDeadline
+        };
+        assert_eq!(child.next(ready(reason)).await?, Event::Stopping(reason));
+        assert!(
+            timeout(WAIT, child.next(ready(Stop::TotalDeadline)))
+                .await
+                .is_err()
+        );
+        assert_eq!(child.current(), Some(Event::Stopping(reason)));
+        input.write_u8(42).await?;
+        let exit = child.next(pending()).await?;
+        let Event::Exited { status, stop, .. } = exit else {
+            panic!("{exit:?}")
+        };
+        assert!(status.success());
+        assert_eq!(stop, Some(reason));
+    } else if mode == "flood" {
         let mut a = vec![0; 16 * BLOCK];
         let mut b = vec![0; 16 * BLOCK];
         let feed = async {
@@ -154,14 +201,35 @@ async fn exercise(mode: &str) -> E {
             }
             E::Ok(())
         };
-        try_join3(feed, out.read_exact(&mut a), err.read_exact(&mut b)).await?;
+        let (exit, _) = try_join(
+            child.next(pending()),
+            try_join3(feed, out.read_exact(&mut a), err.read_exact(&mut b)),
+        )
+        .await?;
         assert!(a.iter().all(|b| *b == 1) && b.iter().all(|b| *b == 2));
         println!("exchange complete");
-        assert!(child.wait().await?.success());
+        let Event::Exited {
+            status,
+            stop: None,
+            elapsed,
+        } = exit
+        else {
+            panic!("{exit:?}")
+        };
+        assert!(status.success());
         let tail = out.read_u32_le().await?;
         #[cfg(windows)]
         let witness = windows::observe(tail)?;
-        assert!(timeout(WAIT, out.read_u8()).await.is_err());
+        let deadline = tokio::time::Instant::now() + WAIT;
+        assert!(
+            tokio::time::timeout_at(deadline, out.read_u8())
+                .await
+                .is_err()
+        );
+        assert!(start.elapsed() > elapsed);
+        for late in [Stop::Cancel, Stop::TotalDeadline] {
+            assert_eq!(child.next(ready(late)).await?, exit);
+        }
         input.write_u8(42).await?;
         assert_eq!(out.read_u8().await?, b'!');
         #[cfg(windows)]
@@ -172,7 +240,12 @@ async fn exercise(mode: &str) -> E {
         println!("1 MiB per stream verified; root observed before descendant reply and EOF");
     } else {
         assert_eq!(out.read_u8().await?, b'!');
-        assert!(timeout(WAIT, child.wait()).await.is_err());
+        assert!(timeout(WAIT, child.next(pending())).await.is_err());
+        assert_eq!(child.current(), None);
+        assert_eq!(
+            child.terminate().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
         let mut count = 0;
         let fill = async {
             for _ in 0..256 {
@@ -197,10 +270,26 @@ async fn exercise(mode: &str) -> E {
         .await;
         assert!(a.is_err() && b.is_err() && c.is_err());
         assert!(count < 256);
+        let deadline = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Stop::TotalDeadline
+        };
+        assert_eq!(
+            child.next(deadline).await?,
+            Event::Stopping(Stop::TotalDeadline)
+        );
         child.terminate()?;
-        let status = child.wait().await?;
+        let exit = child.next(ready(Stop::Cancel)).await?;
+        let Event::Exited {
+            status,
+            stop: Some(Stop::TotalDeadline),
+            ..
+        } = exit
+        else {
+            panic!("{exit:?}")
+        };
         assert!(!status.success());
-        assert_eq!(child.wait().await?, status);
+        assert_eq!(child.next(pending()).await?, exit);
 
         println!(
             "blocked stdin after {count} accepted chunks, both reads idle; timer and root kill/wait progressed"
@@ -253,7 +342,9 @@ async fn owner() -> E {
 fn main() -> E {
     let arg = env::args().nth(1);
     match arg.as_deref() {
-        Some("tail" | "leaf" | "tree" | "stall" | "flood") => return child(&arg.unwrap()),
+        Some("gate" | "idle" | "code" | "tail" | "leaf" | "tree" | "stall" | "flood") => {
+            return child(&arg.unwrap());
+        }
         Some("owner") => (),
         _ => witness(arg.as_deref() == Some("--delegated"))?,
     }
@@ -264,7 +355,7 @@ fn main() -> E {
             if arg.as_deref() == Some("owner") {
                 return timeout(Duration::from_secs(6), owner()).await?;
             }
-            for mode in ["missing", "flood", "stall"] {
+            for mode in ["missing", "gate", "idle", "code", "flood", "stall"] {
                 timeout(Duration::from_secs(5), exercise(mode)).await??;
             }
             Ok(())

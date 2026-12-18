@@ -80,9 +80,13 @@ impl Root {
         })
     }
 
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.process.try_wait()
+    }
+
     /// Dropping a pending wait leaves the registration armed. Repeated waits return the same status.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        if let Some(status) = self.process.try_wait()? {
+        if let Some(status) = self.try_wait()? {
             return Ok(status);
         }
         self.watch.ready.notified().await;

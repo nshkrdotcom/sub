@@ -1,17 +1,11 @@
 use rustix::process::{self, Pid, Signal};
 use std::{env, fs::File, io, os::unix::process::CommandExt};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
-pub(super) struct Root(Child);
-pub(super) fn launch(mode: &str, [input, out, err]: [File; 3]) -> io::Result<Root> {
+use sub_native::linux::Root;
+pub(super) fn launch(mode: &str, stdio: [File; 3]) -> io::Result<Root> {
     let mut cmd = Command::new(super::image(mode)?);
-    cmd.arg(mode)
-        .stdin(input)
-        .stdout(out)
-        .stderr(err)
-        .process_group(0)
-        .kill_on_drop(true);
-    let owner = process::getpid();
+    cmd.arg(mode);
     let membership = if mode == "tree" && env::args().nth(2).as_deref() == Some("delegated") {
         let parent = process::getppid().ok_or(io::ErrorKind::NotFound)?;
         Some(
@@ -22,38 +16,18 @@ pub(super) fn launch(mode: &str, [input, out, err]: [File; 3]) -> io::Result<Roo
     } else {
         None
     };
-    // SAFETY: between fork and exec use only direct syscalls and stack values.
-    // Check for loss of the creating process before the death signal was armed.
-    unsafe {
-        cmd.as_std_mut().pre_exec(move || {
-            if let Some(fd) = &membership
-                && rustix::io::write(fd, b"0")? != 1
-            {
-                return Err(rustix::io::Errno::IO.into());
-            }
-            process::set_parent_process_death_signal(Some(Signal::KILL))?;
-            if process::getppid() != Some(owner) {
-                return Err(rustix::io::Errno::SRCH.into());
-            }
-            Ok(())
-        });
+    if let Some(fd) = membership {
+        // SAFETY: only a direct write to the pinned membership file before exec.
+        unsafe {
+            cmd.as_std_mut().pre_exec(move || {
+                if rustix::io::write(&fd, b"0")? != 1 {
+                    return Err(rustix::io::Errno::IO.into());
+                }
+                Ok(())
+            });
+        }
     }
-    cmd.spawn().map(Root)
-}
-impl Root {
-    pub(super) async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
-        self.0.wait().await
-    }
-    pub(super) fn terminate(&self) -> io::Result<()> {
-        // This sole owner may signal only before reaping its group leader.
-        let pid = self
-            .0
-            .id()
-            .and_then(|id| Pid::from_raw(id as i32))
-            .ok_or(io::ErrorKind::NotFound)?;
-        process::kill_process_group(pid, Signal::KILL)?;
-        Ok(())
-    }
+    Root::group(cmd, stdio)
 }
 use rustix::process::{WaitOptions, waitpid};
 use std::{
