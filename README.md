@@ -38,26 +38,6 @@ service and requires explicit cleanup by the witness.
 systemd-run --user --pipe --wait --collect --working-directory="$PWD" -p Delegate=yes -p RuntimeMaxSec=45s --setenv=PATH="$PATH" "$(command -v cargo)" test --offline --locked --test custody -- --delegated
 ```
 
-### Linux user-service custody check
-
-From `native` in a systemd user session with cgroup v2, run the optional
-[service witness](native/tests/custody/service.py) with Python 3.11+ and
-the distribution's python3-dbus. The witness passes three separate pipe
-descriptors to a transient service. It verifies delegation before releasing
-the workload, disconnects from D-Bus and kills only the guardian. The user
-manager must clean up a descendant that escaped the process group. This check
-also requires rejection on missing delegation and on requester EOF at startup.
-
-```sh
-set -eo pipefail
-exe=$(cargo test --locked --no-run --test custody --message-format=json | python3 -c 'import sys,json; print(next(r["executable"] for r in map(json.loads,sys.stdin) if r.get("executable")))')
-python3 -I tests/custody/service.py "$exe"
-```
-
-The Python requester is test-only. The service profile needs a living user
-manager. Ordinary group mode supplies no equivalent guardian-loss guarantee.
-
-
 ### Run the transport checks
 
 Use Rust 1.98.0 and Elixir 1.20.5 compiled for OTP 29 with OTP 29.1.2.
