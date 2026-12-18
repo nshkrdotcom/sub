@@ -19,7 +19,7 @@ fn check(ok: i32) -> io::Result<()> {
 pub(super) fn launch(mode: &str, stdio: [File; 3]) -> io::Result<Root> {
     let mut command = windows_spawn::Command::new(super::image(mode)?);
     command.arg(mode);
-    if mode == "flood" {
+    if matches!(mode, "flood" | "force") {
         command
             .args(["", "two words", "a\"b\\", "\u{3bb}"])
             .env("SUB_LAUNCH_TEST", "x=y");

@@ -1,31 +1,22 @@
 use rustix::process::{self, Pid, Signal};
-use std::{env, fs::File, io, os::unix::process::CommandExt};
+use std::{env, fs::File, io};
 use tokio::process::Command;
 
 use sub_native::linux::Root;
 pub(super) fn launch(mode: &str, stdio: [File; 3]) -> io::Result<Root> {
     let mut cmd = Command::new(super::image(mode)?);
     cmd.arg(mode);
-    let membership = if mode == "tree" && env::args().nth(2).as_deref() == Some("delegated") {
+    if mode == "invalid" {
+        return Root::delegated(cmd, stdio, &File::open(".")?);
+    }
+    if mode == "tree" && env::args().nth(2).as_deref() == Some("delegated") {
         let parent = process::getppid().ok_or(io::ErrorKind::NotFound)?;
-        Some(
-            File::options()
-                .write(true)
-                .open(leaf_path(parent)?.join("cgroup.procs"))?,
-        )
-    } else {
-        None
-    };
-    if let Some(fd) = membership {
-        // SAFETY: only a direct write to the pinned membership file before exec.
-        unsafe {
-            cmd.as_std_mut().pre_exec(move || {
-                if rustix::io::write(&fd, b"0")? != 1 {
-                    return Err(rustix::io::Errno::IO.into());
-                }
-                Ok(())
-            });
-        }
+        return Root::delegated(cmd, stdio, &File::open(leaf_path(parent)?)?);
+    }
+    if mode == "force" {
+        let path = leaf_path(process::getpid())?;
+        fs::create_dir(&path)?;
+        return Root::delegated(cmd, stdio, &File::open(path)?);
     }
     Root::group(cmd, stdio)
 }
@@ -116,7 +107,11 @@ pub(super) fn cleanup(root: u32, child: u32, leaf: Option<PathBuf>) -> io::Resul
     }
     Ok(())
 }
-pub(super) fn reap_tail(id: u32) -> io::Result<()> {
+pub(super) fn reap_tail(id: u32, forced: bool) -> io::Result<()> {
+    if forced {
+        reap(Pid::from_raw(id as i32).unwrap())?;
+        return Ok(());
+    }
     let (_, status) = waitpid(
         Some(Pid::from_raw(id as i32).unwrap()),
         WaitOptions::empty(),
@@ -124,4 +119,8 @@ pub(super) fn reap_tail(id: u32) -> io::Result<()> {
     .unwrap();
     assert_eq!(status.exit_status(), Some(0));
     Ok(())
+}
+
+pub(super) fn remove_leaf() -> io::Result<()> {
+    fs::remove_dir(leaf_path(process::getpid())?)
 }

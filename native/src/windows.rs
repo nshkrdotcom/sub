@@ -1,5 +1,6 @@
 //! One private, kill-on-close Job per launch. Root exit leaves descendants alone
 //! until the owner terminates the Job or drops the last handle.
+use crate::lifecycle::Population;
 use std::{
     fs::File,
     io,
@@ -9,7 +10,13 @@ use std::{
 };
 use tokio::sync::Notify;
 use windows_spawn::{AsPseudoConsole, Child, Command, Job, SpawnOptions};
-use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::System::{
+    JobObjects::{
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+        QueryInformationJobObject,
+    },
+    Threading::*,
+};
 
 struct Watch {
     wait: PTP_WAIT,
@@ -92,6 +99,28 @@ impl Root {
         self.watch.ready.notified().await;
         // Only a signalled process can trigger this one-shot callback.
         self.process.wait()
+    }
+
+    pub(crate) fn population(&self) -> io::Result<Population> {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the Job is live and the output size and type match the information class.
+        if unsafe {
+            QueryInformationJobObject(
+                self.job().as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                std::mem::size_of_val(&info) as u32,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(if info.ActiveProcesses == 0 {
+            Population::Empty
+        } else {
+            Population::Populated
+        })
     }
 
     /// Request termination of the whole Job. Success does not establish emptiness.

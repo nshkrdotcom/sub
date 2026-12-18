@@ -6,7 +6,10 @@ use std::{
     io::{self, Read, Write},
     time::{Duration, Instant},
 };
-use sub_native::lifecycle::{Event, Execution, Stop};
+use sub_native::{
+    drain::{Drain, drain_until},
+    lifecycle::{Event, Execution, Population, Stop},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
@@ -89,6 +92,10 @@ fn child(mode: &str) -> E {
         std::process::exit(if mode == "code" { 124 } else { 0 });
     }
     if mode == "tail" {
+        #[cfg(target_os = "linux")]
+        if env::args().nth(2).as_deref() == Some("force") {
+            rustix::process::setsid()?;
+        }
         io::stdout().write_all(&std::process::id().to_le_bytes())?;
         io::stdout().flush()?;
         let mut token = [0];
@@ -106,7 +113,7 @@ fn child(mode: &str) -> E {
         } else {
             std::thread::sleep(Duration::from_secs(8));
         }
-    } else if mode == "flood" {
+    } else if matches!(mode, "flood" | "force") {
         #[cfg(windows)]
         {
             assert!(
@@ -123,7 +130,7 @@ fn child(mode: &str) -> E {
         assert!(bytes.iter().all(|b| *b == 3));
         // Deliberate orphan. The independent subreaper or Job owns its remaining lifetime.
         let _tail = std::process::Command::new(env::current_exe()?)
-            .arg("tail")
+            .args(["tail", mode])
             .spawn()?;
         std::process::exit(0);
     } else {
@@ -141,6 +148,11 @@ async fn exercise(mode: &str) -> E {
     let (mut sentinel, extra) = output().await?;
     #[cfg(windows)]
     windows::inherit(&extra)?;
+    #[cfg(target_os = "linux")]
+    if mode == "invalid" {
+        assert!(matches!(launch(mode,[r,w,e]),Err(e) if e.kind()==io::ErrorKind::Unsupported));
+        return Ok(());
+    }
     if mode == "missing" {
         assert!(launch(mode, [r, w, e]).is_err());
         assert_eq!(out.read(&mut [0; 1]).await?, 0);
@@ -192,7 +204,7 @@ async fn exercise(mode: &str) -> E {
         };
         assert!(status.success());
         assert_eq!(stop, Some(reason));
-    } else if mode == "flood" {
+    } else if matches!(mode, "flood" | "force") {
         let mut a = vec![0; 16 * BLOCK];
         let mut b = vec![0; 16 * BLOCK];
         let feed = async {
@@ -220,24 +232,56 @@ async fn exercise(mode: &str) -> E {
         let tail = out.read_u32_le().await?;
         #[cfg(windows)]
         let witness = windows::observe(tail)?;
-        let deadline = tokio::time::Instant::now() + WAIT;
-        assert!(
-            tokio::time::timeout_at(deadline, out.read_u8())
-                .await
-                .is_err()
+        let forced = mode == "force";
+        let verified = cfg!(windows) || forced;
+        assert_eq!(
+            child.population()?,
+            if verified {
+                Population::Populated
+            } else {
+                Population::Unverified
+            }
         );
+        let mut buf = Vec::with_capacity(2);
+        let deadline = tokio::time::Instant::now() + WAIT;
+        assert_eq!(
+            drain_until(&mut out, &mut buf, deadline).await?,
+            Drain::Expired
+        );
+        assert!(buf.is_empty());
         assert!(start.elapsed() > elapsed);
         for late in [Stop::Cancel, Stop::TotalDeadline] {
             assert_eq!(child.next(ready(late)).await?, exit);
         }
-        input.write_u8(42).await?;
-        assert_eq!(out.read_u8().await?, b'!');
+        if forced {
+            child.terminate()?;
+        } else {
+            input.write_u8(42).await?;
+        }
+        // Separate teardown observation. EOF here cannot erase the drain expiry.
+        let until = tokio::time::Instant::now() + Duration::from_secs(2);
+        assert_eq!(drain_until(&mut out, &mut buf, until).await?, Drain::Eof);
+        assert_eq!(buf.as_slice(), if forced { &b""[..] } else { b"!" });
         #[cfg(windows)]
         windows::wait(&[witness])?;
         #[cfg(target_os = "linux")]
-        linux::reap_tail(tail)?;
-        assert_eq!(out.read(&mut [0; 1]).await?, 0);
-        println!("1 MiB per stream verified; root observed before descendant reply and EOF");
+        linux::reap_tail(tail, forced)?;
+        assert_eq!(
+            child.population()?,
+            if verified {
+                Population::Empty
+            } else {
+                Population::Unverified
+            }
+        );
+        assert_eq!(child.current(), Some(exit));
+        #[cfg(target_os = "linux")]
+        if forced {
+            linux::remove_leaf()?;
+            assert!(child.population().is_err());
+            assert_eq!(child.current(), Some(exit));
+        }
+        println!("1 MiB per stream, drain expiry then EOF, forced={forced}, verified={verified}");
     } else {
         assert_eq!(out.read_u8().await?, b'!');
         assert!(timeout(WAIT, child.next(pending())).await.is_err());
@@ -342,7 +386,7 @@ async fn owner() -> E {
 fn main() -> E {
     let arg = env::args().nth(1);
     match arg.as_deref() {
-        Some("gate" | "idle" | "code" | "tail" | "leaf" | "tree" | "stall" | "flood") => {
+        Some("gate" | "idle" | "code" | "tail" | "leaf" | "tree" | "stall" | "flood" | "force") => {
             return child(&arg.unwrap());
         }
         Some("owner") => (),
@@ -354,6 +398,11 @@ fn main() -> E {
         .block_on(async {
             if arg.as_deref() == Some("owner") {
                 return timeout(Duration::from_secs(6), owner()).await?;
+            }
+            #[cfg(target_os = "linux")]
+            exercise("invalid").await?;
+            if cfg!(windows) || arg.as_deref() == Some("--delegated") {
+                timeout(Duration::from_secs(5), exercise("force")).await??;
             }
             for mode in ["missing", "gate", "idle", "code", "flood", "stall"] {
                 timeout(Duration::from_secs(5), exercise(mode)).await??;

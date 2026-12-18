@@ -71,3 +71,42 @@ fn stalled_write_retains_exact_progress() -> io::Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn drain_preserves_progress_and_never_grows_credit() -> io::Result<()> {
+    use crate::drain::{Drain, drain_until};
+    use futures_util::FutureExt;
+    use tokio::time::Instant;
+    run(async {
+        let (mut peer, mut reader) = duplex(16);
+        let mut out = Vec::with_capacity(4);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        peer.write_all(b"ab").await?;
+        assert!(
+            drain_until(&mut reader, &mut out, deadline)
+                .now_or_never()
+                .is_none()
+        );
+        assert_eq!(out, b"ab");
+        peer.write_all(b"cde").await?;
+        drop(peer);
+        assert_eq!(
+            drain_until(&mut reader, &mut out, Instant::now()).await?,
+            Drain::Expired
+        );
+        assert_eq!(out, b"ab");
+        assert_eq!(
+            drain_until(&mut reader, &mut out, deadline).await?,
+            Drain::Full
+        );
+        assert_eq!(out, b"abcd");
+        assert_eq!(out.capacity(), 4);
+        out.clear();
+        assert_eq!(
+            drain_until(&mut reader, &mut out, deadline).await?,
+            Drain::Eof
+        );
+        assert_eq!(out, b"e");
+        Ok(())
+    })
+}

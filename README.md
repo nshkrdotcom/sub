@@ -22,6 +22,13 @@ of native status. An observed exit freezes execution time even while a
 descendant holds output open. The caller controls grace, force and drain.
 Root exit alone cannot establish containment cleanup or final publication.
 
+The [drain operation](native/src/drain.rs) appends to preallocated storage
+until EOF, buffer exhaustion or an absolute deadline. Completed reads survive
+cancellation. Check population independently through the owned Windows Job
+or a fresh, exclusively delegated Linux cgroup v2 directory. An ordinary
+process group reports unverified population. The caller retains custody
+while cleanup remains uncertain.
+
 The [native package](native) wraps inherited pipe handles with Tokio and
 frames binary packets with tokio-util. The [OTP example](native/examples/beam.exs)
 starts real helper processes, verifies exact packet contents and checks shutdown.
@@ -35,7 +42,7 @@ It launches only itself. An independent witness kills the launcher and observes
 the root and descendant. Windows uses a kill-on-close Job. Linux uses a parent
 death signal for the root. The witness must clean up surviving descendants.
 The target also tests real pipe saturation, launch rejection and a descendant
-that replies after root exit. This branch exposes no workload API.
+that replies after root exit. No Elixir workload API is wired up yet.
 
 For the separate Linux cgroup v2 case, run from native in a systemd user session
 with delegation enabled. This creates a fresh child cgroup inside a transient

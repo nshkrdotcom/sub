@@ -28,6 +28,14 @@ pub enum Event {
     },
 }
 
+/// A snapshot of the owned Job or delegated subtree, independent of root and EOF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Population {
+    Empty,
+    Populated,
+    Unverified,
+}
+
 pub struct Execution {
     root: Root,
     started: Instant,
@@ -81,6 +89,11 @@ impl Execution {
         };
         self.event = Some(exit);
         Ok(exit)
+    }
+
+    /// Query again after force. An observation error leaves custody unchanged.
+    pub fn population(&self) -> io::Result<Population> {
+        self.root.population()
     }
 
     /// Failure to force the workload leaves the stop decision and custody intact.
