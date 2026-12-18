@@ -86,6 +86,7 @@ pub mod drain;
 pub mod lifecycle;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod retention;
 #[cfg(windows)]
 pub mod windows;
 
