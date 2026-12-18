@@ -104,3 +104,140 @@ impl Execution {
         self.root.terminate()
     }
 }
+
+// Cleanup is independent of the execution decision and drain. Only native
+// evidence can confirm it. A budget expiry publishes uncertainty, not a new
+// force attempt or permission to release the original custody object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CleanupState {
+    Pending,
+    ObservationFailed,
+    TimedOut,
+    UnverifiedGroup,
+    Confirmed,
+}
+
+pub(crate) struct Cleanup {
+    deadline: tokio::time::Instant,
+    next: Option<tokio::time::Instant>,
+    state: CleanupState,
+    force_failed: bool,
+}
+
+impl Cleanup {
+    pub(crate) fn new(now: tokio::time::Instant, budget: Duration) -> Self {
+        Self {
+            deadline: now + budget,
+            next: Some(now),
+            state: CleanupState::Pending,
+            force_failed: false,
+        }
+    }
+    pub(crate) fn force_failed(&mut self) {
+        self.force_failed = true;
+    }
+    pub(crate) fn state(&self) -> CleanupState {
+        self.state
+    }
+    pub(crate) fn next_probe(&self) -> Option<tokio::time::Instant> {
+        self.next
+    }
+    pub(crate) fn observe(
+        &mut self,
+        now: tokio::time::Instant,
+        root_observed: bool,
+        population: io::Result<Population>,
+        root_failed: bool,
+    ) {
+        if self.next.is_none() {
+            return;
+        }
+        self.state = match population {
+            Ok(Population::Empty) if root_observed => CleanupState::Confirmed,
+            Ok(Population::Unverified) if root_observed => CleanupState::UnverifiedGroup,
+            _ if self.state != CleanupState::Pending => self.state,
+            Err(_) => CleanupState::ObservationFailed,
+            _ if root_failed || self.force_failed => CleanupState::ObservationFailed,
+            _ if now >= self.deadline => CleanupState::TimedOut,
+            _ => CleanupState::Pending,
+        };
+        self.next = match self.state {
+            CleanupState::Confirmed | CleanupState::UnverifiedGroup => None,
+            CleanupState::Pending => Some((now + Duration::from_millis(10)).min(self.deadline)),
+            _ => Some(now + Duration::from_secs(1)),
+        };
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    #[test]
+    fn cleanup_budget_does_not_release_custody_or_reset_on_observation() {
+        let t = Instant::now();
+        let end = t + Duration::from_millis(50);
+        let mut c = Cleanup::new(t, Duration::from_millis(50));
+        c.observe(t, false, Ok(Population::Empty), false);
+        assert_eq!(c.state(), CleanupState::Pending);
+        c.observe(
+            end - Duration::from_millis(1),
+            true,
+            Ok(Population::Populated),
+            false,
+        );
+        assert_eq!(c.next_probe(), Some(end));
+        c.observe(end, true, Ok(Population::Populated), false);
+        assert_eq!(c.state(), CleanupState::TimedOut);
+        assert_eq!(c.next_probe(), Some(end + Duration::from_secs(1)));
+        c.observe(
+            end + Duration::from_secs(1),
+            true,
+            Err(io::Error::other("injected")),
+            false,
+        );
+        assert_eq!(c.state(), CleanupState::TimedOut);
+        c.observe(
+            end + Duration::from_secs(2),
+            true,
+            Ok(Population::Empty),
+            false,
+        );
+        assert_eq!(c.state(), CleanupState::Confirmed);
+        assert_eq!(c.next_probe(), None);
+        c.observe(
+            end + Duration::from_secs(3),
+            true,
+            Ok(Population::Populated),
+            false,
+        );
+        assert_eq!(c.state(), CleanupState::Confirmed);
+    }
+
+    #[test]
+    fn force_failure_and_missing_root_are_not_confirmation() {
+        let t = Instant::now();
+        let mut c = Cleanup::new(t, Duration::from_secs(5));
+        c.force_failed();
+        c.observe(t, false, Ok(Population::Empty), false);
+        assert_eq!(c.state(), CleanupState::ObservationFailed);
+        assert!(c.next_probe().is_some());
+        c.observe(
+            t + Duration::from_secs(1),
+            true,
+            Ok(Population::Empty),
+            false,
+        );
+        assert_eq!(c.state(), CleanupState::Confirmed);
+    }
+
+    #[test]
+    fn group_without_proof_never_confirms() {
+        let t = Instant::now();
+        let mut c = Cleanup::new(t, Duration::from_secs(5));
+        c.observe(t, true, Ok(Population::Unverified), false);
+        assert_eq!(c.state(), CleanupState::UnverifiedGroup);
+        assert_eq!(c.next_probe(), None);
+    }
+}

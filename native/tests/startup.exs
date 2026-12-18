@@ -65,6 +65,7 @@ defmodule NativeStartupTest do
       drop_oldest(helper, fixture, dir, owner, identity)
       saturated_cancel(helper, fixture, dir, owner, identity)
       quota_stop(helper, fixture, dir, owner, identity)
+      total_deadline(helper, fixture, dir, owner, identity)
     after
       File.rm_rf!(dir)
     end
@@ -551,6 +552,25 @@ defmodule NativeStartupTest do
       Process.sleep(5)
       snapshots_until(p, req + 1, predicate, deadline)
     end
+  end
+
+  defp total_deadline(helper, fixture, dir, owner, identity) do
+    marker = Path.join(dir, "deadline")
+
+    attached(helper, owner, identity, fn p ->
+      profile = %{spec(fixture, dir, marker) | deadline_ms: 400}
+      send_frame(p, :start, 2, 1, start(profile))
+      %{"pid" => pid} = ok(p, 2)
+      ^pid = marker_pid(marker)
+      {snap, req} = snapshots_until(p, 3, fn s -> s["phase"] == "finalized" end)
+      %{"final" => %{"termination_reason" => "deadline"} = final, "cleanup" => cleanup} = snap
+      expected_cleanup(cleanup)
+      send_frame(p, :cancel, req, 1, @cancel)
+      %{"final" => ^final} = ok(p, req)
+      absent(helper, pid)
+    end)
+
+    IO.puts("LIFECYCLE total deadline forces once and late cancel cannot change the final result")
   end
 
   defp ready(p, acc) do

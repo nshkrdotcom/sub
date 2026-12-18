@@ -27,9 +27,10 @@ defmodule NativeSessionTest do
       duplex(fixture, dir)
       saturated_cancel(fixture, dir)
       descendant(fixture, dir)
+      deadline(fixture, dir)
       artifact_rejection(dir)
       files = File.ls!(dir) |> Enum.sort()
-      ["cancel", "descendant", "descendant.descendant", "duplex"] = files
+      ["cancel", "deadline", "descendant", "descendant.descendant", "duplex"] = files
       IO.puts("SESSION direct workload directory contains only independent witness markers")
     after
       :ok = Application.stop(:sub)
@@ -143,7 +144,8 @@ defmodule NativeSessionTest do
       spawn!(fixture, dir, "descendant", "descendant",
         stdin: :closed,
         stderr: :discard,
-        drain_timeout_ms: 100
+        deadline_ms: 1500,
+        drain_timeout_ms: 1800
       )
 
     {:ok, @exit} = Sub.wait(h, scope: :root, timeout: 10_000)
@@ -166,6 +168,18 @@ defmodule NativeSessionTest do
     IO.puts(
       "SESSION root exit with real descendant holding output; native root cause remains natural"
     )
+  end
+
+  defp deadline(fixture, dir) do
+    h = spawn!(fixture, dir, "hold", "deadline", deadline_ms: 500, stdin: :closed)
+    {:error, %Error{code: :timeout}} = Sub.wait(h, timeout: 10)
+
+    {:ok, %Result{termination_reason: :deadline} = result} = Sub.wait(h, timeout: 10_000)
+    check_cleanup(result.cleanup)
+    {:ok, _} = Sub.cancel(h)
+    {:ok, ^result} = Sub.wait(h)
+    forget(h)
+    IO.puts("SESSION passive wait timeout, independent total deadline and immutable result")
   end
 
   defp artifact_rejection(dir) do
