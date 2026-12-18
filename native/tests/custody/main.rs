@@ -14,9 +14,9 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "linux")]
-use linux::Root;
+use linux::launch;
 #[cfg(windows)]
-use windows::Root;
+use windows::launch;
 type E = io::Result<()>;
 const WAIT: Duration = Duration::from_millis(100);
 const BLOCK: usize = 64 * 1024;
@@ -99,6 +99,15 @@ fn child(mode: &str) -> E {
             std::thread::sleep(Duration::from_secs(8));
         }
     } else if mode == "flood" {
+        #[cfg(windows)]
+        {
+            assert!(
+                env::args()
+                    .skip(2)
+                    .eq(["", "two words", "a\"b\\", "\u{3bb}"])
+            );
+            assert_eq!(env::var("SUB_LAUNCH_TEST").unwrap(), "x=y");
+        }
         io::stdout().write_all(&vec![1; 16 * BLOCK])?;
         io::stderr().write_all(&vec![2; 16 * BLOCK])?;
         let mut bytes = vec![0; 16 * BLOCK];
@@ -125,12 +134,12 @@ async fn exercise(mode: &str) -> E {
     #[cfg(windows)]
     windows::inherit(&extra)?;
     if mode == "missing" {
-        assert!(Root::launch(mode, [r, w, e]).is_err());
+        assert!(launch(mode, [r, w, e]).is_err());
         assert_eq!(out.read(&mut [0; 1]).await?, 0);
         assert_eq!(err.read(&mut [0; 1]).await?, 0);
         return Ok(());
     }
-    let mut child = Root::launch(mode, [r, w, e])?;
+    let mut child = launch(mode, [r, w, e])?;
     #[cfg(windows)]
     {
         drop(extra);
@@ -148,7 +157,7 @@ async fn exercise(mode: &str) -> E {
         try_join3(feed, out.read_exact(&mut a), err.read_exact(&mut b)).await?;
         assert!(a.iter().all(|b| *b == 1) && b.iter().all(|b| *b == 2));
         println!("exchange complete");
-        assert!(child.success().await?);
+        assert!(child.wait().await?.success());
         let tail = out.read_u32_le().await?;
         #[cfg(windows)]
         let witness = windows::observe(tail)?;
@@ -163,7 +172,7 @@ async fn exercise(mode: &str) -> E {
         println!("1 MiB per stream verified; root observed before descendant reply and EOF");
     } else {
         assert_eq!(out.read_u8().await?, b'!');
-        assert!(timeout(WAIT, child.success()).await.is_err());
+        assert!(timeout(WAIT, child.wait()).await.is_err());
         let mut count = 0;
         let fill = async {
             for _ in 0..256 {
@@ -189,7 +198,9 @@ async fn exercise(mode: &str) -> E {
         assert!(a.is_err() && b.is_err() && c.is_err());
         assert!(count < 256);
         child.terminate()?;
-        assert!(!child.success().await?);
+        let status = child.wait().await?;
+        assert!(!status.success());
+        assert_eq!(child.wait().await?, status);
 
         println!(
             "blocked stdin after {count} accepted chunks, both reads idle; timer and root kill/wait progressed"
@@ -231,12 +242,12 @@ async fn owner() -> E {
     let (_input, r) = input().await?;
     let (mut out, w) = output().await?;
     let (_err, e) = output().await?;
-    let mut tree = Root::launch("tree", [r, w, e])?;
+    let mut tree = launch("tree", [r, w, e])?;
     let mut data = [0; 8];
     out.read_exact(&mut data).await?;
     io::stdout().write_all(&data)?;
     io::stdout().flush()?;
-    tree.success().await?;
+    tree.wait().await?;
     Err(io::Error::other("owner survived the witness"))
 }
 fn main() -> E {

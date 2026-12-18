@@ -10,9 +10,11 @@
 
 ## Native reboot branch
 
-This branch builds a standalone OTP packet transport. It cannot launch or
-recover a workload yet. The Elixir applications and consumer describe the
-target contract. Use main for the complete pre-reboot system. Do not use
+This branch builds an OTP packet transport and a Windows launch library.
+The library uses one kill-on-close Job for either three supplied pipes or
+a caller-owned ConPTY. Waiting for the root preserves its exit status and
+leaves descendants under Job control. The Elixir applications and consumer
+describe the target contract. Use main for the pre-reboot system. Do not use
 old installed helpers to qualify this branch.
 
 The [native package](native) wraps inherited pipe handles with Tokio and

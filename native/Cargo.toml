@@ -12,7 +12,9 @@ tokio = { version = "1.54.2", features = ["net", "rt"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-spawn = "=0.1.0"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Threading"] }
+tokio = { version = "1.54.2", features = ["sync"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["time", "io-util"] }
@@ -23,8 +25,7 @@ path = "tests/custody/main.rs"
 harness = false
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_Security"] }
-tokio = { version = "1.54.2", features = ["sync"] }
+windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_System_Pipes"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "1.1", features = ["process"] }
