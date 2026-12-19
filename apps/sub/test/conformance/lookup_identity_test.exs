@@ -87,6 +87,97 @@ defmodule Sub.LookupIdentityTest do
     end)
   end
 
+  test "private option rejection precedes reservation, START and takeover" do
+    ns = Sub.TestFixture.private_dir!()
+    dir = Sub.TestFixture.private_dir!()
+    id = fresh()
+    marker = Path.join(dir, "root")
+    op = fresh()
+    opts = options(id, dir)
+
+    plan = fn opts ->
+      Runtime.plan_independent(ns, Sub.TestFixture.path(), ["dialogue", marker], opts, op, 15_000)
+    end
+
+    initial = Enum.sort(File.ls!(ns))
+
+    for extra <- [
+          [owner: self()],
+          [owner_death: :detach],
+          [transport: :port],
+          [timeout: 1000],
+          [unknown: true],
+          [session_id: fresh()]
+        ] do
+      assert {:error, %Error{code: :invalid_spec, stage: :validation}} = plan.(opts ++ extra)
+    end
+
+    assert Enum.sort(File.ls!(ns)) == initial
+    assert {:ok, anchor, raw} = plan.(opts)
+    h = anchor.handle
+    key = {h.namespace, id}
+    reservation = Path.join(ns, Base.encode16(id, case: :lower))
+
+    invalid = [
+      [owner: self()],
+      [unknown: true],
+      [timeout: 1000, timeout: 2000],
+      [timeout: 0],
+      [timeout: 60_001],
+      [:timeout],
+      nil
+    ]
+
+    for bad <- invalid do
+      assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
+               Runtime.prepare_independent(anchor, bad)
+
+      assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
+               Runtime.connect_independent(anchor, bad)
+
+      assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
+               Runtime.reconnect_independent(anchor, bad)
+    end
+
+    refute File.exists?(reservation)
+    assert Registry.lookup(@registry, key) == []
+    assert {:ok, ^anchor} = Runtime.prepare_independent(anchor, timeout: 10_000)
+    assert {:ok, ^h} = Runtime.connect_independent(anchor, timeout: 10_000)
+
+    try do
+      for bad <- invalid do
+        assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
+                 Runtime.start_independent(h, raw, bad)
+
+        assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
+                 Runtime.reconcile_start(h, bad)
+      end
+
+      assert %Status{phase: :prepared, pid: nil, attachment_epoch: 1} = status(h)
+      refute File.exists?(marker)
+
+      assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
+               Runtime.start_independent(h, raw, timeout: 10_000)
+
+      Sub.TestFixture.witness(marker, pid, id)
+      assert :ok = Runtime.disconnect_independent(h)
+      await(fn -> Registry.lookup(@registry, key) == [] end)
+
+      for bad <- invalid do
+        assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
+                 Runtime.reconnect_independent(anchor, bad)
+      end
+
+      assert Registry.lookup(@registry, key) == []
+      assert {:ok, ^h} = Runtime.reconnect_independent(anchor, timeout: 10_000)
+      assert %Status{phase: :running, pid: ^pid, attachment_epoch: 2} = status(h)
+      Sub.TestFixture.witness(marker, pid, id)
+      assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+    after
+      retire(h)
+    end
+  end
+
   test "mixed live workloads stay isolated in both creation orders" do
     for order <- [:direct_first, :private_first] do
       id = fresh()

@@ -38,7 +38,6 @@ defmodule Sub.Runtime.Independent do
   defp context do
     %{
       lifetime: :independent,
-      owner: self(),
       id: nil,
       cwd: File.cwd!(),
       env: System.get_env(),

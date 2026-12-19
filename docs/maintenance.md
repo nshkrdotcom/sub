@@ -125,6 +125,16 @@ caller must persist the complete returned anchor before preparing. A plan is
 admissible only during that generation; a session ID can be reserved at most
 once in it. Public direct handles and selection are unchanged.
 
+Private planning accepts only the workload specification, not a local owner,
+owner-death policy, transport selection or request timeout. Local ownership is
+adopted from the connection or reconnection caller; private owner death detaches.
+A plan and its recovery anchor do not carry a BEAM PID. Private prepare,
+connect, reconnect, START and START reconciliation accept only an optional
+`timeout` keyword (1 through 60,000 ms). Unknown or duplicate keywords are
+rejected as `invalid_spec` at validation before native or local session effects.
+Direct spawn keeps its owner, owner-death, transport and timeout options, but
+duplicate spawn keywords are invalid rather than silently selecting one value.
+
 At most 256 records, 32 resident reservations and 2 GiB of retained-byte
 reservation are admitted in a generation. To continue beyond the record
 ceiling, the private controller explicitly calls

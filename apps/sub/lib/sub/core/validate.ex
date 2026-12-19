@@ -2,13 +2,17 @@ defmodule Sub.Core.Validate do
   @moduledoc false
   alias Sub.Contract.{Error, SpawnSpec}
 
-  @options ~w(session_id cwd env env_mode launcher stdin stdout stderr owner owner_death containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output transport required_capabilities timeout)a
+  @common_options ~w(session_id cwd env env_mode launcher stdin stdout stderr containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output required_capabilities)a
+  @direct_options @common_options ++ ~w(owner owner_death transport timeout)a
   def validate(executable, args, opts, ctx) do
     lifetime = Map.get(ctx, :lifetime, :terminate_on_vm_exit)
+    keys = if lifetime == :independent, do: @common_options, else: @direct_options
+    owner = if lifetime == :independent, do: nil, else: ctx.owner
 
     with true <- lifetime in [:terminate_on_vm_exit, :independent],
-         true <- Keyword.keyword?(opts),
-         true <- Enum.all?(Keyword.keys(opts), &(&1 in @options)),
+         true <- Keyword.keyword?(opts) and length(opts) <= length(keys),
+         true <- Enum.uniq(Keyword.keys(opts)) == Keyword.keys(opts),
+         true <- Enum.all?(Keyword.keys(opts), &(&1 in keys)),
          true <-
            text?(executable) and executable != "" and is_list(args) and length(args) <= 4096 and
              Enum.all?(args, &text?/1),
@@ -48,8 +52,8 @@ defmodule Sub.Core.Validate do
            is_nil(Keyword.get(opts, :session_id)) or
              match?(<<_::128>>, Keyword.get(opts, :session_id)),
          true <-
-           is_pid(Keyword.get(opts, :owner, ctx.owner)) or
-             is_nil(Keyword.get(opts, :owner, ctx.owner)),
+           is_pid(Keyword.get(opts, :owner, owner)) or
+             is_nil(Keyword.get(opts, :owner, owner)),
          {:ok, required} <- required_capabilities(Keyword.get(opts, :required_capabilities, [])),
          true <- independent_policy?(lifetime, opts, deadline, output, required) do
       native =
@@ -74,7 +78,7 @@ defmodule Sub.Core.Validate do
          %SpawnSpec{
            session_id: compact(Keyword.get(opts, :session_id, ctx.id) || ctx.id),
            lifetime: lifetime,
-           owner: Keyword.get(opts, :owner, ctx.owner),
+           owner: Keyword.get(opts, :owner, owner),
            owner_death: owner_death,
            native: native
          }, digest}

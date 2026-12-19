@@ -64,7 +64,7 @@ defmodule Sub.Runtime do
     do: Transport.retire_independent_namespace(path, incarnation)
 
   def prepare_independent(anchor, opts \\ []) do
-    with true <- RecoveryAnchor.valid?(anchor), {:ok, timeout} <- timeout(opts) do
+    with true <- RecoveryAnchor.valid?(anchor), {:ok, timeout} <- independent_timeout(opts) do
       Namespace.with_start(fn _ -> Transport.prepare_independent(anchor, timeout) end)
     else
       {:error, _} = e -> e
@@ -76,12 +76,12 @@ defmodule Sub.Runtime do
   def reconnect_independent(anchor, opts \\ []), do: independent_connect(anchor, :recover, opts)
 
   def start_independent(handle, raw, opts \\ []) do
-    with {:ok, timeout} <- timeout(opts),
+    with {:ok, timeout} <- independent_timeout(opts),
          do: independent_operation(handle, {:independent_start, raw}, timeout)
   end
 
   def reconcile_start(handle, opts \\ []) do
-    with {:ok, timeout} <- timeout(opts),
+    with {:ok, timeout} <- independent_timeout(opts),
          do: independent_operation(handle, :reconcile_start, timeout)
   end
 
@@ -120,7 +120,7 @@ defmodule Sub.Runtime do
   def disconnect_independent(handle), do: call(handle, :disconnect_independent)
 
   defp independent_connect(anchor, mode, opts) do
-    with true <- RecoveryAnchor.valid?(anchor), {:ok, timeout} <- timeout(opts) do
+    with true <- RecoveryAnchor.valid?(anchor), {:ok, timeout} <- independent_timeout(opts) do
       h = anchor.handle
       deadline = System.monotonic_time(:millisecond) + timeout
 
@@ -288,6 +288,12 @@ defmodule Sub.Runtime do
   end
 
   def monitor_call(_, _), do: {:error, Error.new(:invalid_spec, :monitor)}
+
+  # Only a request budget is meaningful here. Ownership is adopted from
+  # the connection caller; none of these operations accepts spawn options.
+  defp independent_timeout([]), do: timeout([])
+  defp independent_timeout([timeout: _] = opts), do: timeout(opts)
+  defp independent_timeout(_), do: {:error, Error.new(:invalid_spec, :validation)}
 
   def timeout(opts) when is_list(opts) do
     t = if Keyword.keyword?(opts), do: Keyword.get(opts, :timeout, @timeout)

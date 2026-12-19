@@ -60,7 +60,17 @@ defmodule Sub.IndependentTest do
 
   test "private policy requires finite explicit retention and leaves direct defaults alone" do
     ctx = %{id: @h.id, owner: self(), cwd: "/tmp", env: %{}, windows: false, transport: :port}
-    assert {:ok, %{lifetime: :terminate_on_vm_exit}, _} = Core.validate("/bin/echo", [], [], ctx)
+
+    assert {:ok, %{lifetime: :terminate_on_vm_exit, owner: owner}, _} =
+             Core.validate("/bin/echo", [], [], ctx)
+
+    assert owner == self()
+
+    assert {:ok, %{owner: nil, owner_death: :detach}, _} =
+             Core.validate("/bin/echo", [], [owner: nil, owner_death: :detach], ctx)
+
+    assert {:error, %Error{code: :invalid_spec}} =
+             Core.validate("/bin/echo", [], [deadline_ms: 1000, deadline_ms: 2000], ctx)
 
     assert {:error, %Error{code: :invalid_spec}} =
              Core.validate("/bin/echo", [], [lifetime: :independent], ctx)
@@ -75,11 +85,32 @@ defmodule Sub.IndependentTest do
       output: %{bytes: 65536, overflow: :block, retention_ms: 4000}
     ]
 
-    assert {:ok, %{lifetime: :independent, owner_death: :detach}, _} =
+    assert {:ok, %{lifetime: :independent, owner: nil, owner_death: :detach}, _} =
              Core.validate("/bin/echo", [], opts, ctx)
 
-    assert {:error, _} =
-             Core.validate("/bin/echo", [], Keyword.put(opts, :owner_death, :terminate), ctx)
+    for extra <- [
+          [owner: self()],
+          [owner: nil],
+          [owner_death: :detach],
+          [owner_death: :terminate],
+          [transport: :port],
+          [timeout: 1000],
+          [unknown: true],
+          [deadline_ms: 1000]
+        ] do
+      assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
+               Core.validate("/bin/echo", [], opts ++ extra, ctx)
+    end
+  end
+
+  test "private connections adopt the connection caller rather than a planning owner" do
+    caller = self()
+
+    for mode <- [:initial, :recover] do
+      {s, effects} = cmd(new(), {:independent_connect, mode})
+      assert %{pid: ^caller, token: token} = s.owner
+      assert {:watch_owner, caller, token} in effects
+    end
   end
 
   test "recovery never issues START, including a prepared snapshot" do
