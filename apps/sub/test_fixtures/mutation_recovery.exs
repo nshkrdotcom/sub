@@ -1262,6 +1262,281 @@ defmodule Sub.TestMutationRecovery do
     end
   end
 
+  # One actual OS-VM cut with two live roots: direct must die, while the
+  # independent authority retains both full streams and its pending input.
+  def run("lose_pressure", ns, dir, fixture) do
+    id = fresh()
+    marker = Path.join(dir, "pressure")
+
+    assert {:ok, anchor, raw} =
+             Runtime.plan_independent(
+               ns,
+               fixture,
+               ["both_stream_pressure", marker],
+               ledger_options(id, dir),
+               fresh(),
+               15_000
+             )
+
+    save(dir, "anchor", anchor)
+    assert {:ok, ^anchor} = Runtime.prepare_independent(anchor, timeout: 10_000)
+    assert {:ok, h} = Runtime.connect_independent(anchor)
+
+    assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
+             Runtime.start_independent(h, raw)
+
+    root = identity(pid)
+    await_marker(marker, "#{pid} #{hex(id)}\n")
+    await_marker(marker <> ".seeded", "#{pid} 32768\n")
+
+    await(
+      fn ->
+        case status(h) do
+          %Status{retained_bytes: @chunk} = value -> {:ok, value}
+          _ -> false
+        end
+      end,
+      System.monotonic_time(:millisecond) + 5000
+    )
+
+    seeded = status(h)
+    full_pressure!(seeded)
+    File.write!(marker <> ".output-go", "", [:exclusive])
+    await_pressure!(marker, pid)
+
+    writes = fill(h, [])
+    accepted = length(writes) * @chunk
+    {op, offset} = List.last(writes)
+
+    assert {:ok,
+            %WriteStatus{
+              op_id: ^op,
+              input_offset: ^offset,
+              accepted_bytes: @chunk,
+              state: :accepted
+            } = pending} = Sub.write_status(h, op)
+
+    # The positive attempt markers and a stable pending receipt distinguish
+    # output/input pressure from an idle workload or a mere caller timeout.
+    Process.sleep(150)
+    assert {:ok, ^pending} = Sub.write_status(h, op)
+
+    assert %Status{accepted_input: ^accepted, written_input: written, pid: ^pid} =
+             pressure = status(h)
+
+    assert written < accepted
+    full_pressure!(pressure)
+    assert pressure.streams == seeded.streams
+    await_pressure!(marker, pid)
+
+    direct_id = fresh()
+    direct_marker = Path.join(dir, "direct")
+
+    assert {:ok, direct} =
+             Sub.spawn(fixture, ["hold", direct_marker],
+               session_id: direct_id,
+               cwd: dir,
+               env: %{"SUB_STARTUP_TOKEN" => hex(direct_id)},
+               deadline_ms: 45_000,
+               cancel_plan: [kill: 0]
+             )
+
+    assert {:ok, %Status{phase: :running, pid: direct_pid}} = Sub.status(direct)
+    assert direct_pid != pid
+    await_marker(direct_marker, "#{direct_pid} #{hex(direct_id)}\n")
+    direct_root = identity(direct_pid)
+    assert {:ok, vm} = Transport.vm_identity(self())
+    assert identity(pid) == root
+    assert {:ok, ^pending} = Sub.write_status(h, op)
+    assert pressure.streams == status(h).streams
+    assert {:ok, ^direct} = Sub.lookup(direct_id)
+    assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+
+    save(dir, "pressure-cut", %{
+      vm: vm,
+      vm_pid: String.to_integer(System.pid()),
+      pid: pid,
+      root: root,
+      direct_pid: direct_pid,
+      direct_root: direct_root,
+      writes: writes,
+      pending: pending,
+      written: written,
+      streams: pressure.streams
+    })
+
+    IO.inspect(
+      Map.merge(facts(anchor, writes, vm, pid, root), %{
+        epoch: 1,
+        direct_pid: direct_pid,
+        direct_identity_sha256: hash(direct_root),
+        retained_bytes: pressure.retained_bytes,
+        streams: pressure.streams,
+        pending: pending,
+        accepted_input: accepted,
+        written_input: written,
+        both_writers_attempted: true
+      }),
+      label: "pressure VM before external termination"
+    )
+
+    # Publish only after the cut record is complete. The parent must pin
+    # the VM and direct root before terminating the VM, not send a message
+    # that lets this child exit normally.
+    File.write!(Path.join(dir, "cut-ready"), "ready\n", [:exclusive])
+
+    receive do
+    after
+      15_000 -> flunk("external VM death witness did not arrive")
+    end
+  end
+
+  def run("recover_pressure", _ns, dir, _fixture) do
+    anchor = load(dir, "anchor")
+    cut = load(dir, "pressure-cut")
+    h = anchor.handle
+    pid = cut.pid
+    marker = Path.join(dir, "pressure")
+    {op, offset} = List.last(cut.writes)
+    accepted = length(cut.writes) * @chunk
+    assert {:ok, vm} = Transport.vm_identity(self())
+    refute vm == cut.vm
+    assert identity(pid) == cut.root
+    await_marker(marker, "#{pid} #{hex(h.id)}\n")
+    await_pressure!(marker, pid)
+
+    # Exercise the native epoch gate, not only the pure-client reducer.
+    # Authenticate at epoch two and submit a CANCEL bearing the old epoch.
+    # The peer must be retired without applying it. Normal recovery then
+    # binds epoch three and proves the original root is still running.
+    previous_flag = Process.flag(:trap_exit, true)
+
+    try do
+      assert {:ok, snapshot, %{epoch: 2} = conn} =
+               Sub.Transport.Independent.connect(anchor, true, 10_000, self())
+
+      try do
+        before = Status.from_wire(snapshot)
+        full_pressure!(before)
+        assert before.pid == pid and before.streams == cut.streams
+        assert before.control_request == :none and before.accepted_input == accepted
+        request = conn.request + 1
+        assert {:ok, frame} = Wire.encode(:cancel, request, 1, %{scope: "containment"})
+        deadline = System.monotonic_time(:millisecond) + 3000
+        assert :ok = Transport.send_frame(conn, frame, deadline)
+        stale_peer_retired!(conn, deadline)
+      after
+        Transport.close(conn)
+      end
+    after
+      Process.flag(:trap_exit, previous_flag)
+    end
+
+    assert {:ok, ^h} = Runtime.reconnect_independent(anchor, timeout: 10_000)
+
+    assert %Status{
+             pid: ^pid,
+             attachment_epoch: 3,
+             phase: :running,
+             freshness: :authoritative,
+             accepted_input: ^accepted,
+             written_input: written,
+             control_request: :none
+           } = recovered = status(h)
+
+    assert written == cut.written
+    full_pressure!(recovered)
+    assert recovered.streams == cut.streams
+    assert {:ok, %Status{pid: ^pid, attachment_epoch: 3}} = Runtime.reconcile_start(h)
+    assert {:ok, pending} = Sub.write_status(h, op)
+    assert pending == cut.pending
+    assert identity(pid) == cut.root
+    await_pressure!(marker, pid)
+
+    # Repeat exactly the pending write; acceptance and stream cursors may
+    # not move. No read or ACK relieves pressure before explicit CANCEL.
+    assert {:ok, %WriteReceipt{op_id: ^op, input_offset: ^offset, accepted_bytes: @chunk}} =
+             Sub.write(h, data(offset), op_id: op, expected_offset: offset)
+
+    assert {:ok, ^pending} = Sub.write_status(h, op)
+    assert %Status{accepted_input: ^accepted, control_request: :none} = status(h)
+    File.write!(Path.join(dir, "cancel-ready"), "ready\n", [:exclusive])
+    await_marker(Path.join(dir, "cancel-go"), "go\n")
+    started = System.monotonic_time(:millisecond)
+    assert {:ok, _} = Sub.cancel(h)
+
+    assert {:ok, %Result{termination_reason: :cancelled, cleanup: {:confirmed, scope}} = final} =
+             Sub.wait(h, timeout: 10_000)
+
+    elapsed = System.monotonic_time(:millisecond) - started
+    assert scope == if(windows?(), do: :strong, else: :root)
+    refute is_nil(final.root_exit)
+    assert {:ok, ^final} = Sub.wait(h)
+
+    assert {:ok,
+            %WriteStatus{op_id: ^op, input_offset: ^offset, accepted_bytes: @chunk} = terminal} =
+             Sub.write_status(h, op)
+
+    assert terminal.state in [:partial, :unknown]
+    assert terminal.written_bytes in pending.written_bytes..@chunk
+    assert %Status{accepted_input: ^accepted, final: ^final} = status(h)
+    assert File.read!(marker) == "#{pid} #{hex(h.id)}\n"
+    await_pressure!(marker, pid)
+    assert :ok = Sub.forget(h)
+    await_local_empty()
+
+    IO.inspect(
+      Map.merge(facts(anchor, cut.writes, vm, pid, cut.root), %{
+        original_vm_identity_sha256: hash(cut.vm),
+        stale_request_epoch: 1,
+        rejected_peer_epoch: 2,
+        recovered_epoch: 3,
+        retained_bytes_before_cancel: recovered.retained_bytes,
+        accepted_input: accepted,
+        written_before_cancel: written,
+        pending: pending,
+        terminal: terminal,
+        cancel_to_confirmed_final_ms: elapsed,
+        cleanup: scope,
+        root_exit: final.root_exit
+      }),
+      label: "pressure recovery after external VM death"
+    )
+  end
+
+  defp full_pressure!(%Status{phase: :running, retained_bytes: @chunk, streams: streams}) do
+    for channel <- ["stdout", "stderr"] do
+      assert %{
+               "earliest" => "0",
+               "next" => "32768",
+               "retained_end" => "32768",
+               "ack" => "0",
+               "closed" => false
+             } = streams[channel]
+    end
+  end
+
+  defp await_pressure!(marker, pid) do
+    for channel <- ["stdout", "stderr"] do
+      await_marker(marker <> ".#{channel}-attempt", "#{pid} 2097152\n")
+      refute File.exists?(marker <> ".#{channel}-complete")
+    end
+  end
+
+  defp stale_peer_retired!(conn, deadline) do
+    case Transport.receive_frame(conn, deadline) do
+      {:ok, bytes} ->
+        assert {:ok, %{kind: :event, request: 0, epoch: 2}} = Wire.decode(bytes)
+        stale_peer_retired!(conn, deadline)
+
+      {:error, reason} when reason in [:closed, :stdout_eof] or is_integer(reason) ->
+        :ok
+
+      other ->
+        flunk("stale native epoch did not retire the peer: #{inspect(other)}")
+    end
+  end
+
   defp held_client(fun) do
     parent = self()
 
@@ -1474,17 +1749,17 @@ defmodule Sub.TestMutationRecovery do
     end
   end
 
-  defp read_all(h, channel, cursor, acc, limit) do
+  defp read_all(h, channel, cursor, acc, limit) when is_integer(cursor) and is_integer(limit) do
     assert {:ok, %ReadResult{gap: nil, data: data, next_cursor: next, eof?: eof}} =
              Sub.read(h, channel, cursor, max_bytes: @chunk, timeout: 5000)
 
     detail =
       "channel=#{channel} cursor=#{cursor} next=#{next} bytes=#{byte_size(data)} limit=#{limit} eof=#{eof}"
 
-    assert next == cursor + byte_size(data), detail
+    assert is_integer(next) and next == cursor + byte_size(data), detail
     tail_size = min(64, byte_size(data))
     tail = binary_part(data, byte_size(data) - tail_size, tail_size)
-    assert next <= limit, detail <> " tail=#{inspect(tail)}"
+    assert is_integer(next) and next <= limit, detail <> " tail=#{inspect(tail)}"
 
     if eof do
       assert next == limit, detail
