@@ -66,7 +66,7 @@ fn main() -> io::Result<()> {
         std::thread::sleep(Duration::from_secs(20));
         return Ok(());
     }
-    if mode == "dialogue" {
+    if matches!(mode.as_str(), "dialogue" | "dialogue_hold_after_eof") {
         // Two exact binary exchanges with a positive half-close witness.
         // Each progress line follows both flushed outputs, not just acceptance.
         for stage in 1..=2 {
@@ -85,6 +85,25 @@ fn main() -> io::Result<()> {
         }
         if io::stdin().read(&mut [0])? != 0 {
             return Err(io::Error::other("unexpected input after two exchanges"));
+        }
+        if mode == "dialogue_hold_after_eof" {
+            // Hold the same live root after actual EOF until a fresh VM has
+            // observed closed input. A failed harness cannot hold it forever.
+            let mut eof = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(format!("{marker}.eof"))?;
+            writeln!(eof, "{}", std::process::id())?;
+            eof.flush()?;
+            drop(eof);
+            let release = format!("{marker}.release");
+            for _ in 0..3000 {
+                if std::path::Path::new(&release).is_file() {
+                    std::process::exit(42);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return Err(io::Error::other("EOF witness release timed out"));
         }
         std::process::exit(42);
     }

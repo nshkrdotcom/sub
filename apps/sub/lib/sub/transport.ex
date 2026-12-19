@@ -226,7 +226,21 @@ defmodule Sub.Transport do
     end
   end
 
+  # Qualification can park the actual executor before it receives a native
+  # reply. The hook is process-scoped and is compiled out of non-test builds.
+  if Mix.env() == :test do
+    defp before_receive(conn, kind, deadline) do
+      case :persistent_term.get({__MODULE__, self()}, nil) do
+        nil -> :ok
+        observer -> observer.(conn, kind, deadline)
+      end
+    end
+  else
+    defp before_receive(_, _, _), do: :ok
+  end
+
   defp receive_response(conn, kind, deadline, frames, target) do
+    before_receive(conn, kind, deadline)
     # Test absolute deadline before every receive, including queued events.
     case receive_frame(conn, deadline) do
       {:ok, frame} ->
