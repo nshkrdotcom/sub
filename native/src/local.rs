@@ -194,7 +194,59 @@ impl Authority {
 #[cfg(target_os = "linux")]
 type Peer = tokio::net::UnixStream;
 #[cfg(windows)]
-type Peer = tokio::net::windows::named_pipe::NamedPipeServer;
+type PipeServer = tokio::net::windows::named_pipe::NamedPipeServer;
+
+// The last split half must disconnect the server instance before dropping it.
+// A pending overlapped write can otherwise keep an old connection alive even
+// after its logical epoch has been retired. Do not flush a fenced peer: its
+// unread frames are obsolete, and only owner-confirmed ACKs survive takeover.
+#[cfg(windows)]
+struct Peer(PipeServer);
+
+#[cfg(windows)]
+impl Drop for Peer {
+    fn drop(&mut self) {
+        // Disconnect can report that the client has already left. Drop still
+        // releases the instance. No effect or session authority lives here.
+        let _ = self.0.disconnect();
+    }
+}
+
+#[cfg(windows)]
+impl tokio::io::AsyncRead for Peer {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut self.0), cx, buf)
+    }
+}
+
+#[cfg(windows)]
+impl tokio::io::AsyncWrite for Peer {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.0), cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.0), cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.0), cx)
+    }
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) struct Listener {
@@ -239,7 +291,7 @@ impl Drop for Listener {
 pub(crate) struct Listener {
     name: String,
     dir: std::path::PathBuf,
-    next: Peer,
+    next: PipeServer,
 }
 #[cfg(windows)]
 impl Listener {
@@ -263,18 +315,18 @@ impl Listener {
             let next = pipe(&self.name, &self.dir, false)?;
             let old = std::mem::replace(&mut self.next, next);
             if connected {
-                return Ok(old);
+                return Ok(Peer(old));
             }
             // An opening peer can leave before ConnectNamedPipe completes.
             // This is an attachment failure, not permission to kill the owner.
-            drop(old);
+            drop(Peer(old));
             tokio::task::yield_now().await;
         }
     }
 }
 
 #[cfg(windows)]
-fn pipe(name: &str, dir: &Path, first: bool) -> io::Result<Peer> {
+fn pipe(name: &str, dir: &Path, first: bool) -> io::Result<PipeServer> {
     use std::{
         fs::OpenOptions,
         os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
