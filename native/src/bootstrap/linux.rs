@@ -67,7 +67,7 @@ pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
 pub(super) fn check_owner_placement() -> io::Result<()> {
     // Refuse an invocation that is not a detached session leader. This is
     // VM-process independence, NOT a claim about systemd or PID namespaces.
-    if process::getsid(None)? != process::getpid() || process::getpid().as_raw() == 1 {
+    if process::getsid(None)? != process::getpid() || process::getpid().as_raw_pid() == 1 {
         return Err(denied("owner is not a detached session leader"));
     }
     Ok(())
