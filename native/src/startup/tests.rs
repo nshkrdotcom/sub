@@ -632,6 +632,11 @@ fn independent_claim_deadline_and_negative_retention() -> io::Result<()> {
         assert!(!owner.register(intent.clone())?);
         assert!(owner.root.is_none());
         assert_eq!(owner.failure, Some(("spawn_failed", "claim_expired")));
+        let expiry = owner.expires;
+        while owner.settlement.is_some() {
+            detached(&mut owner).await?;
+        }
+        assert_eq!(owner.expires, expiry);
         f.assert_state("never_started", true)?;
         assert!(!owner.register(intent)?);
         assert!(owner.acquire().await.is_err());
@@ -662,7 +667,19 @@ fn independent_seal_and_failed_start_accounting() -> io::Result<()> {
         f.assert_state("sealed", true)?;
         // Inject failure at the exact known pre-effect branch. This is
         // not a claim to have forced OS allocator or pipe failure.
+        let guard = f.hold_admission()?;
         owner.independent_acquisition_failed(false)?;
+        assert!(owner.settlement.is_some());
+        assert!(owner.root.is_none());
+        let expiry = owner.expires;
+        assert!(expiry.is_some());
+        assert!(owner.acquire().await.is_err());
+        drop(guard);
+        f.assert_state("sealed", true)?;
+        while owner.settlement.is_some() {
+            detached(&mut owner).await?;
+        }
+        assert_eq!(owner.expires, expiry);
         f.assert_state("never_started", true)?;
         assert!(owner.acquire().await.is_err());
         drop(owner);
@@ -733,6 +750,11 @@ fn independent_failure_after_acquisition_settles_real_root() -> io::Result<()> {
         assert_eq!(final_result["id"], f.anchor.ids[1]);
         assert_eq!(final_result["incarnation"], f.anchor.ids[2]);
         assert_eq!(final_result["termination_reason"], "spawn_error");
+        let expiry = owner.expires;
+        while owner.settlement.is_some() {
+            detached(&mut owner).await?;
+        }
+        assert_eq!(owner.expires, expiry);
         f.assert_state("settled", true)?;
         drop(owner);
         f.assert_state("settled", false)?;
@@ -765,6 +787,11 @@ fn independent_admission_binds_actual_start_and_post_seal_expiry() -> io::Result
         // Loss before the acquisition future is entered: positively no effect.
         owner.acquisition_at = Some(Instant::now());
         detached(&mut owner).await?;
+        let expiry = owner.expires;
+        while owner.settlement.is_some() {
+            detached(&mut owner).await?;
+        }
+        assert_eq!(owner.expires, expiry);
         f.assert_state("never_started", true)?;
         assert!(owner.acquire().await.is_err());
         drop(owner);
