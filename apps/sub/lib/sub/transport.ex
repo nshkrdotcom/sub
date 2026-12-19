@@ -228,7 +228,7 @@ defmodule Sub.Transport do
 
   # Qualification can park the actual executor before it receives a native
   # reply. The hook is process-scoped and is compiled out of non-test builds.
-  if Mix.env() == :test do
+  if Application.compile_env(:sub, :transport_reply_loss_test_hook, false) do
     defp before_receive(conn, kind, deadline) do
       case :persistent_term.get({__MODULE__, self()}, nil) do
         nil -> :ok

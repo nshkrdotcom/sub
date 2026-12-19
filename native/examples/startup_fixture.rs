@@ -107,6 +107,9 @@ fn main() -> io::Result<()> {
         }
         std::process::exit(42);
     }
+    if mode == "both_stream_pressure" {
+        return both_stream_pressure(marker);
+    }
     if mode == "echo" {
         let mut data = Vec::new();
         io::stdin().take(128 * 1024).read_to_end(&mut data)?;
@@ -137,6 +140,55 @@ fn main() -> io::Result<()> {
     // Bound even an orphaned test workload if the harness itself fails.
     std::thread::sleep(Duration::from_secs(20));
     Ok(())
+}
+
+// The controller must first witness exactly half of its bounded retention
+// budget on each stream. Then independent writers attempt much more than a
+// pipe can retain, without the controller issuing read credit or ACK.
+fn both_stream_pressure(marker: &str) -> io::Result<()> {
+    // Even if the test driver disappears, this fixture cannot live forever.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(35));
+        std::process::exit(97);
+    });
+    io::stdout().write_all(&[0x61; 32 * 1024])?;
+    io::stdout().flush()?;
+    io::stderr().write_all(&[0x62; 32 * 1024])?;
+    io::stderr().flush()?;
+    pressure_marker(marker, "seeded", 32 * 1024)?;
+    let release = format!("{marker}.output-go");
+    for _ in 0..1500 {
+        if std::path::Path::new(&release).is_file() {
+            let stdout_marker = marker.to_owned();
+            let stdout = std::thread::spawn(move || {
+                pressure_write(&stdout_marker, "stdout", io::stdout().lock(), 0xa5)
+            });
+            let stderr = pressure_write(marker, "stderr", io::stderr().lock(), 0x5a);
+            stdout
+                .join()
+                .map_err(|_| io::Error::other("stdout writer panicked"))??;
+            return stderr;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(io::Error::other("pressure release timed out"))
+}
+
+fn pressure_marker(marker: &str, stage: &str, bytes: usize) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(format!("{marker}.{stage}"))?;
+    writeln!(file, "{} {bytes}", std::process::id())?;
+    file.flush()
+}
+
+fn pressure_write(marker: &str, stream: &str, mut output: impl Write, byte: u8) -> io::Result<()> {
+    let data = vec![byte; 2 * 1024 * 1024];
+    pressure_marker(marker, &format!("{stream}-attempt"), data.len())?;
+    output.write_all(&data)?;
+    output.flush()?;
+    pressure_marker(marker, &format!("{stream}-complete"), data.len())
 }
 
 // Independent death witness. Pin identity before allowing the test to inject
