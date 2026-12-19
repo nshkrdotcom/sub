@@ -8,7 +8,7 @@ defmodule Sub.TestMutationRecovery do
   @max_chunks 4
   @registry Sub.Runtime.Registry
 
-  # This module runs only in the two child test VMs. It is not a launcher or
+  # This module runs only in child test VMs. It is not a launcher or
   # a native test mode: all mutations go through the existing Sub interface.
   def run("lose_close", ns, dir, fixture) do
     id = fresh()
@@ -485,6 +485,256 @@ defmodule Sub.TestMutationRecovery do
       }),
       label: "CANCEL recovered"
     )
+  end
+
+  def run("stall_write", ns, dir, fixture) do
+    id = fresh()
+    marker = Path.join(dir, "root")
+    op = fresh()
+    data = dialogue_data(0)
+
+    opts = [
+      session_id: id,
+      cwd: dir,
+      env: %{"SUB_STARTUP_TOKEN" => hex(id)},
+      deadline_ms: 45_000,
+      drain_timeout_ms: 1000,
+      cancel_plan: [kill: 0],
+      output: %{bytes: 65_536, overflow: :block, retention_ms: 10_000}
+    ]
+
+    assert {:ok, anchor, raw} =
+             Runtime.plan_independent(ns, fixture, ["dialogue", marker], opts, fresh(), 15_000)
+
+    assert {:ok, ^anchor} = Runtime.prepare_independent(anchor, timeout: 10_000)
+    assert {:ok, h} = Runtime.connect_independent(anchor)
+
+    assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
+             Runtime.start_independent(h, raw)
+
+    await_marker(marker, "#{pid} #{hex(id)}\n")
+    root = identity(pid)
+    assert {:ok, vm} = Transport.vm_identity(self())
+    assert %Status{accepted_input: 0, control_request: :none} = status(h)
+    [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, {h.namespace, id})
+    worker = :sys.get_state(actor).worker
+    observer = self()
+    adapter = if windows?(), do: :port, else: :socket
+    handler = make_ref()
+
+    assert :ok =
+             :telemetry.attach(
+               handler,
+               [:sub, :native, :failure],
+               &__MODULE__.observe_failure/4,
+               {observer, worker}
+             )
+
+    try do
+      # Use the real framed reply from the native authority. Do not inject an
+      # error or change the transport deadline. An event preceding that reply
+      # still has to pass through the normal active-once receive loop.
+      :persistent_term.put({Transport, worker}, fn conn, kind, deadline ->
+        if kind == :write do
+          case queued_reply(conn) do
+            :event ->
+              :ok
+
+            {frame, bytes} ->
+              send(observer, {:stalled_write, conn.adapter, frame, hash(bytes), deadline})
+
+              receive do
+                :release_unexpected -> raise "stalled reply was released early"
+              after
+                max(0, deadline - System.monotonic_time(:millisecond)) + 1 -> :ok
+              end
+          end
+        end
+      end)
+
+      caller =
+        Task.async(fn ->
+          timed(fn -> Sub.write(h, data, op_id: op, expected_offset: 0, timeout: 1000) end)
+        end)
+
+      assert_receive {:stalled_write, ^adapter,
+                      %{
+                        kind: :reply,
+                        request: request,
+                        epoch: 1,
+                        payload: %{"status" => "ok", "result" => receipt}
+                      }, reply_hash, deadline},
+                     3000
+
+      assert request > 0
+
+      assert %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256} =
+               WriteReceipt.from_wire(receipt)
+
+      assert {{:error,
+               %Error{
+                 code: :timeout,
+                 stage: :request,
+                 retry: :reconcile,
+                 operation_id: ^op,
+                 session_id: ^id
+               }}, write_ms} = Task.await(caller, 4000)
+
+      assert write_ms >= 900 and write_ms < 3500
+      assert System.monotonic_time(:millisecond) < deadline
+
+      # A caller abandoned the WRITE, not its native acceptance. The stop
+      # slot does not preempt the single correlated flight. The short CANCEL
+      # must expire before dispatch, with a different retry classification.
+      assert {{:error, %Error{code: :timeout, stage: :request, retry: :safe}}, short_ms} =
+               timed(fn -> Sub.cancel(h, timeout: 500) end)
+
+      assert short_ms >= 450 and short_ms < 2500
+
+      assert %{active: %{abandoned?: true}, flight: %{action: {:request, _, :write, _}}} =
+               :sys.get_state(actor).client
+
+      assert System.monotonic_time(:millisecond) < deadline
+
+      cancel = Task.async(fn -> timed(fn -> Sub.cancel(h, timeout: 10_000) end) end)
+
+      await(
+        fn ->
+          state = :sys.get_state(actor).client
+
+          if state.flight && Enum.any?(state.queue, &match?({:control, :cancel, _}, &1.op)),
+            do: {:ok, :queued},
+            else: false
+        end,
+        deadline
+      )
+
+      # The transport itself expires its absolute deadline and closes the
+      # connection. A still-queued CANCEL cannot silently become a success.
+      assert {{:error,
+               %Error{
+                 code: :unreachable,
+                 stage: :transport,
+                 retry: :reconcile,
+                 session_id: ^id,
+                 operation_id: nil
+               }}, queued_ms} = Task.await(cancel, 12_000)
+
+      assert_receive {:native_failure, %{count: 1},
+                      %{
+                        stage: :transport,
+                        outcome: :timeout,
+                        transport: ^adapter,
+                        operation: :write,
+                        lifetime: :independent
+                      } = metadata, failed_at},
+                     1000
+
+      assert map_size(metadata) == 5
+      assert failed_at >= deadline and failed_at - deadline < 3000
+      assert %{connection: nil, flight: nil} = :sys.get_state(actor).client
+
+      # Reconcile the original authority rather than re-launching. The live
+      # dialogue and original receipt prove that neither caller timeout nor
+      # queued CANCEL destroyed the accepted bytes or applied cancellation.
+      :persistent_term.erase({Transport, worker})
+      assert {:ok, ^h} = Runtime.reconnect_independent(anchor, timeout: 10_000)
+      inc = h.incarnation
+
+      assert %Status{
+               id: ^id,
+               incarnation: ^inc,
+               pid: ^pid,
+               phase: :running,
+               freshness: :authoritative,
+               attachment_epoch: 2,
+               control_request: :none,
+               accepted_input: 256,
+               stdin_closed?: false,
+               stdin_close_requested?: false
+             } = status(h)
+
+      assert identity(pid) == root
+      assert {:ok, %Status{pid: ^pid, attachment_epoch: 2}} = Runtime.reconcile_start(h)
+
+      assert {:ok,
+              %WriteStatus{
+                op_id: ^op,
+                input_offset: 0,
+                state: :written,
+                accepted_bytes: 256,
+                written_bytes: 256
+              }} = Sub.await_write(h, op, 5000)
+
+      await_marker(marker <> ".progress", "1\n")
+
+      assert {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256}} =
+               Sub.write(h, data, op_id: op, expected_offset: 0)
+
+      assert %Status{accepted_input: 256, written_input: 256, control_request: :none} = status(h)
+
+      assert {{:ok, %{"control_request" => "cancel"}}, retry_ms} =
+               timed(fn -> Sub.cancel(h, timeout: 10_000) end)
+
+      assert {:ok,
+              %Result{
+                termination_reason: :cancelled,
+                cleanup: {:confirmed, scope},
+                root_exit: exit,
+                output_complete?: true
+              } = final} = Sub.wait(h, timeout: 10_000)
+
+      assert scope == if(windows?(), do: :strong, else: :root)
+      assert exit == if(windows?(), do: {:windows_code, 1}, else: {:signal, 9, nil, false})
+      for channel <- [:stdout, :stderr], do: assert(read_all(h, channel, 0, [], 256) == data)
+      assert File.read!(marker) == "#{pid} #{hex(id)}\n"
+      assert File.read!(marker <> ".progress") == "1\n"
+      refute File.exists?(marker <> ".eof")
+      assert {:ok, ^final} = Sub.wait(h)
+      assert :ok = Sub.forget(h)
+
+      IO.inspect(
+        Map.merge(facts(anchor, [{op, 0}], vm, pid, root), %{
+          request: request,
+          cut_epoch: 1,
+          recovered_epoch: 2,
+          reply_sha256: reply_hash,
+          write_caller_ms: write_ms,
+          short_cancel_ms: short_ms,
+          queued_cancel_ms: queued_ms,
+          retry_cancel_ms: retry_ms,
+          transport_deadline_overrun_ms: failed_at - deadline,
+          write_retry: :reconcile,
+          short_cancel_retry: :safe,
+          queued_cancel_outcome: :unreachable,
+          transport_failure: metadata,
+          accepted_input: 256,
+          written_input: 256,
+          each_stream_sha256: hash(data),
+          root_exit: exit,
+          cleanup: scope
+        }),
+        label: "stalled WRITE and queued CANCEL"
+      )
+    after
+      :persistent_term.erase({Transport, worker})
+      :telemetry.detach(handler)
+    end
+  end
+
+  def observe_failure(_event, measurements, metadata, {observer, worker}) do
+    if self() == worker do
+      send(
+        observer,
+        {:native_failure, measurements, metadata, System.monotonic_time(:millisecond)}
+      )
+    end
+  end
+
+  defp timed(fun) do
+    started = System.monotonic_time(:millisecond)
+    result = fun.()
+    {result, System.monotonic_time(:millisecond) - started}
   end
 
   defp windows?, do: match?({:win32, _}, :os.type())

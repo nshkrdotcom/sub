@@ -225,6 +225,13 @@ defmodule Sub.IndependentMutationTest do
     run_vm("recover_cancel", ns, dir)
   end
 
+  @tag timeout: 90_000
+  test "stalled WRITE reply separates caller expiry, queued CANCEL and transport loss" do
+    ns = Sub.TestFixture.private_dir!()
+    dir = Sub.TestFixture.private_dir!()
+    run_vm("stall_write", ns, dir)
+  end
+
   defp run_vm(phase, ns, dir) do
     erl = System.find_executable("erl") || raise "erl missing"
     # Bootstrap only the installed Elixir distribution. Let the normal Mix

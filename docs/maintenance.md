@@ -205,6 +205,16 @@ On a missing state-request reply, obtain an authoritative snapshot on the
 original attachment or exact-anchor recovery. A matching desired state is
 sufficient even without per-caller attribution. If still necessary, repeat the
 same state request; do not turn retrying CANCEL into KILL. A local timeout
-remains distinct from transport loss and from the effect. Stale snapshots do not
-establish acceptance. Obsolete token-bearing state requests are explicitly
+remains distinct from transport loss and from the effect. A caller deadline
+bounds its wait, not an already-sent correlated exchange. The executor owns a
+separate 5000 ms exchange deadline; the stop-only admission slot prioritizes
+queued control but does not preempt that exchange. A queued CANCEL can expire
+before dispatch (retry safe); a remaining request can encounter a disconnected
+transport and require reconciliation. Do not promise a 500 ms cancellation
+bound behind a stalled exchange or cancel accepted writes on caller abandonment.
+For an independent session, recover the exact anchor and observe native state
+before repeating control. Native request-failure telemetry reports the actual
+adapter (`port` or `socket`), wire operation, lifetime, error stage and outcome;
+it contains no payload, credential, endpoint or raw native error details.
+Stale snapshots do not establish acceptance. Obsolete token-bearing state requests are explicitly
 rejected; there is no dual wire contract. Final results remain immutable.

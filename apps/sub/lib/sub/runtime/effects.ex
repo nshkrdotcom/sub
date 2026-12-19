@@ -175,7 +175,9 @@ defmodule Sub.Runtime.Effects do
           :telemetry.execute([:sub, :native, :failure], %{count: 1}, %{
             stage: stage,
             outcome: code,
-            transport: :port
+            transport: conn.adapter,
+            operation: kind,
+            lifetime: lifetime
           })
 
           Transport.close(conn)
