@@ -36,6 +36,68 @@ fn denied(detail: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, detail)
 }
 
+// These markers are emitted only before creating the requested identity.
+// Never classify an arbitrary I/O error after the reservation boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReserveRefusal {
+    GuardBusy,
+    RecordLimit,
+    ResourceLimit,
+    IdentityExists,
+    MetadataUnverifiable,
+}
+
+impl std::fmt::Display for ReserveRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::GuardBusy => "namespace admission busy",
+            Self::RecordLimit => "namespace record limit",
+            Self::ResourceLimit => "namespace resident or retained-byte limit",
+            Self::IdentityExists => "session identity reserved",
+            Self::MetadataUnverifiable => "namespace metadata unverifiable",
+        })
+    }
+}
+impl std::error::Error for ReserveRefusal {}
+
+impl ReserveRefusal {
+    fn error(self) -> io::Error {
+        let kind = match self {
+            Self::GuardBusy | Self::RecordLimit | Self::ResourceLimit => io::ErrorKind::WouldBlock,
+            Self::IdentityExists => io::ErrorKind::AlreadyExists,
+            Self::MetadataUnverifiable => io::ErrorKind::InvalidData,
+        };
+        io::Error::new(kind, self)
+    }
+
+    fn from_error(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+
+    fn before_reservation(error: io::Error) -> io::Error {
+        if Self::from_error(&error).is_some() {
+            error
+        } else {
+            Self::MetadataUnverifiable.error()
+        }
+    }
+}
+
+fn refusal_receipt(anchor: &Anchor, reason: ReserveRefusal, await_receipt: bool) -> io::Result<()> {
+    receipt(
+        &serde_json::json!({
+            "schema": 1,
+            "kind": "prepare_refusal",
+            "stage": "bootstrap",
+            "effect": "not_reserved_by_attempt",
+            "reason": reason,
+            "anchor": anchor,
+        }),
+        await_receipt,
+    )
+}
+
 // The caller chooses the complete recovery anchor before launch. Neither a
 // PID nor a path nor a mutable descriptor confers START authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,7 +362,7 @@ impl Namespace {
         let end = Instant::now() + LOCK_WAIT;
         while !lock(&file)? {
             if Instant::now() >= end {
-                return Err(busy("namespace admission busy"));
+                return Err(ReserveRefusal::GuardBusy.error());
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -326,19 +388,14 @@ impl Namespace {
                 continue;
             }
             capacity.records += 1;
-            if capacity.records > MAX_RECORDS
-                || (requested.is_some() && capacity.records == MAX_RECORDS)
-            {
-                return Err(busy("namespace record limit"));
+            if capacity.records > MAX_RECORDS {
+                return Err(ReserveRefusal::RecordLimit.error());
             }
             let sid = name
                 .to_str()
                 .ok_or_else(|| invalid("unexpected namespace entry"))?;
             if requested == Some(sid) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "session identity reserved",
-                ));
+                return Err(ReserveRefusal::IdentityExists.error());
             }
             let dir = self.dir(sid)?;
             let mut record = read_record(&dir, &self.id, sid)?;
@@ -378,17 +435,30 @@ impl Namespace {
             return Err(invalid("namespace mismatch"));
         }
         let commitment = local::digest(launch);
-        let _guard = self.guard()?;
-        let capacity = self.census(Some(&anchor.ids[1]), true)?;
+        let _guard = self.guard().map_err(ReserveRefusal::before_reservation)?;
+        let dir = self.root.join(&anchor.ids[1]);
+        // Test the exact identity before any bounded census can stop at quota.
+        // An existing or incomplete identity is never a fresh admission.
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => return Err(ReserveRefusal::IdentityExists.error()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ReserveRefusal::MetadataUnverifiable.error()),
+        }
+        let capacity = self
+            .census(Some(&anchor.ids[1]), true)
+            .map_err(ReserveRefusal::before_reservation)?;
+        if capacity.records >= MAX_RECORDS {
+            return Err(ReserveRefusal::RecordLimit.error());
+        }
         if capacity.resident >= MAX_RESIDENT
             || capacity
                 .bytes
                 .checked_add(anchor.bytes)
                 .is_none_or(|n| n > byte_limit)
         {
-            return Err(busy("namespace resident or retained-byte limit"));
+            return Err(ReserveRefusal::ResourceLimit.error());
         }
-        let dir = self.root.join(&anchor.ids[1]);
+        // No typed pre-effect refusal may originate past this boundary.
         platform::create_directory(&dir)?;
         // Any interruption from here leaves either a sealed record or an
         // incomplete directory that blocks new admission. Never overwrite it.
@@ -691,7 +761,12 @@ fn prepare(
     let launch = local::random()?;
     let key = local::random()?;
     platform::endpoint(&ns.root.join(&anchor.ids[1]), &local::digest(&launch))?;
-    ns.reserve(anchor, &launch, &key)?;
+    if let Err(error) = ns.reserve(anchor, &launch, &key) {
+        if let Some(reason) = ReserveRefusal::from_error(&error) {
+            return refusal_receipt(anchor, reason, await_receipt);
+        }
+        return Err(error);
+    }
     let (reader, mut writer) = io::pipe()?;
     // A failed native spawn is not an observed child exit. Retain RESERVED
     // debt on errors, including uncertain rollback. The identity cannot be
@@ -739,7 +814,7 @@ fn prepare(
     }
 }
 
-fn receipt(observation: &Observation, await_receipt: bool) -> io::Result<()> {
+fn receipt(observation: &impl Serialize, await_receipt: bool) -> io::Result<()> {
     {
         let mut out = io::stdout().lock();
         writeln!(
@@ -855,7 +930,17 @@ pub fn command(args: &[String]) -> io::Result<()> {
         {
             let exe = std::env::current_exe()?;
             let anchor = Anchor::parse(rest, artifact(&exe)?)?;
-            let ns = Namespace::open(Path::new(path), &anchor.ids[0])?;
+            let ns = match Namespace::open(Path::new(path), &anchor.ids[0]) {
+                Ok(ns) => ns,
+                Err(_) if mode == "independent-prepare" => {
+                    return refusal_receipt(
+                        &anchor,
+                        ReserveRefusal::MetadataUnverifiable,
+                        await_receipt,
+                    );
+                }
+                Err(error) => return Err(error),
+            };
             if mode == "independent-prepare" {
                 let child_args = std::iter::once("independent-owner".to_string())
                     .chain(args[1..].iter().cloned())

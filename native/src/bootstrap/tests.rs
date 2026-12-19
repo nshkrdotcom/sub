@@ -507,3 +507,62 @@ fn artifact_size_matches_installer_bound() -> io::Result<()> {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     Ok(())
 }
+
+#[test]
+fn bootstrap_typed_refusal_is_pre_reservation_only() -> io::Result<()> {
+    let f = fixture()?;
+    let guard = f.hold_admission()?;
+    let e = f
+        .namespace
+        .reserve(&f.anchor, &[1; 32], &[2; 32])
+        .unwrap_err();
+    assert_eq!(
+        ReserveRefusal::from_error(&e),
+        Some(ReserveRefusal::GuardBusy)
+    );
+    assert!(!f.namespace.root.join(&f.anchor.ids[1]).exists());
+    drop(guard);
+
+    f.namespace
+        .reserve_with_byte_limit(&f.anchor, &[1; 32], &[2; 32], 98_304)?;
+    let e = f
+        .namespace
+        .reserve_with_byte_limit(&alternate(&f, 1), &[1; 32], &[2; 32], 98_304)
+        .unwrap_err();
+    assert_eq!(
+        ReserveRefusal::from_error(&e),
+        Some(ReserveRefusal::ResourceLimit)
+    );
+
+    let mut different = f.anchor.clone();
+    different.ids[2] = "ff".repeat(16);
+    let e = f
+        .namespace
+        .reserve(&different, &[1; 32], &[2; 32])
+        .unwrap_err();
+    assert_eq!(
+        ReserveRefusal::from_error(&e),
+        Some(ReserveRefusal::IdentityExists)
+    );
+
+    let dir = f.namespace.dir(&f.anchor.ids[1])?;
+    let original = f.namespace.inspect(&f.anchor.ids[1])?.record;
+    open_file(&dir.join("next"), false, true, true)?;
+    let e = f
+        .namespace
+        .reserve(&alternate(&f, 2), &[1; 32], &[2; 32])
+        .unwrap_err();
+    assert_eq!(
+        ReserveRefusal::from_error(&e),
+        Some(ReserveRefusal::MetadataUnverifiable)
+    );
+    assert!(!f.namespace.root.join(&alternate(&f, 2).ids[1]).exists());
+
+    // A real failed publication after reservation is not a pre-effect
+    // rejection. Preserve the pending record and its conservative debt.
+    let pending = publish(&dir, &original).unwrap_err();
+    assert_eq!(ReserveRefusal::from_error(&pending), None);
+    assert!(f.namespace.inspect(&f.anchor.ids[1]).is_err());
+    assert!(dir.join("next").exists());
+    Ok(())
+}

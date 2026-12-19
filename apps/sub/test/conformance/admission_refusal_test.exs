@@ -1,0 +1,120 @@
+defmodule Sub.AdmissionRefusalTest do
+  use ExUnit.Case, async: false
+  alias Sub.Contract.{Error, Handle, RecoveryAnchor}
+  alias Sub.Runtime
+  alias Sub.Transport.Artifacts
+
+  @private_root System.get_env("SUB_LOOKUP_TEST_ROOT")
+  @windows match?({:win32, _}, :os.type())
+  @moduletag skip: is_nil(@private_root)
+  @moduletag timeout: 120_000
+
+  test "native resident refusal carries the requested identity and permits only same-intent retry" do
+    context = namespace()
+    for _ <- 1..32, do: record(anchor(context), "reserved")
+    requested = anchor(context)
+    refused!(requested, :quota_exceeded, :safe, "resource_limit")
+    refute File.exists?(directory(requested))
+    IO.puts("ADMISSION_RESIDENT_REFUSAL_PASS")
+  end
+
+  test "native record limit refusal is distinct from resident debt" do
+    context = namespace()
+    for _ <- 1..256, do: record(anchor(context), "never_started")
+    requested = anchor(context)
+    refused!(requested, :quota_exceeded, :safe, "record_limit")
+    refute File.exists?(directory(requested))
+    IO.puts("ADMISSION_RECORD_REFUSAL_PASS")
+  end
+
+  test "duplicate and interrupted identities do not permit a fresh reservation" do
+    context = namespace()
+    existing = anchor(context)
+    record(existing, "reserved")
+    original = File.read!(Path.join(directory(existing), "record"))
+    different = %{existing | handle: %{existing.handle | incarnation: fresh()}}
+    refused!(different, :session_exists, :reconcile, "identity_exists")
+    assert File.read!(Path.join(directory(existing), "record")) == original
+
+    private_file(Path.join(directory(existing), "next"), "")
+    requested = anchor(context)
+    refused!(requested, :namespace_unverifiable, :reconcile, "metadata_unverifiable")
+    refute File.exists?(directory(requested))
+    assert File.exists?(Path.join(directory(existing), "next"))
+    assert File.read!(Path.join(directory(existing), "record")) == original
+    IO.puts("ADMISSION_METADATA_REFUSAL_PASS")
+  end
+
+  defp refused!(anchor, code, retry, reason) do
+    assert {:error, %Error{code: ^code, stage: :bootstrap, retry: ^retry} = error} =
+             Runtime.prepare_independent(anchor, timeout: 30_000)
+
+    assert error.session_id == anchor.handle.id
+    assert error.operation_id == anchor.operation_id
+
+    assert error.detail == %{
+             effect: :not_reserved_by_attempt,
+             reason: reason,
+             namespace: anchor.handle.namespace,
+             incarnation: anchor.handle.incarnation
+           }
+  end
+
+  defp namespace do
+    path = Path.join(System.fetch_env!("SUB_LOOKUP_TEST_ROOT"), hex(fresh()))
+    private_directory(path)
+    # This private test directory may contain a real reservation if a gate fails.
+    # Preserve it for custody reconciliation; the external run owns its lifetime.
+    {:ok, %{sha256: digest}} = Artifacts.verified()
+    {:ok, ns} = Base.decode16(Path.basename(path), case: :lower)
+    {path, ns, digest}
+  end
+
+  defp anchor({path, ns, digest}) do
+    %RecoveryAnchor{
+      path: path,
+      handle: %Handle{namespace: ns, id: fresh(), incarnation: fresh()},
+      operation_id: fresh(),
+      digest: String.duplicate("a", 64),
+      artifact: digest,
+      bytes: 65_536,
+      claim_ms: 1000
+    }
+  end
+
+  defp record(anchor, phase) do
+    dir = directory(anchor)
+    private_directory(dir)
+    private_file(Path.join(dir, "life"), "")
+    key = :crypto.strong_rand_bytes(32)
+    if phase == "reserved", do: private_file(Path.join(dir, "credential"), key)
+
+    value = %{
+      "schema" => 2,
+      "profile" => "local_vm_independent",
+      "containment" => if(@windows, do: "strong", else: "root"),
+      "anchor" => RecoveryAnchor.wire(anchor),
+      "phase" => phase,
+      "owner" => nil,
+      "launch_commitment" => String.duplicate("b", 64),
+      "credential_digest" => hex(:crypto.hash(:sha256, key)),
+      "endpoint" => nil
+    }
+
+    private_file(Path.join(dir, "record"), JSON.encode!(value))
+  end
+
+  defp private_directory(path) do
+    File.mkdir!(path)
+    unless @windows, do: File.chmod!(path, 0o700)
+  end
+
+  defp private_file(path, data) do
+    File.write!(path, data, [:binary, :exclusive])
+    unless @windows, do: File.chmod!(path, 0o600)
+  end
+
+  defp directory(anchor), do: Path.join(anchor.path, hex(anchor.handle.id))
+  defp fresh, do: :crypto.strong_rand_bytes(16)
+  defp hex(bytes), do: Base.encode16(bytes, case: :lower)
+end

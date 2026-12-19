@@ -91,6 +91,20 @@ fallback; leftover build files are inert. Do not substitute a different binary,
 extend retention on attachment, or infer cleanup from a connection failure. Native admission and BEAM-local admission are
 separate. Preserve uncertain custody instead of deleting evidence or respawning.
 
+A native prepare may return a bounded `prepare_refusal` receipt with schema 1,
+stage `bootstrap`, effect `not_reserved_by_attempt`, a fixed reason and the
+exact requested anchor. A complete, successful command receipt is required;
+the BEAM validates its full anchor and maps only known reasons. `guard_busy`
+maps to `namespace_busy`, and `record_limit` or `resource_limit` to
+`quota_exceeded`; retry `safe` means retry of the same intent only, not proof
+that an earlier attempt had no effect. `identity_exists` and
+`metadata_unverifiable` require reconciliation (`session_exists` and
+`namespace_unverifiable` respectively). Incomplete or mismatched receipts,
+unknown reasons, generic exit errors and uncertain post-reservation publication
+or launch remain `outcome_unknown`. No stderr interpretation or implicit
+retry is used. A terminal artifact mismatch remains distinct. This receipt
+change does not retire completed identities or remove the current record cap.
+
 The repository tests and numbered C5 evidence describe the actual exercised
 failure boundaries, repeated pressure trials, native peer and process witnesses,
 and resource measurements. In particular, a positively witnessed unread response

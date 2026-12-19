@@ -105,17 +105,65 @@ defmodule Sub.Transport.Independent do
     with {:ok, left} <- remaining(deadline),
          {:ok, raw} <-
            NativeCommand.run(path, args, left, controller: controller, max_bytes: 8192),
-         {:ok, %{"record" => record, "lifetime_locked" => true}} <- JSON.decode(raw),
-         true <- record["anchor"] == RecoveryAnchor.wire(anchor),
-         true <- record["schema"] == 2 and record["profile"] == "local_vm_independent",
-         true <- is_binary(record["endpoint"]) do
-      {:ok, record}
+         {:ok, receipt} <- JSON.decode(raw) do
+      decode_receipt(receipt, args, anchor)
     else
       # Native resolve failures include contention, expiration and invalid
       # metadata. None proves death, nor allows preparing another session.
       _ -> {:error, Error.new(:unreachable, :attach, :reconcile)}
     end
   end
+
+  defp decode_receipt(
+         %{"record" => record, "lifetime_locked" => true} = receipt,
+         _args,
+         anchor
+       )
+       when is_map(record) and map_size(receipt) == 2 do
+    if record["anchor"] == RecoveryAnchor.wire(anchor) and
+         record["schema"] == 2 and record["profile"] == "local_vm_independent" and
+         is_binary(record["endpoint"]) do
+      {:ok, record}
+    else
+      {:error, Error.new(:unreachable, :attach, :reconcile)}
+    end
+  end
+
+  defp decode_receipt(
+         %{
+           "schema" => 1,
+           "kind" => "prepare_refusal",
+           "stage" => "bootstrap",
+           "effect" => "not_reserved_by_attempt",
+           "reason" => reason,
+           "anchor" => wire
+         } = receipt,
+         ["independent-prepare" | _],
+         anchor
+       )
+       when map_size(receipt) == 6 do
+    with true <- wire == RecoveryAnchor.wire(anchor),
+         {code, retry} <- refusal_reason(reason) do
+      {:error,
+       Error.new(code, :bootstrap, retry, %{
+         effect: :not_reserved_by_attempt,
+         reason: reason,
+         namespace: anchor.handle.namespace,
+         incarnation: anchor.handle.incarnation
+       })}
+    else
+      _ -> {:error, Error.new(:unreachable, :attach, :reconcile)}
+    end
+  end
+
+  defp decode_receipt(_, _, _), do: {:error, Error.new(:unreachable, :attach, :reconcile)}
+
+  defp refusal_reason("guard_busy"), do: {:namespace_busy, :safe}
+  defp refusal_reason("record_limit"), do: {:quota_exceeded, :safe}
+  defp refusal_reason("resource_limit"), do: {:quota_exceeded, :safe}
+  defp refusal_reason("identity_exists"), do: {:session_exists, :reconcile}
+  defp refusal_reason("metadata_unverifiable"), do: {:namespace_unverifiable, :reconcile}
+  defp refusal_reason(_), do: nil
 
   defp credential(anchor, record) do
     path = Path.join([anchor.path, hex(anchor.handle.id), "credential"])
