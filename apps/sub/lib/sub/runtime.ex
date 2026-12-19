@@ -56,9 +56,12 @@ defmodule Sub.Runtime do
 
   # Private engineering entry points. Public Sub.spawn/3 still selects only
   # the direct profile. The caller stores the returned anchor before prepare.
-  defdelegate plan_independent(path, exe, args, opts, incarnation, operation, claim_ms),
+  defdelegate plan_independent(path, exe, args, opts, operation, claim_ms),
     to: Sub.Runtime.Independent,
     as: :plan
+
+  def retire_independent_namespace(path, incarnation),
+    do: Transport.retire_independent_namespace(path, incarnation)
 
   def prepare_independent(anchor, opts \\ []) do
     with true <- RecoveryAnchor.valid?(anchor), {:ok, timeout} <- timeout(opts) do

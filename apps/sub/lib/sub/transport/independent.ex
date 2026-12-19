@@ -6,9 +6,102 @@ defmodule Sub.Transport.Independent do
   alias Sub.NativeCommand
   alias Sub.Wire
 
-  def artifact_digest do
-    with {:ok, %{sha256: digest}} <- Artifacts.verified(), do: {:ok, digest}
+  def generation(path, <<_::128>> = namespace) do
+    ns = hex(namespace)
+
+    with {:ok, %{path: exe, sha256: digest}} <- Artifacts.verified(),
+         {:ok, raw} <-
+           NativeCommand.run(exe, ["independent-generation", path, ns], 5000, max_bytes: 1024),
+         {:ok, receipt} <- JSON.decode(raw) do
+      case receipt do
+        %{"schema" => 1, "namespace" => ^ns, "artifact" => ^digest, "incarnation" => inc}
+        when map_size(receipt) == 4 and is_binary(inc) ->
+          case Base.decode16(inc, case: :lower) do
+            {:ok, <<_::128>> = incarnation} -> {:ok, digest, incarnation}
+            _ -> {:error, Error.new(:namespace_unverifiable, :bootstrap, :reconcile)}
+          end
+
+        %{"schema" => 1, "namespace" => ^ns, "artifact" => ^digest, "reason" => reason}
+        when map_size(receipt) == 4 ->
+          {code, retry} =
+            case reason do
+              "guard_busy" -> {:namespace_busy, :safe}
+              "generation_retiring" -> {:generation_retiring, :reconcile}
+              "build_mismatch" -> {:build_mismatch, :never}
+              _ -> {:namespace_unverifiable, :reconcile}
+            end
+
+          {:error, Error.new(code, :bootstrap, retry, %{reason: reason})}
+
+        _ ->
+          {:error, Error.new(:namespace_unverifiable, :bootstrap, :reconcile)}
+      end
+    else
+      {:error, %Error{} = error} -> {:error, error}
+      _ -> {:error, Error.new(:namespace_unverifiable, :bootstrap, :reconcile)}
+    end
   end
+
+  # Explicit private lifecycle operation; no implicit rotation on quota.
+  def retire(path, <<_::128>> = incarnation) when is_binary(path) do
+    inc = hex(incarnation)
+
+    with true <- Path.type(path) == :absolute,
+         ns = Path.basename(path),
+         {:ok, <<_::128>>} <- Base.decode16(ns, case: :lower),
+         {:ok, %{path: exe, sha256: digest}} <- Artifacts.verified(),
+         {:ok, raw} <-
+           NativeCommand.run(exe, ["independent-retire", path, ns, inc], 30_000, max_bytes: 1024),
+         {:ok, receipt} <- JSON.decode(raw) do
+      case receipt do
+        %{
+          "schema" => 1,
+          "namespace" => ^ns,
+          "artifact" => ^digest,
+          "retired" => ^inc,
+          "incarnation" => current
+        }
+        when map_size(receipt) == 5 ->
+          with {:ok, <<next::128>> = generation} <- Base.decode16(current, case: :lower),
+               <<previous::128>> <- incarnation,
+               true <- next == previous + 1 do
+            {:ok, generation}
+          else
+            _ -> {:error, Error.new(:outcome_unknown, :bootstrap, :reconcile)}
+          end
+
+        %{
+          "schema" => 1,
+          "namespace" => ^ns,
+          "artifact" => ^digest,
+          "incarnation" => ^inc,
+          "reason" => reason
+        }
+        when map_size(receipt) == 5 ->
+          {code, retry} =
+            case reason do
+              "guard_busy" -> {:namespace_busy, :safe}
+              "generation_retired" -> {:generation_retired, :never}
+              "build_mismatch" -> {:build_mismatch, :never}
+              "not_quiescent" -> {:namespace_not_quiescent, :safe}
+              _ -> {:outcome_unknown, :reconcile}
+            end
+
+          {:error,
+           Error.new(code, :bootstrap, retry, %{reason: reason, incarnation: incarnation})}
+
+        _ ->
+          {:error, Error.new(:outcome_unknown, :bootstrap, :reconcile)}
+      end
+    else
+      {:error, %Error{} = error} -> {:error, error}
+      _ -> {:error, Error.new(:outcome_unknown, :bootstrap, :reconcile)}
+    end
+  rescue
+    _ -> {:error, Error.new(:outcome_unknown, :bootstrap, :reconcile)}
+  end
+
+  def retire(_, _), do: {:error, Error.new(:invalid_spec, :validation)}
 
   defp current_artifact(anchor) do
     with {:ok, %{path: path, sha256: digest}} <- Artifacts.verified() do
@@ -69,11 +162,11 @@ defmodule Sub.Transport.Independent do
 
     with true <- RecoveryAnchor.valid?(anchor),
          {:ok, path} <- current_artifact(anchor),
-         [ns, sid, _] = RecoveryAnchor.wire(anchor)["ids"],
+         [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"],
          {:ok, record} <-
            command(
              path,
-             ["independent-resolve", anchor.path, ns, sid],
+             ["independent-resolve", anchor.path, ns, sid, inc],
              anchor,
              deadline,
              controller
@@ -121,7 +214,7 @@ defmodule Sub.Transport.Independent do
        )
        when is_map(record) and map_size(receipt) == 2 do
     if record["anchor"] == RecoveryAnchor.wire(anchor) and
-         record["schema"] == 2 and record["profile"] == "local_vm_independent" and
+         record["schema"] == 3 and record["profile"] == "local_vm_independent" and
          is_binary(record["endpoint"]) do
       {:ok, record}
     else
@@ -163,6 +256,9 @@ defmodule Sub.Transport.Independent do
   defp refusal_reason("resource_limit"), do: {:quota_exceeded, :safe}
   defp refusal_reason("identity_exists"), do: {:session_exists, :reconcile}
   defp refusal_reason("metadata_unverifiable"), do: {:namespace_unverifiable, :reconcile}
+  defp refusal_reason("generation_retired"), do: {:generation_retired, :never}
+  defp refusal_reason("generation_retiring"), do: {:generation_retiring, :reconcile}
+  defp refusal_reason("build_mismatch"), do: {:build_mismatch, :never}
   defp refusal_reason(_), do: nil
 
   defp credential(anchor, record) do
@@ -199,8 +295,8 @@ defmodule Sub.Transport.Independent do
 
   defp open(path, anchor, record, timeout, controller) do
     if match?({:win32, _}, :os.type()) do
-      [ns, sid, _] = RecoveryAnchor.wire(anchor)["ids"]
-      Transport.open_port(path, ["independent-bridge", anchor.path, ns, sid], controller)
+      [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"]
+      Transport.open_port(path, ["independent-bridge", anchor.path, ns, sid, inc], controller)
     else
       Transport.open_socket(record["endpoint"], timeout, controller)
     end

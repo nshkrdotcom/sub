@@ -15,16 +15,45 @@ defmodule Sub.AdmissionRefusalTest do
     requested = anchor(context)
     refused!(requested, :quota_exceeded, :safe, "resource_limit")
     refute File.exists?(directory(requested))
+
+    assert {:error, %Error{code: :namespace_not_quiescent, retry: :safe}} =
+             Runtime.retire_independent_namespace(requested.path, requested.handle.incarnation)
+
     IO.puts("ADMISSION_RESIDENT_REFUSAL_PASS")
   end
 
   test "native record limit refusal is distinct from resident debt" do
     context = namespace()
-    for _ <- 1..256, do: record(anchor(context), "never_started")
+    old = anchor(context)
+    record(old, "never_started")
+    for _ <- 1..255, do: record(anchor(context), "never_started")
     requested = anchor(context)
     refused!(requested, :quota_exceeded, :safe, "record_limit")
     refute File.exists?(directory(requested))
     IO.puts("ADMISSION_RECORD_REFUSAL_PASS")
+
+    assert {:ok, current} =
+             Runtime.retire_independent_namespace(old.path, old.handle.incarnation)
+
+    refute current == old.handle.incarnation
+    assert Enum.sort(File.ls!(old.path)) == ["admission.lock", "generation"]
+    refused!(old, :generation_retired, :never, "generation_retired")
+    refused!(requested, :generation_retired, :never, "generation_retired")
+    refute File.exists?(directory(old))
+    refute File.exists?(directory(requested))
+
+    assert {:ok, artifact, ^current} =
+             Sub.Transport.Independent.generation(old.path, old.handle.namespace)
+
+    assert artifact == old.artifact
+
+    assert {:error, %Error{code: :generation_retired, retry: :never}} =
+             Runtime.retire_independent_namespace(old.path, old.handle.incarnation)
+
+    assert {:ok, ^artifact, ^current} =
+             Sub.Transport.Independent.generation(old.path, old.handle.namespace)
+
+    IO.puts("ADMISSION_GENERATION_RETIREMENT_PASS")
   end
 
   test "duplicate and interrupted identities do not permit a fresh reservation" do
@@ -33,13 +62,18 @@ defmodule Sub.AdmissionRefusalTest do
     record(existing, "reserved")
     original = File.read!(Path.join(directory(existing), "record"))
     different = %{existing | handle: %{existing.handle | incarnation: fresh()}}
-    refused!(different, :session_exists, :reconcile, "identity_exists")
+    refused!(different, :generation_retired, :never, "generation_retired")
+    refused!(existing, :session_exists, :reconcile, "identity_exists")
     assert File.read!(Path.join(directory(existing), "record")) == original
 
     private_file(Path.join(directory(existing), "next"), "")
     requested = anchor(context)
     refused!(requested, :namespace_unverifiable, :reconcile, "metadata_unverifiable")
     refute File.exists?(directory(requested))
+
+    assert {:error, %Error{code: :outcome_unknown, retry: :reconcile}} =
+             Runtime.retire_independent_namespace(existing.path, existing.handle.incarnation)
+
     assert File.exists?(Path.join(directory(existing), "next"))
     assert File.read!(Path.join(directory(existing), "record")) == original
     IO.puts("ADMISSION_METADATA_REFUSAL_PASS")
@@ -67,13 +101,14 @@ defmodule Sub.AdmissionRefusalTest do
     # Preserve it for custody reconciliation; the external run owns its lifetime.
     {:ok, %{sha256: digest}} = Artifacts.verified()
     {:ok, ns} = Base.decode16(Path.basename(path), case: :lower)
-    {path, ns, digest}
+    {:ok, ^digest, incarnation} = Sub.Transport.Independent.generation(path, ns)
+    {path, ns, digest, incarnation}
   end
 
-  defp anchor({path, ns, digest}) do
+  defp anchor({path, ns, digest, incarnation}) do
     %RecoveryAnchor{
       path: path,
-      handle: %Handle{namespace: ns, id: fresh(), incarnation: fresh()},
+      handle: %Handle{namespace: ns, id: fresh(), incarnation: incarnation},
       operation_id: fresh(),
       digest: String.duplicate("a", 64),
       artifact: digest,
@@ -90,7 +125,7 @@ defmodule Sub.AdmissionRefusalTest do
     if phase == "reserved", do: private_file(Path.join(dir, "credential"), key)
 
     value = %{
-      "schema" => 2,
+      "schema" => 3,
       "profile" => "local_vm_independent",
       "containment" => if(@windows, do: "strong", else: "root"),
       "anchor" => RecoveryAnchor.wire(anchor),

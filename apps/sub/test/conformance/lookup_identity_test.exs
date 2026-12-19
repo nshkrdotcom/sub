@@ -231,7 +231,6 @@ defmodule Sub.LookupIdentityTest do
                ["dialogue", marker],
                options(id, dir),
                fresh(),
-               fresh(),
                15_000
              )
 

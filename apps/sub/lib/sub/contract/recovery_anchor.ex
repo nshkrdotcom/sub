@@ -4,6 +4,8 @@ defmodule Sub.Contract.RecoveryAnchor do
 
   # Private local profile. An anchor identifies the original authority and
   # admitted intent; it never contains the authentication credential.
+  # The private handle's incarnation is the native namespace generation.
+  # Retirement fences this incarnation before terminal metadata is removed.
   @enforce_keys [:path, :handle, :operation_id, :digest, :artifact, :bytes, :claim_ms]
   defstruct @enforce_keys ++ [profile: :local_vm_independent]
 

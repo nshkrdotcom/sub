@@ -125,7 +125,6 @@ defmodule Sub.ArtifactBoundaryTest do
                    output: %{bytes: 65_536, overflow: :block, retention_ms: 60_000}
                  ],
                  fresh(),
-                 fresh(),
                  15_000
                )
 

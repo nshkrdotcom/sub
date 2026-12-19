@@ -46,6 +46,10 @@ enum ReserveRefusal {
     ResourceLimit,
     IdentityExists,
     MetadataUnverifiable,
+    GenerationRetired,
+    GenerationRetiring,
+    NotQuiescent,
+    BuildMismatch,
 }
 
 impl std::fmt::Display for ReserveRefusal {
@@ -56,6 +60,10 @@ impl std::fmt::Display for ReserveRefusal {
             Self::ResourceLimit => "namespace resident or retained-byte limit",
             Self::IdentityExists => "session identity reserved",
             Self::MetadataUnverifiable => "namespace metadata unverifiable",
+            Self::GenerationRetired => "namespace generation retired or unknown",
+            Self::GenerationRetiring => "namespace generation retirement pending",
+            Self::NotQuiescent => "namespace has outstanding custody or lifetime debt",
+            Self::BuildMismatch => "namespace build mismatch",
         })
     }
 }
@@ -67,6 +75,8 @@ impl ReserveRefusal {
             Self::GuardBusy | Self::RecordLimit | Self::ResourceLimit => io::ErrorKind::WouldBlock,
             Self::IdentityExists => io::ErrorKind::AlreadyExists,
             Self::MetadataUnverifiable => io::ErrorKind::InvalidData,
+            Self::GenerationRetired | Self::BuildMismatch => io::ErrorKind::PermissionDenied,
+            Self::GenerationRetiring | Self::NotQuiescent => io::ErrorKind::WouldBlock,
         };
         io::Error::new(kind, self)
     }
@@ -176,7 +186,7 @@ struct Record {
 impl Record {
     fn validate(&self, namespace: &str, session: &str) -> io::Result<()> {
         self.anchor.validate()?;
-        if self.schema != 2
+        if self.schema != 3
             || !fixed_hex(&self.launch_commitment, 32)
             || !fixed_hex(&self.credential_digest, 32)
             || self.profile != "local_vm_independent"
@@ -324,15 +334,60 @@ impl Capacity {
     }
 }
 
+// The host issues one incarnation per logical namespace generation. Session
+// IDs are unique within it; a complete old handle can never be reused after
+// retirement. Only the structural guard authorizes changes to this fence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Generation {
+    schema: u32,
+    artifact: String,
+    incarnation: String,
+    // A published retirement is a positive quiescence witness for exactly
+    // these IDs. No new reservations are admitted until deletion completes.
+    retiring: Option<Vec<String>>,
+}
+
+const MAX_GENERATION: u64 = 16 * 1024;
+
+impl Generation {
+    fn validate(&self) -> io::Result<()> {
+        if self.schema != 1 || !fixed_hex(&self.incarnation, 16) || !fixed_hex(&self.artifact, 32) {
+            return Err(invalid("invalid namespace generation"));
+        }
+        if let Some(ids) = &self.retiring
+            && (ids.len() > MAX_RECORDS
+                || !ids.iter().all(|id| fixed_hex(id, 16))
+                || !ids.windows(2).all(|pair| pair[0] < pair[1]))
+        {
+            return Err(invalid("invalid retirement inventory"));
+        }
+        Ok(())
+    }
+}
+
+fn next_generation(incarnation: &str) -> io::Result<String> {
+    if !fixed_hex(incarnation, 16) {
+        return Err(invalid("invalid incarnation"));
+    }
+    u128::from_str_radix(incarnation, 16)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .map(|n| format!("{n:032x}"))
+        .ok_or_else(|| invalid("namespace generation exhausted"))
+}
+
 #[derive(Clone)]
 struct Namespace {
     root: PathBuf,
     id: String,
+    artifact: String,
 }
 impl Namespace {
-    fn open(path: &Path, id: &str) -> io::Result<Self> {
+    fn open(path: &Path, id: &str, artifact: &str) -> io::Result<Self> {
         if !path.is_absolute()
             || !fixed_hex(id, 16)
+            || !fixed_hex(artifact, 32)
             || path.file_name().and_then(|n| n.to_str()) != Some(id)
         {
             return Err(invalid(
@@ -343,6 +398,7 @@ impl Namespace {
         Ok(Self {
             root: path.to_path_buf(),
             id: id.into(),
+            artifact: artifact.into(),
         })
     }
     fn guard_file(&self) -> io::Result<File> {
@@ -368,6 +424,231 @@ impl Namespace {
         }
         Ok(file)
     }
+    // All fence reads and publications below hold the admission guard.
+    // Unlike a session's pending publication, an unpublished fence update
+    // cannot have authorized deletion or admission. Discard only this exact
+    // private pending file, after validating the authoritative fence (or an
+    // otherwise empty, never-issued namespace).
+    fn generation_state(&self, initialize: bool) -> io::Result<Generation> {
+        let path = self.root.join("generation");
+        let pending = self.root.join("generation.next");
+        let state = match open_file(&path, false, false, false) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(MAX_GENERATION + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_GENERATION {
+                    return Err(invalid("namespace generation exceeds bound"));
+                }
+                let state: Generation = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                state.validate()?;
+                if state.artifact != self.artifact {
+                    return Err(ReserveRefusal::BuildMismatch.error());
+                }
+                state
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && initialize => {
+                for entry in fs::read_dir(&self.root)? {
+                    if !matches!(
+                        entry?.file_name().to_str(),
+                        Some("admission.lock" | "generation.next")
+                    ) {
+                        return Err(invalid("missing generation in nonempty namespace"));
+                    }
+                }
+                self.remove_pending_generation(&pending)?;
+                let random = local::random()?;
+                // Random initial namespace epoch, then non-wrapping increments.
+                let mut initial = [0; 16];
+                initial.copy_from_slice(&random[..16]);
+                let state = Generation {
+                    schema: 1,
+                    artifact: self.artifact.clone(),
+                    incarnation: format!("{:032x}", u128::from_be_bytes(initial)),
+                    retiring: None,
+                };
+                self.publish_generation(&state)?;
+                state
+            }
+            Err(e) => return Err(e),
+        };
+        self.remove_pending_generation(&pending)?;
+        Ok(state)
+    }
+    fn remove_pending_generation(&self, path: &Path) -> io::Result<()> {
+        match open_file(path, false, false, false) {
+            Ok(file) => {
+                drop(file);
+                fs::remove_file(path)?;
+                platform::sync_directory(&self.root)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    fn publish_generation(&self, state: &Generation) -> io::Result<()> {
+        state.validate()?;
+        if state.artifact != self.artifact {
+            return Err(invalid("cannot publish another build generation"));
+        }
+        let bytes = serde_json::to_vec(state).map_err(io::Error::other)?;
+        if bytes.len() as u64 > MAX_GENERATION {
+            return Err(invalid("namespace generation exceeds bound"));
+        }
+        let next = self.root.join("generation.next");
+        let mut file = open_file(&next, false, true, true)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(next, self.root.join("generation"))?;
+        platform::sync_directory(&self.root)
+    }
+    fn generation(&self) -> io::Result<String> {
+        let _guard = self.guard()?;
+        let state = self.generation_state(true)?;
+        if state.retiring.is_some() {
+            return Err(ReserveRefusal::GenerationRetiring.error());
+        }
+        Ok(state.incarnation)
+    }
+    fn active_generation(&self, expected: Option<&str>) -> io::Result<String> {
+        let state = self.generation_state(false)?;
+        if expected.is_some_and(|id| id != state.incarnation) {
+            return Err(ReserveRefusal::GenerationRetired.error());
+        }
+        if state.retiring.is_some() {
+            return Err(ReserveRefusal::GenerationRetiring.error());
+        }
+        Ok(state.incarnation)
+    }
+    // Intentionally close a generation only after all custody and lifetime
+    // credits are positively released. No age-based forgiveness. The fence
+    // moves first; the exact bounded inventory is then safely resumable.
+    fn retire(&self, expected: &str) -> io::Result<String> {
+        let _guard = self.guard()?;
+        let mut state = self.generation_state(false)?;
+        if state.retiring.is_some() {
+            if next_generation(expected)? != state.incarnation {
+                return Err(ReserveRefusal::GenerationRetired.error());
+            }
+        } else {
+            if state.incarnation != expected {
+                return Err(ReserveRefusal::GenerationRetired.error());
+            }
+            state = self.begin_retirement(&state)?;
+        }
+        self.finish_retirement(state)
+    }
+    fn begin_retirement(&self, state: &Generation) -> io::Result<Generation> {
+        // Reclaim positively pre-effect PREPARED records as usual. Every
+        // RESERVED/SEALED debt, locked terminal or incomplete record blocks.
+        let capacity = self
+            .census(None, true, &state.incarnation)
+            .map_err(|_| invalid("cannot verify quiescence"))?;
+        if capacity.resident != 0 || capacity.locked != 0 || capacity.records != capacity.tombstones
+        {
+            return Err(ReserveRefusal::NotQuiescent.error());
+        }
+        let mut ids = Vec::with_capacity(capacity.records);
+        for entry in fs::read_dir(&self.root)? {
+            let name = entry?.file_name();
+            if matches!(name.to_str(), Some("admission.lock" | "generation")) {
+                continue;
+            }
+            let sid = name
+                .to_str()
+                .filter(|id| fixed_hex(id, 16))
+                .ok_or_else(|| invalid("unexpected namespace entry"))?;
+            if ids.len() >= MAX_RECORDS {
+                return Err(invalid("retirement inventory exceeds bound"));
+            }
+            ids.push(sid.to_owned());
+        }
+        ids.sort_unstable();
+        if ids.len() != capacity.records {
+            return Err(invalid("retirement inventory changed"));
+        }
+        let next = Generation {
+            schema: 1,
+            artifact: self.artifact.clone(),
+            incarnation: next_generation(&state.incarnation)?,
+            retiring: Some(ids),
+        };
+        self.publish_generation(&next)?;
+        Ok(next)
+    }
+    fn finish_retirement(&self, mut state: Generation) -> io::Result<String> {
+        platform::sync_directory(&self.root)?;
+        let ids = state
+            .retiring
+            .as_ref()
+            .ok_or_else(|| invalid("retirement not published"))?;
+        let previous = u128::from_str_radix(&state.incarnation, 16)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .map(|n| format!("{n:032x}"))
+            .ok_or_else(|| invalid("invalid retirement generation"))?;
+        let mut count = 0;
+        for entry in fs::read_dir(&self.root)? {
+            let name = entry?.file_name();
+            if matches!(name.to_str(), Some("admission.lock" | "generation")) {
+                continue;
+            }
+            count += 1;
+            let id = name
+                .to_str()
+                .ok_or_else(|| invalid("unexpected namespace entry"))?;
+            if count > MAX_RECORDS || ids.binary_search_by(|s| s.as_str().cmp(id)).is_err() {
+                return Err(invalid("unexpected retirement entry"));
+            }
+        }
+        for sid in ids {
+            let dir = self.root.join(sid);
+            match fs::symlink_metadata(&dir) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+                Ok(_) => platform::check_directory(&dir)?,
+            }
+            // A prior cleanup may have removed either file. The published
+            // inventory, not absence of a life lock, authorizes that resume.
+            let mut has_record = false;
+            for entry in fs::read_dir(&dir)? {
+                match entry?.file_name().to_str() {
+                    Some("record") => has_record = true,
+                    Some("life") => {}
+                    _ => return Err(invalid("unexpected retired session metadata")),
+                }
+            }
+            if has_record {
+                let record = read_record(&dir, &self.id, sid)?;
+                if record.anchor.ids[2] != previous
+                    || record.anchor.artifact != self.artifact
+                    || !matches!(record.phase, Phase::NeverStarted | Phase::Settled)
+                {
+                    return Err(invalid("retirement record changed"));
+                }
+            }
+            let life = dir.join("life");
+            match open_file(&life, false, false, true) {
+                Ok(file) => {
+                    if !lock(&file)? {
+                        return Err(invalid("retired lifetime unexpectedly locked"));
+                    }
+                    drop(file);
+                    fs::remove_file(&life)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            if has_record {
+                fs::remove_file(dir.join("record"))?;
+            }
+            fs::remove_dir(&dir)?;
+        }
+        platform::sync_directory(&self.root)?;
+        state.retiring = None;
+        self.publish_generation(&state)?;
+        Ok(state.incarnation)
+    }
     fn dir(&self, session: &str) -> io::Result<PathBuf> {
         if !fixed_hex(session, 16) {
             return Err(invalid("invalid session ID"));
@@ -379,12 +660,17 @@ impl Namespace {
     // Caller holds the structural guard. At most MAX_RECORDS complete
     // records are opened; the next entry fails closed. No census result
     // survives the guard or authorizes a subsequent reservation.
-    fn census(&self, requested: Option<&str>, reclaim: bool) -> io::Result<Capacity> {
+    fn census(
+        &self,
+        requested: Option<&str>,
+        reclaim: bool,
+        generation: &str,
+    ) -> io::Result<Capacity> {
         let mut capacity = Capacity::default();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name == "admission.lock" {
+            if matches!(name.to_str(), Some("admission.lock" | "generation")) {
                 continue;
             }
             capacity.records += 1;
@@ -399,6 +685,9 @@ impl Namespace {
             }
             let dir = self.dir(sid)?;
             let mut record = read_record(&dir, &self.id, sid)?;
+            if record.anchor.ids[2] != generation || record.anchor.artifact != self.artifact {
+                return Err(invalid("record generation mismatch"));
+            }
             let life = open_file(&dir.join("life"), false, false, true)?;
             let vacant = lock(&life)?;
             if reclaim && vacant && record.phase != Phase::Reserved {
@@ -418,7 +707,8 @@ impl Namespace {
     }
     fn capacity(&self) -> io::Result<Capacity> {
         let _guard = self.guard()?;
-        self.census(None, false)
+        let generation = self.active_generation(None)?;
+        self.census(None, false, &generation)
     }
     fn reserve(&self, anchor: &Anchor, launch: &[u8; 32], key: &[u8; 32]) -> io::Result<()> {
         self.reserve_with_byte_limit(anchor, launch, key, MAX_BYTES)
@@ -434,8 +724,14 @@ impl Namespace {
         if anchor.ids[0] != self.id {
             return Err(invalid("namespace mismatch"));
         }
+        if anchor.artifact != self.artifact {
+            return Err(ReserveRefusal::BuildMismatch.error());
+        }
         let commitment = local::digest(launch);
         let _guard = self.guard().map_err(ReserveRefusal::before_reservation)?;
+        let generation = self
+            .active_generation(Some(&anchor.ids[2]))
+            .map_err(ReserveRefusal::before_reservation)?;
         let dir = self.root.join(&anchor.ids[1]);
         // Test the exact identity before any bounded census can stop at quota.
         // An existing or incomplete identity is never a fresh admission.
@@ -445,7 +741,7 @@ impl Namespace {
             Err(_) => return Err(ReserveRefusal::MetadataUnverifiable.error()),
         }
         let capacity = self
-            .census(Some(&anchor.ids[1]), true)
+            .census(Some(&anchor.ids[1]), true, &generation)
             .map_err(ReserveRefusal::before_reservation)?;
         if capacity.records >= MAX_RECORDS {
             return Err(ReserveRefusal::RecordLimit.error());
@@ -470,7 +766,7 @@ impl Namespace {
         publish(
             &dir,
             &Record {
-                schema: 2,
+                schema: 3,
                 profile: "local_vm_independent".into(),
                 containment: containment().into(),
                 anchor: anchor.clone(),
@@ -485,6 +781,7 @@ impl Namespace {
     }
     fn reject_unclaimed(&self, anchor: &Anchor) -> io::Result<()> {
         let _guard = self.guard()?;
+        self.active_generation(Some(&anchor.ids[2]))?;
         let dir = self.dir(&anchor.ids[1])?;
         let mut record = read_record(&dir, &self.id, &anchor.ids[1])?;
         let life = open_file(&dir.join("life"), false, false, true)?;
@@ -496,24 +793,20 @@ impl Namespace {
         remove_credential(&dir, &record)
     }
     fn inspect(&self, sid: &str) -> io::Result<Observation> {
-        self.observe(sid, false)
+        self.observe(sid, false, None)
     }
-    fn observe(&self, sid: &str, resolve: bool) -> io::Result<Observation> {
-        let expected_artifact = if resolve {
-            Some(artifact(&std::env::current_exe()?)?)
-        } else {
-            None
-        };
+    fn observe(&self, sid: &str, resolve: bool, expected: Option<&str>) -> io::Result<Observation> {
         let _guard = self.guard()?;
+        let generation = self.active_generation(expected)?;
         let dir = self.dir(sid)?;
         let record = read_record(&dir, &self.id, sid)?;
+        if record.anchor.ids[2] != generation || record.anchor.artifact != self.artifact {
+            return Err(invalid("record generation mismatch"));
+        }
         let life = open_file(&dir.join("life"), false, false, true)?;
         let lifetime_locked = !lock(&life)?;
         if resolve {
-            if !lifetime_locked
-                || record.endpoint.is_none()
-                || expected_artifact.as_ref() != Some(&record.anchor.artifact)
-            {
+            if !lifetime_locked || record.endpoint.is_none() {
                 return Err(denied("owner unavailable or build mismatch"));
             }
             // Validate the actual private file before returning discovery facts.
@@ -527,6 +820,7 @@ impl Namespace {
     }
     fn claim(&self, anchor: &Anchor, launch: &[u8; 32]) -> io::Result<Reservation> {
         let _guard = self.guard()?;
+        self.active_generation(Some(&anchor.ids[2]))?;
         let dir = self.dir(&anchor.ids[1])?;
         let mut record = read_record(&dir, &self.id, &anchor.ids[1])?;
         if record.anchor != *anchor
@@ -583,6 +877,8 @@ impl Reservation {
     // admission. A crash before publication cannot authorize workload effects.
     pub(crate) fn listen(&mut self) -> io::Result<(local::Listener, local::Authority)> {
         let _guard = self.namespace.guard()?;
+        self.namespace
+            .active_generation(Some(&self.record.anchor.ids[2]))?;
         if self.record.phase != Phase::Prepared
             || self.record.endpoint.is_some()
             || Deadline::now() >= self.claim_at
@@ -618,6 +914,8 @@ impl Reservation {
     }
     // The caller holds the namespace guard through validation and publication.
     fn validate_current(&self) -> io::Result<()> {
+        self.namespace
+            .active_generation(Some(&self.record.anchor.ids[2]))?;
         let dir = self.namespace.dir(&self.record.anchor.ids[1])?;
         if dir != self.dir
             || read_record(&dir, &self.namespace.id, &self.record.anchor.ids[1])? != self.record
@@ -879,15 +1177,55 @@ pub fn command(args: &[String]) -> io::Result<()> {
         && !args.first().is_some_and(|mode| {
             matches!(
                 mode.as_str(),
-                "independent-prepare" | "independent-inspect" | "independent-resolve"
+                "independent-prepare"
+                    | "independent-inspect"
+                    | "independent-resolve"
+                    | "independent-generation"
+                    | "independent-retire"
             )
         })
     {
         return Err(invalid("unsupported receipt mode"));
     }
     match args {
+        [mode, path, ns] if mode == "independent-generation" => {
+            let namespace =
+                Namespace::open(Path::new(path), ns, &artifact(&std::env::current_exe()?)?)?;
+            let report = match namespace.generation() {
+                Ok(incarnation) => {
+                    serde_json::json!({"schema": 1, "namespace": ns, "artifact": namespace.artifact, "incarnation": incarnation})
+                }
+                Err(error) => match ReserveRefusal::from_error(&error) {
+                    Some(reason) => {
+                        serde_json::json!({"schema": 1, "namespace": ns, "artifact": namespace.artifact, "reason": reason})
+                    }
+                    None => return Err(error),
+                },
+            };
+            receipt(&report, await_receipt)
+        }
+        [mode, path, ns, incarnation] if mode == "independent-retire" => {
+            if !fixed_hex(incarnation, 16) {
+                return Err(invalid("invalid incarnation"));
+            }
+            let namespace =
+                Namespace::open(Path::new(path), ns, &artifact(&std::env::current_exe()?)?)?;
+            let report = match namespace.retire(incarnation) {
+                Ok(current) => {
+                    serde_json::json!({"schema": 1, "namespace": ns, "artifact": namespace.artifact, "retired": incarnation, "incarnation": current})
+                }
+                Err(error) => match ReserveRefusal::from_error(&error) {
+                    Some(reason) => {
+                        serde_json::json!({"schema": 1, "namespace": ns, "artifact": namespace.artifact, "incarnation": incarnation, "reason": reason})
+                    }
+                    None => return Err(error),
+                },
+            };
+            receipt(&report, await_receipt)
+        }
         [mode, path, ns] if mode == "independent-admission" => {
-            let namespace = Namespace::open(Path::new(path), ns)?;
+            let namespace =
+                Namespace::open(Path::new(path), ns, &artifact(&std::env::current_exe()?)?)?;
             let capacity = namespace.capacity()?;
             let report = serde_json::json!({
                 "schema": 1,
@@ -898,24 +1236,22 @@ pub fn command(args: &[String]) -> io::Result<()> {
             writeln!(out, "{}", report)?;
             out.flush()
         }
-        [mode, path, ns, sid]
-            if matches!(mode.as_str(), "independent-inspect" | "independent-resolve") =>
-        {
-            let namespace = Namespace::open(Path::new(path), ns)?;
-            receipt(
-                &namespace.observe(sid, mode == "independent-resolve")?,
-                await_receipt,
-            )
+        [mode, path, ns, sid] if mode == "independent-inspect" => {
+            let namespace =
+                Namespace::open(Path::new(path), ns, &artifact(&std::env::current_exe()?)?)?;
+            receipt(&namespace.inspect(sid)?, await_receipt)
+        }
+        [mode, path, ns, sid, incarnation] if mode == "independent-resolve" => {
+            let namespace =
+                Namespace::open(Path::new(path), ns, &artifact(&std::env::current_exe()?)?)?;
+            let observation = namespace.observe(sid, true, Some(incarnation))?;
+            receipt(&observation, await_receipt)
         }
         #[cfg(windows)]
-        [mode, path, ns, sid] if mode == "independent-bridge" => {
-            let namespace = Namespace::open(Path::new(path), ns)?;
-            let obs = namespace.inspect(sid)?;
-            if !obs.lifetime_locked
-                || obs.record.anchor.artifact != artifact(&std::env::current_exe()?)?
-            {
-                return Err(denied("bridge owner unavailable or build mismatch"));
-            }
+        [mode, path, ns, sid, incarnation] if mode == "independent-bridge" => {
+            let namespace =
+                Namespace::open(Path::new(path), ns, &artifact(&std::env::current_exe()?)?)?;
+            let obs = namespace.observe(sid, true, Some(incarnation))?;
             let endpoint = obs
                 .record
                 .endpoint
@@ -930,7 +1266,7 @@ pub fn command(args: &[String]) -> io::Result<()> {
         {
             let exe = std::env::current_exe()?;
             let anchor = Anchor::parse(rest, artifact(&exe)?)?;
-            let ns = match Namespace::open(Path::new(path), &anchor.ids[0]) {
+            let ns = match Namespace::open(Path::new(path), &anchor.ids[0], &anchor.artifact) {
                 Ok(ns) => ns,
                 Err(_) if mode == "independent-prepare" => {
                     return refusal_receipt(

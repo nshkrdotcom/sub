@@ -3,15 +3,17 @@ defmodule Sub.Runtime.Independent do
   alias Sub.Contract.{Error, Handle, RecoveryAnchor}
   alias Sub.{Core, Transport}
 
-  # Caller supplies a provisioned private namespace and stable IDs. Planning
-  # resolves local environment exactly once and does not prepare or START.
+  # Caller supplies a provisioned private namespace and session/operation IDs.
+  # The native fence issues the incarnation before prepare. Planning does not
+  # reserve a workload or START, but can initialize the empty namespace.
   # Keep the raw native JSON separate from the serializable recovery anchor.
-  def plan(path, exe, args, opts, incarnation, operation, claim_ms) do
+  def plan(path, exe, args, opts, operation, claim_ms) do
     with true <- is_binary(path) and Path.type(path) == :absolute,
          {:ok, <<_::128>> = ns} <- Base.decode16(Path.basename(path), case: :lower),
-         true <- match?(<<_::128>>, incarnation) and match?(<<_::128>>, operation),
+         true <- match?(<<_::128>>, operation),
+         true <- is_integer(claim_ms) and claim_ms in 100..30_000,
          {:ok, spec, digest} <- Core.validate(exe, args, opts, context()),
-         {:ok, artifact} <- Transport.artifact_digest(),
+         {:ok, artifact, incarnation} <- Transport.independent_generation(path, ns),
          anchor = %RecoveryAnchor{
            path: path,
            handle: %Handle{namespace: ns, id: spec.session_id, incarnation: incarnation},

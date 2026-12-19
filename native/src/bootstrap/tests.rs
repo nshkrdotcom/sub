@@ -21,11 +21,12 @@ impl Fixture {
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
         platform::create_test_root(&root, true)?;
-        let ids = ["aa".repeat(16), "bb".repeat(16), "cc".repeat(16)];
+        let mut ids = ["aa".repeat(16), "bb".repeat(16), String::new()];
         let path = root.join(&ids[0]);
         let result = (|| {
             platform::create_directory(&path)?;
-            let namespace = Namespace::open(&path, &ids[0])?;
+            let namespace = Namespace::open(&path, &ids[0], &"dd".repeat(32))?;
+            ids[2] = namespace.generation()?;
             let anchor = Anchor {
                 ids,
                 operation: operation.into(),
@@ -182,7 +183,7 @@ fn bootstrap_bounded_records_and_metadata() -> io::Result<()> {
         publish(
             &dir,
             &Record {
-                schema: 2,
+                schema: 3,
                 profile: "local_vm_independent".into(),
                 containment: containment().into(),
                 anchor: a,
@@ -262,15 +263,16 @@ fn bootstrap_rejects_insecure_namespace() -> io::Result<()> {
     let id = "ee".repeat(16);
     let path = f.root.join(&id);
     platform::create_test_root(&path, false)?;
-    assert!(Namespace::open(&path, &id).is_err());
+    assert!(Namespace::open(&path, &id, &"dd".repeat(32)).is_err());
     assert!(!path.join("admission.lock").exists());
     #[cfg(target_os = "linux")]
     {
         let link_id = "ff".repeat(16);
         let link = f.root.join(&link_id);
         std::os::unix::fs::symlink(&f.namespace.root, &link)?;
-        assert!(Namespace::open(&link, &link_id).is_err());
+        assert!(Namespace::open(&link, &link_id, &"dd".repeat(32)).is_err());
         // A symlink in a trusted namespace is not followed either.
+        fs::remove_file(f.namespace.root.join("admission.lock"))?;
         std::os::unix::fs::symlink(&path, f.namespace.root.join("admission.lock"))?;
         assert!(f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32]).is_err());
     }
@@ -542,6 +544,14 @@ fn bootstrap_typed_refusal_is_pre_reservation_only() -> io::Result<()> {
         .unwrap_err();
     assert_eq!(
         ReserveRefusal::from_error(&e),
+        Some(ReserveRefusal::GenerationRetired)
+    );
+    let duplicate = f
+        .namespace
+        .reserve(&f.anchor, &[1; 32], &[2; 32])
+        .unwrap_err();
+    assert_eq!(
+        ReserveRefusal::from_error(&duplicate),
         Some(ReserveRefusal::IdentityExists)
     );
 
@@ -564,5 +574,224 @@ fn bootstrap_typed_refusal_is_pre_reservation_only() -> io::Result<()> {
     assert_eq!(ReserveRefusal::from_error(&pending), None);
     assert!(f.namespace.inspect(&f.anchor.ids[1]).is_err());
     assert!(dir.join("next").exists());
+    Ok(())
+}
+
+fn terminal_record(f: &Fixture, i: usize) -> io::Result<Anchor> {
+    let anchor = alternate(f, i);
+    let dir = f.namespace.root.join(&anchor.ids[1]);
+    platform::create_directory(&dir)?;
+    open_file(&dir.join("life"), false, true, true)?;
+    publish(
+        &dir,
+        &Record {
+            schema: 3,
+            profile: "local_vm_independent".into(),
+            containment: containment().into(),
+            anchor: anchor.clone(),
+            phase: Phase::NeverStarted,
+            owner: None,
+            launch_commitment: local::digest(&[1; 32]),
+            credential_digest: local::digest(&[2; 32]),
+            endpoint: None,
+        },
+    )?;
+    Ok(anchor)
+}
+
+#[test]
+fn bootstrap_retirement_fences_full_generation() -> io::Result<()> {
+    let f = fixture()?;
+    let old = terminal_record(&f, 0)?;
+    for i in 1..MAX_RECORDS {
+        terminal_record(&f, i)?;
+    }
+    let capacity = f.namespace.capacity()?;
+    assert_eq!(
+        (
+            capacity.records,
+            capacity.tombstones,
+            capacity.resident,
+            capacity.bytes
+        ),
+        (MAX_RECORDS, MAX_RECORDS, 0, 0)
+    );
+    let denied = f
+        .namespace
+        .reserve(&f.anchor, &[1; 32], &[2; 32])
+        .unwrap_err();
+    assert_eq!(
+        ReserveRefusal::from_error(&denied),
+        Some(ReserveRefusal::RecordLimit)
+    );
+    let previous = f.anchor.ids[2].clone();
+    let current = f.namespace.retire(&previous)?;
+    assert_eq!(current, next_generation(&previous)?);
+    assert_eq!(f.namespace.generation()?, current);
+    assert_eq!(f.namespace.capacity()?, Capacity::default());
+    assert_eq!(fs::read_dir(&f.namespace.root)?.count(), 2);
+    for stale in [&old, &f.anchor] {
+        let refused = f.namespace.reserve(stale, &[1; 32], &[2; 32]).unwrap_err();
+        assert_eq!(
+            ReserveRefusal::from_error(&refused),
+            Some(ReserveRefusal::GenerationRetired)
+        );
+        assert!(f.namespace.claim(stale, &[1; 32]).is_err());
+        assert!(
+            f.namespace
+                .observe(&stale.ids[1], true, Some(&stale.ids[2]))
+                .is_err()
+        );
+        assert!(!f.namespace.root.join(&stale.ids[1]).exists());
+    }
+    // Reuse the session ID and operation under a genuinely new full identity.
+    let mut fresh = old.clone();
+    fresh.ids[2] = current.clone();
+    f.namespace.reserve(&fresh, &[1; 32], &[2; 32])?;
+    assert!(f.namespace.claim(&old, &[1; 32]).is_err());
+    assert_eq!(f.namespace.inspect(&fresh.ids[1])?.record.anchor, fresh);
+    let busy = f.namespace.retire(&current).unwrap_err();
+    assert_eq!(
+        ReserveRefusal::from_error(&busy),
+        Some(ReserveRefusal::NotQuiescent)
+    );
+    f.namespace.reject_unclaimed(&fresh)?;
+    let third = f.namespace.retire(&current)?;
+    assert_eq!(third, next_generation(&current)?);
+    assert_eq!(f.namespace.capacity()?, Capacity::default());
+    assert!(f.namespace.reserve(&old, &[1; 32], &[2; 32]).is_err());
+    assert!(f.namespace.reserve(&fresh, &[1; 32], &[2; 32]).is_err());
+    Ok(())
+}
+
+#[test]
+fn bootstrap_retirement_preserves_debt_and_build_boundary() -> io::Result<()> {
+    let f = fixture()?;
+    let epoch = &f.anchor.ids[2];
+    f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
+    let debt = f.namespace.retire(epoch).unwrap_err();
+    assert_eq!(
+        ReserveRefusal::from_error(&debt),
+        Some(ReserveRefusal::NotQuiescent)
+    );
+    let mut owner = f.namespace.claim(&f.anchor, &[1; 32])?;
+    assert!(f.namespace.retire(epoch).is_err());
+    assert_eq!(owner.seal()?, SealOutcome::Sealed);
+    drop(owner);
+    assert!(f.namespace.retire(epoch).is_err());
+    assert_eq!(f.namespace.capacity()?.unlocked_debt, 1);
+    let old = Namespace::open(&f.namespace.root, &f.namespace.id, &"ee".repeat(32))?;
+    assert_eq!(
+        ReserveRefusal::from_error(&old.generation().unwrap_err()),
+        Some(ReserveRefusal::BuildMismatch)
+    );
+    assert!(old.retire(epoch).is_err());
+    assert_eq!(&f.namespace.generation()?, epoch);
+    let f = fixture()?;
+    let epoch = &f.anchor.ids[2];
+    let mut owner = f.reserve_and_claim()?;
+    assert!(owner.never_started()?);
+    // A terminal publication is not proof that the owner released its life lock.
+    assert!(f.namespace.retire(epoch).is_err());
+    drop(owner);
+    let a = terminal_record(&f, 1)?;
+    let dir = f.namespace.dir(&a.ids[1])?;
+    open_file(&dir.join("next"), false, true, true)?;
+    assert!(f.namespace.retire(epoch).is_err());
+    assert!(dir.join("next").exists());
+    assert_eq!(&f.namespace.generation()?, epoch);
+    Ok(())
+}
+
+#[test]
+fn bootstrap_retirement_resumes_exact_inventory() -> io::Result<()> {
+    let f = fixture()?;
+    let old = terminal_record(&f, 0)?;
+    let a = terminal_record(&f, 1)?;
+    let previous = &f.anchor.ids[2];
+    let next;
+    {
+        let _guard = f.namespace.guard()?;
+        // Crash before fence publication: the old records remain authoritative.
+        let mut pending = open_file(&f.namespace.root.join("generation.next"), false, true, true)?;
+        pending.write_all(b"interrupted")?;
+        drop(pending);
+        let state = f.namespace.generation_state(false)?;
+        assert_eq!(&state.incarnation, previous);
+        assert!(f.namespace.root.join(&old.ids[1]).exists());
+        next = f.namespace.begin_retirement(&state)?;
+        // Crash after publishing the fence, during exact inventory deletion.
+        let dir = f.namespace.dir(&old.ids[1])?;
+        fs::remove_file(dir.join("life"))?;
+        fs::remove_file(dir.join("record"))?;
+        fs::remove_dir(&dir)?;
+        let dir = f.namespace.dir(&a.ids[1])?;
+        fs::remove_file(dir.join("life"))?;
+        let mut pending = open_file(&f.namespace.root.join("generation.next"), false, true, true)?;
+        pending.write_all(b"interrupted final publication")?;
+    }
+    assert!(f.namespace.generation().is_err());
+    let stale = f.namespace.reserve(&old, &[1; 32], &[2; 32]).unwrap_err();
+    assert_eq!(
+        ReserveRefusal::from_error(&stale),
+        Some(ReserveRefusal::GenerationRetired)
+    );
+    let mut unissued = old.clone();
+    unissued.ids[2] = next.incarnation.clone();
+    let blocked = f
+        .namespace
+        .reserve(&unissued, &[1; 32], &[2; 32])
+        .unwrap_err();
+    assert_eq!(
+        ReserveRefusal::from_error(&blocked),
+        Some(ReserveRefusal::GenerationRetiring)
+    );
+    // Unexpected metadata is never covered by the published inventory.
+    let extra = f.namespace.root.join("unexpected");
+    open_file(&extra, false, true, true)?;
+    assert!(f.namespace.retire(previous).is_err());
+    assert!(extra.exists());
+    fs::remove_file(extra)?;
+    let current = f.namespace.retire(previous)?;
+    assert_eq!(current, next.incarnation);
+    assert_eq!(f.namespace.capacity()?, Capacity::default());
+    assert_eq!(f.namespace.generation()?, current);
+    assert_eq!(fs::read_dir(&f.namespace.root)?.count(), 2);
+    assert!(f.namespace.retire(previous).is_err());
+    assert_eq!(f.namespace.generation()?, current);
+    Ok(())
+}
+
+#[test]
+fn bootstrap_retirement_serializes_last_slot() -> io::Result<()> {
+    let f = fixture()?;
+    for i in 0..(MAX_RECORDS - 1) {
+        terminal_record(&f, i)?;
+    }
+    let barrier = Arc::new(Barrier::new(2));
+    let reserve_ns = f.namespace.clone();
+    let anchor = f.anchor.clone();
+    let wait = barrier.clone();
+    let reserve = std::thread::spawn(move || {
+        wait.wait();
+        reserve_ns.reserve(&anchor, &[1; 32], &[2; 32])
+    });
+    barrier.wait();
+    let retirement = f.namespace.retire(&f.anchor.ids[2]);
+    let admission = reserve.join().unwrap();
+    assert_ne!(retirement.is_ok(), admission.is_ok());
+    if retirement.is_ok() {
+        assert_eq!(f.namespace.capacity()?, Capacity::default());
+        assert!(!f.namespace.root.join(&f.anchor.ids[1]).exists());
+    } else {
+        let c = f.namespace.capacity()?;
+        assert_eq!(
+            (c.records, c.resident, c.bytes),
+            (MAX_RECORDS, 1, f.anchor.bytes)
+        );
+        f.namespace.reject_unclaimed(&f.anchor)?;
+        f.namespace.retire(&f.anchor.ids[2])?;
+        assert_eq!(f.namespace.capacity()?, Capacity::default());
+    }
     Ok(())
 }

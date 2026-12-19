@@ -110,3 +110,54 @@ failure boundaries, repeated pressure trials, native peer and process witnesses,
 and resource measurements. In particular, a positively witnessed unread response
 does not by itself demonstrate a pending kernel write. Do not represent a gate
 as independently accepted without the independent review.
+
+### Private native namespace generation lifecycle
+
+Provision one stable private namespace directory on the local filesystem as
+before. Do not rename or delete it, its generation fence or its admission lock
+while any previously issued anchor can exist. The private `plan_independent/6`
+operation takes path, executable, arguments, options, operation ID and claim
+budget. It obtains the current verified helper's native generation and uses
+that 128-bit value as the private handle's incarnation. It may initialize an
+empty never-issued namespace but does not reserve or START a workload. The
+caller must persist the complete returned anchor before preparing. A plan is
+admissible only during that generation; a session ID can be reserved at most
+once in it. Public direct handles and selection are unchanged.
+
+At most 256 records, 32 resident reservations and 2 GiB of retained-byte
+reservation are admitted in a generation. To continue beyond the record
+ceiling, the private controller explicitly calls
+`Sub.Runtime.retire_independent_namespace(path, incarnation)`. There is no
+automatic rotation, time-based retirement or fresh pathname workaround. Under
+the native admission guard, the operation reclaims only positively pre-effect
+vacant PREPARED records, verifies the complete bounded census, and requires
+all records to be terminal and all lifetime locks vacant. RESERVED and SEALED
+debt, ambiguous publication, locked terminal records and unverifiable metadata
+block retirement. A final snapshot is not itself a settlement receipt.
+
+A successful retirement first atomically publishes the successor incarnation
+and exact terminal directory inventory in a private, bounded generation file
+(maximum 16 KiB), then removes only those verified records. New reservations
+are blocked until cleanup is complete. A process interruption before fence
+publication cannot authorize deletion; an interrupted cleanup can be resumed
+by repeating retirement with the original incarnation. It cannot admit an old
+anchor even when the detailed record is gone. After completed retirement, a
+repeat of the old request returns `generation_retired`; query the generation
+through a new plan to observe the current identity. If retirement remains
+pending, planning returns `generation_retiring` and the original retirement
+request must be reconciled. An exact stale anchor is rejected terminally before
+reserve, claim or private resolve. The next plan has a distinct full handle
+even if a session ID is reused. Existing VM-local actor/worker credits and
+handle conflict rules still apply independently of native retirement.
+
+The fence is initialized with a random 128-bit incarnation and advances with
+checked, non-wrapping increments. It binds the current helper digest; schema-2
+records, missing fences in nonempty namespaces and other-build fences are not
+imported or cleared. A fresh build is not permission to retire previous-build
+state. Same-principal tampering, filesystem loss/rollback, host reboot recovery
+and power-loss durability remain outside the supported process-loss contract.
+An incomplete or corrupt state fails closed and can require operator custody
+reconciliation. The bounded lifecycle does not promise indefinite progress
+while debt remains or automatic retirement with live owners. The private
+controller must schedule positive quiescence before a full generation can
+retire, and must not use a new generation to retry an uncertain old intent.

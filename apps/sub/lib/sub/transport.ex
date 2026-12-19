@@ -9,7 +9,15 @@ defmodule Sub.Transport do
   defdelegate vm_identity(controller), to: Artifacts
   defdelegate target(), to: Artifacts
   defdelegate channel(c), to: Wire
-  defdelegate artifact_digest(), to: Sub.Transport.Independent
+
+  defdelegate independent_generation(path, namespace),
+    to: Sub.Transport.Independent,
+    as: :generation
+
+  defdelegate retire_independent_namespace(path, incarnation),
+    to: Sub.Transport.Independent,
+    as: :retire
+
   defdelegate prepare_independent(anchor, timeout), to: Sub.Transport.Independent, as: :prepare
 
   defdelegate connect_independent(anchor, takeover, timeout, controller),
