@@ -5,7 +5,6 @@ defmodule Sub.LookupIdentityTest do
   alias Sub.Runtime.Namespace
 
   @registry Sub.Runtime.Registry
-  @suffix if(match?({:win32, _}, :os.type()), do: ".exe", else: "")
 
   test "private-only registration is never publicly discoverable" do
     id = fresh()
@@ -43,13 +42,15 @@ defmodule Sub.LookupIdentityTest do
     assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
   end
 
-  test "live private-only workload is not discoverable by bare ID" do
+  test "private workload stays hidden across half-close and recovery" do
     id = fresh()
 
-    with_session(fn -> independent(id) end, fn h ->
-      assert %Status{pid: pid, phase: :running, accepted_input: 0} = status(h)
+    with_session(fn -> independent(id) end, fn {h, marker, anchor} ->
+      assert %Status{pid: pid, phase: :running, attachment_epoch: 1, accepted_input: 0} =
+               status(h)
+
       assert is_integer(pid) and pid > 0
-      witness(h, pid)
+      Sub.TestFixture.witness(marker, pid, id)
       assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
       assert %Status{pid: ^pid, phase: :running, accepted_input: 0} = status(h)
 
@@ -67,11 +68,18 @@ defmodule Sub.LookupIdentityTest do
               %Result{root_exit: exit, termination_reason: :natural, cleanup: {:confirmed, _}} =
                 final} = Sub.wait(h, timeout: 10_000)
 
-      assert exit in [{:code, 42}, {:windows_code, 42}]
+      assert exit ==
+               if(match?({:win32, _}, :os.type()), do: {:windows_code, 42}, else: {:code, 42})
+
+      assert :ok = Runtime.disconnect_independent(h)
+      await(fn -> Registry.lookup(@registry, {h.namespace, id}) == [] end)
+      assert {:ok, ^h} = Runtime.reconnect_independent(anchor)
+      assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
 
       assert %Status{
                pid: ^pid,
                final: ^final,
+               attachment_epoch: 2,
                stdin_close_requested?: true,
                stdin_closed?: true,
                control_request: :none
@@ -90,15 +98,15 @@ defmodule Sub.LookupIdentityTest do
 
       with_session(first, fn a ->
         if order == :direct_first do
-          assert {:ok, ^a} = Sub.lookup(id)
+          assert {:ok, elem(a, 0)} == Sub.lookup(id)
         else
           assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
         end
 
         with_session(second, fn b ->
-          {d, p} = if order == :direct_first, do: {a, b}, else: {b, a}
+          {{d, dm, _}, {p, pm, _}} = if order == :direct_first, do: {a, b}, else: {b, a}
 
-          with_session(private, fn q ->
+          with_session(private, fn {q, qm, _} ->
             assert d.namespace == Namespace.id()
             assert p.namespace != q.namespace
             assert p.namespace != d.namespace and q.namespace != d.namespace
@@ -107,7 +115,10 @@ defmodule Sub.LookupIdentityTest do
             assert length(Enum.uniq(roots)) == 3
             assert Enum.all?(roots, &(is_integer(&1) and &1 > 0))
             [direct_pid, private_pid, other_pid] = roots
-            Enum.each(Enum.zip([d, p, q], roots), fn {h, pid} -> witness(h, pid) end)
+
+            Enum.each(Enum.zip([dm, pm, qm], roots), fn {marker, pid} ->
+              Sub.TestFixture.witness(marker, pid, id)
+            end)
 
             wrong = %{d | incarnation: fresh()}
             assert {:error, %Error{code: :outcome_unknown}} = Sub.write(wrong, "wrong")
@@ -125,8 +136,8 @@ defmodule Sub.LookupIdentityTest do
             assert read_exact(public, 0, <<>>) == data
             assert %Status{pid: ^private_pid, phase: :running, accepted_input: 0} = status(p)
             assert %Status{pid: ^other_pid, phase: :running, accepted_input: 0} = status(q)
-            refute File.exists?(marker(p) <> ".progress")
-            refute File.exists?(marker(q) <> ".progress")
+            refute File.exists?(pm <> ".progress")
+            refute File.exists?(qm <> ".progress")
 
             retire(public)
             assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
@@ -195,10 +206,6 @@ defmodule Sub.LookupIdentityTest do
     assert {:ok, _} = Registry.register(@registry, {h.namespace, h.id}, value)
   end
 
-  defp fixture do
-    Path.join([to_string(:code.priv_dir(:sub)), "test-fixtures", "startup_fixture" <> @suffix])
-  end
-
   defp options(id, dir) do
     [
       session_id: id,
@@ -212,22 +219,21 @@ defmodule Sub.LookupIdentityTest do
   end
 
   defp direct(id) do
-    dir = Sub.TestDirectory.new!()
+    dir = Sub.TestFixture.private_dir!()
     marker = Path.join(dir, "root")
-    assert {:ok, h} = Sub.spawn(fixture(), ["dialogue", marker], options(id, dir))
-    Process.put({__MODULE__, h}, marker)
-    h
+    assert {:ok, h} = Sub.spawn(Sub.TestFixture.path(), ["dialogue", marker], options(id, dir))
+    {h, marker, nil}
   end
 
   defp independent(id) do
-    ns = Sub.TestDirectory.new!()
-    dir = Sub.TestDirectory.new!()
+    ns = Sub.TestFixture.private_dir!()
+    dir = Sub.TestFixture.private_dir!()
     marker = Path.join(dir, "root")
 
     assert {:ok, anchor, raw} =
              Runtime.plan_independent(
                ns,
-               fixture(),
+               Sub.TestFixture.path(),
                ["dialogue", marker],
                options(id, dir),
                fresh(),
@@ -237,39 +243,14 @@ defmodule Sub.LookupIdentityTest do
     assert {:ok, ^anchor} = Runtime.prepare_independent(anchor, timeout: 10_000)
     assert {:ok, h} = Runtime.connect_independent(anchor)
     assert {:ok, %Status{phase: :running}} = Runtime.start_independent(h, raw)
-    Process.put({__MODULE__, h}, marker)
-    h
-  end
-
-  defp marker(h), do: Process.get({__MODULE__, h})
-
-  defp witness(h, pid) do
-    expected = "#{pid} #{Base.encode16(h.id, case: :lower)}"
-
-    await(fn ->
-      case File.read(marker(h)) do
-        {:ok, raw} ->
-          if String.ends_with?(raw, "\n") do
-            assert String.trim(raw) == expected
-            true
-          else
-            false
-          end
-
-        {:error, reason} when reason in [:enoent, :eacces, :eperm] ->
-          false
-
-        {:error, reason} ->
-          flunk("root witness read failed: #{inspect(reason)}")
-      end
-    end)
+    {h, marker, anchor}
   end
 
   defp with_session(start, fun) do
-    h = start.()
+    {h, _, _} = session = start.()
 
     try do
-      fun.(h)
+      fun.(session)
     after
       retire(h)
     end

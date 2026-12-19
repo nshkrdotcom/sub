@@ -6,10 +6,7 @@ defmodule Sub.DirectTest do
   @exit if(@windows, do: {:windows_code, 42}, else: {:code, 42})
 
   setup %{tmp_dir: dir} do
-    suffix = if @windows, do: ".exe", else: ""
-
-    fixture =
-      Path.join([to_string(:code.priv_dir(:sub)), "test-fixtures", "startup_fixture" <> suffix])
+    fixture = Sub.TestFixture.path()
 
     {:ok, fixture: fixture, dir: dir}
   end

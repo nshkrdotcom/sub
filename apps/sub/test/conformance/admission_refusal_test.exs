@@ -87,7 +87,7 @@ defmodule Sub.AdmissionRefusalTest do
   end
 
   defp namespace do
-    path = Sub.TestDirectory.new!()
+    path = Sub.TestFixture.private_dir!()
     {:ok, %{sha256: digest}} = Artifacts.verified()
     {:ok, ns} = Base.decode16(Path.basename(path), case: :lower)
     {:ok, ^digest, incarnation} = Sub.Transport.Independent.generation(path, ns)

@@ -3,14 +3,9 @@ defmodule Sub.TransportTest do
   alias Sub.Contract.Error
   alias Sub.Transport
 
-  defp fixture do
-    suffix = if match?({:win32, _}, :os.type()), do: ".exe", else: ""
-    Path.join([to_string(:code.priv_dir(:sub)), "test-fixtures", "startup_fixture" <> suffix])
-  end
-
   defp peer(fault, fun) do
     Process.flag(:trap_exit, true)
-    {:ok, conn} = Transport.open_port(fixture(), ["transport", fault], self())
+    {:ok, conn} = Transport.open_port(Sub.TestFixture.path(), ["transport", fault], self())
     # The peer is test-only; the actual port owner, framing and request
     # receive loop are production code. Exercise the attached epoch.
     conn = %{conn | epoch: 1, request: 1}
@@ -61,7 +56,7 @@ defmodule Sub.TransportTest do
 
   test "hard-killed port owner cannot leave its port connected" do
     test = self()
-    path = fixture()
+    path = Sub.TestFixture.path()
 
     {owner, owner_ref} =
       spawn_monitor(fn ->
@@ -97,7 +92,7 @@ defmodule Sub.TransportTest do
 
   test "controller death aborts a stalled request and closes its port" do
     test = self()
-    path = fixture()
+    path = Sub.TestFixture.path()
 
     {controller, controller_ref} =
       spawn_monitor(fn ->

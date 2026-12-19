@@ -1,8 +1,9 @@
 # Sub — direct foundation
 
-This branch is a source-build-only, greenfield process supervisor for Elixir on
-x86-64 Linux and Windows. It is not a release and does not offer recovery,
-terminal sessions, privileged launch, or a compatibility API.
+Sub supervises subprocesses from Elixir on x86-64 Linux and Windows.
+The public API runs direct, VM-bound sessions. Independent local recovery is
+private engineering work. Distribution, terminals and privileged launch are
+outside the current source-build profile.
 
 ## Develop
 
@@ -10,8 +11,8 @@ Install the pinned native toolchain (`native/rust-toolchain.toml`), Elixir and O
 from `.tool-versions`. On Linux, run from `apps/sub`:
 
 ```sh
-mix deps.get
-mix test
+mix deps.get --only test
+mix test --warnings-as-errors
 ```
 
 On Windows, enter the signed development session with `scripts/dev.ps1` from
@@ -21,6 +22,11 @@ builds `subd` and the test witness from the actual single native package.
 An optional external `CARGO_TARGET_DIR` (Linux) or `SUB_DEV_CACHE_ROOT` (Windows)
 keeps compilation caches out of the checkout. Use a private, single-writer cache.
 
+Run `cargo test --locked` from `native` for native ownership, retention and
+protocol tests. The Mix suite creates isolated private directories for live
+conformance tests. No separate namespace setup or test launcher is needed.
+See [maintenance](../../docs/maintenance.md) for the qualification boundary.
+
 ## Direct sessions
 
 Use an absolute executable path and a binary argument vector. Sub never inserts
@@ -28,8 +34,9 @@ a shell. `Sub.spawn/3`, `write/3`, `await_write/3`, `close_stdin/2`, `read/4`,
 `ack/3`, `status/1`, `wait/2`, `cancel/2`, `kill/2`, `monitor/1`, and `forget/1`
 are the foundation. Consume captured stdout and stderr concurrently where needed;
 ACK contiguous delivered cursors to release the shared output budget.
-A cancellation response accepts the request; wait separately for the native final
-result. A wait timeout is not a kill. `forget` requires confirmed owned cleanup.
+Operation IDs identify START and ordered writes. Close, cancel and kill are
+state requests. Repeating cancel preserves the grace deadline. Use kill for
+explicit escalation and wait for the native final result. A wait timeout is not a kill. `forget` requires confirmed owned cleanup.
 Use bounded positive caller timeouts (up to 60 seconds for read/wait requests).
 
 Linux owns only the root (pidfd VM watch, parent-death signal and unreaped child
@@ -37,11 +44,10 @@ identity); descendants are outside its ownership guarantee. Windows uses a priva
 Job. A root exit is not evidence that inherited output reached EOF. Drain timeout
 can produce truncated output. This is **not** a portable whole-tree supervisor yet.
 
-No persistence is provided. The namespace reserves retained-output capacity,
+Direct sessions have no persistent recovery. The namespace reserves retained-output capacity,
 not total RSS. Unknown acquisition/custody can retain admission debt until VM
-restart; a lost controller is not a confirmed cleanup. Larger-scale resource,
-fault-injection and chaos qualification is outstanding. See the external reboot
-journal 00117 and deferred-work register for remaining requirements and decisions.
+restart; a lost controller is not a confirmed cleanup. Resource and failure
+qualification continues for the private independent profile.
 
 ### Admission failure boundary
 

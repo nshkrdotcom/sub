@@ -98,11 +98,11 @@ defmodule Sub.ArtifactBoundaryTest do
   test "changed current digest refuses an original live owner without takeover" do
     {manifest, original, current} = installed()
     {alternate, receipt, fake} = inert_artifact(current)
-    ns = Sub.TestDirectory.new!()
-    dir = Sub.TestDirectory.new!()
+    ns = Sub.TestFixture.private_dir!()
+    dir = Sub.TestFixture.private_dir!()
     id = fresh()
     root = Path.join(dir, "root")
-    fixture = Path.join([priv(), "test-fixtures", "startup_fixture" <> @suffix])
+    fixture = Sub.TestFixture.path()
 
     try do
       assert {:ok, anchor, raw} =
@@ -131,7 +131,7 @@ defmodule Sub.ArtifactBoundaryTest do
                  Runtime.start_independent(h, raw)
 
         assert is_integer(pid) and pid > 0
-        witness(root, "#{pid} #{hex(id)}", System.monotonic_time(:millisecond) + 5000)
+        Sub.TestFixture.witness(root, pid, id)
 
         # A synthetic changed installation identity, never executed. Leave the
         # original helper and owner intact. Recreate the obsolete receipt that
@@ -158,7 +158,7 @@ defmodule Sub.ArtifactBoundaryTest do
                 %Status{pid: ^pid, phase: :running, attachment_epoch: ^epoch, accepted_input: 0}} =
                  Sub.status(h)
 
-        witness(root, "#{pid} #{hex(id)}", System.monotonic_time(:millisecond) + 5000)
+        Sub.TestFixture.witness(root, pid, id)
       after
         assert {:ok, _} = Sub.kill(h)
         assert {:ok, %Result{cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 10_000)
@@ -218,28 +218,5 @@ defmodule Sub.ArtifactBoundaryTest do
       bytes: 65_536,
       claim_ms: 1000
     }
-  end
-
-  defp witness(path, expected, deadline) do
-    case File.read(path) do
-      {:ok, raw} ->
-        if String.ends_with?(raw, "\n") do
-          assert String.trim(raw) == expected
-        else
-          retry_witness(path, expected, deadline)
-        end
-
-      {:error, reason} when reason in [:enoent, :eacces, :eperm] ->
-        retry_witness(path, expected, deadline)
-
-      {:error, reason} ->
-        flunk("root witness unavailable: #{inspect(reason)}")
-    end
-  end
-
-  defp retry_witness(path, expected, deadline) do
-    assert System.monotonic_time(:millisecond) < deadline
-    Process.sleep(10)
-    witness(path, expected, deadline)
   end
 end

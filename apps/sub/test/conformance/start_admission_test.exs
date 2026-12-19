@@ -8,10 +8,7 @@ defmodule Sub.StartAdmissionTest do
   test "startup saturation and caller death do not queue configs or launch stale tickets", %{
     tmp_dir: dir
   } do
-    suffix = if match?({:win32, _}, :os.type()), do: ".exe", else: ""
-
-    fixture =
-      Path.join([to_string(:code.priv_dir(:sub)), "test-fixtures", "startup_fixture" <> suffix])
+    fixture = Sub.TestFixture.path()
 
     marker = Path.join(dir, "must-not-launch")
     parent = self()
@@ -95,10 +92,7 @@ defmodule Sub.StartAdmissionTest do
 
   @tag :tmp_dir
   test "expired queued START never acquires a root", %{tmp_dir: dir} do
-    suffix = if match?({:win32, _}, :os.type()), do: ".exe", else: ""
-
-    fixture =
-      Path.join([to_string(:code.priv_dir(:sub)), "test-fixtures", "startup_fixture" <> suffix])
+    fixture = Sub.TestFixture.path()
 
     marker = Path.join(dir, "expired")
     parent = self()
