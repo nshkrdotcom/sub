@@ -117,10 +117,12 @@ defmodule SubPortConsumer do
     relative = Path.relative_to(priv, root)
     true = Path.type(relative) == :relative and not String.starts_with?(relative, "../")
     %File.Stat{type: :directory} = File.lstat!(priv)
-    false = File.exists?(Path.join(priv, "test-fixtures"))
+    true = Enum.sort(File.ls!(priv)) == ["installed-native.json", "native"]
     manifest = File.read!(Path.join(priv, "installed-native.json")) |> JSON.decode!()
     name = manifest["name"]
     true = is_binary(name) and name == Path.basename(name)
+    1 = manifest["schema"]
+    true = File.ls!(Path.join(priv, "native")) == [name]
     path = Path.join([priv, "native", name])
     %File.Stat{type: :regular, size: size} = File.lstat!(path)
     ^size = manifest["size"]
@@ -129,6 +131,11 @@ defmodule SubPortConsumer do
     1 = manifest["protocol_major"]
     "1.20.5" = System.version()
     "29" = :erlang.system_info(:otp_release) |> List.to_string()
+
+    {:ok, {Sub.Transport, [imports: imports]}} =
+      :beam_lib.chunks(:code.which(Sub.Transport), [:imports])
+
+    false = {:persistent_term, :get, 2} in imports
 
     IO.puts(
       "SUB_CONSUMER_ARTIFACT " <>

@@ -34,7 +34,14 @@ build outputs by project and environment.
 
 The `integration/port_only` consumer is a path dependency of the current source
 and exercises the public direct API. See its README for local tests and assembly
-of a production OTP release. Run the release from outside the checkout using its
+of a production OTP release. The reference release configuration stages only
+the current verified helper and manifest, replaces the fresh assembled copy of
+Sub's priv directory with those files, and verifies the result. It never cleans
+historical build files or overwrites a previous release. Use a new private
+release output for each assembly, including repeated builds with warm caches.
+A failed or incomplete assembly is not a deployment artifact. The build-time
+steps in `apps/sub/scripts/release.exs` are required for this supported reference
+release; an arbitrary Mix release without them is not qualified. Run the release from outside the checkout using its
 own ERTS and verified native bytes. The build requires the pinned tools; the
 assembled runtime requires neither Mix nor Rust. Qualification must use real
 native hosts; WSL is the Linux reference environment, not a Windows substitute.
