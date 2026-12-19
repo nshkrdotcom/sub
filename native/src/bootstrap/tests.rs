@@ -59,6 +59,9 @@ impl Fixture {
         assert_eq!(observation.record.anchor, self.anchor);
         Ok(())
     }
+    pub(crate) fn hold_admission(&self) -> io::Result<File> {
+        self.namespace.guard()
+    }
     pub(crate) fn missing_executable(&self) -> PathBuf {
         self.root.join("missing-executable")
     }
@@ -97,7 +100,7 @@ fn bootstrap_anchor_and_exclusion() -> io::Result<()> {
     f.assert_state("prepared", true)?;
     assert!(f.namespace.claim(&f.anchor, &[1; 32]).is_err());
     assert!(f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32]).is_err());
-    owner.seal()?;
+    assert_eq!(owner.seal()?, SealOutcome::Sealed);
     assert!(owner.seal().is_err());
     f.assert_state("sealed", true)?;
     drop(owner);
@@ -141,7 +144,7 @@ fn bootstrap_capacity_and_debt() -> io::Result<()> {
     let sealed = alternate(&f, 0);
     f.namespace.reserve(&sealed, &[1; 32], &[2; 32])?;
     let mut owner = f.namespace.claim(&sealed, &[1; 32])?;
-    owner.seal()?;
+    assert_eq!(owner.seal()?, SealOutcome::Sealed);
     drop(owner); // unknown acquisition, must remain charged
     for i in 1..MAX_RESIDENT {
         f.namespace.reserve(&alternate(&f, i), &[1; 32], &[2; 32])?;
@@ -282,5 +285,64 @@ fn bootstrap_byte_limit_below_resident_limit() -> io::Result<()> {
             .is_err()
     );
     assert!(!f.namespace.root.join(&other.ids[1]).exists());
+    Ok(())
+}
+
+#[test]
+fn bootstrap_seal_guard_contention_and_clock() -> io::Result<()> {
+    let f = fixture()?;
+    let mut owner = f.reserve_and_claim()?;
+    let at = owner.claim_at().unwrap();
+    let guard = f.hold_admission()?;
+    assert_eq!(owner.seal()?, SealOutcome::Busy);
+    assert!(!owner.never_started()?);
+    assert!(!owner.retire_credentials()?);
+    drop(guard);
+    f.assert_state("prepared", true)?;
+    // A deterministic boundary: first comparison is before expiry; the
+    // second occurs with the guard held, after metadata validation.
+    let mut calls = 0;
+    assert_eq!(
+        owner.seal_with_clock(|| {
+            calls += 1;
+            if calls == 1 {
+                at - Duration::from_millis(1)
+            } else {
+                assert!(f.namespace.try_guard().unwrap().is_none());
+                at
+            }
+        })?,
+        SealOutcome::ClaimExpired
+    );
+    assert_eq!(calls, 2);
+    f.assert_state("prepared", true)?;
+    assert!(owner.never_started()?);
+    f.assert_state("never_started", true)?;
+    Ok(())
+}
+
+#[test]
+fn bootstrap_transition_validation_is_not_contention() -> io::Result<()> {
+    let f = fixture()?;
+    let mut owner = f.reserve_and_claim()?;
+    let guard = f.hold_admission()?;
+    let mut changed = owner.record.clone();
+    changed.anchor.digest = "44".repeat(32);
+    publish(&owner.dir, &changed)?;
+    drop(guard);
+    assert_eq!(owner.seal().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        owner.never_started().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        owner.retire_credentials().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(owner.record.phase, Phase::Prepared);
+    assert_eq!(
+        read_record(&owner.dir, &f.namespace.id, &f.anchor.ids[1])?,
+        changed
+    );
     Ok(())
 }

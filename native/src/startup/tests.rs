@@ -629,9 +629,8 @@ fn independent_claim_deadline_and_negative_retention() -> io::Result<()> {
         // deadline, before the timer is selected, cannot acquire a workload.
         sleep_until(original).await;
         let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
-        assert!(owner.register(intent.clone()).is_err());
+        assert!(!owner.register(intent.clone())?);
         assert!(owner.root.is_none());
-        detached(&mut owner).await?;
         assert_eq!(owner.failure, Some(("spawn_failed", "claim_expired")));
         f.assert_state("never_started", true)?;
         assert!(!owner.register(intent)?);
@@ -850,6 +849,101 @@ fn independent_late_retirement_and_error_origin() -> io::Result<()> {
         assert!(
             matches!(apply_next(&mut owner, Some(&mut new), Next::Pipe(Err(io::ErrorKind::BrokenPipe.into()))), Err(DriveError::Owner(e)) if e.kind() == io::ErrorKind::BrokenPipe)
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn independent_busy_start_and_negative_settlement() -> io::Result<()> {
+    run(async {
+        let value = spec("hold", Some(3000))?;
+        let f = independent_fixture(&value, 3000)?;
+        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let at = owner.claim_at().unwrap();
+        let mut a = attach(&mut owner)?;
+        let guard = f.hold_admission()?;
+        let frame = start(2, a.epoch, &value, START_OP)?;
+        let frames = command(&mut owner, &mut a, &frame).await?;
+        error(&frames, "busy");
+        let receipt = frames.last().unwrap().value()?;
+        assert_eq!(receipt["error"]["retry"], "safe");
+        assert_eq!(
+            receipt["error"]["detail"]["reason"],
+            "admission_busy_unaccepted"
+        );
+        assert_eq!(owner.claim_at(), Some(at));
+        assert!(!owner.sealed);
+        assert!(owner.admitted_spec.is_none() && owner.intent.is_none() && owner.root.is_none());
+        owner.retire_attachment(a.epoch);
+        drop(a);
+        // The guard is held before admission and across the original claim
+        // deadline. No timing race with its release is needed.
+        sleep_until(at).await;
+        detached(&mut owner).await?;
+        assert_eq!(owner.failure, Some(("spawn_failed", "claim_expired")));
+        assert!(owner.settlement.is_some());
+        assert_eq!(owner.expires, Some(at + NEGATIVE_TTL));
+        let mut a = attach(&mut owner)?;
+        let duplicate = start(2, a.epoch, &value, START_OP)?;
+        let frames = command(&mut owner, &mut a, &duplicate).await?;
+        error(&frames, "spawn_failed");
+        assert_eq!(
+            frames.last().unwrap().value()?["error"]["detail"]["reason"],
+            "claim_expired"
+        );
+        assert!(owner.root.is_none() && owner.admitted_spec.is_none());
+        owner.retire_attachment(a.epoch);
+        drop(a);
+        drop(guard);
+        while owner.settlement.is_some() {
+            detached(&mut owner).await?;
+        }
+        f.assert_state("never_started", true)?;
+        assert_eq!(owner.expires, Some(at + NEGATIVE_TTL));
+        drop(owner);
+        f.assert_state("never_started", false)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn independent_final_retained_while_settlement_pending() -> io::Result<()> {
+    run(async {
+        let mut value = spec("hold", Some(5000))?;
+        value["retention_ms"] = json!(3000);
+        let f = independent_fixture(&value, 30_000)?;
+        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
+        assert!(owner.register(intent)?);
+        owner.acquire().await?;
+        let guard = f.hold_admission()?;
+        owner.stop("cancelled");
+        while owner.final_result.is_none() {
+            detached(&mut owner).await?;
+        }
+        assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
+        assert!(owner.settlement.is_some());
+        let frozen = owner.final_result.clone();
+        let expiry = owner.expires;
+        let mut a = attach(&mut owner)?;
+        let request = control(SNAPSHOT, 2, a.epoch, json!({}))?;
+        let frames = command(&mut owner, &mut a, &request).await?;
+        assert_eq!(
+            frames.last().unwrap().value()?["final"],
+            *frozen.as_ref().unwrap()
+        );
+        assert_eq!(owner.expires, expiry);
+        owner.retire_attachment(a.epoch);
+        drop(a);
+        drop(guard);
+        while owner.settlement.is_some() {
+            detached(&mut owner).await?;
+        }
+        assert_eq!(owner.final_result, frozen);
+        assert_eq!(owner.expires, expiry);
+        f.assert_state("settled", true)?;
+        drop(owner);
+        f.assert_state("settled", false)?;
         Ok(())
     })
 }

@@ -4,7 +4,7 @@ use crate::linux::{Root, VmWatch, vm_watch_available};
 #[cfg(windows)]
 use crate::windows::{Root, VmWatch, vm_watch_available};
 use crate::{
-    bootstrap::{NEGATIVE_TTL, Reservation},
+    bootstrap::{NEGATIVE_TTL, Reservation, SealOutcome},
     lifecycle::{Cleanup, CleanupState, Grace, Population},
     spec::{Spec, Start},
     streaming::{Outbox, OutboxFull, Pipes, Progress, packet, reply},
@@ -38,6 +38,13 @@ pub use crate::windows::vm_identity;
 const IO_LIMIT: Duration = Duration::from_secs(10);
 const CLEANUP_LIMIT: Duration = Duration::from_secs(5);
 const ACQUISITION_LIMIT: Duration = Duration::from_secs(5);
+const SETTLEMENT_RETRY: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy)]
+enum Settlement {
+    NeverStarted,
+    Settled,
+}
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -148,6 +155,9 @@ struct Owner {
     retention_ms: u64,
     final_result: Option<Value>,
     expires: Option<Instant>,
+    // The immutable final/negative receipt has its own deadline. Pending
+    // metadata work does not own the retention clock or the attachment.
+    settlement: Option<(Settlement, Instant)>,
     // Drop last, after root, pipes and retained data. Direct has no lock
     // or allocation here.
     reservation: Option<Box<Reservation>>,
@@ -180,16 +190,44 @@ impl Owner {
         }
     }
     fn claim_at(&self) -> Option<Instant> {
-        self.reservation.as_ref().and_then(|r| r.claim_at())
+        if self.sealed {
+            None
+        } else {
+            self.reservation.as_ref().and_then(|r| r.claim_at())
+        }
     }
     // Expiry and START admission share one owner and its immutable clock.
     fn expire_claim(&mut self) -> io::Result<()> {
-        let reservation = self.reservation.as_mut().ok_or_else(invalid)?;
-        reservation.never_started()?;
+        let at = self.claim_at().ok_or_else(invalid)?;
+        let anchor = self.reservation.as_ref().ok_or_else(invalid)?.anchor();
+        self.intent = Some((anchor.operation.clone(), anchor.digest.clone()));
         self.sealed = true;
         self.failure = Some(("spawn_failed", "claim_expired"));
         self.sequence += 1;
-        self.expires = Some(Instant::now() + NEGATIVE_TTL);
+        self.expires = Some(at + NEGATIVE_TTL);
+        self.begin_settlement(Settlement::NeverStarted)
+    }
+    fn begin_settlement(&mut self, kind: Settlement) -> io::Result<()> {
+        // Every call has positive eligibility evidence. Attempt once even
+        // with zero retention; never wait for a contended guard.
+        if self.settlement.is_some() {
+            return Err(invalid());
+        }
+        self.settlement = Some((kind, Instant::now()));
+        self.try_settlement()
+    }
+    fn try_settlement(&mut self) -> io::Result<()> {
+        let (kind, _) = self.settlement.ok_or_else(invalid)?;
+        let reservation = self.reservation.as_mut().ok_or_else(invalid)?;
+        let published = match kind {
+            Settlement::NeverStarted => reservation.never_started()?,
+            Settlement::Settled => reservation.settled()?,
+        };
+        self.settlement = if published {
+            None
+        } else {
+            Some((kind, Instant::now() + SETTLEMENT_RETRY))
+        };
         Ok(())
     }
     // An observed failure before process creation is a negative receipt.
@@ -199,7 +237,7 @@ impl Owner {
     fn independent_acquisition_failed(&mut self, launch_attempted: bool) -> io::Result<()> {
         self.admitted_spec = None;
         self.acquisition_at = None;
-        if let Some(reservation) = &mut self.reservation {
+        if self.reservation.is_some() {
             self.failure = Some((
                 "spawn_failed",
                 if launch_attempted {
@@ -208,13 +246,13 @@ impl Owner {
                     "no_root_acquired"
                 },
             ));
-            if !launch_attempted {
-                reservation.never_started()?;
-            }
             if self.root.is_none() {
                 self.expires = Some(Instant::now() + NEGATIVE_TTL);
             } else {
                 self.stop("spawn_error");
+            }
+            if !launch_attempted {
+                self.begin_settlement(Settlement::NeverStarted)?;
             }
         }
         Ok(())
@@ -290,7 +328,14 @@ impl Owner {
         if let Some(reservation) = &mut self.reservation {
             // Seal before acquisition. If a future is abandoned after seal,
             // the same reactor has an absolute reconciliation wake source.
-            reservation.seal()?;
+            match reservation.seal()? {
+                SealOutcome::Sealed => {}
+                SealOutcome::Busy => return Ok(false),
+                SealOutcome::ClaimExpired => {
+                    self.expire_claim()?;
+                    return Ok(false);
+                }
+            }
             self.acquisition_at = Some(Instant::now() + ACQUISITION_LIMIT);
         }
         self.sealed = true;
@@ -314,10 +359,11 @@ impl Owner {
             // No cancellation can turn an ambiguous failed launch into
             // a negative receipt. Acquisition is owned, never retried.
             if self.root.is_none() && self.failure.is_none() {
-                if !reservation.acquisition_entered() {
-                    reservation.never_started()?;
-                }
+                let no_effect = !reservation.acquisition_entered();
                 self.expires = Some(Instant::now() + NEGATIVE_TTL);
+                if no_effect {
+                    self.begin_settlement(Settlement::NeverStarted)?;
+                }
             }
             if self.failure.is_some() {
                 return Ok(());
@@ -722,6 +768,7 @@ enum Next {
     Expired,
     ClaimExpired,
     AcquisitionExpired,
+    Settlement,
     Deadline,
     Grace,
     Cleanup,
@@ -744,6 +791,7 @@ where
     let claim_at = owner.claim_at();
     let acquisition_at = owner.acquisition_at;
     let mut expiration = pin!(timer(claim_at.or(acquisition_at).or(owner.expires)));
+    let mut settlement = pin!(timer(owner.settlement.map(|(_, at)| at)));
     let deadline_at = owner.deadline.into_iter().chain(owner.idle_at).min();
     let mut deadline = pin!(timer(deadline_at));
     let mut grace = pin!(timer(owner.grace.as_ref().map(Grace::at)));
@@ -769,6 +817,9 @@ where
             } else {
                 Next::Expired
             });
+        }
+        if settlement.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Next::Settlement);
         }
         if let Poll::Ready(result) = root.as_mut().poll(cx) {
             return Poll::Ready(Next::Root(result));
@@ -860,16 +911,21 @@ where
     // releases capacity. Keep unresolved debt in the descriptor, not a
     // resident helper forever. Direct's retention behavior is unchanged.
     let cleanup_state = owner.cleanup_state();
-    if let Some(reservation) = &mut owner.reservation
+    if let Some(reservation) = &owner.reservation
         && cleanup_state != CleanupState::Pending
     {
         if cleanup_state == CleanupState::Confirmed && owner.final_result.is_some() {
-            if reservation.is_sealed() {
-                reservation.settled()?;
+            if reservation.is_sealed() && owner.settlement.is_none() {
+                owner.begin_settlement(Settlement::Settled)?;
             }
         } else if owner.expires.is_none() && owner.pipes.as_ref().is_none_or(Pipes::drained) {
             owner.expires = Some(Instant::now() + NEGATIVE_TTL);
         }
+    }
+    // A pending transition is not a reason to keep the owner beyond its
+    // deadline, even when a peer has a held command or an event to deliver.
+    if owner.reservation.is_some() && owner.expires.is_some_and(|at| Instant::now() >= at) {
+        return Ok(Step::Expired);
     }
     // Return the newly frozen observation even without a connection; the
     // caller need not wait for the final-retention timer to observe it.
@@ -911,6 +967,12 @@ fn apply_next<I, O>(
         Next::Expired => return Ok(Step::Expired),
         Next::ClaimExpired => owner.expire_claim()?,
         Next::AcquisitionExpired => owner.expire_acquisition()?,
+        Next::Settlement => {
+            if owner.expires.is_some_and(|at| Instant::now() >= at) {
+                return Ok(Step::Expired);
+            }
+            owner.try_settlement()?;
+        }
         Next::Root(status) => {
             match status {
                 Ok(status) => owner.observe(status),
@@ -992,8 +1054,22 @@ fn dispatch<I, O>(
                 f.reply_error("invalid_spec", "start", "admission_binding")?
             }
             Ok(start) => {
-                assert!(owner.register(start)?);
-                return Ok(Some(()));
+                if owner.register(start)? {
+                    return Ok(Some(()));
+                }
+                if owner.sealed {
+                    start_reply(owner, f)?
+                } else {
+                    // No seal, no accepted operation, no workload effect.
+                    // A matching retry is allowed only under the same claim.
+                    packet(
+                        REPLY,
+                        f.request,
+                        owner.epoch,
+                        json!({"status":"error","error":{"code":"busy","stage":"start",
+                            "retry":"safe","detail":{"reason":"admission_busy_unaccepted"}}}),
+                    )?
+                }
             }
         },
         SNAPSHOT => packet(SNAPSHOT_REPLY, f.request, owner.epoch, owner.snapshot())?,
@@ -1209,11 +1285,18 @@ pub(crate) async fn prepared(mut reservation: Reservation) -> io::Result<()> {
     drop(listener);
     finish_owner(&mut owner, "spawn_error").await;
     result?;
-    owner
+    if owner.settlement.is_some() {
+        eprintln!("owner retention expired with metadata settlement pending; debt retained");
+    }
+    if !owner
         .reservation
         .as_ref()
         .ok_or_else(invalid)?
-        .retire_credentials()
+        .retire_credentials()?
+    {
+        eprintln!("namespace busy at credential retirement; record and credential retained");
+    }
+    Ok(())
 }
 
 async fn independent(

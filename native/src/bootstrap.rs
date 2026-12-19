@@ -233,9 +233,18 @@ impl Namespace {
             id: id.into(),
         })
     }
-    fn guard(&self) -> io::Result<File> {
+    fn guard_file(&self) -> io::Result<File> {
         platform::check_namespace(&self.root)?;
-        let file = open_file(&self.root.join("admission.lock"), true, false, true)?;
+        open_file(&self.root.join("admission.lock"), true, false, true)
+    }
+    // Only an observed lock conflict is a retryable outcome. Open, ACL,
+    // validation and publication errors must retain their original origin.
+    fn try_guard(&self) -> io::Result<Option<File>> {
+        let file = self.guard_file()?;
+        Ok(lock(&file)?.then_some(file))
+    }
+    fn guard(&self) -> io::Result<File> {
+        let file = self.guard_file()?;
         // Cold-path contention only. No lock held while sleeping or waiting
         // for a child. This does not run on the direct path.
         let end = Instant::now() + LOCK_WAIT;
@@ -403,6 +412,13 @@ impl Namespace {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SealOutcome {
+    Sealed,
+    Busy,
+    ClaimExpired,
+}
+
 pub(crate) struct Reservation {
     namespace: Namespace,
     dir: PathBuf,
@@ -439,43 +455,71 @@ impl Reservation {
             local::Authority::new(self.record.anchor.clone(), self.key),
         ))
     }
-    pub(crate) fn retire_credentials(&self) -> io::Result<()> {
-        let _guard = self.namespace.guard()?;
-        if read_record(&self.dir, &self.namespace.id, &self.record.anchor.ids[1])? != self.record {
-            return Err(invalid("reservation changed outside owner"));
-        }
-        remove_credential(&self.dir, &self.record)
+    // At expiry do not add another structural wait to owner residence.
+    // If busy, leave the credential and conservative record for later policy;
+    // the listener is already gone and lifetime exclusion is released on drop.
+    pub(crate) fn retire_credentials(&self) -> io::Result<bool> {
+        let Some(_guard) = self.namespace.try_guard()? else {
+            return Ok(false);
+        };
+        self.validate_current()?;
+        remove_credential(&self.dir, &self.record)?;
+        Ok(true)
     }
     pub(crate) fn claim_at(&self) -> Option<Deadline> {
         (self.record.phase == Phase::Prepared).then_some(self.claim_at)
     }
-    fn transition(&mut self, next: Phase) -> io::Result<()> {
-        let _guard = self.namespace.guard()?;
+    // The caller holds the namespace guard through validation and publication.
+    fn validate_current(&self) -> io::Result<()> {
         let dir = self.namespace.dir(&self.record.anchor.ids[1])?;
         if dir != self.dir
             || read_record(&dir, &self.namespace.id, &self.record.anchor.ids[1])? != self.record
         {
             return Err(invalid("reservation changed outside owner"));
         }
-        // The admission decision linearizes under the structural lock. A
-        // contender that waited beyond the claim deadline cannot seal.
-        if next == Phase::Sealed && Deadline::now() >= self.claim_at {
-            return Err(invalid("claim deadline elapsed"));
-        }
+        Ok(())
+    }
+    fn publish_phase(&mut self, next: Phase) -> io::Result<()> {
         let mut record = self.record.clone();
         record.phase = next;
-        publish(&dir, &record)?;
+        publish(&self.dir, &record)?;
         self.record = record;
         Ok(())
     }
     pub(crate) fn is_sealed(&self) -> bool {
         self.record.phase == Phase::Sealed
     }
-    pub(crate) fn seal(&mut self) -> io::Result<()> {
-        if self.record.phase != Phase::Prepared || Deadline::now() >= self.claim_at {
-            return Err(invalid("claim deadline elapsed or already sealed"));
+    pub(crate) fn seal(&mut self) -> io::Result<SealOutcome> {
+        self.seal_with_clock(Deadline::now)
+    }
+    // The injected clock is used by native tests to exercise the exact
+    // under-guard comparison without relying on a narrow scheduling race.
+    fn seal_with_clock(&mut self, mut now: impl FnMut() -> Deadline) -> io::Result<SealOutcome> {
+        if self.record.phase != Phase::Prepared {
+            return Err(invalid("reservation already sealed or terminal"));
         }
-        self.transition(Phase::Sealed)
+        if now() >= self.claim_at {
+            return Ok(SealOutcome::ClaimExpired);
+        }
+        let Some(_guard) = self.namespace.try_guard()? else {
+            return Ok(SealOutcome::Busy);
+        };
+        self.validate_current()?;
+        if now() >= self.claim_at {
+            return Ok(SealOutcome::ClaimExpired);
+        }
+        self.publish_phase(Phase::Sealed)?;
+        Ok(SealOutcome::Sealed)
+    }
+    // False is exclusively a pre-publication guard conflict, not a failed
+    // or ambiguous publication. No retry follows a real I/O error.
+    fn try_transition(&mut self, next: Phase) -> io::Result<bool> {
+        let Some(_guard) = self.namespace.try_guard()? else {
+            return Ok(false);
+        };
+        self.validate_current()?;
+        self.publish_phase(next)?;
+        Ok(true)
     }
     pub(crate) fn enter_acquisition(&mut self) -> io::Result<()> {
         if self.record.phase != Phase::Sealed || self.acquisition_entered {
@@ -489,17 +533,17 @@ impl Reservation {
     }
     // Only the owner may use these after positive pre-effect or cleanup
     // evidence. No Drop implementation ever forgives an uncertain record.
-    pub(crate) fn never_started(&mut self) -> io::Result<()> {
+    pub(crate) fn never_started(&mut self) -> io::Result<bool> {
         if !matches!(self.record.phase, Phase::Prepared | Phase::Sealed) {
             return Err(invalid("invalid negative transition"));
         }
-        self.transition(Phase::NeverStarted)
+        self.try_transition(Phase::NeverStarted)
     }
-    pub(crate) fn settled(&mut self) -> io::Result<()> {
+    pub(crate) fn settled(&mut self) -> io::Result<bool> {
         if self.record.phase != Phase::Sealed {
             return Err(invalid("invalid settlement transition"));
         }
-        self.transition(Phase::Settled)
+        self.try_transition(Phase::Settled)
     }
 }
 
