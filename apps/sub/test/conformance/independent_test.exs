@@ -127,6 +127,27 @@ defmodule Sub.IndependentTest do
     assert [{:finish, :retry, {:error, %Error{code: :outcome_unknown}}}] = effects
   end
 
+  test "local reconnect conflict and expired reconnect leave live attachment unchanged" do
+    s = connected(:recover, 4)
+    gen = s.connection.generation
+    {s, effects} = cmd(s, {:independent_connect, :recover})
+    assert [{:finish, :call, {:error, %Error{code: :attachment_busy, retry: :safe}}}] = effects
+    assert s.connection == %{generation: gen, epoch: 4}
+    refute s.stopping?
+
+    {s, effects} = step(s, {:command, :late, self(), {:independent_connect, :recover}, 10}, 11)
+    assert [{:finish, :late, {:error, %Error{code: :timeout}}}] = effects
+    assert s.connection == %{generation: gen, epoch: 4}
+    refute s.stopping?
+
+    {s, _} = cmd(s, :status, :pending)
+    {s, []} = cmd(s, {:independent_connect, :recover}, :queued)
+    {s, effects} = step(s, {:completed, s.flight.token, {:ok, snapshot(4), []}, :connected}, 101)
+    assert {:finish, :queued, {:error, %Error{code: :timeout}}} in effects
+    assert s.connection == %{generation: gen, epoch: 4}
+    refute s.stopping?
+  end
+
   test "stale generation and epoch cannot update the replacement" do
     s = connected(:recover, 6)
     gen = s.connection.generation

@@ -8,6 +8,7 @@ defmodule Sub.Runtime.Session do
   @ordinary_slots 1..60
   @progress_slots 61..63
   @stop_slot 64
+  @independent_idle_ms 2000
 
   # Each slot is either an unclaimed request {slot, token, caller, deadline, op}
   # or an actor-owned reservation {slot, token}. Only the session removes rows.
@@ -98,9 +99,7 @@ defmodule Sub.Runtime.Session do
              {handle.namespace, handle.id},
              registry_value(config, admission)
            ),
-         :ok <- reserve(config) do
-      worker = Effects.start_link(self(), Map.drop(config, [:spec]))
-
+         {:ok, worker} <- start_worker(config) do
       startup_timer =
         Process.send_after(
           self(),
@@ -121,6 +120,7 @@ defmodule Sub.Runtime.Session do
          owner_ref: nil,
          subscribers: %{},
          timers: %{},
+         idle_timer: nil,
          stop?: false
        }}
     else
@@ -132,10 +132,14 @@ defmodule Sub.Runtime.Session do
   defp registry_value(%{lifetime: :independent, handle: h, anchor: a}, slots), do: {h, slots, a}
   defp registry_value(%{handle: h}, slots), do: {h, slots}
 
-  defp reserve(%{lifetime: :independent}), do: :ok
+  defp start_worker(%{lifetime: :independent} = config),
+    do: Namespace.reserve_independent(self(), Map.drop(config, [:spec]))
 
-  defp reserve(%{lifetime: :terminate_on_vm_exit, spec: spec}),
-    do: Namespace.reserve(self(), spec.native.output_bytes)
+  defp start_worker(%{lifetime: :terminate_on_vm_exit, spec: spec} = config) do
+    with :ok <- Namespace.reserve(self(), spec.native.output_bytes) do
+      {:ok, Effects.start_link(self(), Map.drop(config, [:spec]))}
+    end
+  end
 
   @impl true
   def handle_call(:reap_admission, _from, s) do
@@ -240,6 +244,18 @@ defmodule Sub.Runtime.Session do
     {:stop, :normal, s}
   end
 
+  def handle_info({:retire_independent, token}, %{idle_timer: {token, _}} = s) do
+    s = %{s | idle_timer: nil}
+
+    if idle_independent?(s) do
+      {:stop, :normal, stop_independent(s)}
+    else
+      {:noreply, refresh_idle(s)}
+    end
+  end
+
+  def handle_info({:retire_independent, _}, s), do: {:noreply, s}
+
   def handle_info({:call_expired, id}, s), do: transition(s, {:expire, id, :timeout})
 
   def handle_info({:client_timer, input}, s) do
@@ -278,7 +294,54 @@ defmodule Sub.Runtime.Session do
 
     {client, effects} = Core.client_step(s.client, input, facts)
     s = Enum.reduce(effects, %{s | client: client}, &interpret/2)
-    if s.stop?, do: {:stop, :normal, s}, else: {:noreply, s}
+
+    cond do
+      s.stop? and s.client.lifetime == :independent ->
+        {:stop, :normal, stop_independent(s)}
+
+      s.stop? ->
+        {:stop, :normal, s}
+
+      true ->
+        {:noreply, refresh_idle(s)}
+    end
+  end
+
+  # A disconnected snapshot is never a local authority, even if a caller or
+  # subscriber remains alive. A connected actor with neither owner nor
+  # subscribers retires when its outstanding requests have settled. The
+  # transport's independent deadline bounds an in-flight operation separately.
+  defp idle_independent?(%{client: %{lifetime: :independent} = c} = s) do
+    is_nil(s.startup_timer) and is_nil(c.flight) and is_nil(c.active) and
+      map_size(s.calls) == 0 and
+      (is_nil(c.connection) or (is_nil(c.owner) and map_size(c.monitors) == 0))
+  end
+
+  defp idle_independent?(_), do: false
+
+  defp refresh_idle(s) do
+    case {idle_independent?(s), s.idle_timer} do
+      {true, nil} ->
+        token = make_ref()
+        ref = Process.send_after(self(), {:retire_independent, token}, @independent_idle_ms)
+        %{s | idle_timer: {token, ref}}
+
+      {false, {_, ref}} ->
+        Process.cancel_timer(ref)
+        %{s | idle_timer: nil}
+
+      _ ->
+        s
+    end
+  end
+
+  defp stop_independent(s) do
+    # Normal explicit stop can leave admitted calls queued behind it. They
+    # must not receive success or disappear without an operational outcome.
+    h = s.client.handle
+    Registry.unregister(@registry, {h.namespace, h.id})
+    error = {:error, Error.new(:guardian_lost, :request, :reconcile)}
+    Enum.reduce(Map.keys(s.calls), s, fn id, acc -> acc |> reply(id, error) |> release(id) end)
   end
 
   defp interpret(
@@ -437,7 +500,16 @@ defmodule Sub.Runtime.Session do
   @impl true
   def terminate(_, s) do
     # The executor owns the port. Its death closes the native transport.
-    Process.exit(s.worker, :shutdown)
+    # For independent custody the worker owns only the local attachment.
+    # Terminate even if trapped in I/O; closing that port/socket is not a
+    # native cancellation or proof of cleanup. Direct shutdown is unchanged.
+    if s.client.lifetime == :independent do
+      Process.unlink(s.worker)
+      Process.exit(s.worker, :kill)
+    else
+      Process.exit(s.worker, :shutdown)
+    end
+
     :ok
   end
 end

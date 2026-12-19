@@ -3,9 +3,13 @@ defmodule Sub.Runtime.Namespace do
   use GenServer
   alias Sub.Contract.Error
   alias Sub.Core
+  alias Sub.Runtime.Effects
   @reservation_count {__MODULE__, :reservation_count}
+  @independent_count {__MODULE__, :independent_count}
   @start_table :sub_pending_starts
   @start_slots 1..32
+  # Private engineering ceiling, not a native reservation or a deployment default.
+  @independent_limit 64
 
   # Bound concurrent spawn preparation before validation or supervisor calls.
   # The table belongs to this namespace generation. Supervisor requests carry
@@ -96,6 +100,10 @@ defmodule Sub.Runtime.Namespace do
   def start_link(_), do: GenServer.start_link(__MODULE__, [], name: __MODULE__)
   def id, do: GenServer.call(__MODULE__, :id)
   def reserve(pid, bytes), do: GenServer.call(__MODULE__, {:reserve, pid, bytes})
+
+  def reserve_independent(pid, config),
+    do: GenServer.call(__MODULE__, {:reserve_independent, pid, config})
+
   def engage(pid), do: GenServer.call(__MODULE__, {:engage, pid})
   def release_unstarted(pid), do: GenServer.call(__MODULE__, {:release_unstarted, pid})
   def shrink(pid, bytes), do: GenServer.call(__MODULE__, {:shrink, pid, bytes})
@@ -107,13 +115,17 @@ defmodule Sub.Runtime.Namespace do
         # The count survives a supervisor/application restart in this VM.
         # A restarted namespace cannot reconstruct custody from a lost map.
         # Never clear outstanding debt based on actor death alone.
-        count = reservation_count()
+        count = reservation_count(@reservation_count)
+        local_count = reservation_count(@independent_count)
         :ets.new(@start_table, [:named_table, :set, :public, write_concurrency: true])
 
         {:ok,
          %{
            id: :crypto.strong_rand_bytes(16),
            slots: %{},
+           independent: %{},
+           independent_count: local_count,
+           independent_poisoned?: :atomics.get(local_count, 1) != 0,
            capacity: capacity,
            count: count,
            poisoned?: :atomics.get(count, 1) != 0
@@ -124,11 +136,11 @@ defmodule Sub.Runtime.Namespace do
     end
   end
 
-  defp reservation_count do
-    case :persistent_term.get(@reservation_count, nil) do
+  defp reservation_count(key) do
+    case :persistent_term.get(key, nil) do
       nil ->
         count = :atomics.new(1, signed: false)
-        :persistent_term.put(@reservation_count, count)
+        :persistent_term.put(key, count)
         count
 
       count ->
@@ -138,6 +150,29 @@ defmodule Sub.Runtime.Namespace do
 
   @impl true
   def handle_call(:id, _from, s), do: {:reply, s.id, s}
+
+  def handle_call({:reserve_independent, _, _}, _from, %{independent_poisoned?: true} = s) do
+    {:reply,
+     {:error,
+      Error.new(:namespace_unverifiable, :attach, :never, %{reason: :lost_local_client_ledger})},
+     s}
+  end
+
+  def handle_call({:reserve_independent, pid, config}, _from, s) do
+    if map_size(s.independent) < @independent_limit and not Map.has_key?(s.independent, pid) do
+      # Charge before creating either attachment resources or a worker. The
+      # worker links to the actor, not the namespace. Monitor both before the
+      # actor can submit I/O. A lost local ledger fails closed in this VM;
+      # it does not poison direct admission or affect native custody.
+      :atomics.add(s.independent_count, 1, 1)
+      actor_ref = Process.monitor(pid)
+      worker = Effects.start_independent(pid, config)
+      refs = %{actor: actor_ref, worker: Process.monitor(worker)}
+      {:reply, {:ok, worker}, put_in(s.independent[pid], refs)}
+    else
+      {:reply, {:error, Error.new(:quota_exceeded, :attach, :safe)}, s}
+    end
+  end
 
   def handle_call({:reserve, _, _}, _from, %{poisoned?: true} = s) do
     {:reply,
@@ -204,6 +239,30 @@ defmodule Sub.Runtime.Namespace do
 
   @impl true
   def handle_info({:DOWN, ref, :process, pid, _}, s) do
+    # Local credit returns only after both actor and its port-owning worker
+    # have exited. It cannot alter the separate direct or native ledgers.
+    case Enum.find(s.independent, fn {_actor, refs} ->
+           refs.actor == ref or refs.worker == ref
+         end) do
+      {actor, refs} ->
+        refs = if refs.actor == ref, do: %{refs | actor: nil}, else: %{refs | worker: nil}
+
+        independent =
+          if is_nil(refs.actor) and is_nil(refs.worker) do
+            :atomics.sub(s.independent_count, 1, 1)
+            Map.delete(s.independent, actor)
+          else
+            Map.put(s.independent, actor, refs)
+          end
+
+        {:noreply, %{s | independent: independent}}
+
+      nil ->
+        direct_down(s, ref, pid)
+    end
+  end
+
+  defp direct_down(s, ref, pid) do
     case s.slots do
       %{^pid => {^ref, n, :engaged}} ->
         {:noreply, put_in(s.slots[pid], {nil, n, :uncertain})}

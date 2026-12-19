@@ -14,6 +14,16 @@ defmodule Sub.Runtime.Effects do
     end)
   end
 
+  # The separate local ledger creates independent workers after charging
+  # capacity, but the worker's link is to its controller only.
+  def start_independent(owner, config) do
+    spawn(fn ->
+      Process.flag(:trap_exit, true)
+      Process.link(owner)
+      loop(owner, config, nil, nil)
+    end)
+  end
+
   defp loop(owner, config, conn, generation) do
     # Do not acquire new work after controller loss, even if a command was
     # already queued ahead of its EXIT signal.

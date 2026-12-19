@@ -136,12 +136,17 @@ defmodule Sub.Runtime do
               start_deadline: deadline
             }
 
-            with :ok <- Namespace.put_start(ticket, config), {:ok, _} <- start_session(ticket) do
+            with :ok <- Namespace.put_start(ticket, config),
+                 {:ok, pid} <- start_session(ticket) do
               left = deadline - System.monotonic_time(:millisecond)
 
-              if left > 0,
-                do: call(h, {:independent_connect, mode}, left),
-                else: {:error, Error.new(:timeout, :attach, :reconcile)}
+              case Registry.lookup(@registry, {h.namespace, h.id}) do
+                [{^pid, {^h, slots, ^anchor}}] when left > 0 ->
+                  Session.submit(pid, slots, {:independent_connect, mode}, left)
+
+                _ ->
+                  {:error, Error.new(:timeout, :attach, :reconcile)}
+              end
             end
           end)
 

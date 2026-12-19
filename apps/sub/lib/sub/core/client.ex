@@ -65,7 +65,7 @@ defmodule Sub.Core.Client do
          [:release_unstarted, :stop, {:finish, id, error(:timeout, :request, :safe)}]}
 
       match?({:independent_connect, _}, op) and deadline <= f.now ->
-        {%{s | stopping?: true}, [:stop, {:finish, id, error(:timeout, :attach, :safe)}]}
+        {s, [{:finish, id, error(:timeout, :attach, :safe)}]}
 
       deadline <= f.now ->
         {s, [{:finish, id, error(:timeout, :request, :safe)}]}
@@ -315,6 +315,10 @@ defmodule Sub.Core.Client do
   defp command(%{lifetime: :independent, connection: nil} = s, {:independent_connect, mode}, f) do
     {s, effects} = adopt(s, s.active.caller)
     prepend(connect(s, mode == :recover, {:independent_connected, mode}, f), effects)
+  end
+
+  defp command(%{lifetime: :independent} = s, {:independent_connect, _}, f) do
+    finish(s, error(:attachment_busy, :attach, :safe), f)
   end
 
   defp command(%{lifetime: :independent} = s, {:independent_start, raw}, f) do
@@ -959,7 +963,7 @@ defmodule Sub.Core.Client do
 
     stop? =
       stop? or
-        (match?({:independent_connect, _}, call.op) and expired?(s, f)) or
+        (match?({:independent_connect, _}, call.op) and call.sent? and expired?(s, f)) or
         (call.op == :start and s.lifetime == :terminate_on_vm_exit and
            (expired?(s, f) or (match?({:error, _}, result) and not retain_launch_failure?)))
 
