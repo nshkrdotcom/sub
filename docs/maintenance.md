@@ -90,7 +90,26 @@ helper or endpoint is invoked on that mismatch. The original owner enforces
 its existing deadlines. There is no historical executable registration or
 fallback; leftover build files are inert. Do not substitute a different binary,
 extend retention on attachment, or infer cleanup from a connection failure. Native admission and BEAM-local admission are
-separate. Preserve uncertain custody instead of deleting evidence or respawning.
+separate. A VM has at most 64 independent local actor/worker records, not 64
+native reservations. A local credit returns only after both actor and worker
+DOWN have been observed. If the namespace loses its local map with a nonzero
+persistent count, it rejects new local independent clients with
+`namespace_unverifiable` at `attach`, retry `never`, for the rest of that VM.
+Even observed later worker exit cannot reconstruct the lost ledger. This is an
+intentional availability cost, not a native cleanup receipt. The separate
+direct ledger is not poisoned by independent debt. Recover live independent
+owners by exact anchor in a fresh VM; never clear a poisoned count or launch a
+replacement workload to bypass it. Preserve uncertain custody instead of
+deleting evidence or respawning.
+
+The private local retirement grace is 2000 ms after startup and admitted
+requests have settled, with no in-flight native operation, and either no
+connection or neither a local owner nor a subscriber. A parked request
+prevents retirement until its caller leaves or the request resolves. A stale
+disconnected client does not remain resident merely because a subscriber or
+owner is alive. Reconnect cancels an obsolete idle timer; its token cannot
+retire a newly attached client. These are VM-local rules, not bounds on native
+custody, settlement, or time spent in a stalled VM.
 
 A native prepare may return a bounded `prepare_refusal` receipt with schema 1,
 stage `bootstrap`, effect `not_reserved_by_attempt`, a fixed reason and the

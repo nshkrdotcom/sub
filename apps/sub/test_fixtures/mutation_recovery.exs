@@ -3,6 +3,7 @@ defmodule Sub.TestMutationRecovery do
   import ExUnit.Assertions
   alias Sub.Contract.{Error, ReadResult, Result, Status, WriteReceipt, WriteStatus}
   alias Sub.{Runtime, Transport, Wire}
+  alias Sub.Runtime.Namespace
 
   @chunk 65_536
   @max_chunks 4
@@ -504,7 +505,14 @@ defmodule Sub.TestMutationRecovery do
     ]
 
     assert {:ok, anchor, raw} =
-             Runtime.plan_independent(ns, fixture, ["dialogue", marker], opts, fresh(), 15_000)
+             Runtime.plan_independent(
+               ns,
+               fixture,
+               ["dialogue_hold_after_eof", marker],
+               opts,
+               fresh(),
+               15_000
+             )
 
     assert {:ok, ^anchor} = Runtime.prepare_independent(anchor, timeout: 10_000)
     assert {:ok, h} = Runtime.connect_independent(anchor)
@@ -516,6 +524,7 @@ defmodule Sub.TestMutationRecovery do
     root = identity(pid)
     assert {:ok, vm} = Transport.vm_identity(self())
     assert %Status{accepted_input: 0, control_request: :none} = status(h)
+    assert {:ok, subscription} = Sub.monitor(h)
     [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, {h.namespace, id})
     worker = :sys.get_state(actor).worker
     observer = self()
@@ -632,7 +641,13 @@ defmodule Sub.TestMutationRecovery do
 
       assert map_size(metadata) == 5
       assert failed_at >= deadline and failed_at - deadline < 3000
-      assert %{connection: nil, flight: nil} = :sys.get_state(actor).client
+
+      assert %{
+               client: %{connection: nil, flight: nil, monitors: monitors},
+               idle_timer: {stale_token, _}
+             } = :sys.get_state(actor)
+
+      assert Map.has_key?(monitors, subscription)
 
       # Reconcile the original authority rather than re-launching. The live
       # dialogue and original receipt prove that neither caller timeout nor
@@ -640,6 +655,16 @@ defmodule Sub.TestMutationRecovery do
       :persistent_term.erase({Transport, worker})
       assert {:ok, ^h} = Runtime.reconnect_independent(anchor, timeout: 10_000)
       inc = h.incarnation
+      assert [{^actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, {h.namespace, id})
+
+      # Deliver the real previously armed idle token after native takeover.
+      # The subsequent synchronous state read is a mailbox-order barrier.
+      send(actor, {:retire_independent, stale_token})
+
+      assert %{idle_timer: nil, client: %{connection: %{epoch: 2}, monitors: monitors}} =
+               :sys.get_state(actor)
+
+      assert Map.has_key?(monitors, subscription)
 
       assert %Status{
                id: ^id,
@@ -673,6 +698,35 @@ defmodule Sub.TestMutationRecovery do
 
       assert %Status{accepted_input: 256, written_input: 256, control_request: :none} = status(h)
 
+      # Complete the fixture's second, distinct exchange before intentional
+      # cancellation. Cancelling a dialogue blocked in read_exact can close
+      # its stdin first, racing a Rust UnexpectedEof diagnostic into stderr.
+      # Real EOF plus the held-root witness avoids that race without relaxing
+      # the no-duplicate-output predicate.
+      second = fresh()
+      second_data = dialogue_data(256)
+
+      assert {:ok, %WriteReceipt{op_id: ^second, input_offset: 256, accepted_bytes: 256}} =
+               Sub.write(h, second_data, op_id: second, expected_offset: 256)
+
+      assert {:ok, %WriteStatus{state: :written, written_bytes: 256}} =
+               Sub.await_write(h, second, 5000)
+
+      await_marker(marker <> ".progress", "1\n2\n")
+      assert {:ok, %{"stdin_close_requested" => true}} = Sub.close_stdin(h)
+      await_marker(marker <> ".eof", "#{pid}\n")
+
+      assert %Status{
+               phase: :running,
+               pid: ^pid,
+               accepted_input: @dialogue_bytes,
+               written_input: @dialogue_bytes,
+               stdin_closed?: true,
+               control_request: :none
+             } = status(h)
+
+      assert identity(pid) == root
+
       assert {{:ok, %{"control_request" => "cancel"}}, retry_ms} =
                timed(fn -> Sub.cancel(h, timeout: 10_000) end)
 
@@ -686,15 +740,21 @@ defmodule Sub.TestMutationRecovery do
 
       assert scope == if(windows?(), do: :strong, else: :root)
       assert exit == if(windows?(), do: {:windows_code, 1}, else: {:signal, 9, nil, false})
-      for channel <- [:stdout, :stderr], do: assert(read_all(h, channel, 0, [], 256) == data)
+      expected = data <> second_data
+
+      for channel <- [:stdout, :stderr] do
+        assert read_all(h, channel, 0, [], @dialogue_bytes) == expected
+      end
+
       assert File.read!(marker) == "#{pid} #{hex(id)}\n"
-      assert File.read!(marker <> ".progress") == "1\n"
-      refute File.exists?(marker <> ".eof")
+      assert File.read!(marker <> ".progress") == "1\n2\n"
+      assert File.read!(marker <> ".eof") == "#{pid}\n"
+      assert %Status{accepted_input: @dialogue_bytes, written_input: @dialogue_bytes} = status(h)
       assert {:ok, ^final} = Sub.wait(h)
       assert :ok = Sub.forget(h)
 
       IO.inspect(
-        Map.merge(facts(anchor, [{op, 0}], vm, pid, root), %{
+        Map.merge(facts(anchor, [{op, 0}, {second, 256}], vm, pid, root), %{
           request: request,
           cut_epoch: 1,
           recovered_epoch: 2,
@@ -708,9 +768,12 @@ defmodule Sub.TestMutationRecovery do
           short_cancel_retry: :safe,
           queued_cancel_outcome: :unreachable,
           transport_failure: metadata,
-          accepted_input: 256,
-          written_input: 256,
-          each_stream_sha256: hash(data),
+          accepted_input: @dialogue_bytes,
+          written_input: @dialogue_bytes,
+          each_stream_sha256: hash(expected),
+          stale_idle_token_delivered_after_takeover: true,
+          subscriber_preserved_across_recovery: true,
+          actual_eof_before_cancel: true,
           root_exit: exit,
           cleanup: scope
         }),
@@ -720,6 +783,530 @@ defmodule Sub.TestMutationRecovery do
       :persistent_term.erase({Transport, worker})
       :telemetry.detach(handler)
     end
+  end
+
+  def run("lose_ledger", ns, dir, fixture) do
+    assert {:ok, vm} = Transport.vm_identity(self())
+
+    assert %{independent: clients, independent_poisoned?: false, independent_count: count} =
+             :sys.get_state(Namespace)
+
+    assert map_size(clients) == 0 and :atomics.get(count, 1) == 0
+    data = dialogue_data(0)
+    caller = self()
+
+    # Three separate native owners in one namespace, with different local
+    # attachment states. Keep all roots alive without relying on a sleep.
+    records =
+      for mode <- [:attached, :detached, :blocked] do
+        id = fresh()
+        marker = Path.join(dir, Atom.to_string(mode))
+        op = fresh()
+
+        assert {:ok, anchor, raw} =
+                 Runtime.plan_independent(
+                   ns,
+                   fixture,
+                   ["gated_echo", marker],
+                   ledger_options(id, dir),
+                   fresh(),
+                   15_000
+                 )
+
+        assert {:ok, ^anchor} = Runtime.prepare_independent(anchor, timeout: 10_000)
+        assert {:ok, h} = Runtime.connect_independent(anchor)
+
+        assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
+                 Runtime.start_independent(h, raw)
+
+        await_marker(marker, "#{pid} #{hex(id)}\n")
+        root = identity(pid)
+
+        assert {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256}} =
+                 Sub.write(h, data, op_id: op, expected_offset: 0)
+
+        assert {:ok, %WriteStatus{state: :written, written_bytes: 256}} =
+                 Sub.await_write(h, op, 5000)
+
+        [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, {h.namespace, id})
+        worker = :sys.get_state(actor).worker
+
+        if mode == :detached do
+          # Detach the local owner but keep a real subscriber, so this is
+          # a detached live client, not an already retired record.
+          assert {:ok, ref} = Sub.monitor(h)
+          assert :ok = Sub.detach(h)
+
+          assert %{client: %{owner: nil, connection: %{epoch: 1}, monitors: monitors}} =
+                   :sys.get_state(actor)
+
+          assert Map.has_key?(monitors, ref)
+        else
+          assert %{client: %{owner: %{pid: ^caller}, connection: %{epoch: 1}}} =
+                   :sys.get_state(actor)
+        end
+
+        %{
+          mode: mode,
+          anchor: anchor,
+          pid: pid,
+          root: root,
+          write: op,
+          actor: actor,
+          worker: worker
+        }
+      end
+
+    assert %{independent: clients} = :sys.get_state(Namespace)
+    assert map_size(clients) == 3 and :atomics.get(count, 1) == 3
+
+    monitors =
+      for %{actor: actor, worker: worker} <- records,
+          p <- [actor, worker],
+          do: {p, Process.monitor(p)}
+
+    blocked = Enum.find(records, &(&1.mode == :blocked))
+    old_namespace = Process.whereis(Namespace)
+    old_registry = Process.whereis(@registry)
+    old_supervisor = Process.whereis(Sub.Runtime.SessionSupervisor)
+    assert is_pid(old_namespace) and is_pid(old_registry) and is_pid(old_supervisor)
+
+    # The blocked worker has a real accepted CLOSE reply in its mailbox,
+    # not a synthetic timeout. Bound the receive barrier by the ordinary
+    # transport deadline even if actor shutdown does not kill the worker.
+    {frame, reply_hash} =
+      lose_reply(
+        blocked.anchor.handle,
+        blocked.anchor,
+        :close_stdin,
+        fn -> Sub.close_stdin(blocked.anchor.handle, timeout: 1000) end,
+        :transport_deadline
+      )
+
+    assert %{"stdin_close_requested" => true, "accepted_input" => "256"} =
+             frame.payload["result"]
+
+    # Destroy the actual namespace process while its nonempty local ledger
+    # exists. The one-for-all restart must not reinterpret the lost map as
+    # proof of retirement. Do not edit its state or persistent counter.
+    Process.exit(old_namespace, :kill)
+
+    for {pid, ref} <- monitors do
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 10_000
+    end
+
+    await(
+      fn ->
+        current = Process.whereis(Namespace)
+        registry = Process.whereis(@registry)
+        supervisor = Process.whereis(Sub.Runtime.SessionSupervisor)
+
+        if is_pid(current) and current != old_namespace and is_pid(registry) and
+             registry != old_registry and is_pid(supervisor) and supervisor != old_supervisor,
+           do: {:ok, :restarted},
+           else: false
+      end,
+      System.monotonic_time(:millisecond) + 10_000
+    )
+
+    assert %{
+             independent: remaining,
+             independent_poisoned?: true,
+             independent_count: ^count,
+             poisoned?: false
+           } = :sys.get_state(Namespace)
+
+    assert map_size(remaining) == 0 and :atomics.get(count, 1) == 3
+
+    for record <- records do
+      h = record.anchor.handle
+      assert Registry.lookup(@registry, {h.namespace, h.id}) == []
+      assert {:error, %Error{code: :not_found}} = Sub.status(h)
+
+      assert {:error,
+              %Error{
+                code: :namespace_unverifiable,
+                stage: :attach,
+                retry: :never,
+                detail: %{reason: :lost_local_client_ledger}
+              }} = Runtime.reconnect_independent(record.anchor)
+
+      assert Registry.lookup(@registry, {h.namespace, h.id}) == []
+      assert identity(record.pid) == record.root
+    end
+
+    # Independent poisoning does not consume the direct ledger. Prove real
+    # public admission and confirmed direct retirement in the same VM.
+    direct_id = fresh()
+    direct_marker = Path.join(dir, "direct")
+
+    assert {:ok, direct} =
+             Sub.spawn(fixture, ["dialogue", direct_marker], ledger_options(direct_id, dir))
+
+    assert %Status{phase: :running, pid: direct_pid} = status(direct)
+    await_marker(direct_marker, "#{direct_pid} #{hex(direct_id)}\n")
+    assert {:ok, ^direct} = Sub.lookup(direct_id)
+    assert {:ok, _} = Sub.kill(direct)
+    assert {:ok, %Result{cleanup: {:confirmed, _}}} = Sub.wait(direct, timeout: 10_000)
+    assert :ok = Sub.forget(direct)
+    assert :atomics.get(count, 1) == 3
+
+    save(dir, "ledger", %{
+      vm: vm,
+      records: Enum.map(records, &Map.drop(&1, [:actor, :worker]))
+    })
+
+    for record <- records do
+      IO.inspect(
+        Map.merge(facts(record.anchor, [{record.write, 0}], vm, record.pid, record.root), %{
+          local_state: record.mode,
+          epoch: 1,
+          actor_and_worker_down: true,
+          lost_local_credits: 3,
+          reconnect_refusal: :namespace_unverifiable,
+          direct_admission: :ok,
+          blocked_request: if(record.mode == :blocked, do: frame.request),
+          blocked_reply_sha256: if(record.mode == :blocked, do: reply_hash)
+        }),
+        label: "local ledger lost"
+      )
+    end
+  end
+
+  def run("recover_ledger", _ns, dir, _fixture) do
+    %{vm: old_vm, records: records} = load(dir, "ledger")
+    assert {:ok, vm} = Transport.vm_identity(self())
+    assert vm != old_vm
+
+    assert %{independent: clients, independent_poisoned?: false, independent_count: count} =
+             :sys.get_state(Namespace)
+
+    assert map_size(clients) == 0 and :atomics.get(count, 1) == 0
+    data = dialogue_data(0)
+
+    for %{mode: mode, anchor: anchor, pid: pid, root: root, write: op} <- records do
+      h = anchor.handle
+      id = h.id
+      inc = h.incarnation
+      marker = Path.join(dir, Atom.to_string(mode))
+      close_requested = mode == :blocked
+
+      assert {:ok, ^h} = Runtime.reconnect_independent(anchor, timeout: 10_000)
+
+      assert %Status{
+               id: ^id,
+               incarnation: ^inc,
+               pid: ^pid,
+               phase: :running,
+               freshness: :authoritative,
+               attachment_epoch: 2,
+               accepted_input: 256,
+               written_input: 256,
+               stdin_close_requested?: ^close_requested,
+               control_request: :none
+             } = status(h)
+
+      assert identity(pid) == root
+      assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+      assert {:ok, %Status{pid: ^pid, attachment_epoch: 2}} = Runtime.reconcile_start(h)
+
+      assert {:ok,
+              %WriteStatus{
+                op_id: ^op,
+                state: :written,
+                input_offset: 0,
+                accepted_bytes: 256,
+                written_bytes: 256
+              }} = Sub.await_write(h, op, 5000)
+
+      assert {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256}} =
+               Sub.write(h, data, op_id: op, expected_offset: 0)
+
+      assert {:ok, %{"stdin_close_requested" => true}} = Sub.close_stdin(h)
+      File.write!(marker <> ".read-go", "go", [:exclusive])
+
+      assert {:ok,
+              %Result{
+                termination_reason: :natural,
+                root_exit: exit,
+                cleanup: {:confirmed, scope},
+                output_complete?: true
+              } = final} =
+               Sub.wait(h, timeout: 10_000)
+
+      assert exit == if(windows?(), do: {:windows_code, 42}, else: {:code, 42})
+      assert scope == if(windows?(), do: :strong, else: :root)
+
+      for channel <- [:stdout, :stderr], do: assert(read_all(h, channel, 0, [], 256) == data)
+
+      assert %Status{final: ^final, accepted_input: 256, written_input: 256, stdin_closed?: true} =
+               status(h)
+
+      assert File.read!(marker) == "#{pid} #{hex(id)}\n"
+      assert {:ok, ^final} = Sub.wait(h)
+      assert :ok = Sub.forget(h)
+
+      IO.inspect(
+        Map.merge(facts(anchor, [{op, 0}], vm, pid, root), %{
+          local_state: mode,
+          original_vm_identity_sha256: hash(old_vm),
+          epoch: 2,
+          close_requested_before_retry: close_requested,
+          accepted_input: 256,
+          written_input: 256,
+          each_stream_sha256: hash(data),
+          root_exit: exit,
+          cleanup: scope
+        }),
+        label: "local ledger fresh VM recovery"
+      )
+    end
+
+    await(
+      fn ->
+        s = :sys.get_state(Namespace)
+
+        if map_size(s.independent) == 0 and :atomics.get(count, 1) == 0,
+          do: {:ok, :retired},
+          else: false
+      end,
+      System.monotonic_time(:millisecond) + 10_000
+    )
+
+    IO.puts("fresh VM local actor/worker credits returned to zero")
+  end
+
+  def run("local_lifecycle", ns, dir, fixture) do
+    assert {:ok, vm} = Transport.vm_identity(self())
+    data = dialogue_data(0)
+    await_local_empty()
+
+    # Reuse one VM and one logical namespace across both waves. Each root
+    # stays gated while its local client disappears; recovery must attach
+    # to that exact root, not re-START it or substitute native capacity.
+    for wave <- 1..2, mode <- [:owner_and_subscriber, :disconnected_monitor] do
+      id = fresh()
+      marker = Path.join(dir, "#{wave}-#{mode}")
+      op = fresh()
+
+      assert {:ok, anchor, raw} =
+               Runtime.plan_independent(
+                 ns,
+                 fixture,
+                 ["gated_echo", marker],
+                 ledger_options(id, dir),
+                 fresh(),
+                 15_000
+               )
+
+      assert {:ok, ^anchor} = Runtime.prepare_independent(anchor, timeout: 10_000)
+      h = anchor.handle
+
+      {owner, owner_down, {:ok, ^h}} =
+        held_client(fn -> Runtime.connect_independent(anchor) end)
+
+      assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
+               Runtime.start_independent(h, raw)
+
+      await_marker(marker, "#{pid} #{hex(id)}\n")
+      root = identity(pid)
+
+      assert {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256}} =
+               Sub.write(h, data, op_id: op, expected_offset: 0)
+
+      assert {:ok, %WriteStatus{state: :written, written_bytes: 256}} =
+               Sub.await_write(h, op, 5000)
+
+      [{actor, {^h, table, ^anchor}}] = Registry.lookup(@registry, {h.namespace, id})
+      worker = :sys.get_state(actor).worker
+      actor_down = Process.monitor(actor)
+      worker_down = Process.monitor(worker)
+
+      {subscriber, subscriber_down, {:ok, subscription}} = held_client(fn -> Sub.monitor(h) end)
+
+      assert %{client: %{owner: %{pid: ^owner}, monitors: monitors}} = :sys.get_state(actor)
+      assert Map.has_key?(monitors, subscription)
+
+      parent = self()
+
+      {reader, reader_down} =
+        spawn_monitor(fn ->
+          send(parent, {:parked_reader, self(), Sub.read(h, :stdout, 0, timeout: 20_000)})
+        end)
+
+      await_local(actor, fn s ->
+        map_size(s.client.waiting) == 1 and map_size(s.calls) == 1 and s.idle_timer == nil
+      end)
+
+      case mode do
+        :owner_and_subscriber ->
+          release_client(owner, owner_down)
+
+          await_local(actor, fn s ->
+            s.client.owner == nil and Map.has_key?(s.client.monitors, subscription) and
+              map_size(s.client.waiting) == 1 and s.idle_timer == nil
+          end)
+
+          release_client(subscriber, subscriber_down)
+
+          await_local(actor, fn s ->
+            s.client.owner == nil and map_size(s.client.monitors) == 0 and
+              map_size(s.client.waiting) == 1 and s.idle_timer == nil
+          end)
+
+          Process.exit(reader, :kill)
+          assert_receive {:DOWN, ^reader_down, :process, ^reader, :killed}, 5000
+          refute_receive {:parked_reader, ^reader, _}, 0
+
+        :disconnected_monitor ->
+          # Use a real accepted CLOSE and its unread reply to lose only the
+          # connection. A live owner and subscriber cannot retain a stale
+          # disconnected local actor forever.
+          {frame, _} =
+            lose_reply(
+              h,
+              anchor,
+              :close_stdin,
+              fn -> Sub.close_stdin(h, timeout: 1000) end,
+              :transport_deadline
+            )
+
+          assert %{"stdin_close_requested" => true, "accepted_input" => "256"} =
+                   frame.payload["result"]
+
+          assert_receive {:parked_reader, ^reader,
+                          {:error,
+                           %Error{code: :unreachable, stage: :transport, retry: :reconcile}}},
+                         10_000
+
+          assert_receive {:DOWN, ^reader_down, :process, ^reader, :normal}, 5000
+
+          await_local(actor, fn s ->
+            s.client.connection == nil and match?(%{pid: ^owner}, s.client.owner) and
+              Map.has_key?(s.client.monitors, subscription) and
+              map_size(s.client.waiting) == 0 and map_size(s.calls) == 0 and
+              match?({_, _}, s.idle_timer)
+          end)
+
+          assert Process.alive?(owner) and Process.alive?(subscriber)
+      end
+
+      assert_receive {:DOWN, ^actor_down, :process, ^actor, _}, 10_000
+      assert_receive {:DOWN, ^worker_down, :process, ^worker, _}, 10_000
+      :persistent_term.erase({Transport, worker})
+      assert :ets.info(table) == :undefined
+      await_local_empty()
+      assert Registry.lookup(@registry, {h.namespace, id}) == []
+      assert identity(pid) == root
+
+      if mode == :disconnected_monitor do
+        assert Process.alive?(owner) and Process.alive?(subscriber)
+        release_client(owner, owner_down)
+        release_client(subscriber, subscriber_down)
+      end
+
+      assert {:ok, ^h} = Runtime.reconnect_independent(anchor, timeout: 10_000)
+      close_requested = mode == :disconnected_monitor
+
+      assert %Status{
+               phase: :running,
+               pid: ^pid,
+               attachment_epoch: 2,
+               accepted_input: 256,
+               written_input: 256,
+               stdin_close_requested?: ^close_requested,
+               control_request: :none
+             } = status(h)
+
+      assert identity(pid) == root
+      assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+
+      assert {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256}} =
+               Sub.write(h, data, op_id: op, expected_offset: 0)
+
+      assert {:ok, %{"stdin_close_requested" => true}} = Sub.close_stdin(h)
+      File.write!(marker <> ".read-go", "go", [:exclusive])
+
+      assert {:ok,
+              %Result{
+                termination_reason: :natural,
+                cleanup: {:confirmed, scope},
+                root_exit: exit,
+                output_complete?: true
+              } = final} = Sub.wait(h, timeout: 10_000)
+
+      assert scope == if(windows?(), do: :strong, else: :root)
+      assert exit == if(windows?(), do: {:windows_code, 42}, else: {:code, 42})
+
+      for channel <- [:stdout, :stderr], do: assert(read_all(h, channel, 0, [], 256) == data)
+      assert {:ok, ^final} = Sub.wait(h)
+      assert :ok = Sub.forget(h)
+      await_local_empty()
+
+      IO.inspect(
+        Map.merge(facts(anchor, [{op, 0}], vm, pid, root), %{
+          wave: wave,
+          mode: mode,
+          actor_worker_and_table_retired: true,
+          parked_reader_outcome: if(close_requested, do: :unreachable, else: :caller_down),
+          credits_after_retirement: 0,
+          recovered_epoch: 2,
+          close_requested_before_retry: close_requested,
+          each_stream_sha256: hash(data),
+          cleanup: scope,
+          root_exit: exit,
+          credits_after_forget: 0
+        }),
+        label: "local lifecycle wave"
+      )
+    end
+  end
+
+  defp held_client(fun) do
+    parent = self()
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        send(parent, {self(), fun.()})
+
+        receive do
+          :release -> :ok
+        after
+          30_000 -> exit(:hold_timeout)
+        end
+      end)
+
+    assert_receive {^pid, result}, 10_000
+    {pid, ref, result}
+  end
+
+  defp release_client(pid, ref) do
+    send(pid, :release)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5000
+  end
+
+  defp await_local(actor, predicate) do
+    await(
+      fn ->
+        state = :sys.get_state(actor)
+        if predicate.(state), do: {:ok, :observed}, else: false
+      end,
+      System.monotonic_time(:millisecond) + 5000
+    )
+  end
+
+  defp await_local_empty do
+    await(
+      fn ->
+        state = :sys.get_state(Namespace)
+
+        if not state.independent_poisoned? and map_size(state.independent) == 0 and
+             :atomics.get(state.independent_count, 1) == 0,
+           do: {:ok, :retired},
+           else: false
+      end,
+      System.monotonic_time(:millisecond) + 10_000
+    )
   end
 
   def observe_failure(_event, measurements, metadata, {observer, worker}) do
@@ -737,18 +1324,30 @@ defmodule Sub.TestMutationRecovery do
     {result, System.monotonic_time(:millisecond) - started}
   end
 
+  defp ledger_options(id, dir) do
+    [
+      session_id: id,
+      cwd: dir,
+      env: %{"SUB_STARTUP_TOKEN" => hex(id)},
+      deadline_ms: 45_000,
+      drain_timeout_ms: 1000,
+      cancel_plan: [kill: 0],
+      output: %{bytes: 65_536, overflow: :block, retention_ms: 5000}
+    ]
+  end
+
   defp windows?, do: match?({:win32, _}, :os.type())
   defp dialogue_data(offset), do: :binary.copy(<<div(offset, 256) + 1, 255, 13, 10>>, 64)
 
   # Shared receiver-side cut: only an actual correlated native success reply
   # is parked; the normal transport still consumes any preceding event.
-  defp lose_reply(h, anchor, kind, command) do
+  defp lose_reply(h, anchor, kind, command, hold \\ :vm_exit) do
     id = h.id
     [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, {h.namespace, id})
     worker = :sys.get_state(actor).worker
     observer = self()
 
-    :persistent_term.put({Transport, worker}, fn conn, request_kind, _deadline ->
+    :persistent_term.put({Transport, worker}, fn conn, request_kind, deadline ->
       if request_kind == kind do
         case queued_reply(conn) do
           :event ->
@@ -757,11 +1356,18 @@ defmodule Sub.TestMutationRecovery do
           {frame, bytes} ->
             send(observer, {:mutation_reply, self(), conn.port, frame, hash(bytes)})
 
-            # Park the executor through caller abandonment and actual VM exit.
+            # The VM-cut tests park through actual VM exit. A local ledger
+            # crash instead keeps the worker within its transport deadline.
+            wait =
+              if hold == :vm_exit,
+                do: 15_000,
+                else: max(0, deadline - System.monotonic_time(:millisecond)) + 1
+
             receive do
               :release_unexpected -> raise "reply-loss barrier was released"
             after
-              15_000 -> raise "reply-loss barrier expired"
+              wait ->
+                if hold == :vm_exit, do: raise("reply-loss barrier expired"), else: :ok
             end
         end
       end
@@ -872,10 +1478,16 @@ defmodule Sub.TestMutationRecovery do
     assert {:ok, %ReadResult{gap: nil, data: data, next_cursor: next, eof?: eof}} =
              Sub.read(h, channel, cursor, max_bytes: @chunk, timeout: 5000)
 
-    assert next == cursor + byte_size(data) and next <= limit
+    detail =
+      "channel=#{channel} cursor=#{cursor} next=#{next} bytes=#{byte_size(data)} limit=#{limit} eof=#{eof}"
+
+    assert next == cursor + byte_size(data), detail
+    tail_size = min(64, byte_size(data))
+    tail = binary_part(data, byte_size(data) - tail_size, tail_size)
+    assert next <= limit, detail <> " tail=#{inspect(tail)}"
 
     if eof do
-      assert next == limit
+      assert next == limit, detail
       IO.iodata_to_binary(Enum.reverse([data | acc]))
     else
       assert next > cursor

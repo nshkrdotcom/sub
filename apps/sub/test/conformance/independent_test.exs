@@ -232,6 +232,21 @@ defmodule Sub.IndependentMutationTest do
     run_vm("stall_write", ns, dir)
   end
 
+  @tag timeout: 90_000
+  test "lost local ledger refuses new clients but fresh VM recovers all original roots" do
+    ns = Sub.TestFixture.private_dir!()
+    dir = Sub.TestFixture.private_dir!()
+    run_vm("lose_ledger", ns, dir)
+    run_vm("recover_ledger", ns, dir)
+  end
+
+  @tag timeout: 120_000
+  test "long-lived VM retires independent actors after owner, subscriber and connection loss" do
+    ns = Sub.TestFixture.private_dir!()
+    dir = Sub.TestFixture.private_dir!()
+    run_vm("local_lifecycle", ns, dir)
+  end
+
   defp run_vm(phase, ns, dir) do
     erl = System.find_executable("erl") || raise "erl missing"
     # Bootstrap only the installed Elixir distribution. Let the normal Mix
