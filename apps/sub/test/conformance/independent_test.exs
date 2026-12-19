@@ -143,7 +143,16 @@ defmodule Sub.IndependentTest do
     {s, _} = cmd(s, :status, :pending)
     {s, []} = cmd(s, {:independent_connect, :recover}, :queued)
     {s, effects} = step(s, {:completed, s.flight.token, {:ok, snapshot(4), []}, :connected}, 101)
-    assert {:finish, :queued, {:error, %Error{code: :timeout}}} in effects
+
+    assert [{:finish, :pending, {:error, pending}}, {:finish, :queued, {:error, queued}}] =
+             effects
+
+    session_id = @h.id
+
+    assert %Error{code: :timeout, stage: :request, session_id: ^session_id, retry: :reconcile} =
+             pending
+
+    assert %Error{code: :timeout, stage: :request, session_id: ^session_id, retry: :safe} = queued
     assert s.connection == %{generation: gen, epoch: 4}
     refute s.stopping?
   end
