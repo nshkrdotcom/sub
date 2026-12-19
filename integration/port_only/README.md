@@ -1,41 +1,32 @@
-# Independent port-only consumer
+# Standalone port-only consumer
 
-This project depends on `apps/sub` without the deferred NIF companion or any
-library test fixture. Build it with `SUB_NATIVE_MODE=source` on the native host.
-Run `mix test` and assemble a production release with `MIX_ENV=prod mix release`.
-The release carries its own native executable and needs neither Mix nor Rust at
-runtime. `SubPortConsumer.release_smoke/0` exercises direct and recoverable I/O
-inside the release.
+This project depends on `apps/sub` and uses only Sub's public direct-session API.
+It uses the native source build, without a NIF companion or a library test fixture.
+On Windows use the repository's signed development session (`scripts/dev.ps1`).
 
-## Two-VM recovery smoke
+From this directory, with the pinned native and BEAM toolchains:
 
-Use the release launcher with `eval SubPortConsumer.release_restart_start`,
-then with `eval SubPortConsumer.release_restart_resume` in a new VM. Set
-`SUB_CONSUMER_RESTART_DIR` to a new, absent absolute local state directory under
-an appropriate private parent. The first invocation starts a recoverable `sort`
-process, writes one line and emits a `SUB_RESTART` line with the native identity,
-PID and attachment epoch. Let the first invocation exit normally without
-killing or detaching the workload. For the second invocation set:
+```sh
+mix test --warnings-as-errors
+MIX_ENV=prod mix release
+```
 
-- `SUB_CONSUMER_RESTART_DIR` to the same directory;
-- `SUB_CONSUMER_RECOVERY_DIR` to the same directory (runtime configuration);
-- `SUB_CONSUMER_RESTART_EXPECTED` to the text after `SUB_RESTART `.
+On Windows set `MIX_ENV` for the release invocation in PowerShell. Existing
+fetched dependency sources and private native compilation caches may be reused.
+The consumer keeps its own Mix build directory and lockfile.
 
-The second VM waits for automatic non-takeover recovery, checks the same root
-and incarnation with one new attachment epoch, and then completes the exchange.
-It acknowledges output, forgets the verified terminal result and removes the
-empty test namespace. The first VM's marker is test evidence only: the native
-store supplies the actual recovery identity. No application-side journal is
-used. A three-minute workload deadline limits abandoned test processes; on
-failure preserve uncertain native records. Use only a new dedicated namespace.
+Run the assembled release launcher with `eval SubPortConsumer.release_smoke()`
+from outside the checkout. It checks the release-local native manifest and
+executable, ordinary argv (including a filename with spaces), stdin completion,
+ordered close, output, local detach/attach, immutable final result and forgetting.
+It refuses public independent lifetime selection and unsupported containment.
 
-The release entrypoints also emit `SUB_CONSUMER_VM` with the controller's OS
-PID, distinct from the workload PID. External acceptance runners should record
-stdout and stderr in files, wait for the controller to exit with a finite
-process-level deadline, and check its exit status before launching the next
-VM. Waiting for the whole process tree or for inherited output pipes to close
-is not a valid controller-exit check: the recoverable subprocess is expected
-to survive. A controller timeout is a failed test, not successful recovery.
+The `eval SubPortConsumer.release_hold()` entrypoint holds a default direct
+session for an external process-death witness. The harness must positively
+observe the VM and root alive, terminate the exact VM, and observe the root exit.
+The held session has a finite deadline as a failure safeguard, not a substitute
+for observing VM-death cleanup.
 
-The smoke uses the regular platform sort executable and does not depend on a
-shell, a native test fixture, privileged containment or a signed distribution.
+The assembled source-built release includes its native executable and ERTS.
+It does not require Mix or Rust at runtime. This local exercise is not public
+distribution qualification. Linux owns the root only; Windows owns a private Job.

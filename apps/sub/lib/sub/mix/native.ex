@@ -166,8 +166,8 @@ defmodule Sub.Mix.Native do
     atomic!(current, JSON.encode!(manifest))
   end
 
-  # Migrate the previous selected helper before changing the current pointer.
-  # An absent/invalid legacy manifest is not an authority to execute a file.
+  # Register the previous selected helper before changing the current pointer.
+  # An absent or invalid manifest is not an authority to execute a file.
   defp retain_previous!(current, dir, target, provenance, hash, signing) do
     with {:ok, %File.Stat{type: :regular, size: size}} <- File.lstat(current),
          true <- size in 1..8192,
