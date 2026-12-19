@@ -70,6 +70,20 @@ defmodule NativeStartupTest do
     after
       File.rm_rf!(dir)
     end
+
+    # Use the same installed helper and test-only signed witness as the other
+    # native integration cases. Failed placement roots are preserved locally.
+    placement_root =
+      Path.join(
+        System.tmp_dir!(),
+        "p" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+      )
+
+    {output, status} =
+      System.cmd(fixture, ["placement", helper, placement_root], stderr_to_stdout: true)
+
+    IO.write(output)
+    0 = status
   end
 
   defp invalid_attach(helper, owner, identity) do

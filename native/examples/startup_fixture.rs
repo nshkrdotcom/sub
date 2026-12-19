@@ -1,4 +1,6 @@
 //! Independent bounded startup witness, never installed as the Sub helper.
+#[path = "support/placement.rs"]
+mod placement;
 #[path = "support/private_root.rs"]
 mod private_root;
 use std::{
@@ -13,6 +15,13 @@ fn main() -> io::Result<()> {
         && mode == "private-dir"
     {
         return private_root::create_test_root(std::path::Path::new(path), true);
+    }
+    if let [mode, helper, path] = args.as_slice() {
+        match mode.as_str() {
+            "placement" => return placement::run(helper, path),
+            "placement-controller" => return placement::controller(helper, path),
+            _ => (),
+        }
     }
     // A final result can outlive the client. Wait for its owner before
     // deleting any test namespace, including on Unix where unlink would work.
