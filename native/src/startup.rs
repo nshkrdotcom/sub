@@ -1,4 +1,4 @@
-//! Direct registered owner. Execution, cleanup, drain and final publication are separate facts.
+//! One native owner, with direct attachment and VM-bound cleanup policy.
 #[cfg(target_os = "linux")]
 use crate::linux::{Root, VmWatch, vm_watch_available};
 #[cfg(windows)]
@@ -11,7 +11,7 @@ use crate::{
 };
 use bytes::Bytes;
 use futures_util::{
-    FutureExt, Sink, SinkExt, Stream, TryStreamExt,
+    FutureExt, Sink, SinkExt, Stream, StreamExt, TryStreamExt,
     future::{Either, select},
 };
 use serde_json::{Value, json};
@@ -112,6 +112,10 @@ fn launch(spec: &Spec, stdio: [File; 3]) -> io::Result<Root> {
 
 #[derive(Default)]
 struct Owner {
+    // Only the owner issues epochs. Retirement revokes the current epoch
+    // without resetting its counter or any session-lifetime facts.
+    epoch: u64,
+    attached: bool,
     // Once sealed, no later request can acquire another root, including failure.
     sealed: bool,
     intent: Option<(String, String)>,
@@ -129,7 +133,6 @@ struct Owner {
     grace: Option<Grace>,
     root_wait_failed: bool,
     sequence: u64,
-    favor_pipe: bool,
     started: Option<(Instant, u64)>,
     finished: Option<(u64, u64)>,
     containment_requested: Option<String>,
@@ -151,6 +154,50 @@ fn record_root_time(started: Option<(Instant, u64)>, finished: &mut Option<(u64,
 }
 
 impl Owner {
+    fn attach<I, O>(
+        &mut self,
+        input: I,
+        out: O,
+        first_request: u64,
+    ) -> io::Result<Attachment<I, O>> {
+        if self.attached {
+            return Err(invalid());
+        }
+        self.epoch = self.epoch.checked_add(1).ok_or_else(invalid)?;
+        self.attached = true;
+        Ok(Attachment {
+            epoch: self.epoch,
+            last: first_request,
+            held: None,
+            tx: Outbox::new(),
+            notified: 0,
+            event_pending: None,
+            favor_pipe: false,
+            input,
+            out,
+        })
+    }
+    // Invalidate delivery rights even if the connection future was dropped
+    // or a prepared ticket never reached the queue. No queue walk is needed.
+    fn retire_attachment(&mut self) {
+        self.attached = false;
+        if let Some(pipes) = &mut self.pipes {
+            pipes.retire_attachment();
+        }
+    }
+    fn check_attachment<I, O>(&self, attachment: &Attachment<I, O>) -> io::Result<()> {
+        if !self.attached || attachment.epoch != self.epoch {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    fn check_order<I, O>(&self, attachment: &Attachment<I, O>, frame: &Frame) -> io::Result<()> {
+        self.check_attachment(attachment)?;
+        if frame.epoch != self.epoch || frame.request <= attachment.last {
+            return Err(invalid());
+        }
+        Ok(())
+    }
     fn register(&mut self, start: &Start) -> bool {
         if self.sealed {
             return false;
@@ -400,7 +447,7 @@ impl Owner {
             "cleanup":self.cleanup_value(),
             "accepted_input":accepted.to_string(),"written_input":written.to_string(),"stdin_closed":closed,"event_seq":self.sequence,
             "stop_reason":self.stop_reason,
-            "attachment_epoch":"1","attached":true,"freshness":"authoritative","streams":self.pipes.as_ref().map_or(json!({}),Pipes::streams),"retained_bytes":self.pipes.as_ref().map_or(0,Pipes::retained),
+            "attachment_epoch":self.epoch.to_string(),"attached":self.attached,"freshness":"authoritative","streams":self.pipes.as_ref().map_or(json!({}),Pipes::streams),"retained_bytes":self.pipes.as_ref().map_or(0,Pipes::retained),
             "capabilities":capabilities()})
     }
 }
@@ -448,33 +495,44 @@ async fn send(
 ) -> io::Result<()> {
     timeout(IO_LIMIT, out.send(bytes)).await?
 }
-fn request_order(frame: &Frame, last: u64) -> io::Result<()> {
-    if frame.epoch != 1 || frame.request <= last {
-        return Err(invalid());
-    }
-    Ok(())
-}
-// One bounded lookahead before/after acquisition. Preserve any non-cancel
-// request for the normal ordered path. No second START is ever dispatched here.
-async fn queued(
-    input: &mut (impl Stream<Item = io::Result<Bytes>> + Unpin),
+// The codec, sink and all request/delivery bookkeeping have the lifetime
+// of this connection. No process or accepted input operation lives here.
+struct Attachment<I, O> {
+    epoch: u64,
     last: u64,
-    held: &mut Option<Frame>,
-) -> io::Result<Option<Frame>> {
-    if held.is_some() {
-        return Ok(None);
-    }
-    tokio::task::yield_now().await;
-    let Some(next) = input.try_next().now_or_never() else {
-        return Ok(None);
-    };
-    let frame = Frame::decode(next?.ok_or(io::ErrorKind::UnexpectedEof)?)?;
-    request_order(&frame, last)?;
-    if cancel_frame(&frame) {
-        Ok(Some(frame))
-    } else {
-        *held = Some(frame);
-        Ok(None)
+    held: Option<Frame>,
+    tx: Outbox,
+    notified: u64,
+    event_pending: Option<u64>,
+    favor_pipe: bool,
+    input: I,
+    out: O,
+}
+
+impl<I, O> Attachment<I, O>
+where
+    I: Stream<Item = io::Result<Bytes>> + Unpin,
+{
+    // One bounded lookahead before/after acquisition. Validate without
+    // consuming the request number until the frame is actually dispatched.
+    async fn queued(&mut self, owner: &Owner) -> io::Result<Option<Frame>> {
+        owner.check_attachment(self)?;
+        if self.held.is_some() {
+            return Ok(None);
+        }
+        tokio::task::yield_now().await;
+        let Some(next) = self.input.try_next().now_or_never() else {
+            return Ok(None);
+        };
+        let frame = Frame::decode(next?.ok_or(io::ErrorKind::UnexpectedEof)?)?;
+        owner.check_order(self, &frame)?;
+        if cancel_frame(&frame) {
+            self.last = frame.request;
+            Ok(Some(frame))
+        } else {
+            self.held = Some(frame);
+            Ok(None)
+        }
     }
 }
 
@@ -494,12 +552,11 @@ async fn timer(at: Option<Instant>) {
         None => pending().await,
     }
 }
-async fn next(
-    owner: &mut Owner,
-    input: &mut (impl Stream<Item = io::Result<Bytes>> + Unpin),
-    out: &mut (impl Sink<Bytes, Error = io::Error> + Unpin),
-    tx: &mut Outbox,
-) -> Next {
+async fn next<I, O>(owner: &mut Owner, mut attachment: Option<&mut Attachment<I, O>>) -> Next
+where
+    I: Stream<Item = io::Result<Bytes>> + Unpin,
+    O: Sink<Bytes, Error = io::Error> + Unpin,
+{
     let observed = owner.status.is_some() || owner.root_wait_failed;
     let mut expiration = pin!(timer(owner.expires));
     let deadline_at = owner.deadline.into_iter().chain(owner.idle_at).min();
@@ -508,7 +565,7 @@ async fn next(
     let mut cleanup = pin!(timer(owner.cleanup.as_ref().and_then(Cleanup::next_probe)));
     let root_slot = &mut owner.root;
     let pipes = &mut owner.pipes;
-    let favor_pipe = owner.favor_pipe;
+    let favor_pipe = attachment.as_ref().is_some_and(|a| a.favor_pipe);
     let mut root = pin!(async {
         if observed {
             return pending().await;
@@ -518,7 +575,6 @@ async fn next(
             None => pending().await,
         }
     });
-    let mut request = pin!(input.try_next());
     poll_fn(|cx| {
         if expiration.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Next::Expired);
@@ -535,23 +591,286 @@ async fn next(
         if cleanup.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Next::Cleanup);
         }
-        if let Poll::Ready(result) = tx.poll(cx, out) {
-            return Poll::Ready(Next::Sent(result));
-        }
-        if !favor_pipe && let Poll::Ready(result) = request.as_mut().poll(cx) {
-            return Poll::Ready(Next::Input(result));
+        if let Some(a) = &mut attachment {
+            if let Poll::Ready(result) = a.tx.poll(cx, &mut a.out) {
+                return Poll::Ready(Next::Sent(result));
+            }
+            if !favor_pipe && let Poll::Ready(result) = a.input.poll_next_unpin(cx) {
+                return Poll::Ready(Next::Input(result.transpose()));
+            }
         }
         if let Some(pipes) = pipes
             && let Poll::Ready(result) = pipes.poll(cx)
         {
             return Poll::Ready(Next::Pipe(result));
         }
-        if favor_pipe && let Poll::Ready(result) = request.as_mut().poll(cx) {
-            return Poll::Ready(Next::Input(result));
+        if favor_pipe
+            && let Some(a) = &mut attachment
+            && let Poll::Ready(result) = a.input.poll_next_unpin(cx)
+        {
+            return Poll::Ready(Next::Input(result.transpose()));
         }
         Poll::Pending
     })
     .await
+}
+
+enum Step {
+    Progress,
+    Command(Frame),
+    Closed,
+    Expired,
+}
+
+// One owner transition. With no attachment, native readiness and deadlines
+// are unchanged; there is simply no parser, reply flush or event backlog.
+async fn step<I, O>(
+    owner: &mut Owner,
+    id: &[String; 3],
+    mut attachment: Option<&mut Attachment<I, O>>,
+) -> io::Result<Step>
+where
+    I: Stream<Item = io::Result<Bytes>> + Unpin,
+    O: Sink<Bytes, Error = io::Error> + Unpin,
+{
+    tokio::task::consume_budget().await;
+    if let Some(a) = &attachment {
+        owner.check_attachment(a)?;
+    } else if owner.attached {
+        return Err(invalid());
+    }
+    let was_final = owner.final_result.is_some();
+    owner.finalize(id);
+    // Return the newly frozen observation even without a connection; the
+    // caller need not wait for the final-retention timer to observe it.
+    if attachment.is_none() && !was_final && owner.final_result.is_some() {
+        return Ok(Step::Progress);
+    }
+    if let Some(a) = &mut attachment {
+        if owner.pid.is_some() && a.event_pending.is_none() && owner.sequence > a.notified {
+            a.notified = owner.sequence;
+            a.tx.push(
+                packet(
+                    EVENT,
+                    0,
+                    owner.epoch,
+                    json!({"event_seq":a.notified,
+                        "tag":if owner.final_result.is_some() {"finalized"} else {"snapshot"},
+                        "snapshot":owner.snapshot(id),"data":null}),
+                )?,
+                None,
+            )?;
+            a.event_pending = Some(a.notified);
+        }
+        if let Some(f) = a.held.take() {
+            return Ok(Step::Command(f));
+        }
+    }
+    match next(owner, attachment.as_deref_mut()).await {
+        Next::Expired => return Ok(Step::Expired),
+        Next::Root(status) => {
+            match status {
+                Ok(status) => owner.observe(status),
+                Err(_) => owner.root_wait_failed = true,
+            }
+            if owner.cleanup.is_some() {
+                owner.probe_cleanup();
+            } else if owner.root_wait_failed {
+                owner.stop("unknown");
+            } else {
+                owner.begin_cleanup();
+            }
+        }
+        Next::Deadline => owner.cancel("deadline"),
+        Next::Grace => owner.advance_grace(),
+        Next::Cleanup => owner.probe_cleanup(),
+        Next::Sent(result) => {
+            if let Some(ticket) = result? {
+                owner.pipes.as_mut().ok_or_else(invalid)?.settle(ticket)?;
+            }
+        }
+        Next::Pipe(result) => {
+            if let Some(a) = &mut attachment {
+                a.favor_pipe = false;
+            }
+            owner.sequence += 1;
+            match result? {
+                Progress::Activity => owner.activity(),
+                Progress::Changed => {}
+                Progress::Quota | Progress::Failed if owner.status.is_some() => {}
+                progress => owner.stop(if matches!(progress, Progress::Quota) {
+                    "output_quota"
+                } else {
+                    "spool_failure"
+                }),
+            }
+        }
+        Next::Input(bytes) => {
+            return match bytes? {
+                Some(b) => Ok(Step::Command(Frame::decode(b)?)),
+                None => Ok(Step::Closed),
+            };
+        }
+    }
+    // Publish at the next turn (also when no connection exists), after
+    // all root, cleanup and drain facts have been observed.
+    Ok(Step::Progress)
+}
+
+// Admit a command only through the owner's current epoch. A fresh START
+// returns the sealed intent to the bootstrap adapter for acquisition.
+fn dispatch<I, O>(
+    owner: &mut Owner,
+    id: &[String; 3],
+    attachment: &mut Attachment<I, O>,
+    f: &Frame,
+) -> io::Result<Option<Start>> {
+    owner.check_order(attachment, f)?;
+    attachment.last = f.request;
+    attachment.favor_pipe = true;
+    let terminal_confirmed =
+        owner.final_result.is_some() && owner.cleanup_state() == CleanupState::Confirmed;
+    let response = match f.kind {
+        START => match verified_start(f) {
+            Err(_) => f.reply_error("invalid_spec", "start", "spec_or_digest")?,
+            Ok(start) if owner.sealed => {
+                if owner
+                    .intent
+                    .as_ref()
+                    .is_some_and(|(op, dg)| *op == start.op_id && *dg == start.spec_digest)
+                {
+                    start_reply(owner, f, id)?
+                } else {
+                    f.reply_error("session_exists", "start", "incarnation_sealed")?
+                }
+            }
+            Ok(start) => {
+                assert!(owner.register(&start));
+                return Ok(Some(start));
+            }
+        },
+        SNAPSHOT => packet(SNAPSHOT_REPLY, f.request, owner.epoch, owner.snapshot(id))?,
+        PING => packet(PONG, f.request, owner.epoch, f.value()?.clone())?,
+        CANCEL | KILL if cancel_frame(f) => {
+            if owner.root.is_none() {
+                owner.abort();
+            } else {
+                let reason = if f.value()?["reason"] == "owner_down" {
+                    "owner_down"
+                } else {
+                    "cancelled"
+                };
+                if f.kind == KILL {
+                    owner.stop(reason);
+                } else {
+                    owner.cancel(reason);
+                }
+            }
+            // Acceptance, not completion. Final is observed separately.
+            owner.finalize(id);
+            reply(f, owner.snapshot(id))?
+        }
+        EVENT_ACK => {
+            let seq = f.value()?["event_seq"].as_u64();
+            if seq.is_some() && seq == attachment.event_pending {
+                attachment.event_pending = None;
+                reply(f, json!({"event_seq":seq}))?
+            } else {
+                f.reply_error("invalid_spec", "request", "event_ack")?
+            }
+        }
+        OP_STATUS => {
+            let op = f.value()?["op_id"].as_str();
+            if owner
+                .intent
+                .as_ref()
+                .is_some_and(|(id, _)| Some(id.as_str()) == op)
+            {
+                start_reply(owner, f, id)?
+            } else if let Some(value) = op.and_then(|op| owner.pipes.as_ref()?.status(op)) {
+                reply(f, value)?
+            } else {
+                f.reply_error("operation_expired", "op_status", "unknown_operation")?
+            }
+        }
+        WRITE | CLOSE_STDIN | CREDIT | ACK => match owner.pipes.as_mut() {
+            Some(pipes) => match f.kind {
+                WRITE => pipes.write(f, owner.intent.as_ref().map(|(op, _)| op.as_str()))?,
+                CLOSE_STDIN => {
+                    owner.sequence += 1;
+                    pipes.close(f)?
+                }
+                CREDIT => pipes.credit(f, &mut attachment.tx)?,
+                _ => {
+                    owner.sequence += 1;
+                    pipes.ack(f, terminal_confirmed)?
+                }
+            },
+            None => f.reply_error("invalid_spec", "request", "not_started")?,
+        },
+        _ => f.reply_error("unsupported_capability", "request", "direct_pipes_only")?,
+    };
+    attachment.tx.push(response, None)?;
+    Ok(None)
+}
+
+// Direct acquisition keeps the exact original VM witness, including checks
+// on both sides of lookahead and after acquisition. The enclosing direct()
+// also races the whole connection against VM death, with custody outside it.
+async fn acquire_direct<I, O>(
+    owner: &mut Owner,
+    id: &[String; 3],
+    vm: &VmWatch,
+    attachment: &mut Attachment<I, O>,
+    f: &Frame,
+    start: &Start,
+) -> io::Result<bool>
+where
+    I: Stream<Item = io::Result<Bytes>> + Unpin,
+{
+    if !supported(&start.spec) {
+        owner.failure = Some(("unsupported_capability", "startup_profile"));
+        attachment.tx.push(start_reply(owner, f, id)?, None)?;
+        return Ok(true);
+    }
+    if vm.dead()? {
+        owner.abort();
+        return Ok(false);
+    }
+    let mut cancel = attachment.queued(owner).await?;
+    if cancel.is_none() {
+        if vm.dead()? {
+            owner.abort();
+            return Ok(false);
+        }
+        if owner.acquire(&start.spec).await.is_err() {
+            if owner.root.is_some() {
+                owner.stop("spawn_error");
+            }
+            owner.failure = Some((
+                "spawn_failed",
+                if owner.root.is_none() {
+                    "no_root_acquired"
+                } else {
+                    "acquisition"
+                },
+            ));
+        }
+        if vm.dead()? {
+            owner.abort();
+            return Ok(false);
+        }
+        cancel = attachment.queued(owner).await?;
+    }
+    if let Some(c) = cancel {
+        owner.abort();
+        owner.stop("cancelled");
+        attachment.tx.push(start_reply(owner, f, id)?, None)?;
+        attachment.tx.push(reply(&c, owner.snapshot(id))?, None)?;
+    } else {
+        attachment.tx.push(start_reply(owner, f, id)?, None)?;
+    }
+    Ok(true)
 }
 
 async fn serve(
@@ -560,7 +879,7 @@ async fn serve(
     vm: &VmWatch,
     vm_digest: &str,
 ) -> io::Result<()> {
-    let (mut input, mut out) = crate::open()?;
+    let (mut input, out) = crate::open()?;
     let hello = Frame::decode(
         timeout(IO_LIMIT, input.try_next())
             .await??
@@ -573,219 +892,20 @@ async fn serve(
     {
         return Err(invalid());
     }
-    let mut last = hello.request;
-    send(&mut out,packet(ATTACHED,last,1,json!({"attachment_epoch":"1","guardian_build":env!("CARGO_PKG_VERSION"),"capabilities":capabilities(),"state_summary":owner.snapshot(id)}))?).await?;
-    let mut held = None;
-    let mut tx = Outbox::new();
-    let mut notified = 0;
-    let mut event_pending = None;
+    let mut attachment = owner.attach(input, out, hello.request)?;
+    send(&mut attachment.out,packet(ATTACHED,hello.request,owner.epoch,json!({"attachment_epoch":owner.epoch.to_string(),"guardian_build":env!("CARGO_PKG_VERSION"),"capabilities":capabilities(),"state_summary":owner.snapshot(id)}))?).await?;
     loop {
-        tokio::task::consume_budget().await;
-        owner.finalize(id);
-        if owner.pid.is_some() && event_pending.is_none() && owner.sequence > notified {
-            notified = owner.sequence;
-            tx.push(
-                packet(
-                    EVENT,
-                    0,
-                    1,
-                    json!({"event_seq":notified,
-                "tag":if owner.final_result.is_some() {"finalized"} else {"snapshot"},
-                "snapshot":owner.snapshot(id),"data":null}),
-                )?,
-                None,
-            )?;
-            event_pending = Some(notified);
-        }
-        let f = if let Some(f) = held.take() {
-            f
-        } else {
-            match next(owner, &mut input, &mut out, &mut tx).await {
-                Next::Expired => return Ok(()),
-                Next::Root(status) => {
-                    match status {
-                        Ok(status) => owner.observe(status),
-                        Err(_) => owner.root_wait_failed = true,
-                    }
-                    if owner.cleanup.is_some() {
-                        owner.probe_cleanup();
-                    } else {
-                        if owner.root_wait_failed {
-                            owner.stop("unknown");
-                        } else {
-                            owner.begin_cleanup();
-                        }
-                    }
-                    continue;
-                }
-                Next::Deadline => {
-                    owner.cancel("deadline");
-                    continue;
-                }
-                Next::Grace => {
-                    owner.advance_grace();
-                    continue;
-                }
-                Next::Cleanup => {
-                    owner.probe_cleanup();
-                    continue;
-                }
-                Next::Sent(result) => {
-                    if let Some(ticket) = result? {
-                        owner.pipes.as_mut().ok_or_else(invalid)?.settle(ticket)?;
-                    }
-                    continue;
-                }
-                Next::Pipe(result) => {
-                    owner.favor_pipe = false;
-                    owner.sequence += 1;
-                    match result? {
-                        Progress::Activity => owner.activity(),
-                        Progress::Changed => {}
-                        Progress::Quota | Progress::Failed if owner.status.is_some() => {}
-                        progress => {
-                            owner.stop(if matches!(progress, Progress::Quota) {
-                                "output_quota"
-                            } else {
-                                "spool_failure"
-                            });
-                        }
-                    }
-                    continue;
-                }
-                Next::Input(bytes) => match bytes? {
-                    Some(b) => Frame::decode(b)?,
-                    None => return Ok(()),
-                },
-            }
-        };
-        owner.favor_pipe = true;
-        request_order(&f, last)?;
-        last = f.request;
-        let terminal_confirmed =
-            owner.final_result.is_some() && owner.cleanup_state() == CleanupState::Confirmed;
-        let response = match f.kind {
-            START => match verified_start(&f) {
-                Err(_) => f.reply_error("invalid_spec", "start", "spec_or_digest")?,
-                Ok(start) if owner.sealed => {
-                    if owner
-                        .intent
-                        .as_ref()
-                        .is_some_and(|(op, dg)| *op == start.op_id && *dg == start.spec_digest)
-                    {
-                        start_reply(owner, &f, id)?
-                    } else {
-                        f.reply_error("session_exists", "start", "incarnation_sealed")?
-                    }
-                }
-                Ok(start) => {
-                    assert!(owner.register(&start));
-                    if !supported(&start.spec) {
-                        owner.failure = Some(("unsupported_capability", "startup_profile"));
-                    } else {
-                        if vm.dead()? {
-                            owner.abort();
-                            return Ok(());
-                        }
-                        let mut cancel = queued(&mut input, last, &mut held).await?;
-                        if cancel.is_none() {
-                            if vm.dead()? {
-                                owner.abort();
-                                return Ok(());
-                            }
-                            if owner.acquire(&start.spec).await.is_err() {
-                                if owner.root.is_some() {
-                                    owner.stop("spawn_error");
-                                }
-                                owner.failure = Some((
-                                    "spawn_failed",
-                                    if owner.root.is_none() {
-                                        "no_root_acquired"
-                                    } else {
-                                        "acquisition"
-                                    },
-                                ));
-                            }
-                            if vm.dead()? {
-                                owner.abort();
-                                return Ok(());
-                            }
-                            cancel = queued(&mut input, last, &mut held).await?;
-                        }
-                        if let Some(c) = cancel {
-                            owner.abort();
-                            owner.stop("cancelled");
-                            tx.push(start_reply(owner, &f, id)?, None)?;
-                            last = c.request;
-                            tx.push(reply(&c, owner.snapshot(id))?, None)?;
-                            continue;
-                        }
-                    }
-                    start_reply(owner, &f, id)?
-                }
-            },
-            SNAPSHOT => packet(SNAPSHOT_REPLY, last, 1, owner.snapshot(id))?,
-            PING => packet(PONG, last, 1, f.value()?.clone())?,
-            CANCEL | KILL if cancel_frame(&f) => {
-                if owner.root.is_none() {
-                    owner.abort();
-                } else {
-                    let reason = if f.value()?["reason"] == "owner_down" {
-                        "owner_down"
-                    } else {
-                        "cancelled"
-                    };
-                    if f.kind == KILL {
-                        owner.stop(reason);
-                    } else {
-                        owner.cancel(reason);
-                    }
-                }
-                // Acceptance, not completion. Final is observed separately.
-                owner.finalize(id);
-                reply(&f, owner.snapshot(id))?
-            }
-            EVENT_ACK => {
-                let seq = f.value()?["event_seq"].as_u64();
-                if seq.is_some() && seq == event_pending {
-                    event_pending = None;
-                    reply(&f, json!({"event_seq":seq}))?
-                } else {
-                    f.reply_error("invalid_spec", "request", "event_ack")?
-                }
-            }
-            OP_STATUS => {
-                let op = f.value()?["op_id"].as_str();
-                if owner
-                    .intent
-                    .as_ref()
-                    .is_some_and(|(id, _)| Some(id.as_str()) == op)
+        match step(owner, id, Some(&mut attachment)).await? {
+            Step::Progress => {}
+            Step::Closed | Step::Expired => return Ok(()),
+            Step::Command(f) => {
+                if let Some(start) = dispatch(owner, id, &mut attachment, &f)?
+                    && !acquire_direct(owner, id, vm, &mut attachment, &f, &start).await?
                 {
-                    start_reply(owner, &f, id)?
-                } else if let Some(value) = op.and_then(|op| owner.pipes.as_ref()?.status(op)) {
-                    reply(&f, value)?
-                } else {
-                    f.reply_error("operation_expired", "op_status", "unknown_operation")?
+                    return Ok(());
                 }
             }
-            WRITE | CLOSE_STDIN | CREDIT | ACK => match owner.pipes.as_mut() {
-                Some(pipes) => match f.kind {
-                    WRITE => pipes.write(&f, owner.intent.as_ref().map(|(op, _)| op.as_str()))?,
-                    CLOSE_STDIN => {
-                        owner.sequence += 1;
-                        pipes.close(&f)?
-                    }
-                    CREDIT => pipes.credit(&f, &mut tx)?,
-                    _ => {
-                        owner.sequence += 1;
-                        pipes.ack(&f, terminal_confirmed)?
-                    }
-                },
-                None => f.reply_error("invalid_spec", "request", "not_started")?,
-            },
-            _ => f.reply_error("unsupported_capability", "request", "direct_pipes_only")?,
-        };
-        tx.push(response, None)?;
+        }
     }
 }
 
@@ -810,6 +930,7 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
     };
     // The controller may disappear during force or drain. Keep original
     // custody and reconcile with timed observations, never reissue force.
+    owner.retire_attachment();
     owner.stop(reason);
     owner.pipes = None;
     while let Some(at) = owner.cleanup.as_ref().and_then(Cleanup::next_probe) {
@@ -831,3 +952,6 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
     }
     result
 }
+
+#[cfg(test)]
+mod tests;

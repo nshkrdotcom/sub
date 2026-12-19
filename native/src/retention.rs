@@ -445,6 +445,15 @@ impl Retention {
         Ok(())
     }
 
+    /// Revoke the departing attachment's delivery rights. The confirmed ACK,
+    /// retained bytes, gaps, terminal facts and monotonic ticket source survive.
+    pub(crate) fn retire_attachment(&mut self) {
+        for stream in self.streams.iter_mut().flatten() {
+            stream.pending = None;
+            stream.delivered = stream.summary.ack;
+        }
+    }
+
     pub fn acknowledge(&mut self, channel: Channel, cursor: u64) -> Result<(), Error> {
         let stream = self.stream_mut(channel)?;
         if cursor < stream.summary.ack || cursor > stream.delivered {
@@ -459,5 +468,128 @@ impl Retention {
             stream.summary.retained_end = cursor;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Channel::{Stderr, Stdout};
+
+    #[test]
+    fn retirement_preserves_bytes_and_revokes_every_delivery_right() {
+        let mut r = Retention::new(
+            Capture::Pipes {
+                stdout: true,
+                stderr: true,
+            },
+            12,
+            Overflow::Block,
+        )
+        .unwrap();
+        let mut out = [0; 8];
+        r.append(Stdout, b"abcdef").unwrap();
+        r.append(Stderr, b"XYZ").unwrap();
+        let flushed = r.prepare(Stdout, 0, 4, &mut out).unwrap().unwrap();
+        r.settle(flushed, true).unwrap();
+        r.acknowledge(Stdout, 2).unwrap();
+        let old_out = r.prepare(Stdout, 2, 4, &mut out).unwrap().unwrap();
+        let old_err = r.prepare(Stderr, 0, 3, &mut out).unwrap().unwrap();
+        // The old connection really has both pending tickets and flushed
+        // eligibility beyond ACK before retirement. These are H's semantics.
+        assert_eq!(r.stream(Stdout).unwrap().delivered, 4);
+        assert_eq!(r.stream(Stdout).unwrap().pending, Some(old_out));
+        assert_eq!(r.stream(Stderr).unwrap().pending, Some(old_err));
+        let facts = (
+            r.summary(Stdout),
+            r.summary(Stderr),
+            r.retained(),
+            r.allocated(),
+            r.read_allowance(),
+        );
+        r.retire_attachment();
+        r.retire_attachment();
+        assert_eq!(
+            facts,
+            (
+                r.summary(Stdout),
+                r.summary(Stderr),
+                r.retained(),
+                r.allocated(),
+                r.read_allowance()
+            )
+        );
+        assert_eq!(r.acknowledge(Stdout, 4), Err(Error::Invalid));
+        assert_eq!(r.acknowledge(Stderr, 1), Err(Error::Invalid));
+        let new_out = r.prepare(Stdout, 2, 4, &mut out).unwrap().unwrap();
+        assert_eq!(&out[..4], b"cdef");
+        let new_err = r.prepare(Stderr, 0, 3, &mut out).unwrap().unwrap();
+        assert_eq!(&out[..3], b"XYZ");
+        assert!(old_err.ticket < new_out.ticket && new_out.ticket < new_err.ticket);
+        for (stale, ch) in [(flushed, Stdout), (old_out, Stdout), (old_err, Stderr)] {
+            for submitted in [true, false] {
+                assert_eq!(r.settle(stale, submitted), Err(Error::Invalid));
+                assert_eq!(r.prepare(ch, 2, 1, &mut out), Err(Error::Busy));
+            }
+        }
+        r.settle(new_out, true).unwrap();
+        r.settle(new_err, true).unwrap();
+        r.acknowledge(Stdout, 6).unwrap();
+        r.acknowledge(Stderr, 3).unwrap();
+        assert_eq!(r.retained(), 0);
+    }
+
+    #[test]
+    fn retirement_preserves_gap_eof_and_absent_channel() {
+        let mut r = Retention::new(
+            Capture::Pipes {
+                stdout: true,
+                stderr: false,
+            },
+            4,
+            Overflow::DropOldest,
+        )
+        .unwrap();
+        r.append(Stdout, b"abcdef").unwrap();
+        r.finish(Stdout, End::Eof).unwrap();
+        let mut out = [0; 4];
+        let gap = r.prepare(Stdout, 0, 4, &mut out).unwrap().unwrap();
+        assert_eq!(
+            gap.read,
+            Read::Gap {
+                from: 0,
+                to: 2,
+                reason: Gap::DropOldest
+            }
+        );
+        r.settle(gap, true).unwrap();
+        let before = r.summary(Stdout).unwrap();
+        let end = r.prepare(Stdout, 6, 1, &mut out).unwrap().unwrap();
+        assert_eq!(
+            end.read,
+            Read::End {
+                at: 6,
+                status: End::Eof
+            }
+        );
+        r.retire_attachment();
+        assert_eq!(r.summary(Stdout).unwrap(), before);
+        assert_eq!(r.summary(Stderr), Err(Error::Absent));
+        assert_eq!(r.acknowledge(Stdout, 2), Err(Error::Invalid));
+        let replay = r.prepare(Stdout, 0, 4, &mut out).unwrap().unwrap();
+        assert_eq!(replay.read, gap.read);
+        assert_eq!(r.settle(end, true), Err(Error::Invalid));
+        r.settle(replay, true).unwrap();
+        r.acknowledge(Stdout, 2).unwrap();
+        let bytes = r.prepare(Stdout, 2, 4, &mut out).unwrap().unwrap();
+        assert_eq!(&out, b"cdef");
+        r.settle(bytes, true).unwrap();
+        r.acknowledge(Stdout, 6).unwrap();
+        let eof = r.prepare(Stdout, 6, 1, &mut out).unwrap().unwrap();
+        assert_eq!(eof.read, end.read);
+        r.settle(eof, true).unwrap();
+        r.retire_attachment(); // no pending ticket, EOF remains immutable
+        assert_eq!(r.summary(Stdout).unwrap().end, Some(End::Eof));
+        assert_eq!(r.retained(), 0);
     }
 }

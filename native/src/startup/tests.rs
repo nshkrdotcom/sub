@@ -1,0 +1,650 @@
+//! These tests use the same owner, command admission, pipe reactor and outbox
+//! as direct(). They simulate authorization only; there is no production test
+//! entry point, listener or independent bootstrap in C1.
+use super::*;
+use futures_util::stream::{self, Pending};
+use std::{
+    future::Future,
+    io::{Read, Write},
+    pin::Pin,
+    task::Context,
+};
+use tokio::{
+    io::{AsyncWriteExt, duplex},
+    runtime::Builder,
+};
+
+const START_OP: &str = "11111111111111111111111111111111";
+const WRITE_OP: &str = "22222222222222222222222222222222";
+const INPUT: &[u8] = b"\0\xff\xc3\xa9\r\n";
+
+fn ids() -> [String; 3] {
+    ["aa".repeat(16), "bb".repeat(16), "cc".repeat(16)]
+}
+fn run(test: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async { timeout(Duration::from_secs(20), test).await? })
+}
+
+// Only test code can enter this finite child workload. The normal test suite
+// never sets this flag in its own process. The owner launches this exact test
+// executable under its actual native custody and with actual binary pipes.
+#[test]
+fn attachment_workload_fixture() -> io::Result<()> {
+    match std::env::var("SUB_C1_FIXTURE").as_deref() {
+        Ok("echo") => {
+            let mut received = [0; 6];
+            io::stdin().read_exact(&mut received)?;
+            assert_eq!(&received, INPUT);
+            io::stdout().write_all(&received)?;
+            io::stdout().flush()?;
+            io::stderr().write_all(&received)?;
+            io::stderr().flush()?;
+            // Wait for half-close; no second root or replacement pipe can
+            // reproduce this protocol without another START.
+            assert_eq!(io::stdin().read(&mut [0])?, 0);
+            std::process::exit(42);
+        }
+        Ok("hold") => std::thread::sleep(Duration::from_secs(12)),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn spec(mode: &str, deadline: Option<u64>) -> io::Result<Value> {
+    let mut env = vec![("SUB_C1_FIXTURE".to_string(), mode.to_string())];
+    // Preserve only the OS loader's usual Windows root, not caller secrets.
+    if let Ok(root) = std::env::var("SystemRoot") {
+        env.push(("SystemRoot".into(), root));
+    }
+    Ok(json!({
+        "executable":std::env::current_exe()?,
+        "args":["--exact","startup::tests::attachment_workload_fixture","--nocapture","--test-threads=1"],
+        "cwd":std::env::current_dir()?, "env":env,
+        "containment":actual(),"stdin":"pipe","stdout":"capture","stderr":"capture",
+        "deadline_ms":deadline,"idle_timeout_ms":null,"drain_timeout_ms":3000,
+        "required_capabilities":[],"overflow":"block","output_bytes":65536,
+        "retention_ms":60000,"cancel_plan":[["kill",0]]
+    }))
+}
+fn control(kind: u8, req: u64, epoch: u64, value: Value) -> io::Result<Frame> {
+    Frame::decode(packet(kind, req, epoch, value)?)
+}
+fn start(req: u64, epoch: u64, spec: &Value, op: &str) -> io::Result<Frame> {
+    control(
+        START,
+        req,
+        epoch,
+        json!({"op_id":op,"spec_digest":digest(&serde_json::to_vec(spec).map_err(io::Error::other)?),"spec":spec}),
+    )
+}
+fn write(req: u64, epoch: u64, op: u8, offset: u64, data: &[u8]) -> io::Result<Frame> {
+    let mut p = vec![op; 16];
+    p.extend_from_slice(&offset.to_be_bytes());
+    p.extend_from_slice(data);
+    Frame::decode(Frame::encode(WRITE, req, epoch, &p)?)
+}
+fn credit(req: u64, epoch: u64, ch: u8, from: u64, n: u32) -> io::Result<Frame> {
+    let mut p = vec![ch];
+    p.extend_from_slice(&from.to_be_bytes());
+    p.extend_from_slice(&n.to_be_bytes());
+    Frame::decode(Frame::encode(CREDIT, req, epoch, &p)?)
+}
+fn ack(req: u64, epoch: u64, ch: u8, through: u64) -> io::Result<Frame> {
+    let mut p = vec![ch];
+    p.extend_from_slice(&through.to_be_bytes());
+    Frame::decode(Frame::encode(ACK, req, epoch, &p)?)
+}
+fn cancel(kind: u8, req: u64, epoch: u64) -> io::Result<Frame> {
+    control(
+        kind,
+        req,
+        epoch,
+        json!({"op_id":"44".repeat(16),"scope":"containment"}),
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+enum SinkMode {
+    #[default]
+    Ready,
+    Stall,
+    FailSend,
+    FailFlush,
+}
+#[derive(Default)]
+struct TestSink {
+    mode: SinkMode,
+    flight: Option<Bytes>,
+    flushed: Vec<Bytes>,
+}
+impl Sink<Bytes> for TestSink {
+    type Error = io::Error;
+    fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn start_send(mut self: Pin<&mut Self>, bytes: Bytes) -> io::Result<()> {
+        if matches!(self.mode, SinkMode::FailSend) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        assert!(self.flight.replace(bytes).is_none());
+        Ok(())
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.mode {
+            SinkMode::Stall => Poll::Pending,
+            SinkMode::FailFlush => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            _ => {
+                if let Some(bytes) = self.flight.take() {
+                    self.flushed.push(bytes);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+type TestAttachment = Attachment<Pending<io::Result<Bytes>>, TestSink>;
+fn attach(owner: &mut Owner) -> io::Result<TestAttachment> {
+    owner.attach(stream::pending(), TestSink::default(), 1)
+}
+async fn detached(owner: &mut Owner, id: &[String; 3]) -> io::Result<()> {
+    assert!(matches!(
+        step::<Pending<io::Result<Bytes>>, TestSink>(owner, id, None).await?,
+        Step::Progress
+    ));
+    Ok(())
+}
+async fn receive(
+    owner: &mut Owner,
+    id: &[String; 3],
+    a: &mut TestAttachment,
+    req: u64,
+) -> io::Result<Vec<Frame>> {
+    let mut frames = Vec::new();
+    loop {
+        assert!(matches!(
+            step(owner, id, Some(&mut *a)).await?,
+            Step::Progress
+        ));
+        for p in a.out.flushed.drain(..) {
+            let f = Frame::decode(p)?;
+            assert_eq!(f.epoch, a.epoch);
+            let done = f.request == req;
+            frames.push(f);
+            if done {
+                return Ok(frames);
+            }
+        }
+    }
+}
+async fn command(
+    owner: &mut Owner,
+    id: &[String; 3],
+    a: &mut TestAttachment,
+    f: &Frame,
+) -> io::Result<Vec<Frame>> {
+    assert!(dispatch(owner, id, a, f)?.is_none());
+    receive(owner, id, a, f.request).await
+}
+fn result(frames: &[Frame]) -> &Value {
+    let v = frames.last().unwrap().value().unwrap();
+    assert_eq!(v["status"], "ok");
+    &v["result"]
+}
+fn error(frames: &[Frame], code: &str) {
+    let v = frames.last().unwrap().value().unwrap();
+    assert_eq!(v["status"], "error");
+    assert_eq!(v["error"]["code"], code);
+}
+fn output(frames: &[Frame], channel: u8, from: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for f in frames.iter().filter(|f| f.kind == OUTPUT) {
+        assert_eq!(f.payload()[0], channel);
+        assert_eq!(
+            u64::from_be_bytes(f.payload()[1..9].try_into().unwrap()),
+            from + bytes.len() as u64
+        );
+        bytes.extend_from_slice(&f.payload()[9..]);
+    }
+    bytes
+}
+
+#[test]
+fn attachment_lookahead_and_owner_epoch_fence() -> io::Result<()> {
+    run(async {
+        let id = ids();
+        let mut owner = Owner::default();
+        let ping = control(PING, 11, 1, json!({}))?;
+        let stop = cancel(CANCEL, 12, 1)?;
+        let mut old = owner.attach(
+            stream::iter([Ok(ping.into_packet()), Ok(stop.into_packet())]),
+            TestSink::default(),
+            10,
+        )?;
+        assert!(attach(&mut owner).is_err()); // owner cannot issue two writers
+        assert!(old.queued(&owner).await?.is_none());
+        assert_eq!(old.last, 10); // lookahead does not consume a held request
+        assert!(old.queued(&owner).await?.is_none()); // only one held frame
+        let Step::Command(held) = step(&mut owner, &id, Some(&mut old)).await? else {
+            panic!("held request lost")
+        };
+        assert_eq!(held.request, 11);
+        assert!(dispatch(&mut owner, &id, &mut old, &held)?.is_none());
+        assert!(dispatch(&mut owner, &id, &mut old, &held).is_err());
+        assert_eq!(old.queued(&owner).await?.unwrap().request, 12);
+        assert_eq!(old.last, 12); // lookahead cancellation consumed once
+        old.held = Some(control(PING, 13, 1, json!({}))?);
+        owner.retire_attachment();
+        assert!(old.queued(&owner).await.is_err());
+        assert!(dispatch(&mut owner, &id, &mut old, &cancel(CANCEL, 14, 1)?).is_err());
+        let mut new = owner.attach(
+            stream::iter([Ok(cancel(KILL, 20, 1)?.into_packet())]),
+            TestSink::default(),
+            1,
+        )?;
+        assert_eq!(new.epoch, 2);
+        assert!(new.queued(&owner).await.is_err()); // old queued kill, higher request
+        assert_eq!(new.last, 1);
+        assert!(step(&mut owner, &id, Some(&mut old)).await.is_err());
+        assert!(old.held.is_some()); // never dispatched old lookahead
+        assert!(dispatch(&mut owner, &id, &mut old, &cancel(KILL, 21, 2)?).is_err());
+        assert!(
+            dispatch(
+                &mut owner,
+                &id,
+                &mut new,
+                &start(99, 1, &spec("echo", None)?, START_OP)?
+            )
+            .is_err()
+        );
+        for epoch in [0, 3] {
+            assert!(dispatch(&mut owner, &id, &mut new, &cancel(CANCEL, 99, epoch)?).is_err());
+        }
+        assert!(!owner.sealed && owner.failure.is_none());
+        let p = control(PING, 2, 2, json!({"test":true}))?;
+        assert!(dispatch(&mut owner, &id, &mut new, &p)?.is_none());
+        assert!(dispatch(&mut owner, &id, &mut new, &p).is_err());
+        assert!(dispatch(&mut owner, &id, &mut new, &control(PING, 1, 2, json!({}))?).is_err());
+        owner.retire_attachment();
+        owner.epoch = u64::MAX;
+        assert!(attach(&mut owner).is_err());
+        assert!(!owner.attached);
+        Ok(())
+    })
+}
+
+#[test]
+fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
+    run(async {
+        let id = ids();
+        let mut owner = Owner::default();
+        let (pipes, [_input, mut stdout, mut stderr]) =
+            Pipes::prepare(&serde_json::from_value(spec("echo", None)?).map_err(io::Error::other)?)
+                .await?;
+        owner.pipes = Some(pipes);
+        stdout.write_all(b"abcdef")?;
+        stderr.write_all(b"XYZ")?;
+        while owner.pipes.as_ref().unwrap().retained() < 9 {
+            detached(&mut owner, &id).await?;
+        }
+        let mut first = attach(&mut owner)?;
+        let f = credit(2, first.epoch, 1, 0, 4)?;
+        let delivered = command(&mut owner, &id, &mut first, &f).await?;
+        assert_eq!(output(&delivered, 1, 0).as_slice(), b"abcd");
+        let f = ack(3, first.epoch, 1, 2)?;
+        assert_eq!(
+            result(&command(&mut owner, &id, &mut first, &f).await?)["ack"],
+            "2"
+        );
+        let mut facts = owner.pipes.as_ref().unwrap().streams();
+        let mut bytes = owner.pipes.as_ref().unwrap().retained();
+        owner.retire_attachment();
+        drop(first);
+        for case in 0..6 {
+            let mut old = attach(&mut owner)?;
+            let f = credit(2, old.epoch, 1, 2, 4)?;
+            match case {
+                0 => {
+                    // prepare succeeds; bounded enqueue fails
+                    for _ in 0..32 {
+                        old.tx.push(Bytes::from_static(b"x"), None)?;
+                    }
+                    assert!(dispatch(&mut owner, &id, &mut old, &f).is_err());
+                }
+                1 => {
+                    // enqueued but never submitted
+                    assert!(dispatch(&mut owner, &id, &mut old, &f)?.is_none());
+                }
+                2 => {
+                    // popped from FIFO; start_send fails
+                    old.out.mode = SinkMode::FailSend;
+                    assert!(dispatch(&mut owner, &id, &mut old, &f)?.is_none());
+                    assert!(step(&mut owner, &id, Some(&mut old)).await.is_err());
+                }
+                3 => {
+                    // in flight; interrupted flush
+                    old.out.mode = SinkMode::Stall;
+                    assert!(dispatch(&mut owner, &id, &mut old, &f)?.is_none());
+                    // A stalled flush must not prevent actual native pipe progress.
+                    stderr.write_all(b"!")?;
+                    assert!(matches!(
+                        step(&mut owner, &id, Some(&mut old)).await?,
+                        Step::Progress
+                    ));
+                    assert!(old.out.flight.is_some());
+                    assert_eq!(owner.pipes.as_ref().unwrap().retained(), bytes + 1);
+                    facts = owner.pipes.as_ref().unwrap().streams();
+                    bytes += 1;
+                    assert!(
+                        timeout(
+                            Duration::from_millis(20),
+                            step(&mut owner, &id, Some(&mut old))
+                        )
+                        .await
+                        .is_err()
+                    );
+                }
+                4 => {
+                    // in flight; flush fails
+                    old.out.mode = SinkMode::FailFlush;
+                    assert!(dispatch(&mut owner, &id, &mut old, &f)?.is_none());
+                    assert!(step(&mut owner, &id, Some(&mut old)).await.is_err());
+                    assert!(old.out.flight.is_some());
+                }
+                _ => {
+                    // flushed to old peer but not acknowledged
+                    let replay = command(&mut owner, &id, &mut old, &f).await?;
+                    assert_eq!(output(&replay, 1, 2).as_slice(), b"cdef");
+                }
+            }
+            owner.retire_attachment();
+            drop(old);
+            assert_eq!(owner.pipes.as_ref().unwrap().streams(), facts);
+            assert_eq!(owner.pipes.as_ref().unwrap().retained(), bytes);
+            let mut new = attach(&mut owner)?;
+            let f = ack(2, new.epoch, 1, 4)?;
+            error(
+                &command(&mut owner, &id, &mut new, &f).await?,
+                "invalid_spec",
+            );
+            let f = credit(3, new.epoch, 1, 2, 4)?;
+            assert_eq!(
+                output(&command(&mut owner, &id, &mut new, &f).await?, 1, 2).as_slice(),
+                b"cdef"
+            );
+            let f = credit(4, new.epoch, 2, 0, 3)?;
+            assert_eq!(
+                output(&command(&mut owner, &id, &mut new, &f).await?, 2, 0).as_slice(),
+                b"XYZ"
+            );
+            owner.retire_attachment();
+        }
+        Ok(())
+    })
+}
+
+// A test-only bootstrap substitutes authorization for C1, but performs the
+// production start seal and actual acquisition. No VM witness is invented.
+async fn acquire(
+    owner: &mut Owner,
+    id: &[String; 3],
+    a: &mut TestAttachment,
+    spec: &Value,
+) -> io::Result<()> {
+    let f = start(2, a.epoch, spec, START_OP)?;
+    let intent = dispatch(owner, id, a, &f)?.expect("fresh start");
+    assert!(supported(&intent.spec));
+    owner.acquire(&intent.spec).await?;
+    a.tx.push(start_reply(owner, &f, id)?, None)?;
+    let r = receive(owner, id, a, 2).await?;
+    assert_eq!(result(&r)["phase"], "running");
+    Ok(())
+}
+
+#[test]
+fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
+    run(async {
+        let id = ids();
+        let mut owner = Owner::default();
+        let spec = spec("echo", None)?;
+        let mut old = attach(&mut owner)?;
+        acquire(&mut owner, &id, &mut old, &spec).await?;
+        let pid = owner.pid.unwrap();
+        let f = write(3, old.epoch, 0x22, 0, INPUT)?;
+        assert!(dispatch(&mut owner, &id, &mut old, &f)?.is_none());
+        let pipes = owner.pipes.as_ref().unwrap();
+        assert_eq!(pipes.input_status(), (6, 0, false));
+        assert_eq!(pipes.status(WRITE_OP).unwrap()["state"], "accepted");
+        let seq = owner.sequence;
+        owner.retire_attachment(); // abandon the acceptance reply before polling the write
+        drop(old);
+        while {
+            let p = owner.pipes.as_ref().unwrap();
+            p.input_status().1 != 6 || p.streams()["stderr"]["next"] != "6"
+        } {
+            detached(&mut owner, &id).await?;
+        }
+        assert!(owner.sequence > seq);
+        assert_eq!(owner.pid, Some(pid));
+        assert!(owner.status.is_none());
+        let mut a = attach(&mut owner)?;
+        assert_eq!(a.epoch, 2);
+        let facts = owner.snapshot(&id);
+        let stale = [
+            start(99, 1, &spec, START_OP)?,
+            write(99, 1, 0x33, 6, b"bad")?,
+            control(CLOSE_STDIN, 99, 1, json!({"op_id":"33".repeat(16)}))?,
+            credit(99, 1, 1, 0, 1)?,
+            ack(99, 1, 1, 1)?,
+            control(EVENT_ACK, 99, 1, json!({"event_seq":owner.sequence}))?,
+            cancel(CANCEL, 99, 1)?,
+            cancel(KILL, 99, 1)?,
+            control(OP_STATUS, 99, 1, json!({"op_id":WRITE_OP}))?,
+        ];
+        for f in stale {
+            assert!(dispatch(&mut owner, &id, &mut a, &f).is_err());
+            assert_eq!(a.last, 1);
+            assert_eq!(owner.snapshot(&id), facts);
+        }
+        assert!(matches!(
+            step(&mut owner, &id, Some(&mut a)).await?,
+            Step::Progress
+        ));
+        let event = Frame::decode(a.out.flushed.pop().expect("fresh snapshot event"))?;
+        assert_eq!(event.kind, EVENT);
+        assert_eq!(event.epoch, 2);
+        assert_eq!(event.value()?["snapshot"]["attachment_epoch"], "2");
+        let pending = a.event_pending.expect("current event pending");
+        let stale_ack = control(EVENT_ACK, 99, 1, json!({"event_seq":pending}))?;
+        assert!(dispatch(&mut owner, &id, &mut a, &stale_ack).is_err());
+        assert_eq!(a.event_pending, Some(pending));
+        let f = control(OP_STATUS, 2, 2, json!({"op_id":WRITE_OP}))?;
+        let known = result(&command(&mut owner, &id, &mut a, &f).await?).clone();
+        assert_eq!(known["state"], "written");
+        assert_eq!(known["written_bytes"], 6);
+        let f = write(3, 2, 0x22, 0, INPUT)?;
+        assert_eq!(result(&command(&mut owner, &id, &mut a, &f).await?), &known);
+        error(
+            &command(&mut owner, &id, &mut a, &write(4, 2, 0x22, 0, b"bad")?).await?,
+            "invalid_spec",
+        );
+        error(
+            &command(&mut owner, &id, &mut a, &write(5, 2, 0x33, 0, INPUT)?).await?,
+            "operation_expired",
+        );
+        let again = command(&mut owner, &id, &mut a, &start(6, 2, &spec, START_OP)?).await?;
+        assert_eq!(result(&again)["pid"], pid);
+        assert_eq!(result(&again)["attachment_epoch"], "2");
+        error(
+            &command(
+                &mut owner,
+                &id,
+                &mut a,
+                &start(7, 2, &spec, &"55".repeat(16))?,
+            )
+            .await?,
+            "session_exists",
+        );
+        assert_eq!(owner.pipes.as_ref().unwrap().input_status(), (6, 6, false));
+        let frames = command(
+            &mut owner,
+            &id,
+            &mut a,
+            &control(SNAPSHOT, 8, 2, json!({}))?,
+        )
+        .await?;
+        assert_eq!(frames.last().unwrap().kind, SNAPSHOT_REPLY);
+        assert_eq!(frames.last().unwrap().value()?["attachment_epoch"], "2");
+        let frames = command(
+            &mut owner,
+            &id,
+            &mut a,
+            &control(PING, 9, 2, json!({"ok":true}))?,
+        )
+        .await?;
+        assert_eq!(frames.last().unwrap().kind, PONG);
+        assert_eq!(frames.last().unwrap().value()?["ok"], true);
+        let frames = command(&mut owner, &id, &mut a, &credit(10, 2, 2, 0, 6)?).await?;
+        assert_eq!(output(&frames, 2, 0).as_slice(), INPUT);
+        // This ACK would be valid in the current epoch; the stale epoch must
+        // be rejected even though the cursor is eligible for acknowledgment.
+        assert!(dispatch(&mut owner, &id, &mut a, &ack(99, 1, 2, 6)?).is_err());
+        assert_eq!(
+            owner.pipes.as_ref().unwrap().streams()["stderr"]["ack"],
+            "0"
+        );
+        let close = control(CLOSE_STDIN, 11, 2, json!({"op_id":"66".repeat(16)}))?;
+        assert!(dispatch(&mut owner, &id, &mut a, &close)?.is_none());
+        owner.retire_attachment();
+        drop(a);
+        while owner.final_result.is_none() {
+            detached(&mut owner, &id).await?;
+        }
+        assert_eq!(owner.status.unwrap().code(), Some(42));
+        assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
+        assert_eq!(owner.pid, Some(pid));
+        let final_facts = owner.final_result.clone().unwrap();
+        assert_eq!(final_facts["termination_reason"], "natural");
+        assert_eq!(final_facts["output_complete"], true);
+        let mut a = attach(&mut owner)?;
+        assert_eq!(a.epoch, 3);
+        // Old flushed stderr has not been ACKed; it must replay.
+        error(
+            &command(&mut owner, &id, &mut a, &ack(2, 3, 2, 6)?).await?,
+            "invalid_spec",
+        );
+        let frames = command(&mut owner, &id, &mut a, &credit(3, 3, 2, 0, 6)?).await?;
+        assert_eq!(output(&frames, 2, 0).as_slice(), INPUT);
+        assert_eq!(
+            result(&command(&mut owner, &id, &mut a, &ack(4, 3, 2, 6)?).await?)["ack"],
+            "6"
+        );
+        let frames = command(&mut owner, &id, &mut a, &credit(5, 3, 1, 0, 65536)?).await?;
+        let out = output(&frames, 1, 0);
+        // libtest emits its own header on stdout; fixture's raw bytes are
+        // the suffix. stderr has no harness prefix and was checked exactly.
+        assert!(out.ends_with(INPUT));
+        assert_eq!(
+            result(&command(&mut owner, &id, &mut a, &ack(6, 3, 1, out.len() as u64)?).await?)["ack"],
+            out.len().to_string()
+        );
+        assert_eq!(owner.pipes.as_ref().unwrap().retained(), 0);
+        assert_eq!(owner.final_result.as_ref(), Some(&final_facts));
+        Ok(())
+    })
+}
+
+#[test]
+fn attachment_unattached_deadline_cleans_real_root() -> io::Result<()> {
+    run(async {
+        let id = ids();
+        let mut owner = Owner::default();
+        let mut a = attach(&mut owner)?;
+        acquire(&mut owner, &id, &mut a, &spec("hold", Some(3000))?).await?;
+        assert!(owner.stop_reason.is_none() && owner.status.is_none());
+        assert!(owner.deadline.is_some_and(|at| at > Instant::now()));
+        owner.retire_attachment();
+        drop(a);
+        while owner.final_result.is_none() {
+            detached(&mut owner, &id).await?;
+        }
+        assert_eq!(owner.stop_reason, Some("deadline"));
+        assert!(owner.status.is_some());
+        assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
+        assert_eq!(
+            owner.final_result.as_ref().unwrap()["termination_reason"],
+            "deadline"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn attachment_fragmented_input_survives_pipe_progress_but_not_retirement() -> io::Result<()> {
+    run(async {
+        let id = ids();
+        let mut owner = Owner::default();
+        let (pipes, [_input, mut stdout, _stderr]) =
+            Pipes::prepare(&serde_json::from_value(spec("echo", None)?).map_err(io::Error::other)?)
+                .await?;
+        owner.pipes = Some(pipes);
+        let (mut peer, input) = duplex(256);
+        let mut a = owner.attach(crate::packets(input), TestSink::default(), 1)?;
+        let bytes = control(PING, 2, 1, json!({"marker":"split"}))?.into_packet();
+        peer.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+        peer.write_all(&bytes[..5]).await?;
+        stdout.write_all(b"a")?;
+        assert!(matches!(
+            step(&mut owner, &id, Some(&mut a)).await?,
+            Step::Progress
+        ));
+        assert_eq!(owner.pipes.as_ref().unwrap().retained(), 1);
+        peer.write_all(&bytes[5..]).await?;
+        let Step::Command(f) = step(&mut owner, &id, Some(&mut a)).await? else {
+            panic!("partial frame lost")
+        };
+        assert_eq!(f.value()?["marker"], "split");
+        assert!(dispatch(&mut owner, &id, &mut a, &f)?.is_none());
+        // Flush its response before priming the next partial frame.
+        assert!(matches!(
+            step(&mut owner, &id, Some(&mut a)).await?,
+            Step::Progress
+        ));
+        assert_eq!(Frame::decode(a.out.flushed.pop().unwrap())?.kind, PONG);
+        // A native action resets the ordinary pipe-first fairness turn.
+        stdout.write_all(b"b")?;
+        assert!(matches!(
+            step(&mut owner, &id, Some(&mut a)).await?,
+            Step::Progress
+        ));
+        assert!(!a.favor_pipe);
+        peer.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+        peer.write_all(&bytes[..5]).await?;
+        stdout.write_all(b"c")?;
+        assert!(matches!(
+            step(&mut owner, &id, Some(&mut a)).await?,
+            Step::Progress
+        ));
+        assert_eq!(owner.pipes.as_ref().unwrap().retained(), 3);
+        owner.retire_attachment();
+        drop(a);
+        let (mut fresh, input) = duplex(256);
+        let mut a = owner.attach(crate::packets(input), TestSink::default(), 1)?;
+        let packet = control(PING, 2, 2, json!({"marker":"fresh"}))?.into_packet();
+        fresh
+            .write_all(&(packet.len() as u32).to_be_bytes())
+            .await?;
+        fresh.write_all(&packet).await?;
+        let Step::Command(f) = step(&mut owner, &id, Some(&mut a)).await? else {
+            panic!("replacement parser not fresh")
+        };
+        assert_eq!(f.epoch, 2);
+        assert_eq!(f.value()?["marker"], "fresh");
+        Ok(())
+    })
+}

@@ -491,6 +491,9 @@ impl Pipes {
             json!({"cursor":from.to_string(),"next_cursor":next.to_string(),"eof":eof}),
         )
     }
+    pub(crate) fn retire_attachment(&mut self) {
+        self.retention.retire_attachment();
+    }
     pub(crate) fn settle(&mut self, ticket: Delivery) -> io::Result<()> {
         self.retention.settle(ticket, true).map_err(retention_error)
     }
@@ -608,5 +611,79 @@ impl Outbox {
                 Poll::Ready(Ok(ticket))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retirement_preserves_operation_history_and_expired_offset() -> io::Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let spec = Spec {
+                    executable: String::new(),
+                    args: Vec::new(),
+                    cwd: String::new(),
+                    env: Default::default(),
+                    containment: String::new(),
+                    stdin: "pipe".into(),
+                    stdout: "discard".into(),
+                    stderr: "discard".into(),
+                    deadline_ms: None,
+                    idle_timeout_ms: None,
+                    drain_timeout_ms: 1000,
+                    required_capabilities: Vec::new(),
+                    overflow: "block".into(),
+                    output_bytes: 65536,
+                    retention_ms: 1000,
+                    cancel_plan: vec![("kill".into(), 0)],
+                };
+                let (mut pipes, _child_ends) = Pipes::prepare(&spec).await?;
+                // Seed a full history of completed one-byte effects, rather than
+                // doing 4096 unrelated real writes merely to reach the bound.
+                // Admission/eviction of the next write uses the production path.
+                for i in 0..HISTORY {
+                    pipes.history.push_back(WriteRecord {
+                        op: format!("{i:032x}"),
+                        digest: Sha256::digest(b"x").into(),
+                        offset: i as u64,
+                        len: 1,
+                        written: 1,
+                        complete: true,
+                        completion_unconfirmed: false,
+                    });
+                }
+                pipes.accepted = HISTORY as u64;
+                pipes.written = HISTORY as u64;
+                let mut payload = vec![0xff; 16];
+                payload.extend_from_slice(&(HISTORY as u64).to_be_bytes());
+                payload.push(b'x');
+                let accepted = Frame::decode(Frame::encode(WRITE, 2, 1, &payload)?)?;
+                let receipt = Frame::decode(pipes.write(&accepted, None)?)?;
+                assert_eq!(receipt.value()?["result"]["state"], "accepted");
+                assert_eq!(pipes.history.len(), HISTORY);
+                assert!(pipes.status(&"00".repeat(16)).is_none());
+                let known = pipes.status(&"ff".repeat(16)).unwrap();
+                pipes.retire_attachment();
+                assert_eq!(pipes.status(&"ff".repeat(16)), Some(known.clone()));
+                assert_eq!(
+                    pipes.input_status(),
+                    (HISTORY as u64 + 1, HISTORY as u64, false)
+                );
+                assert_eq!(pipes.write.as_deref(), Some(&b"x"[..]));
+                let retry = Frame::decode(Frame::encode(WRITE, 2, 2, &payload)?)?;
+                let receipt = Frame::decode(pipes.write(&retry, None)?)?;
+                assert_eq!(receipt.value()?["result"], known);
+                payload[..24].fill(0);
+                let expired = Frame::decode(Frame::encode(WRITE, 3, 2, &payload)?)?;
+                let receipt = Frame::decode(pipes.write(&expired, None)?)?;
+                assert_eq!(receipt.value()?["error"]["code"], "operation_expired");
+                assert_eq!(pipes.history.len(), HISTORY);
+                Ok(())
+            })
     }
 }
