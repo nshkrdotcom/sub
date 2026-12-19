@@ -252,9 +252,14 @@ defmodule Sub.Runtime do
   defp unavailable, do: {:error, Error.new(:guardian_lost, :request, :reconcile)}
 
   def lookup(<<_::128>> = id) do
-    case Enum.find(local_handles(), &(&1.id == id)) do
-      nil -> {:error, Error.new(:not_found, :request)}
-      handle -> {:ok, handle}
+    namespace = Namespace.id()
+
+    case Registry.lookup(@registry, {namespace, id}) do
+      [{_, {%Handle{namespace: ^namespace, id: ^id, incarnation: <<_::128>>} = handle, _}}] ->
+        {:ok, handle}
+
+      _ ->
+        {:error, Error.new(:not_found, :request)}
     end
   rescue
     ArgumentError -> unavailable()
@@ -266,14 +271,6 @@ defmodule Sub.Runtime do
 
   def attach(%Handle{} = h, opts) do
     with {:ok, timeout} <- timeout(opts), do: call(h, {:attach, opts}, timeout)
-  end
-
-  def local_handles do
-    Registry.select(@registry, [
-      {{{:"$1", :"$2"}, :_, {:"$3", :_}}, [], [:"$3"]},
-      {{{:"$1", :"$2"}, :_, {:"$3", :_, :_}}, [], [:"$3"]}
-    ])
-    |> Enum.filter(&is_struct(&1, Handle))
   end
 
   def monitor_call(ref, op) when is_reference(ref) do

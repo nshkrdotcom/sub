@@ -1,0 +1,316 @@
+defmodule Sub.LookupIdentityTest do
+  use ExUnit.Case, async: false
+  alias Sub.Contract.{Error, Handle, ReadResult, Result, Status, WriteStatus}
+  alias Sub.Runtime
+  alias Sub.Runtime.Namespace
+
+  @registry Sub.Runtime.Registry
+  @private_root System.get_env("SUB_LOOKUP_TEST_ROOT")
+  @suffix if(match?({:win32, _}, :os.type()), do: ".exe", else: "")
+
+  @tag :lookup_before
+  test "private-only registration is never publicly discoverable" do
+    id = fresh()
+    h = handle(fresh(), id)
+    register(h, {h, make_ref(), :private_anchor})
+    result = Sub.lookup(id)
+
+    if result == {:ok, h}, do: IO.puts("LOOKUP_BEFORE_WRONG_PRIVATE_HANDLE")
+
+    assert {:error, %Error{code: :not_found}} = result
+  end
+
+  test "key and full direct handle shape must agree" do
+    ns = Namespace.id()
+    id = fresh()
+    h = handle(ns, id)
+    private = handle(fresh(), id)
+    register(private, {private, make_ref(), :private_anchor})
+
+    for value <- [
+          {h, make_ref(), :private_anchor},
+          {private, make_ref()},
+          {%{h | id: fresh()}, make_ref()},
+          {%{h | incarnation: nil}, make_ref()}
+        ] do
+      register(h, value)
+      assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+      Registry.unregister(@registry, {ns, id})
+    end
+
+    register(h, {h, make_ref()})
+    assert {:ok, ^h} = Sub.lookup(id)
+    wrong = %{h | incarnation: fresh()}
+
+    assert {:error, %Error{code: :outcome_unknown, detail: %{reason: :incarnation_mismatch}}} =
+             Sub.status(wrong)
+
+    Registry.unregister(@registry, {ns, id})
+    assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+  end
+
+  @tag :lookup_before
+  @tag skip: is_nil(@private_root)
+  test "live private-only workload is not discoverable by bare ID" do
+    id = fresh()
+
+    with_session(fn -> independent(id) end, fn h ->
+      assert %Status{pid: pid, phase: :running, accepted_input: 0} = status(h)
+      assert is_integer(pid) and pid > 0
+      witness(h, pid)
+      result = Sub.lookup(id)
+
+      if result == {:ok, h}, do: IO.puts("LOOKUP_BEFORE_LIVE_WRONG_PRIVATE_HANDLE")
+
+      assert {:error, %Error{code: :not_found}} = result
+      assert %Status{pid: ^pid, phase: :running, accepted_input: 0} = status(h)
+      IO.puts("LOOKUP_PRIVATE_ONLY_PASS")
+    end)
+  end
+
+  @tag skip: is_nil(@private_root)
+  test "mixed live workloads stay isolated in both creation orders" do
+    for order <- [:direct_first, :private_first] do
+      id = fresh()
+      private = fn -> independent(id) end
+      direct = fn -> direct(id) end
+
+      {first, second} =
+        if order == :direct_first, do: {direct, private}, else: {private, direct}
+
+      with_session(first, fn a ->
+        if order == :direct_first do
+          assert {:ok, ^a} = Sub.lookup(id)
+        else
+          assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+        end
+
+        with_session(second, fn b ->
+          {d, p} = if order == :direct_first, do: {a, b}, else: {b, a}
+
+          with_session(private, fn q ->
+            assert d.namespace == Namespace.id()
+            assert p.namespace != q.namespace
+            assert p.namespace != d.namespace and q.namespace != d.namespace
+            assert {:ok, ^d} = Sub.lookup(id)
+            roots = Enum.map([d, p, q], &status(&1).pid)
+            assert length(Enum.uniq(roots)) == 3
+            assert Enum.all?(roots, &(is_integer(&1) and &1 > 0))
+            [direct_pid, private_pid, other_pid] = roots
+            Enum.each(Enum.zip([d, p, q], roots), fn {h, pid} -> witness(h, pid) end)
+
+            wrong = %{d | incarnation: fresh()}
+            assert {:error, %Error{code: :outcome_unknown}} = Sub.write(wrong, "wrong")
+            assert {:error, %Error{code: :outcome_unknown}} = Sub.kill(wrong)
+            assert %Status{pid: ^direct_pid, phase: :running, accepted_input: 0} = status(d)
+
+            assert {:ok, public} = Sub.lookup(id)
+            data = :binary.copy(<<0, 255, 13, 10>>, 64)
+            op = fresh()
+            assert {:ok, _} = Sub.write(public, data, op_id: op, expected_offset: 0)
+
+            assert {:ok, %WriteStatus{state: :written, written_bytes: 256}} =
+                     Sub.await_write(public, op, 5000)
+
+            assert read_exact(public, 0, <<>>) == data
+            assert %Status{pid: ^private_pid, phase: :running, accepted_input: 0} = status(p)
+            assert %Status{pid: ^other_pid, phase: :running, accepted_input: 0} = status(q)
+            refute File.exists?(marker(p) <> ".progress")
+            refute File.exists?(marker(q) <> ".progress")
+
+            retire(public)
+            assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+            assert %Status{pid: ^private_pid, phase: :running, accepted_input: 0} = status(p)
+            assert %Status{pid: ^other_pid, phase: :running, accepted_input: 0} = status(q)
+            IO.puts("LOOKUP_LIVE_ISOLATION_PASS #{order}")
+          end)
+        end)
+      end)
+    end
+  end
+
+  test "namespace restart invalidates bare IDs from the old direct generation" do
+    await(fn ->
+      s = :sys.get_state(Namespace)
+
+      map_size(s.slots) == 0 and map_size(s.independent) == 0 and
+        :atomics.get(s.count, 1) == 0 and :atomics.get(s.independent_count, 1) == 0
+    end)
+
+    old_pid = Process.whereis(Namespace)
+    old_ns = Namespace.id()
+    old = handle(old_ns, fresh())
+    id = old.id
+    parent = self()
+
+    registrant =
+      spawn(fn ->
+        register(old, {old, make_ref()})
+        send(parent, :old_registered)
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    try do
+      assert_receive :old_registered, 5000
+      assert {:ok, ^old} = Sub.lookup(id)
+      Process.exit(old_pid, :kill)
+
+      await(fn ->
+        pid = Process.whereis(Namespace)
+
+        is_pid(pid) and pid != old_pid and
+          is_pid(Process.whereis(Sub.Runtime.SessionSupervisor))
+      end)
+    after
+      send(registrant, :stop)
+    end
+
+    new_ns = Namespace.id()
+    assert new_ns != old_ns
+    assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+    # A deliberately injected old-generation registration is not a current direct handle.
+    register(old, {old, make_ref()})
+    assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+    h = handle(new_ns, id)
+    register(h, {h, make_ref()})
+    assert {:ok, ^h} = Sub.lookup(id)
+    IO.puts("LOOKUP_NAMESPACE_RESTART_PASS")
+  end
+
+  defp fresh, do: :crypto.strong_rand_bytes(16)
+  defp handle(ns, id), do: %Handle{namespace: ns, id: id, incarnation: fresh()}
+
+  defp register(h, value) do
+    assert {:ok, _} = Registry.register(@registry, {h.namespace, h.id}, value)
+  end
+
+  defp fixture do
+    Path.join([to_string(:code.priv_dir(:sub)), "test-fixtures", "startup_fixture" <> @suffix])
+  end
+
+  defp workload_dir do
+    root = System.fetch_env!("SUB_LOOKUP_TEST_ROOT")
+    dir = Path.join(root, Base.encode16(fresh(), case: :lower))
+    File.mkdir!(dir)
+    if @suffix == "", do: File.chmod!(dir, 0o700)
+    dir
+  end
+
+  defp options(id, dir) do
+    [
+      session_id: id,
+      cwd: dir,
+      env: %{"SUB_STARTUP_TOKEN" => Base.encode16(id, case: :lower)},
+      deadline_ms: 60_000,
+      drain_timeout_ms: 1000,
+      cancel_plan: [kill: 0],
+      output: %{bytes: 65_536, overflow: :block, retention_ms: 60_000}
+    ]
+  end
+
+  defp direct(id) do
+    dir = workload_dir()
+    marker = Path.join(dir, "root")
+    assert {:ok, h} = Sub.spawn(fixture(), ["dialogue", marker], options(id, dir))
+    Process.put({__MODULE__, h}, marker)
+    h
+  end
+
+  defp independent(id) do
+    ns = workload_dir()
+    dir = workload_dir()
+    marker = Path.join(dir, "root")
+
+    assert {:ok, anchor, raw} =
+             Runtime.plan_independent(
+               ns,
+               fixture(),
+               ["dialogue", marker],
+               options(id, dir),
+               fresh(),
+               fresh(),
+               15_000
+             )
+
+    assert {:ok, ^anchor} = Runtime.prepare_independent(anchor, timeout: 10_000)
+    assert {:ok, h} = Runtime.connect_independent(anchor)
+    assert {:ok, %Status{phase: :running}} = Runtime.start_independent(h, raw)
+    Process.put({__MODULE__, h}, marker)
+    h
+  end
+
+  defp marker(h), do: Process.get({__MODULE__, h})
+
+  defp witness(h, pid) do
+    expected = "#{pid} #{Base.encode16(h.id, case: :lower)}"
+
+    await(fn ->
+      case File.read(marker(h)) do
+        {:ok, raw} ->
+          if String.ends_with?(raw, "\n") do
+            assert String.trim(raw) == expected
+            IO.puts("LOOKUP_ROOT #{Base.encode16(h.namespace, case: :lower)} #{expected}")
+            true
+          else
+            false
+          end
+
+        {:error, reason} when reason in [:enoent, :eacces, :eperm] ->
+          false
+
+        {:error, reason} ->
+          flunk("root witness read failed: #{inspect(reason)}")
+      end
+    end)
+  end
+
+  defp with_session(start, fun) do
+    h = start.()
+
+    try do
+      fun.(h)
+    after
+      retire(h)
+    end
+  end
+
+  defp retire(h) do
+    case Sub.status(h) do
+      {:error, %Error{code: :not_found}} ->
+        :ok
+
+      {:ok, %Status{}} ->
+        assert {:ok, _} = Sub.kill(h, op_id: fresh())
+        assert {:ok, %Result{cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 10_000)
+        assert :ok = Sub.forget(h)
+    end
+  end
+
+  defp status(h) do
+    assert {:ok, %Status{} = status} = Sub.status(h)
+    status
+  end
+
+  defp read_exact(_, 256, acc), do: acc
+
+  defp read_exact(h, cursor, acc) do
+    assert {:ok, %ReadResult{data: data, next_cursor: next, gap: nil}} =
+             Sub.read(h, :stdout, cursor, max_bytes: 256 - cursor, timeout: 5000)
+
+    assert next > cursor and next <= 256 and byte_size(data) == next - cursor
+    read_exact(h, next, acc <> data)
+  end
+
+  defp await(fun, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 10_000
+
+    unless fun.() do
+      assert System.monotonic_time(:millisecond) < deadline
+      Process.sleep(10)
+      await(fun, deadline)
+    end
+  end
+end

@@ -54,7 +54,8 @@ defmodule Sub do
   @doc "Launch an executable with an argument vector, without an implicit shell."
   @spec spawn(binary(), [binary()], keyword()) :: outcome(handle())
   def spawn(executable, args, opts \\ []), do: Runtime.spawn(executable, args, opts)
-  @doc "Resolve a session identity in this VM."
+
+  @doc "Resolve a direct session identity in this VM. Private independent sessions are not discoverable by bare ID."
   @spec lookup(session_id()) :: outcome(handle())
   def lookup(id), do: Runtime.lookup(id)
   @doc "Observe native lifecycle, stream cursors and attachment."

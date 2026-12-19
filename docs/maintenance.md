@@ -48,6 +48,15 @@ signatures are not public distribution signatures. Public publication and
 trusted distribution signing require separate approval and evidence; no public
 package or precompiled installation is qualified by the local source build.
 
+The lookup identity regression includes deterministic registry boundary tests
+and live direct/independent collision tests. To enable the live cases, set
+`SUB_LOOKUP_TEST_ROOT` to a new, absolute directory on the native filesystem
+with owner-only access (0700 on Linux; owner and SYSTEM only, with inheritable
+ACEs, on Windows). Use a short path and the signed test fixture on Windows.
+Without this explicit test-only prerequisite, the live cases are skipped; the
+registry and namespace-generation tests still run. Do not use a real session
+namespace as test data. The private profile is not a public API.
+
 ## Custody and failure boundaries
 
 Direct owners and private independent owners retain native process authority.
