@@ -103,6 +103,7 @@ fn main() -> io::Result<()> {
             "independent-prepare"
             | "independent-owner"
             | "independent-inspect"
+            | "independent-resolve"
             | "independent-bridge",
             ..,
         ] => sub_native::bootstrap::command(&args),

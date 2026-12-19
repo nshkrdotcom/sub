@@ -27,7 +27,9 @@ defmodule Sub.Runtime.Effects do
         Transport.close(conn)
 
         result =
-          before_deadline(deadline, fn timeout -> connect(owner, config, takeover, timeout) end)
+          before_deadline(deadline, config.lifetime, fn timeout ->
+            connect(owner, config, takeover, timeout)
+          end)
 
         case result do
           {:ok, snapshot, new_conn} ->
@@ -48,7 +50,14 @@ defmodule Sub.Runtime.Effects do
           if expired?(deadline) do
             {{:error, Error.new(:timeout, :request, :safe)}, conn}
           else
-            request(conn, kind, payload, transport_timeout(deadline), {owner, generation})
+            request(
+              conn,
+              kind,
+              payload,
+              transport_timeout(deadline),
+              {owner, generation},
+              config.lifetime
+            )
           end
 
         link = if conn, do: :connected, else: :disconnected
@@ -65,6 +74,32 @@ defmodule Sub.Runtime.Effects do
         loop(owner, config, nil, nil)
 
       {:close, _} ->
+        loop(owner, config, conn, generation)
+
+      {:tcp, socket, frame}
+      when not is_nil(conn) and conn.adapter == :socket and socket == conn.port ->
+        case {Transport.event(conn, frame), Transport.rearm(conn)} do
+          {{:ok, value, conn}, :ok} ->
+            send(owner, {:io_event, self(), generation, conn.epoch, value})
+            loop(owner, config, conn, generation)
+
+          _ ->
+            lost(owner, config, conn, generation)
+        end
+
+      {:tcp_closed, socket} when not is_nil(conn) and socket == conn.port ->
+        lost(owner, config, conn, generation)
+
+      {:tcp_error, socket, _} when not is_nil(conn) and socket == conn.port ->
+        lost(owner, config, conn, generation)
+
+      {:tcp, _, _} ->
+        loop(owner, config, conn, generation)
+
+      {:tcp_closed, _} ->
+        loop(owner, config, conn, generation)
+
+      {:tcp_error, _, _} ->
         loop(owner, config, conn, generation)
 
       {port, {:data, frame}} when not is_nil(conn) and port == conn.port ->
@@ -106,13 +141,20 @@ defmodule Sub.Runtime.Effects do
   defp transport_timeout(_deadline), do: 5000
   defp expired?(deadline), do: deadline <= System.monotonic_time(:millisecond)
 
-  defp before_deadline(deadline, fun) do
-    if expired?(deadline),
-      do: {:error, Error.new(:timeout, :request, :safe)},
-      else: fun.(transport_timeout(deadline))
+  defp before_deadline(deadline, lifetime, fun) do
+    if expired?(deadline) do
+      {:error, Error.new(:timeout, :request, :safe)}
+    else
+      timeout =
+        if lifetime == :independent,
+          do: min(5000, max(1, deadline - System.monotonic_time(:millisecond))),
+          else: transport_timeout(deadline)
+
+      fun.(timeout)
+    end
   end
 
-  defp request(conn, kind, payload, timeout, event_target) do
+  defp request(conn, kind, payload, timeout, event_target, lifetime) do
     case Transport.request(conn, kind, payload, timeout, event_target) do
       {:ok, value, frames, conn} ->
         {{:ok, value, frames}, conn}
@@ -127,12 +169,21 @@ defmodule Sub.Runtime.Effects do
           })
 
           Transport.close(conn)
+
+          error =
+            if lifetime == :independent and code in [:guardian_lost, :transport_down],
+              do: %{error | code: :unreachable},
+              else: error
+
           {{:error, error}, nil}
         else
           {{:error, error}, conn}
         end
     end
   end
+
+  defp connect(owner, %{lifetime: :independent, anchor: anchor}, takeover, timeout),
+    do: Transport.connect_independent(anchor, takeover, timeout, owner)
 
   defp connect(owner, config, takeover, timeout) do
     started = System.monotonic_time()

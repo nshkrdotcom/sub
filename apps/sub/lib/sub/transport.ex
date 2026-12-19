@@ -9,6 +9,12 @@ defmodule Sub.Transport do
   defdelegate vm_identity(controller), to: Artifacts
   defdelegate target(), to: Artifacts
   defdelegate channel(c), to: Wire
+  defdelegate artifact_digest(), to: Sub.Transport.Independent
+  defdelegate prepare_independent(anchor, timeout), to: Sub.Transport.Independent, as: :prepare
+
+  defdelegate connect_independent(anchor, takeover, timeout, controller),
+    to: Sub.Transport.Independent,
+    as: :connect
 
   # Keep the Port.open link: controller -> executor -> port is the custody
   # chain. The executor traps exits to distinguish port failure from controller
@@ -32,9 +38,48 @@ defmodule Sub.Transport do
           ]
       )
 
-    {:ok, %{port: port, controller: controller, request: 0, epoch: 0, event_pending: nil}}
+    {:ok,
+     %{
+       port: port,
+       adapter: :port,
+       controller: controller,
+       request: 0,
+       epoch: 0,
+       event_pending: nil
+     }}
   rescue
     _ -> {:error, Error.new(:artifact_missing, :transport)}
+  end
+
+  # AF_UNIX stream using OTP's bounded packet-4 receive window. Only the
+  # linked executor controls the socket. No auxiliary relay on Linux.
+  def open_socket(endpoint, timeout, controller) do
+    opts = [
+      :binary,
+      {:packet, 4},
+      {:packet_size, 262_144},
+      {:active, :once},
+      {:send_timeout, timeout},
+      {:send_timeout_close, true}
+    ]
+
+    case :gen_tcp.connect({:local, String.to_charlist(endpoint)}, 0, opts, timeout) do
+      {:ok, socket} ->
+        {:ok,
+         %{
+           port: socket,
+           adapter: :socket,
+           controller: controller,
+           request: 0,
+           epoch: 0,
+           event_pending: nil
+         }}
+
+      {:error, _} ->
+        {:error, Error.new(:unreachable, :attach, :reconcile)}
+    end
+  rescue
+    _ -> {:error, Error.new(:unreachable, :attach, :reconcile)}
   end
 
   def open(args, hello, timeout, controller) do
@@ -63,6 +108,8 @@ defmodule Sub.Transport do
   end
 
   def close(nil), do: :ok
+
+  def close(%{adapter: :socket, port: socket}), do: :gen_tcp.close(socket)
 
   def close(%{port: port}) do
     Port.close(port)
@@ -109,7 +156,7 @@ defmodule Sub.Transport do
            kind != :event_ack or
              (is_integer(conn.event_pending) and payload[:event_seq] == conn.event_pending),
          {:ok, _} <- remaining(deadline),
-         :ok <- send_frame(conn.port, frame) do
+         :ok <- send_frame(conn, frame, deadline) do
       conn = if kind == :event_ack, do: %{conn | event_pending: nil}, else: conn
       receive_response(conn, kind, deadline, [], event_target)
     else
@@ -121,60 +168,95 @@ defmodule Sub.Transport do
     end
   end
 
-  defp send_frame(port, frame) do
+  def send_frame(%{adapter: :socket, port: socket}, frame, deadline) do
+    with {:ok, left} <- remaining(deadline),
+         :ok <- :inet.setopts(socket, send_timeout: left),
+         :ok <- :gen_tcp.send(socket, frame) do
+      :ok
+    else
+      # TCP send errors may follow partial progress. Close rather than
+      # classify them as provably unaccepted.
+      _ -> {:error, :closed}
+    end
+  end
+
+  def send_frame(%{port: port}, frame, _deadline) do
     if Port.command(port, frame, [:nosuspend]), do: :ok, else: {:error, :busy}
   rescue
     ArgumentError -> {:error, :closed}
   end
 
+  def rearm(%{adapter: :socket, port: socket}), do: :inet.setopts(socket, active: :once)
+  def rearm(_), do: :ok
+
+  def receive_frame(conn, deadline) do
+    %{port: port, controller: controller, adapter: adapter} = conn
+
+    with {:ok, left} <- remaining(deadline) do
+      receive do
+        {^port, {:data, frame}} when adapter == :port ->
+          {:ok, frame}
+
+        {:tcp, ^port, frame} when adapter == :socket ->
+          case rearm(conn) do
+            :ok -> {:ok, frame}
+            _ -> {:error, :closed}
+          end
+
+        {:tcp_closed, ^port} when adapter == :socket ->
+          {:error, :closed}
+
+        {:tcp_error, ^port, _} when adapter == :socket ->
+          {:error, :closed}
+
+        {^port, {:exit_status, status}} ->
+          {:error, status}
+
+        {^port, :eof} ->
+          {:error, :stdout_eof}
+
+        {:EXIT, ^port, _} ->
+          {:error, :closed}
+
+        {:EXIT, ^controller, _} ->
+          exit(:shutdown)
+      after
+        left -> {:error, Error.new(:timeout, :transport, :reconcile)}
+      end
+    end
+  end
+
   defp receive_response(conn, kind, deadline, frames, target) do
-    %{port: port, controller: controller} = conn
-
-    # A receive-after-zero still consumes queued messages. Test the absolute
-    # deadline BEFORE every receive, not just when the mailbox is empty.
-    case remaining(deadline) do
-      {:ok, left} ->
-        receive do
-          {^port, {:data, frame}} ->
-            case Wire.decode(frame) do
-              {:ok, %{kind: :event} = decoded} ->
-                with {owner, generation} <- target,
-                     {:ok, value, conn} <- event(conn, decoded) do
-                  send(owner, {:io_event, self(), generation, conn.epoch, value})
-                  receive_response(conn, kind, deadline, frames, target)
-                else
-                  _ -> mismatch(conn)
-                end
-
-              {:ok, %{request: 0, epoch: epoch, kind: channel_kind} = f}
-              when kind == :credit and epoch == conn.epoch and frames == [] and
-                     channel_kind in [:output, :gap, :stream_end] ->
-                receive_response(conn, kind, deadline, [f], target)
-
-              {:ok, f} ->
-                response(conn, kind, frames, f)
-
-              _ ->
-                mismatch(conn)
+    # Test absolute deadline before every receive, including queued events.
+    case receive_frame(conn, deadline) do
+      {:ok, frame} ->
+        case Wire.decode(frame) do
+          {:ok, %{kind: :event} = decoded} ->
+            with {owner, generation} <- target,
+                 {:ok, value, conn} <- event(conn, decoded) do
+              send(owner, {:io_event, self(), generation, conn.epoch, value})
+              receive_response(conn, kind, deadline, frames, target)
+            else
+              _ -> mismatch(conn)
             end
 
-          {^port, {:exit_status, status}} ->
-            down(conn, status)
+          {:ok, %{request: 0, epoch: epoch, kind: channel_kind} = f}
+          when kind == :credit and epoch == conn.epoch and frames == [] and
+                 channel_kind in [:output, :gap, :stream_end] ->
+            receive_response(conn, kind, deadline, [f], target)
 
-          {^port, :eof} ->
-            down(conn, :stdout_eof)
+          {:ok, f} ->
+            response(conn, kind, frames, f)
 
-          {:EXIT, ^port, _} ->
-            down(conn, :closed)
-
-          {:EXIT, ^controller, _} ->
-            exit(:shutdown)
-        after
-          left -> {:error, Error.new(:timeout, :transport, :reconcile), conn}
+          _ ->
+            mismatch(conn)
         end
 
-      {:error, error} ->
+      {:error, %Error{} = error} ->
         {:error, error, conn}
+
+      {:error, reason} ->
+        down(conn, reason)
     end
   end
 

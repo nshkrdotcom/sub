@@ -369,13 +369,33 @@ impl Namespace {
         remove_credential(&dir, &record)
     }
     fn inspect(&self, sid: &str) -> io::Result<Observation> {
+        self.observe(sid, false)
+    }
+    fn observe(&self, sid: &str, resolve: bool) -> io::Result<Observation> {
+        let expected_artifact = if resolve {
+            Some(artifact(&std::env::current_exe()?)?)
+        } else {
+            None
+        };
         let _guard = self.guard()?;
         let dir = self.dir(sid)?;
         let record = read_record(&dir, &self.id, sid)?;
         let life = open_file(&dir.join("life"), false, false, true)?;
+        let lifetime_locked = !lock(&life)?;
+        if resolve {
+            if !lifetime_locked
+                || record.endpoint.is_none()
+                || expected_artifact.as_ref() != Some(&record.anchor.artifact)
+            {
+                return Err(denied("owner unavailable or build mismatch"));
+            }
+            // Validate the actual private file before returning discovery facts.
+            // The trusted-principal client reads it separately, never via stdout.
+            credential(&dir, &record)?;
+        }
         Ok(Observation {
             record,
-            lifetime_locked: !lock(&life)?,
+            lifetime_locked,
         })
     }
     fn claim(&self, anchor: &Anchor, launch: &[u8; 32]) -> io::Result<Reservation> {
@@ -594,7 +614,13 @@ fn artifact(exe: &Path) -> io::Result<String> {
 
 // The self-launcher reserves before spawning, never holds the structural
 // lock across spawn or waits, and never retries an ambiguous launch.
-fn prepare(ns: &Namespace, anchor: &Anchor, exe: &Path, args: &[String]) -> io::Result<()> {
+fn prepare(
+    ns: &Namespace,
+    anchor: &Anchor,
+    exe: &Path,
+    args: &[String],
+    await_receipt: bool,
+) -> io::Result<()> {
     let launch = local::random()?;
     let key = local::random()?;
     platform::endpoint(&ns.root.join(&anchor.ids[1]), &local::digest(&launch))?;
@@ -620,7 +646,7 @@ fn prepare(ns: &Namespace, anchor: &Anchor, exe: &Path, args: &[String]) -> io::
                     }) =>
             {
                 if child.try_wait()?.is_none() {
-                    return receipt(&obs);
+                    return receipt(&obs, await_receipt);
                 }
             }
             Ok(_) => {}
@@ -646,14 +672,35 @@ fn prepare(ns: &Namespace, anchor: &Anchor, exe: &Path, args: &[String]) -> io::
     }
 }
 
-fn receipt(observation: &Observation) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    writeln!(
-        out,
-        "{}",
-        serde_json::to_string(observation).map_err(io::Error::other)?
-    )?;
-    out.flush()
+fn receipt(observation: &Observation, await_receipt: bool) -> io::Result<()> {
+    {
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string(observation).map_err(io::Error::other)?
+        )?;
+        out.flush()?;
+    }
+    if await_receipt {
+        // The Windows port driver may observe exit before pending stdout.
+        // Match the bounded one-line native command receipt protocol.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _reader = std::thread::Builder::new().spawn(move || {
+            let mut byte = [0];
+            let result = io::stdin().read_exact(&mut byte).and_then(|()| {
+                if byte == [1] {
+                    Ok(())
+                } else {
+                    Err(invalid("invalid command receipt"))
+                }
+            });
+            let _ = tx.send(result);
+        })?;
+        rx.recv_timeout(LAUNCH_WAIT)
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+    }
+    Ok(())
 }
 
 // The launch proof is never persisted or passed in argv. Bound the read even
@@ -680,10 +727,31 @@ fn launch_proof() -> io::Result<[u8; 32]> {
 /// Private engineering CLI, not an Elixir capability or public interface.
 #[doc(hidden)]
 pub fn command(args: &[String]) -> io::Result<()> {
+    let await_receipt = args.last().is_some_and(|arg| arg == "--await-receipt");
+    let args = if await_receipt {
+        &args[..args.len() - 1]
+    } else {
+        args
+    };
+    if await_receipt
+        && !args.first().is_some_and(|mode| {
+            matches!(
+                mode.as_str(),
+                "independent-prepare" | "independent-inspect" | "independent-resolve"
+            )
+        })
+    {
+        return Err(invalid("unsupported receipt mode"));
+    }
     match args {
-        [mode, path, ns, sid] if mode == "independent-inspect" => {
+        [mode, path, ns, sid]
+            if matches!(mode.as_str(), "independent-inspect" | "independent-resolve") =>
+        {
             let namespace = Namespace::open(Path::new(path), ns)?;
-            receipt(&namespace.inspect(sid)?)
+            receipt(
+                &namespace.observe(sid, mode == "independent-resolve")?,
+                await_receipt,
+            )
         }
         #[cfg(windows)]
         [mode, path, ns, sid] if mode == "independent-bridge" => {
@@ -713,7 +781,7 @@ pub fn command(args: &[String]) -> io::Result<()> {
                 let child_args = std::iter::once("independent-owner".to_string())
                     .chain(args[1..].iter().cloned())
                     .collect::<Vec<_>>();
-                prepare(&ns, &anchor, &exe, &child_args)
+                prepare(&ns, &anchor, &exe, &child_args, await_receipt)
             } else {
                 platform::check_owner_placement()?;
                 let proof = launch_proof()?;

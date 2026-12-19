@@ -67,6 +67,14 @@ defmodule Sub.Wire.Frame do
 
   def decode(_), do: {:error, :invalid_frame}
   defdelegate channel(channel), to: Sub.Contract.Channel, as: :code
+
+  defp payload(:start, {:encoded, data}) when is_binary(data) do
+    case Codec.decode(data) do
+      {:ok, %{"op_id" => _, "spec_digest" => _, "spec" => spec}} when is_map(spec) -> {:ok, data}
+      _ -> {:error, :invalid_frame}
+    end
+  end
+
   defp payload(kind, data) when kind in @raw, do: decode_payload(kind, data)
   defp payload(_, data), do: Codec.encode(data)
 

@@ -93,7 +93,11 @@ defmodule Sub.Runtime.Session do
     admission = :ets.new(:sub_admission, [:set, :public, write_concurrency: true])
 
     with {:ok, _} <-
-           Registry.register(@registry, {handle.namespace, handle.id}, {handle, admission}),
+           Registry.register(
+             @registry,
+             {handle.namespace, handle.id},
+             registry_value(config, admission)
+           ),
          :ok <- reserve(config) do
       worker = Effects.start_link(self(), Map.drop(config, [:spec]))
 
@@ -125,6 +129,11 @@ defmodule Sub.Runtime.Session do
     end
   end
 
+  defp registry_value(%{lifetime: :independent, handle: h, anchor: a}, slots), do: {h, slots, a}
+  defp registry_value(%{handle: h}, slots), do: {h, slots}
+
+  defp reserve(%{lifetime: :independent}), do: :ok
+
   defp reserve(%{lifetime: :terminate_on_vm_exit, spec: spec}),
     do: Namespace.reserve(self(), spec.native.output_bytes)
 
@@ -152,6 +161,17 @@ defmodule Sub.Runtime.Session do
     end
   end
 
+  defp admit(
+         %{client: %{lifetime: :independent}} = s,
+         from,
+         slot,
+         {:independent_connect, _} = op,
+         deadline
+       ) do
+    {s, deadline} = claim_startup(s, deadline)
+    admit_command(s, from, slot, op, deadline)
+  end
+
   defp admit(%{startup_timer: nil} = s, _from, slot, :start, _deadline) do
     :ets.delete(s.admission, slot)
     {:reply, {:error, Error.new(:session_exists, :start)}, s}
@@ -163,15 +183,19 @@ defmodule Sub.Runtime.Session do
     {:reply, {:error, Error.new(:busy, :start, :safe)}, s}
   end
 
-  defp admit(s, {caller, _} = from, slot, op, deadline) do
-    {s, deadline} =
-      if op == :start and s.startup_timer do
-        Process.cancel_timer(s.startup_timer)
-        {%{s | startup_timer: nil}, min(deadline, s.start_deadline)}
-      else
-        {s, deadline}
-      end
+  defp admit(s, from, slot, op, deadline) do
+    {s, deadline} = if op == :start, do: claim_startup(s, deadline), else: {s, deadline}
+    admit_command(s, from, slot, op, deadline)
+  end
 
+  defp claim_startup(%{startup_timer: nil} = s, deadline), do: {s, deadline}
+
+  defp claim_startup(s, deadline) do
+    Process.cancel_timer(s.startup_timer)
+    {%{s | startup_timer: nil}, min(deadline, s.start_deadline)}
+  end
+
+  defp admit_command(s, {caller, _} = from, slot, op, deadline) do
     id = make_ref()
     mon = Process.monitor(caller)
 
@@ -212,7 +236,7 @@ defmodule Sub.Runtime.Session do
   # The caller can die after start_child succeeds but before sending :start.
   # No native acquisition is possible yet, so retire that reservation.
   def handle_info(:unclaimed_start, %{startup_timer: timer} = s) when not is_nil(timer) do
-    :ok = Namespace.release_unstarted(self())
+    if s.client.lifetime == :terminate_on_vm_exit, do: :ok = Namespace.release_unstarted(self())
     {:stop, :normal, s}
   end
 
@@ -257,7 +281,10 @@ defmodule Sub.Runtime.Session do
     if s.stop?, do: {:stop, :normal, s}, else: {:noreply, s}
   end
 
-  defp interpret({:io, token, {:request, _, :start, _} = action, deadline}, s) do
+  defp interpret(
+         {:io, token, {:request, _, :start, _} = action, deadline},
+         %{client: %{lifetime: :terminate_on_vm_exit}} = s
+       ) do
     :ok = Namespace.engage(self())
     send(s.worker, {:run, token, action, deadline})
     s

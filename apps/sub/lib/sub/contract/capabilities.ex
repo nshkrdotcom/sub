@@ -25,7 +25,7 @@ defmodule Sub.Contract.Capabilities do
   ]
 
   @type t :: %__MODULE__{}
-  @atoms ~w(linux windows macos port unix_pty conpty none root group strong kernel_job custodian best_effort current unix windows_token sigint sigterm terminal_control_byte memory_bytes pids cpu_seconds pid root_cpu_ticks root_cpu_tick_hz root_resident_bytes root_cpu_100ns cgroup_cpu cgroup_memory cpu_usec memory_peak_bytes pids_current cpu_100ns working_set_bytes job_processes process_group_escape strong_requires_delegation headless_graceful_unsupported outer_job_policy windows_token_requires_pipes_and_explicit_environment windows_token_privilege_required resource_limits_require_delegation terminal_no_half_close terminal_control_byte_explicit)a
+  @atoms ~w(linux windows macos port local_socket local_pipe private_local_independent trusted_principal ram_only unix_pty conpty none root group strong kernel_job custodian best_effort current unix windows_token sigint sigterm terminal_control_byte memory_bytes pids cpu_seconds pid root_cpu_ticks root_cpu_tick_hz root_resident_bytes root_cpu_100ns cgroup_cpu cgroup_memory cpu_usec memory_peak_bytes pids_current cpu_100ns working_set_bytes job_processes process_group_escape strong_requires_delegation headless_graceful_unsupported outer_job_policy windows_token_requires_pipes_and_explicit_environment windows_token_privilege_required resource_limits_require_delegation terminal_no_half_close terminal_control_byte_explicit)a
   def from_wire(m),
     do:
       struct(

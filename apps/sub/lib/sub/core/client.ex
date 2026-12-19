@@ -22,6 +22,8 @@ defmodule Sub.Core.Client do
       handle: config.handle,
       lifetime: config.lifetime,
       spec: config[:spec],
+      anchor: config[:anchor],
+      start_state: :disabled,
       owner_death: config[:owner_death] || :detach,
       owner: nil,
       owner_action: nil,
@@ -61,6 +63,9 @@ defmodule Sub.Core.Client do
       op == :start and not is_nil(s.spec) and deadline <= f.now ->
         {%{s | stopping?: true},
          [:release_unstarted, :stop, {:finish, id, error(:timeout, :request, :safe)}]}
+
+      match?({:independent_connect, _}, op) and deadline <= f.now ->
+        {%{s | stopping?: true}, [:stop, {:finish, id, error(:timeout, :attach, :safe)}]}
 
       deadline <= f.now ->
         {s, [{:finish, id, error(:timeout, :request, :safe)}]}
@@ -126,7 +131,7 @@ defmodule Sub.Core.Client do
     s = %{s | flight: nil}
 
     case action do
-      {:connect, generation, false} ->
+      {:connect, generation, _takeover} ->
         {:connecting, next} = next
 
         case result do
@@ -307,6 +312,50 @@ defmodule Sub.Core.Client do
     end
   end
 
+  defp command(%{lifetime: :independent, connection: nil} = s, {:independent_connect, mode}, f) do
+    {s, effects} = adopt(s, s.active.caller)
+    prepend(connect(s, mode == :recover, {:independent_connected, mode}, f), effects)
+  end
+
+  defp command(%{lifetime: :independent} = s, {:independent_start, raw}, f) do
+    a = s.anchor
+
+    cond do
+      s.start_state != :ready or is_nil(s.connection) ->
+        finish(s, start_unknown(s), f)
+
+      hex(:crypto.hash(:sha256, raw)) != a.digest ->
+        finish(s, error(:invalid_spec, :start), f)
+
+      true ->
+        # The exact encoded spec is the admitted byte string, not a fresh
+        # environment resolution. Only the envelope is constructed here.
+        payload =
+          "{\"op_id\":\"" <>
+            hex(a.operation_id) <>
+            "\",\"spec_digest\":\"" <>
+            a.digest <> "\",\"spec\":" <> raw <> "}"
+
+        request(
+          %{s | start_state: :uncertain},
+          :start,
+          {:encoded, payload},
+          :independent_started,
+          :mutate,
+          f
+        )
+    end
+  end
+
+  defp command(%{lifetime: :independent} = s, :reconcile_start, f) do
+    request(s, :op_status, %{op_id: hex(s.anchor.operation_id)}, :reconciled_start, :observe, f)
+  end
+
+  defp command(%{lifetime: :independent} = s, :disconnect_independent, f) do
+    {s, effects} = disconnect(s)
+    prepend(finish(s, :ok, f, true), effects)
+  end
+
   defp command(s, {:attach, opts}, f) do
     owner = Keyword.get(opts, :owner, s.active.caller)
 
@@ -351,10 +400,36 @@ defmodule Sub.Core.Client do
     prepend(finish(%{s | monitors: monitors}, :ok, f), effects)
   end
 
+  # Independent callers must retain the effect identity and offset before
+  # sending. Native validates both; no replacement VM guesses a new offset.
+  defp command(%{lifetime: :independent} = s, {:write, bytes, opts}, f) do
+    case {Keyword.get(opts, :op_id), Keyword.get(opts, :expected_offset)} do
+      {<<_::128>> = op, offset} when is_integer(offset) ->
+        request(
+          s,
+          :write,
+          <<op::binary, offset::64, bytes::binary>>,
+          {:write_result, op},
+          :mutate,
+          f
+        )
+
+      _ ->
+        finish(s, error(:invalid_spec, :write), f)
+    end
+  end
+
   defp command(s, {:write, bytes, opts}, f) do
     op = Keyword.get(opts, :op_id, s.active.op_id)
 
     request(s, :snapshot, %{}, {:write_offset, op, bytes, opts}, :observe, f)
+  end
+
+  defp command(%{lifetime: :independent} = s, {:close_stdin, opts}, f) do
+    case Keyword.get(opts, :op_id) do
+      <<_::128>> = op -> request(s, :close_stdin, %{op_id: hex(op)}, {:mutation, op}, :mutate, f)
+      _ -> finish(s, error(:invalid_spec, :close_stdin), f)
+    end
   end
 
   defp command(s, {:close_stdin, opts}, f) do
@@ -384,6 +459,16 @@ defmodule Sub.Core.Client do
     request(s, :ack, <<ch, cursor::64>>, {:ack, cursor}, :mutate, f)
   end
 
+  defp command(%{lifetime: :independent} = s, {:control, kind, opts}, f) do
+    case Keyword.get(opts, :op_id) do
+      <<_::128>> = op ->
+        request(s, kind, %{op_id: hex(op), scope: :containment}, {:mutation, op}, :mutate, f)
+
+      _ ->
+        finish(s, error(:invalid_spec, :control), f)
+    end
+  end
+
   defp command(s, {:control, kind, opts}, f) do
     op = Keyword.get(opts, :op_id, s.active.op_id)
     request(s, kind, %{op_id: hex(op), scope: :containment}, :value, :mutate, f)
@@ -391,11 +476,11 @@ defmodule Sub.Core.Client do
 
   defp command(s, _, f), do: finish(s, error(:invalid_spec, :request), f)
 
-  defp connect(s, false, next, f) do
+  defp connect(s, takeover, next, f) do
     if expired?(s, f),
       do: finish(s, timeout_result(s), f),
       else:
-        run(put_in(s.active.sent?, true), {:connect, s.serial + 1, false}, {:connecting, next})
+        run(put_in(s.active.sent?, true), {:connect, s.serial + 1, takeover}, {:connecting, next})
   end
 
   defp request(s, kind, payload, next, policy, f) do
@@ -416,7 +501,7 @@ defmodule Sub.Core.Client do
         )
 
       true ->
-        continue(s, next, error(:guardian_lost, :transport, :reconcile), f)
+        continue(s, next, connection_error(s), f)
     end
   end
 
@@ -427,6 +512,77 @@ defmodule Sub.Core.Client do
   end
 
   defp continue(s, {:requested, _, _, next, _}, result, f), do: continue(s, next, result, f)
+
+  defp continue(s, {:independent_connected, :initial}, {:ok, _}, f) do
+    if s.connection.epoch == 1 and s.snapshot.phase == :prepared do
+      finish(%{s | start_state: :ready}, {:ok, s.handle}, f)
+    else
+      {s, effects} = disconnect(s)
+      prepend(finish(s, start_unknown(s), f, true), effects)
+    end
+  end
+
+  defp continue(s, {:independent_connected, :recover}, {:ok, _}, f),
+    do: finish(%{s | start_state: :disabled}, {:ok, s.handle}, f)
+
+  defp continue(s, {:independent_connected, _}, {:error, _} = e, f),
+    do: finish(s, e, f, true)
+
+  defp continue(s, kind, {:ok, snapshot, _}, f)
+       when kind in [:independent_started, :reconciled_start] do
+    case accept_snapshot(s, snapshot) do
+      {:ok, s, effects} ->
+        if snapshot["startup_operation"] == hex(s.anchor.operation_id) and
+             s.snapshot.phase != :prepared do
+          prepend(finish(%{s | start_state: :resolved}, {:ok, s.snapshot}, f), effects)
+        else
+          prepend(finish(s, start_unknown(s), f), effects)
+        end
+
+      :error ->
+        finish(s, error(:protocol_mismatch, :start, :reconcile), f)
+    end
+  end
+
+  defp continue(
+         s,
+         :independent_started,
+         {:error,
+          %Error{
+            code: :busy,
+            stage: :start,
+            retry: :safe,
+            detail: %{"reason" => "admission_busy_unaccepted"}
+          } = e},
+         f
+       ) do
+    # Only a delivered explicit native rejection authorizes another START.
+    # A caller that already timed out must reconcile, even if we saw busy.
+    s = if expired?(s, f), do: s, else: %{s | start_state: :ready}
+    finish(s, {:error, bind_start(s, e)}, f)
+  end
+
+  defp continue(s, kind, {:error, %Error{} = e}, f)
+       when kind in [:independent_started, :reconciled_start] do
+    if e.code in [
+         :unreachable,
+         :guardian_lost,
+         :transport_down,
+         :stale_attachment,
+         :timeout,
+         :protocol_mismatch,
+         :operation_expired
+       ] or e.stage == :transport do
+      finish(s, start_unknown(s), f)
+    else
+      finish(%{s | start_state: :resolved}, {:error, bind_start(s, e)}, f)
+    end
+  end
+
+  defp continue(s, {:mutation, _}, {:ok, value, _}, f), do: finish(s, {:ok, value}, f)
+
+  defp continue(s, {:mutation, op}, {:error, e}, f),
+    do: finish(s, {:error, %{e | operation_id: op, session_id: s.handle.id}}, f)
 
   defp continue(s, :start_connected, {:ok, _}, f) do
     spec = s.spec
@@ -621,6 +777,7 @@ defmodule Sub.Core.Client do
          true <- v["session_id"] == hex(s.handle.id),
          true <- v["incarnation"] == hex(s.handle.incarnation),
          true <- v["freshness"] == "authoritative",
+         true <- independent_snapshot?(s, v),
          true <- Cursor.parse(v["attachment_epoch"]) == epoch,
          seq when is_integer(seq) and seq >= 0 <- v["event_seq"],
          %Status{phase: phase} = snap <- Status.from_wire(v),
@@ -642,6 +799,15 @@ defmodule Sub.Core.Client do
   end
 
   defp decode_snapshot(_, _), do: :error
+
+  defp independent_snapshot?(%{lifetime: :independent, anchor: a}, v) do
+    op = v["startup_operation"]
+
+    op == hex(a.operation_id) or
+      (is_nil(op) and v["phase"] in ["prepared", "finalizing"] and is_nil(v["pid"]))
+  end
+
+  defp independent_snapshot?(_, _), do: true
 
   defp accept_snapshot(s, v) do
     case decode_snapshot(s, v) do
@@ -747,7 +913,7 @@ defmodule Sub.Core.Client do
   defp disconnected_waiters(s) do
     effects =
       Enum.map(s.waiting, fn {id, _} ->
-        {:finish, id, error(:guardian_lost, :transport, :reconcile)}
+        {:finish, id, connection_error(s)}
       end)
 
     {%{s | waiting: %{}}, effects}
@@ -761,7 +927,7 @@ defmodule Sub.Core.Client do
         finish(s, timeout_result(s), f)
 
       is_nil(s.connection) ->
-        finish(s, error(:guardian_lost, :transport, :reconcile), f)
+        finish(s, connection_error(s), f)
 
       s.last_event > Map.get(s.active, :observed_event, -1) ->
         {%{s | active: nil, queue: s.queue ++ [s.active]}, []}
@@ -793,6 +959,7 @@ defmodule Sub.Core.Client do
 
     stop? =
       stop? or
+        (match?({:independent_connect, _}, call.op) and expired?(s, f)) or
         (call.op == :start and s.lifetime == :terminate_on_vm_exit and
            (expired?(s, f) or (match?({:error, _}, result) and not retain_launch_failure?)))
 
@@ -810,12 +977,17 @@ defmodule Sub.Core.Client do
 
   defp timeout_result(%{active: %{op: :start, sent_start?: true}} = s), do: start_unknown(s)
 
+  defp timeout_result(%{active: %{op: {:independent_start, _}, sent_start?: true}} = s),
+    do: start_unknown(s)
+
   defp timeout_result(%{active: %{sent?: sent} = call} = s) do
     op_id =
       case call.op do
         {:write, _, opts} -> Keyword.get(opts, :op_id, call.op_id)
         {:close_stdin, opts} -> Keyword.get(opts, :op_id, call.op_id)
         {:control, _, opts} -> Keyword.get(opts, :op_id, call.op_id)
+        {:independent_start, _} -> s.anchor.operation_id
+        :reconcile_start -> s.anchor.operation_id
         _ -> nil
       end
 
@@ -827,8 +999,18 @@ defmodule Sub.Core.Client do
      }}
   end
 
+  defp bind_start(s, e), do: %{e | session_id: s.handle.id, operation_id: s.anchor.operation_id}
+
+  defp start_unknown(%{lifetime: :independent} = s),
+    do: {:error, bind_start(s, Error.new(:outcome_unknown, :start, :reconcile))}
+
   defp start_unknown(s),
     do: {:error, %{Error.new(:outcome_unknown, :start, :reconcile) | session_id: s.handle.id}}
+
+  defp connection_error(%{lifetime: :independent}),
+    do: error(:unreachable, :transport, :reconcile)
+
+  defp connection_error(_), do: error(:guardian_lost, :transport, :reconcile)
 
   defp expired?(s, f), do: s.active.abandoned? or s.active.deadline <= f.now
 

@@ -4,7 +4,10 @@ defmodule Sub.Core.Validate do
 
   @options ~w(session_id cwd env env_mode launcher stdin stdout stderr owner owner_death containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output transport required_capabilities timeout)a
   def validate(executable, args, opts, ctx) do
-    with true <- Keyword.keyword?(opts),
+    lifetime = Map.get(ctx, :lifetime, :terminate_on_vm_exit)
+
+    with true <- lifetime in [:terminate_on_vm_exit, :independent],
+         true <- Keyword.keyword?(opts),
          true <- Enum.all?(Keyword.keys(opts), &(&1 in @options)),
          true <-
            text?(executable) and executable != "" and is_list(args) and length(args) <= 4096 and
@@ -26,7 +29,14 @@ defmodule Sub.Core.Validate do
              [if(ctx.windows, do: :strong, else: :root)]
            ),
          {:ok, owner_death} <-
-           choice(Keyword.get(opts, :owner_death, :terminate), [:detach, :terminate]),
+           choice(
+             Keyword.get(
+               opts,
+               :owner_death,
+               if(lifetime == :independent, do: :detach, else: :terminate)
+             ),
+             if(lifetime == :independent, do: [:detach], else: [:detach, :terminate])
+           ),
          {:ok, io} <- io_options(opts),
          {:ok, deadline} <- duration(Keyword.get(opts, :deadline_ms, :infinity)),
          {:ok, idle} <- duration(Keyword.get(opts, :idle_timeout_ms, :infinity)),
@@ -40,7 +50,8 @@ defmodule Sub.Core.Validate do
          true <-
            is_pid(Keyword.get(opts, :owner, ctx.owner)) or
              is_nil(Keyword.get(opts, :owner, ctx.owner)),
-         {:ok, required} <- required_capabilities(Keyword.get(opts, :required_capabilities, [])) do
+         {:ok, required} <- required_capabilities(Keyword.get(opts, :required_capabilities, [])),
+         true <- independent_policy?(lifetime, opts, deadline, output, required) do
       native =
         Map.merge(io, %{
           executable: executable,
@@ -62,7 +73,7 @@ defmodule Sub.Core.Validate do
         {:ok,
          %SpawnSpec{
            session_id: compact(Keyword.get(opts, :session_id, ctx.id) || ctx.id),
-           lifetime: :terminate_on_vm_exit,
+           lifetime: lifetime,
            owner: Keyword.get(opts, :owner, ctx.owner),
            owner_death: owner_death,
            native: native
@@ -72,6 +83,16 @@ defmodule Sub.Core.Validate do
       {:error, %Error{} = error} -> {:error, error}
       _ -> {:error, Error.new(:invalid_spec, :validation)}
     end
+  end
+
+  defp independent_policy?(:terminate_on_vm_exit, _, _, _, _), do: true
+
+  defp independent_policy?(:independent, opts, deadline, output, required) do
+    is_integer(deadline) and deadline <= 86_400_000 and required == [] and
+      match?(<<_::128>>, Keyword.get(opts, :session_id)) and
+      Keyword.has_key?(opts, :drain_timeout_ms) and
+      match?(%{bytes: _, overflow: :block, retention_ms: _}, Keyword.get(opts, :output)) and
+      output.overflow == :block and output.retention_ms <= 60_000
   end
 
   # Leave space for the START envelope. Count raw strings before encoding,
@@ -107,6 +128,18 @@ defmodule Sub.Core.Validate do
   @max_cursor 18_446_744_073_709_551_615
   def operation(op) when op in [:start, :status, :detach, :forget, :monitor],
     do: {:ok, op}
+
+  # Private commands are still admitted through the bounded Session slots.
+  def operation({:independent_connect, mode} = op) when mode in [:initial, :recover],
+    do: {:ok, op}
+
+  def operation(:reconcile_start), do: {:ok, :reconcile_start}
+
+  def operation({:independent_start, raw})
+      when is_binary(raw) and byte_size(raw) in 1..@max_start_bytes,
+      do: {:ok, {:independent_start, compact(raw)}}
+
+  def operation(:disconnect_independent), do: {:ok, :disconnect_independent}
 
   def operation({:wait, scope} = op) when scope in [:root, :final], do: {:ok, op}
 

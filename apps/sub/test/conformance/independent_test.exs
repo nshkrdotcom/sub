@@ -1,0 +1,140 @@
+defmodule Sub.IndependentTest do
+  use ExUnit.Case, async: true
+  alias Sub.Contract.{Error, Handle, RecoveryAnchor}
+  alias Sub.Core
+
+  @h %Handle{namespace: <<1::128>>, id: <<2::128>>, incarnation: <<3::128>>}
+  @op <<4::128>>
+  @raw ~s({"test":true})
+  @anchor %RecoveryAnchor{
+    path: "/private/00000000000000000000000000000001",
+    handle: @h,
+    operation_id: @op,
+    digest: Base.encode16(:crypto.hash(:sha256, @raw), case: :lower),
+    artifact: String.duplicate("a", 64),
+    bytes: 65536,
+    claim_ms: 10000
+  }
+
+  defp new, do: Core.client(%{handle: @h, anchor: @anchor, lifetime: :independent})
+
+  defp step(s, input, now \\ 0) do
+    Core.client_step(s, input, %{
+      now: now,
+      op_id: @op,
+      monitor_ref: nil,
+      spec_digest: @anchor.digest
+    })
+  end
+
+  defp cmd(s, op, id \\ :call), do: step(s, {:command, id, self(), op, 100})
+  defp hex(b), do: Base.encode16(b, case: :lower)
+
+  defp snapshot(epoch, phase \\ "prepared") do
+    %{
+      "namespace_id" => hex(@h.namespace),
+      "session_id" => hex(@h.id),
+      "incarnation" => hex(@h.incarnation),
+      "attachment_epoch" => Integer.to_string(epoch),
+      "freshness" => "authoritative",
+      "attached" => true,
+      "phase" => phase,
+      "startup_operation" => if(phase == "prepared", do: nil, else: hex(@op)),
+      "event_seq" => 0,
+      "accepted_input" => "0",
+      "written_input" => "0",
+      "stdin_closed" => true,
+      "streams" => %{},
+      "retained_bytes" => 0
+    }
+  end
+
+  defp connected(mode, epoch) do
+    {s, _} = cmd(new(), {:independent_connect, mode})
+    token = s.flight.token
+    {s, _} = step(s, {:completed, token, {:ok, snapshot(epoch), epoch}, :connected})
+    s
+  end
+
+  test "private policy requires finite explicit retention and leaves direct defaults alone" do
+    ctx = %{id: @h.id, owner: self(), cwd: "/tmp", env: %{}, windows: false, transport: :port}
+    assert {:ok, %{lifetime: :terminate_on_vm_exit}, _} = Core.validate("/bin/echo", [], [], ctx)
+
+    assert {:error, %Error{code: :invalid_spec}} =
+             Core.validate("/bin/echo", [], [lifetime: :independent], ctx)
+
+    ctx = Map.put(ctx, :lifetime, :independent)
+    assert {:error, _} = Core.validate("/bin/echo", [], [], ctx)
+
+    opts = [
+      session_id: @h.id,
+      deadline_ms: 5000,
+      drain_timeout_ms: 1000,
+      output: %{bytes: 65536, overflow: :block, retention_ms: 4000}
+    ]
+
+    assert {:ok, %{lifetime: :independent, owner_death: :detach}, _} =
+             Core.validate("/bin/echo", [], opts, ctx)
+
+    assert {:error, _} =
+             Core.validate("/bin/echo", [], Keyword.put(opts, :owner_death, :terminate), ctx)
+  end
+
+  test "recovery never issues START, including a prepared snapshot" do
+    s = connected(:recover, 4)
+    assert s.connection.epoch == 4
+    assert s.start_state == :disabled
+    {s, effects} = cmd(s, {:independent_start, @raw})
+    assert s.flight == nil
+
+    assert [{:finish, :call, {:error, %Error{code: :outcome_unknown, operation_id: @op}}}] =
+             effects
+
+    {s, [{:io, _, {:request, _, :op_status, %{op_id: op}}, _}]} = cmd(s, :reconcile_start)
+    assert op == hex(@op)
+
+    {s, effects} =
+      step(
+        s,
+        {:completed, s.flight.token, {:error, Error.new(:operation_expired, :op_status)},
+         :connected}
+      )
+
+    assert s.start_state == :disabled
+    assert [{:finish, :call, {:error, %Error{code: :outcome_unknown}}}] = effects
+  end
+
+  test "only observed explicit unaccepted busy restores START eligibility" do
+    s = connected(:initial, 1)
+
+    {s, [{:io, token, {:request, _, :start, {:encoded, payload}}, _}]} =
+      cmd(s, {:independent_start, @raw})
+
+    assert JSON.decode!(payload)["op_id"] == hex(@op)
+    assert s.start_state == :uncertain
+    busy = Error.new(:busy, :start, :safe, %{"reason" => "admission_busy_unaccepted"})
+    {s, _} = step(s, {:completed, token, {:error, busy}, :connected})
+    assert s.start_state == :ready
+
+    {s, [{:io, token, {:request, _, :start, {:encoded, ^payload}}, _}]} =
+      cmd(s, {:independent_start, @raw})
+
+    {s, _} = step(s, {:expire, :call, :timeout}, 101)
+    {s, _} = step(s, {:completed, token, {:error, busy}, :connected}, 102)
+    assert s.start_state == :uncertain
+    {s, effects} = cmd(s, {:independent_start, @raw}, :retry)
+    assert s.flight == nil
+    assert [{:finish, :retry, {:error, %Error{code: :outcome_unknown}}}] = effects
+  end
+
+  test "stale generation and epoch cannot update the replacement" do
+    s = connected(:recover, 6)
+    gen = s.connection.generation
+    stale = %{"event_seq" => 0, "tag" => "snapshot", "snapshot" => snapshot(5, "running")}
+    assert {^s, []} = step(s, {:event, gen - 1, 5, stale})
+    assert {^s, []} = step(s, {:down, gen - 1})
+    {s, effects} = step(s, {:event, gen, 5, stale})
+    assert s.connection == nil
+    assert {:close, gen} in effects
+  end
+end

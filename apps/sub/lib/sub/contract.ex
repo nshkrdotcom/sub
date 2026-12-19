@@ -5,6 +5,7 @@ defmodule Sub.Contract do
     deps: [],
     exports: [
       Handle,
+      RecoveryAnchor,
       SpawnSpec,
       Capabilities,
       Error,
