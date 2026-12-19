@@ -1,9 +1,9 @@
 //! OTP executable-port transport. The inner Sub protocol owns validation and receipts.
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{Sink, Stream, StreamExt};
 use std::io;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::codec::LengthDelimitedCodec;
+use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 
 pub const MAX_PACKET: usize = 262_144;
 
@@ -18,15 +18,23 @@ pub fn open() -> io::Result<(
     Ok((packets(input), writer(output)))
 }
 
-fn packets(input: impl AsyncRead + Unpin) -> impl Stream<Item = io::Result<Bytes>> + Unpin {
+fn frame_reader<R: AsyncRead + Unpin>(
+    input: R,
+    limit: usize,
+) -> FramedRead<R, LengthDelimitedCodec> {
     // Keep the prefix buffered until the body arrives. Otherwise EOF immediately
     // after a nonzero length can look like a clean end of stream to the codec.
     LengthDelimitedCodec::builder()
-        .max_frame_length(MAX_PACKET)
+        .max_frame_length(limit)
         .num_skip(0)
         .length_adjustment(4)
         .new_read(input)
-        .map(|item| item.map(|packet| packet.freeze().slice(4..)))
+}
+fn packet_bytes(item: io::Result<BytesMut>) -> io::Result<Bytes> {
+    item.map(|packet| packet.freeze().slice(4..))
+}
+fn packets(input: impl AsyncRead + Unpin) -> impl Stream<Item = io::Result<Bytes>> + Unpin {
+    frame_reader(input, MAX_PACKET).map(packet_bytes)
 }
 
 fn writer(output: impl AsyncWrite + Unpin) -> impl Sink<Bytes, Error = io::Error> + Unpin {
@@ -87,6 +95,7 @@ pub mod bootstrap;
 pub mod lifecycle;
 #[cfg(target_os = "linux")]
 pub mod linux;
+mod local;
 pub mod retention;
 pub mod spec;
 pub mod startup;

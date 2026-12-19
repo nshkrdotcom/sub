@@ -100,7 +100,10 @@ fn main() -> io::Result<()> {
                 .ok_or_else(invalid)?,
         ),
         [
-            "independent-prepare" | "independent-owner" | "independent-inspect",
+            "independent-prepare"
+            | "independent-owner"
+            | "independent-inspect"
+            | "independent-bridge",
             ..,
         ] => sub_native::bootstrap::command(&args),
         _ => Err(invalid()),

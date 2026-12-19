@@ -46,8 +46,8 @@ impl Fixture {
         result
     }
     pub(crate) fn reserve_and_claim(&self) -> io::Result<Reservation> {
-        self.namespace.reserve(&self.anchor)?;
-        self.namespace.claim(&self.anchor)
+        self.namespace.reserve(&self.anchor, &[1; 32], &[2; 32])?;
+        self.namespace.claim(&self.anchor, &[1; 32])
     }
     pub(crate) fn assert_state(&self, phase: &str, locked: bool) -> io::Result<()> {
         let observation = self.namespace.inspect(&self.anchor.ids[1])?;
@@ -81,7 +81,7 @@ fn alternate(f: &Fixture, i: usize) -> Anchor {
 #[test]
 fn bootstrap_anchor_and_exclusion() -> io::Result<()> {
     let f = fixture()?;
-    f.namespace.reserve(&f.anchor)?;
+    f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
     f.assert_state("reserved", false)?;
     for field in 0..4 {
         let mut other = f.anchor.clone();
@@ -91,18 +91,18 @@ fn bootstrap_anchor_and_exclusion() -> io::Result<()> {
             2 => other.digest = "ee".repeat(32),
             _ => other.artifact = "ee".repeat(32),
         }
-        assert!(f.namespace.claim(&other).is_err());
+        assert!(f.namespace.claim(&other, &[1; 32]).is_err());
     }
-    let mut owner = f.namespace.claim(&f.anchor)?;
+    let mut owner = f.namespace.claim(&f.anchor, &[1; 32])?;
     f.assert_state("prepared", true)?;
-    assert!(f.namespace.claim(&f.anchor).is_err());
-    assert!(f.namespace.reserve(&f.anchor).is_err());
+    assert!(f.namespace.claim(&f.anchor, &[1; 32]).is_err());
+    assert!(f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32]).is_err());
     owner.seal()?;
     assert!(owner.seal().is_err());
     f.assert_state("sealed", true)?;
     drop(owner);
     f.assert_state("sealed", false)?;
-    assert!(f.namespace.claim(&f.anchor).is_err());
+    assert!(f.namespace.claim(&f.anchor, &[1; 32]).is_err());
     assert!(f.namespace.reject_unclaimed(&f.anchor).is_err());
     Ok(())
 }
@@ -110,7 +110,7 @@ fn bootstrap_anchor_and_exclusion() -> io::Result<()> {
 #[test]
 fn bootstrap_contested_claim() -> io::Result<()> {
     let f = fixture()?;
-    f.namespace.reserve(&f.anchor)?;
+    f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
     let barrier = Arc::new(Barrier::new(2));
     let handles: Vec<_> = (0..2)
         .map(|_| {
@@ -119,7 +119,7 @@ fn bootstrap_contested_claim() -> io::Result<()> {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                ns.claim(&anchor)
+                ns.claim(&anchor, &[1; 32])
             })
         })
         .collect();
@@ -129,7 +129,7 @@ fn bootstrap_contested_claim() -> io::Result<()> {
     f.assert_state("prepared", true)?;
     drop(results);
     f.assert_state("prepared", false)?;
-    assert!(f.namespace.claim(&f.anchor).is_err());
+    assert!(f.namespace.claim(&f.anchor, &[1; 32]).is_err());
     Ok(())
 }
 
@@ -139,20 +139,25 @@ fn bootstrap_capacity_and_debt() -> io::Result<()> {
     let owner = f.reserve_and_claim()?;
     drop(owner); // witnessed pre-effect state; no future claim of this ID
     let sealed = alternate(&f, 0);
-    f.namespace.reserve(&sealed)?;
-    let mut owner = f.namespace.claim(&sealed)?;
+    f.namespace.reserve(&sealed, &[1; 32], &[2; 32])?;
+    let mut owner = f.namespace.claim(&sealed, &[1; 32])?;
     owner.seal()?;
     drop(owner); // unknown acquisition, must remain charged
     for i in 1..MAX_RESIDENT {
-        f.namespace.reserve(&alternate(&f, i))?;
+        f.namespace.reserve(&alternate(&f, i), &[1; 32], &[2; 32])?;
     }
     f.assert_state("never_started", false)?; // reclaimed during admission
-    assert!(f.namespace.reserve(&alternate(&f, MAX_RESIDENT)).is_err());
-    f.namespace.reject_unclaimed(&alternate(&f, 1))?;
-    f.namespace.reserve(&alternate(&f, MAX_RESIDENT))?;
     assert!(
         f.namespace
-            .reserve(&alternate(&f, MAX_RESIDENT + 1))
+            .reserve(&alternate(&f, MAX_RESIDENT), &[1; 32], &[2; 32])
+            .is_err()
+    );
+    f.namespace.reject_unclaimed(&alternate(&f, 1))?;
+    f.namespace
+        .reserve(&alternate(&f, MAX_RESIDENT), &[1; 32], &[2; 32])?;
+    assert!(
+        f.namespace
+            .reserve(&alternate(&f, MAX_RESIDENT + 1), &[1; 32], &[2; 32])
             .is_err()
     );
     assert_eq!(
@@ -174,16 +179,19 @@ fn bootstrap_bounded_records_and_metadata() -> io::Result<()> {
         publish(
             &dir,
             &Record {
-                schema: 1,
+                schema: 2,
                 profile: "local_vm_independent".into(),
                 containment: containment().into(),
                 anchor: a,
                 phase: Phase::NeverStarted,
                 owner: None,
+                launch_commitment: local::digest(&[1; 32]),
+                credential_digest: local::digest(&[2; 32]),
+                endpoint: None,
             },
         )?;
     }
-    assert!(f.namespace.reserve(&f.anchor).is_err());
+    assert!(f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32]).is_err());
     // The requested ID remains discoverable at the cap; no enumeration is
     // necessary for a known recovery anchor.
     let a = alternate(&f, MAX_RECORDS - 1);
@@ -194,25 +202,37 @@ fn bootstrap_bounded_records_and_metadata() -> io::Result<()> {
 #[test]
 fn bootstrap_rejects_incomplete_swapped_and_oversized_records() -> io::Result<()> {
     let f = fixture()?;
-    f.namespace.reserve(&f.anchor)?;
+    f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
     let other = alternate(&f, 1);
-    f.namespace.reserve(&other)?;
+    f.namespace.reserve(&other, &[1; 32], &[2; 32])?;
     let dir = f.namespace.dir(&f.anchor.ids[1])?;
     let record = dir.join("record");
     let original = fs::read(&record)?;
     fs::copy(f.namespace.dir(&other.ids[1])?.join("record"), &record)?;
     assert!(f.namespace.inspect(&f.anchor.ids[1]).is_err());
-    assert!(f.namespace.reserve(&alternate(&f, 2)).is_err());
+    assert!(
+        f.namespace
+            .reserve(&alternate(&f, 2), &[1; 32], &[2; 32])
+            .is_err()
+    );
     fs::write(&record, vec![b'x'; MAX_RECORD as usize + 1])?;
     assert!(f.namespace.inspect(&f.anchor.ids[1]).is_err());
     fs::write(&record, &original)?;
     open_file(&dir.join("next"), false, true, true)?;
     assert!(f.namespace.inspect(&f.anchor.ids[1]).is_err());
-    assert!(f.namespace.reserve(&alternate(&f, 2)).is_err());
+    assert!(
+        f.namespace
+            .reserve(&alternate(&f, 2), &[1; 32], &[2; 32])
+            .is_err()
+    );
     fs::remove_file(dir.join("next"))?;
     fs::remove_file(dir.join("life"))?;
     assert!(f.namespace.inspect(&f.anchor.ids[1]).is_err());
-    assert!(f.namespace.reserve(&alternate(&f, 2)).is_err());
+    assert!(
+        f.namespace
+            .reserve(&alternate(&f, 2), &[1; 32], &[2; 32])
+            .is_err()
+    );
     Ok(())
 }
 
@@ -232,7 +252,35 @@ fn bootstrap_rejects_insecure_namespace() -> io::Result<()> {
         assert!(Namespace::open(&link, &link_id).is_err());
         // A symlink in a trusted namespace is not followed either.
         std::os::unix::fs::symlink(&path, f.namespace.root.join("admission.lock"))?;
-        assert!(f.namespace.reserve(&f.anchor).is_err());
+        assert!(f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32]).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn bootstrap_claim_requires_inherited_launch_proof() -> io::Result<()> {
+    let f = fixture()?;
+    f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
+    assert!(f.namespace.claim(&f.anchor, &[2; 32]).is_err());
+    f.assert_state("reserved", false)?;
+    let owner = f.namespace.claim(&f.anchor, &[1; 32])?;
+    assert!(f.namespace.claim(&f.anchor, &[1; 32]).is_err());
+    drop(owner);
+    assert!(f.namespace.claim(&f.anchor, &[1; 32]).is_err());
+    Ok(())
+}
+
+#[test]
+fn bootstrap_byte_limit_below_resident_limit() -> io::Result<()> {
+    let f = fixture()?;
+    f.namespace
+        .reserve_with_byte_limit(&f.anchor, &[1; 32], &[2; 32], 98_304)?;
+    let other = alternate(&f, 1);
+    assert!(
+        f.namespace
+            .reserve_with_byte_limit(&other, &[1; 32], &[2; 32], 98_304)
+            .is_err()
+    );
+    assert!(!f.namespace.root.join(&other.ids[1]).exists());
     Ok(())
 }

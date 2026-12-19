@@ -191,13 +191,18 @@ pub(super) fn child_pid(child: &Child) -> io::Result<u32> {
         Ok(pid)
     }
 }
-pub(super) fn spawn(exe: &Path, dir: &Path, args: &[String]) -> io::Result<Child> {
+pub(super) fn spawn(
+    exe: &Path,
+    dir: &Path,
+    args: &[String],
+    reader: io::PipeReader,
+) -> io::Result<Child> {
     let mut command = Command::new(exe);
     command
         .args(args)
         .current_dir(dir)
         .env_clear()
-        .stdin(File::open("NUL")?)
+        .stdin(File::from(OwnedHandle::from(reader)))
         .stdout(OpenOptions::new().write(true).open("NUL")?)
         .stderr(OpenOptions::new().write(true).open("NUL")?);
     if let Some(root) = std::env::var_os("SystemRoot") {
@@ -208,7 +213,7 @@ pub(super) fn spawn(exe: &Path, dir: &Path, args: &[String]) -> io::Result<Child
             | CreationFlags::DETACHED_PROCESS
             | CreationFlags::NEW_PROCESS_GROUP,
     ))?;
-    // windows-spawn transfers only the three NUL handles. A failed residual
+    // windows-spawn transfers only bootstrap stdin and the two NUL handles. A failed residual
     // membership query or positive membership drops the suspended child;
     // the library terminates it, and it never gets to claim a reservation.
     if let Err(error) = outside_jobs(suspended.as_handle().as_raw_handle()) {
@@ -287,5 +292,25 @@ pub(super) fn create_test_root(path: &Path, private: bool) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
+    Ok(())
+}
+
+pub(super) fn endpoint(_dir: &Path, commitment: &str) -> io::Result<String> {
+    Ok(format!(r"\\.\pipe\sub-local-{commitment}"))
+}
+pub(super) fn check_socket(_path: &Path) -> io::Result<()> {
+    Err(denied("unexpected socket entry on Windows"))
+}
+pub(super) fn bootstrap_reader() -> io::Result<File> {
+    // SAFETY: this internal command is the sole user of inherited stdin.
+    // The stdio wrapper does not own the handle. Transfer once, never reuse it.
+    let raw = io::stdin().as_raw_handle();
+    if raw.is_null() || raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return Err(invalid("missing bootstrap handle"));
+    }
+    Ok(unsafe { File::from_raw_handle(raw) })
+}
+
+pub(super) fn retire_stale_endpoint(_dir: &Path) -> io::Result<()> {
     Ok(())
 }

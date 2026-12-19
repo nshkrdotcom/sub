@@ -546,6 +546,15 @@ struct Queued {
     bytes: Bytes,
     ticket: Option<Delivery>,
 }
+#[derive(Debug)]
+pub(crate) struct OutboxFull;
+impl std::fmt::Display for OutboxFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("bounded transport queue saturated")
+    }
+}
+impl std::error::Error for OutboxFull {}
+
 pub(crate) struct Outbox {
     queue: VecDeque<Queued>,
     flight: Option<(usize, Option<Delivery>)>,
@@ -565,7 +574,7 @@ impl Outbox {
         if self.bytes + bytes.len() > OUT_LIMIT
             || self.queue.len() + self.flight.is_some() as usize >= OUT_FRAMES
         {
-            return Err(io::Error::other("bounded transport queue saturated"));
+            return Err(io::Error::other(OutboxFull));
         }
         self.bytes += bytes.len();
         self.queue.push_back(Queued { bytes, ticket });

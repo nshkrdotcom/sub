@@ -66,6 +66,28 @@ fn main() -> io::Result<()> {
         std::thread::sleep(Duration::from_secs(20));
         return Ok(());
     }
+    if mode == "dialogue" {
+        // Two exact binary exchanges with a positive half-close witness.
+        // Each progress line follows both flushed outputs, not just acceptance.
+        for stage in 1..=2 {
+            let mut data = [0; 256];
+            io::stdin().read_exact(&mut data)?;
+            io::stdout().write_all(&data)?;
+            io::stdout().flush()?;
+            io::stderr().write_all(&data)?;
+            io::stderr().flush()?;
+            let mut progress = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(format!("{marker}.progress"))?;
+            writeln!(progress, "{stage}")?;
+            progress.flush()?;
+        }
+        if io::stdin().read(&mut [0])? != 0 {
+            return Err(io::Error::other("unexpected input after two exchanges"));
+        }
+        std::process::exit(42);
+    }
     if mode == "echo" {
         let mut data = Vec::new();
         io::stdin().take(128 * 1024).read_to_end(&mut data)?;

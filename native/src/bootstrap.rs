@@ -1,6 +1,6 @@
 //! Local independent preparation. A descriptor is a discovery fact, not a
-//! credential or a process-control capability. No listener exists in C2.
-use crate::{startup::vm_identity, wire::fixed_hex};
+//! credential or a process-control capability. Private IPC is admitted separately.
+use crate::{local, startup::vm_identity, wire::fixed_hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -46,7 +46,7 @@ pub(crate) struct Anchor {
     pub(crate) digest: String,
     pub(crate) bytes: u64,
     pub(crate) claim_ms: u64,
-    artifact: String,
+    pub(crate) artifact: String,
 }
 impl Anchor {
     fn validate(&self) -> io::Result<()> {
@@ -107,16 +107,21 @@ struct Record {
     anchor: Anchor,
     phase: Phase,
     owner: Option<Witness>,
+    launch_commitment: String,
+    credential_digest: String,
+    endpoint: Option<String>,
 }
 impl Record {
     fn validate(&self, namespace: &str, session: &str) -> io::Result<()> {
         self.anchor.validate()?;
-        if self.schema != 1
+        if self.schema != 2
+            || !fixed_hex(&self.launch_commitment, 32)
+            || !fixed_hex(&self.credential_digest, 32)
             || self.profile != "local_vm_independent"
             || self.containment != containment()
             || self.anchor.ids[0] != namespace
             || self.anchor.ids[1] != session
-            || (self.phase == Phase::Reserved && self.owner.is_some())
+            || (self.phase == Phase::Reserved && (self.owner.is_some() || self.endpoint.is_some()))
             || (matches!(self.phase, Phase::Prepared | Phase::Sealed | Phase::Settled)
                 && self.owner.is_none())
             || self
@@ -167,7 +172,14 @@ fn read_record(dir: &Path, ns: &str, sid: &str) -> io::Result<Record> {
     for item in fs::read_dir(dir)? {
         entries += 1;
         let item = item?;
-        if entries > 2 || !matches!(item.file_name().to_str(), Some("record" | "life")) {
+        let name = item.file_name();
+        if name == "socket" && cfg!(target_os = "linux") {
+            if let Err(e) = platform::check_socket(&item.path())
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+        } else if entries > 4 || !matches!(name.to_str(), Some("record" | "life" | "credential")) {
             return Err(invalid("interrupted or unexpected reservation metadata"));
         }
     }
@@ -179,6 +191,11 @@ fn read_record(dir: &Path, ns: &str, sid: &str) -> io::Result<Record> {
     }
     let value: Record = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     value.validate(ns, sid)?;
+    if let Some(endpoint) = &value.endpoint
+        && *endpoint != platform::endpoint(dir, &value.launch_commitment)?
+    {
+        return Err(invalid("invalid endpoint identity"));
+    }
     Ok(value)
 }
 fn publish(dir: &Path, record: &Record) -> io::Result<()> {
@@ -238,11 +255,21 @@ impl Namespace {
         platform::check_directory(&path)?;
         Ok(path)
     }
-    fn reserve(&self, anchor: &Anchor) -> io::Result<()> {
+    fn reserve(&self, anchor: &Anchor, launch: &[u8; 32], key: &[u8; 32]) -> io::Result<()> {
+        self.reserve_with_byte_limit(anchor, launch, key, MAX_BYTES)
+    }
+    fn reserve_with_byte_limit(
+        &self,
+        anchor: &Anchor,
+        launch: &[u8; 32],
+        key: &[u8; 32],
+        byte_limit: u64,
+    ) -> io::Result<()> {
         anchor.validate()?;
         if anchor.ids[0] != self.id {
             return Err(invalid("namespace mismatch"));
         }
+        let commitment = local::digest(launch);
         let _guard = self.guard()?;
         let mut records = 0;
         let mut resident = 0;
@@ -270,6 +297,10 @@ impl Namespace {
             let mut record = read_record(&dir, &self.id, sid)?;
             let life = open_file(&dir.join("life"), false, false, true)?;
             let vacant = lock(&life)?;
+            if vacant && record.phase != Phase::Reserved {
+                platform::retire_stale_endpoint(&dir)?;
+                remove_credential(&dir, &record)?;
+            }
             // A well-formed PREPARED with no lifetime holder can never have
             // acquired a root: every START must first publish SEALED. The
             // record is never claimable again. RESERVED and SEALED are debt.
@@ -287,7 +318,7 @@ impl Namespace {
         if resident >= MAX_RESIDENT
             || bytes
                 .checked_add(anchor.bytes)
-                .is_none_or(|n| n > MAX_BYTES)
+                .is_none_or(|n| n > byte_limit)
         {
             return Err(busy("namespace resident or retained-byte limit"));
         }
@@ -296,15 +327,22 @@ impl Namespace {
         // Any interruption from here leaves either a sealed record or an
         // incomplete directory that blocks new admission. Never overwrite it.
         open_file(&dir.join("life"), false, true, true)?;
+        let mut credential = open_file(&dir.join("credential"), false, true, true)?;
+        credential.write_all(key)?;
+        credential.sync_all()?;
+        drop(credential);
         publish(
             &dir,
             &Record {
-                schema: 1,
+                schema: 2,
                 profile: "local_vm_independent".into(),
                 containment: containment().into(),
                 anchor: anchor.clone(),
                 phase: Phase::Reserved,
                 owner: None,
+                launch_commitment: commitment,
+                credential_digest: local::digest(key),
+                endpoint: None,
             },
         )?;
         platform::sync_directory(&self.root)
@@ -318,7 +356,8 @@ impl Namespace {
             return Err(invalid("cannot prove unclaimed reservation"));
         }
         record.phase = Phase::NeverStarted;
-        publish(&dir, &record)
+        publish(&dir, &record)?;
+        remove_credential(&dir, &record)
     }
     fn inspect(&self, sid: &str) -> io::Result<Observation> {
         let _guard = self.guard()?;
@@ -330,17 +369,21 @@ impl Namespace {
             lifetime_locked: !lock(&life)?,
         })
     }
-    fn claim(&self, anchor: &Anchor) -> io::Result<Reservation> {
+    fn claim(&self, anchor: &Anchor, launch: &[u8; 32]) -> io::Result<Reservation> {
         let _guard = self.guard()?;
         let dir = self.dir(&anchor.ids[1])?;
         let mut record = read_record(&dir, &self.id, &anchor.ids[1])?;
-        if record.anchor != *anchor || record.phase != Phase::Reserved {
-            return Err(invalid("reservation cannot be claimed"));
+        if record.anchor != *anchor
+            || record.phase != Phase::Reserved
+            || record.launch_commitment != local::digest(launch)
+        {
+            return Err(denied("reservation cannot be claimed"));
         }
         let life = open_file(&dir.join("life"), false, false, true)?;
         if !lock(&life)? {
             return Err(busy("reservation already owned"));
         }
+        let key = credential(&dir, &record)?;
         let claim_at = Deadline::now() + Duration::from_millis(anchor.claim_ms);
         record.owner = Some(Witness {
             pid: std::process::id(),
@@ -354,6 +397,7 @@ impl Namespace {
             record,
             claim_at,
             acquisition_entered: false,
+            key,
             _life: life,
         })
     }
@@ -365,11 +409,42 @@ pub(crate) struct Reservation {
     record: Record,
     claim_at: Deadline,
     acquisition_entered: bool,
+    key: [u8; 32],
     _life: File,
 }
 impl Reservation {
     pub(crate) fn anchor(&self) -> &Anchor {
         &self.record.anchor
+    }
+    // Publish only a bound, usable endpoint, under the same layout guard as
+    // admission. A crash before publication cannot authorize workload effects.
+    pub(crate) fn listen(&mut self) -> io::Result<(local::Listener, local::Authority)> {
+        let _guard = self.namespace.guard()?;
+        if self.record.phase != Phase::Prepared
+            || self.record.endpoint.is_some()
+            || Deadline::now() >= self.claim_at
+            || read_record(&self.dir, &self.namespace.id, &self.record.anchor.ids[1])?
+                != self.record
+        {
+            return Err(invalid("invalid endpoint preparation"));
+        }
+        let endpoint = platform::endpoint(&self.dir, &self.record.launch_commitment)?;
+        let listener = local::Listener::bind(&endpoint, &self.dir)?;
+        let mut record = self.record.clone();
+        record.endpoint = Some(endpoint);
+        publish(&self.dir, &record)?;
+        self.record = record;
+        Ok((
+            listener,
+            local::Authority::new(self.record.anchor.clone(), self.key),
+        ))
+    }
+    pub(crate) fn retire_credentials(&self) -> io::Result<()> {
+        let _guard = self.namespace.guard()?;
+        if read_record(&self.dir, &self.namespace.id, &self.record.anchor.ids[1])? != self.record {
+            return Err(invalid("reservation changed outside owner"));
+        }
+        remove_credential(&self.dir, &self.record)
     }
     pub(crate) fn claim_at(&self) -> Option<Deadline> {
         (self.record.phase == Phase::Prepared).then_some(self.claim_at)
@@ -428,6 +503,32 @@ impl Reservation {
     }
 }
 
+fn credential(dir: &Path, record: &Record) -> io::Result<[u8; 32]> {
+    let file = open_file(&dir.join("credential"), false, false, false)?;
+    let mut bytes = Vec::with_capacity(33);
+    file.take(33).read_to_end(&mut bytes)?;
+    let key: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| denied("invalid credential length"))?;
+    if local::digest(&key) != record.credential_digest {
+        return Err(denied("credential binding mismatch"));
+    }
+    Ok(key)
+}
+
+fn remove_credential(dir: &Path, record: &Record) -> io::Result<()> {
+    match credential(dir, record) {
+        Ok(_) => fs::remove_file(dir.join("credential")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn check_rendezvous_dir(dir: &Path) -> io::Result<()> {
+    platform::check_directory(dir)
+}
+
 fn artifact(exe: &Path) -> io::Result<String> {
     let mut file = File::open(exe)?.take(128 * 1024 * 1024 + 1);
     let mut hash = Sha256::new();
@@ -450,11 +551,17 @@ fn artifact(exe: &Path) -> io::Result<String> {
 // The self-launcher reserves before spawning, never holds the structural
 // lock across spawn or waits, and never retries an ambiguous launch.
 fn prepare(ns: &Namespace, anchor: &Anchor, exe: &Path, args: &[String]) -> io::Result<()> {
-    ns.reserve(anchor)?;
+    let launch = local::random()?;
+    let key = local::random()?;
+    platform::endpoint(&ns.root.join(&anchor.ids[1]), &local::digest(&launch))?;
+    ns.reserve(anchor, &launch, &key)?;
+    let (reader, mut writer) = io::pipe()?;
     // A failed native spawn is not an observed child exit. Retain RESERVED
     // debt on errors, including uncertain rollback. The identity cannot be
     // silently recycled or retried. A witnessed exit below can release it.
-    let mut child = platform::spawn(exe, &ns.root, args)?;
+    let mut child = platform::spawn(exe, &ns.root, args, reader)?;
+    writer.write_all(&launch)?;
+    drop(writer);
     let pid = platform::child_pid(&child)?;
     let end = Instant::now() + LAUNCH_WAIT;
     loop {
@@ -462,6 +569,7 @@ fn prepare(ns: &Namespace, anchor: &Anchor, exe: &Path, args: &[String]) -> io::
             Ok(obs)
                 if obs.record.anchor == *anchor
                     && obs.record.phase == Phase::Prepared
+                    && obs.record.endpoint.is_some()
                     && obs.lifetime_locked
                     && obs.record.owner.as_ref().is_some_and(|w| {
                         w.pid == pid && vm_identity(pid).is_ok_and(|id| id == w.identity)
@@ -504,14 +612,52 @@ fn receipt(observation: &Observation) -> io::Result<()> {
     out.flush()
 }
 
-/// Private engineering CLI. No authorization or endpoint, no executable spec,
-/// no workload command. It is not exposed by the Elixir package.
+// The launch proof is never persisted or passed in argv. Bound the read even
+// for a manually invoked internal command with an open but silent stdin.
+fn launch_proof() -> io::Result<[u8; 32]> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _reader = std::thread::Builder::new().spawn(move || {
+        let result = (|| {
+            let mut input = platform::bootstrap_reader()?;
+            let mut proof = [0; 32];
+            input.read_exact(&mut proof)?;
+            let mut trailing = [0];
+            if input.read(&mut trailing)? != 0 {
+                return Err(invalid("invalid launch proof"));
+            }
+            Ok(proof)
+        })();
+        let _ = tx.send(result);
+    })?;
+    rx.recv_timeout(LAUNCH_WAIT)
+        .map_err(|_| io::ErrorKind::TimedOut)?
+}
+
+/// Private engineering CLI, not an Elixir capability or public interface.
 #[doc(hidden)]
 pub fn command(args: &[String]) -> io::Result<()> {
     match args {
         [mode, path, ns, sid] if mode == "independent-inspect" => {
             let namespace = Namespace::open(Path::new(path), ns)?;
             receipt(&namespace.inspect(sid)?)
+        }
+        #[cfg(windows)]
+        [mode, path, ns, sid] if mode == "independent-bridge" => {
+            let namespace = Namespace::open(Path::new(path), ns)?;
+            let obs = namespace.inspect(sid)?;
+            if !obs.lifetime_locked
+                || obs.record.anchor.artifact != artifact(&std::env::current_exe()?)?
+            {
+                return Err(denied("bridge owner unavailable or build mismatch"));
+            }
+            let endpoint = obs
+                .record
+                .endpoint
+                .ok_or_else(|| invalid("endpoint not published"))?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(local::bridge(&endpoint))
         }
         [mode, path, rest @ ..]
             if matches!(mode.as_str(), "independent-prepare" | "independent-owner") =>
@@ -526,11 +672,12 @@ pub fn command(args: &[String]) -> io::Result<()> {
                 prepare(&ns, &anchor, &exe, &child_args)
             } else {
                 platform::check_owner_placement()?;
+                let proof = launch_proof()?;
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
                     .block_on(async {
-                        let reservation = ns.claim(&anchor)?;
+                        let reservation = ns.claim(&anchor, &proof)?;
                         crate::startup::prepared(reservation).await
                     })
             }

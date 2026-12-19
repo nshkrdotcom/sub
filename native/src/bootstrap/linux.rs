@@ -75,13 +75,18 @@ pub(super) fn check_owner_placement() -> io::Result<()> {
 pub(super) fn child_pid(child: &Child) -> io::Result<u32> {
     Ok(child.id())
 }
-pub(super) fn spawn(exe: &Path, dir: &Path, args: &[String]) -> io::Result<Child> {
+pub(super) fn spawn(
+    exe: &Path,
+    dir: &Path,
+    args: &[String],
+    reader: io::PipeReader,
+) -> io::Result<Child> {
     let mut command = Command::new(exe);
     command
         .args(args)
         .current_dir(dir)
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(Stdio::from(reader))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // SAFETY: no allocation/locks between fork and exec. Mark all unrelated
@@ -116,4 +121,39 @@ pub(super) fn create_test_root(path: &Path, private: bool) -> io::Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+pub(super) fn endpoint(dir: &Path, _commitment: &str) -> io::Result<String> {
+    let path = dir.join("socket");
+    let text = path.to_str().ok_or_else(|| invalid("non-UTF8 endpoint"))?;
+    if text.len() >= 108 {
+        return Err(invalid("local socket path too long"));
+    }
+    Ok(text.into())
+}
+pub(super) fn check_socket(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let m = fs::symlink_metadata(path)?;
+    if !m.file_type().is_socket()
+        || m.uid() != process::geteuid().as_raw()
+        || m.mode() & 0o7777 != 0o600
+    {
+        return Err(denied("invalid rendezvous socket"));
+    }
+    Ok(())
+}
+pub(super) fn bootstrap_reader() -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: this internal command is the only reader of inherited stdin;
+    // transfer it once, close on completion, never use std::stdin afterwards.
+    Ok(unsafe { File::from_raw_fd(0) })
+}
+
+pub(super) fn retire_stale_endpoint(dir: &Path) -> io::Result<()> {
+    let path = dir.join("socket");
+    match check_socket(&path) {
+        Ok(()) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }

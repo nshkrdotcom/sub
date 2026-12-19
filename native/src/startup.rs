@@ -7,7 +7,7 @@ use crate::{
     bootstrap::{NEGATIVE_TTL, Reservation},
     lifecycle::{Cleanup, CleanupState, Grace, Population},
     spec::{Spec, Start},
-    streaming::{Outbox, Pipes, Progress, packet, reply},
+    streaming::{Outbox, OutboxFull, Pipes, Progress, packet, reply},
     wire::*,
 };
 use bytes::Bytes;
@@ -21,6 +21,7 @@ use std::{
     fs::File,
     future::{pending, poll_fn},
     io,
+    ops::AsyncFnOnce,
     path::Path,
     pin::pin,
     process::ExitStatus,
@@ -36,6 +37,7 @@ pub use crate::windows::vm_identity;
 
 const IO_LIMIT: Duration = Duration::from_secs(10);
 const CLEANUP_LIMIT: Duration = Duration::from_secs(5);
+const ACQUISITION_LIMIT: Duration = Duration::from_secs(5);
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -122,6 +124,10 @@ struct Owner {
     // Once sealed, no later request can acquire another root, including failure.
     sealed: bool,
     intent: Option<(String, String)>,
+    // Move the verified spec into the owner at admission; acquisition cannot
+    // accept a second, freely supplied Spec. No extra spec clone on direct.
+    admitted_spec: Option<Spec>,
+    acquisition_at: Option<Instant>,
     root: Option<Root>,
     pipes: Option<Pipes>,
     stop_reason: Option<&'static str>,
@@ -191,6 +197,8 @@ impl Owner {
     // Keep the sealed reservation on ambiguous failure. Reconcile any root
     // we actually acquired through the original owner cleanup machinery.
     fn independent_acquisition_failed(&mut self, launch_attempted: bool) -> io::Result<()> {
+        self.admitted_spec = None;
+        self.acquisition_at = None;
         if let Some(reservation) = &mut self.reservation {
             self.failure = Some((
                 "spawn_failed",
@@ -236,11 +244,15 @@ impl Owner {
     }
     // Invalidate delivery rights even if the connection future was dropped
     // or a prepared ticket never reached the queue. No queue walk is needed.
-    fn retire_attachment(&mut self) {
+    fn retire_attachment(&mut self, expected_epoch: u64) -> bool {
+        if !self.attached || self.epoch != expected_epoch {
+            return false;
+        }
         self.attached = false;
         if let Some(pipes) = &mut self.pipes {
             pipes.retire_attachment();
         }
+        true
     }
     fn check_attachment<I, O>(&self, attachment: &Attachment<I, O>) -> io::Result<()> {
         if !self.attached || attachment.epoch != self.epoch {
@@ -255,34 +267,49 @@ impl Owner {
         }
         Ok(())
     }
-    fn register(&mut self, start: &Start) -> io::Result<bool> {
+    fn admits(&self, start: &Start) -> bool {
+        self.reservation.as_ref().is_none_or(|reservation| {
+            let anchor = reservation.anchor();
+            anchor.operation == start.op_id
+                && anchor.digest == start.spec_digest
+                && anchor.bytes == start.spec.output_bytes
+                && start.spec.overflow == "block"
+                && start.spec.deadline_ms.is_some_and(|ms| ms <= 86_400_000)
+                && start.spec.retention_ms <= 60_000
+                && start.spec.required_capabilities.is_empty()
+                && supported(&start.spec)
+        })
+    }
+    fn register(&mut self, start: Start) -> io::Result<bool> {
         if self.sealed {
             return Ok(false);
         }
+        if !self.admits(&start) {
+            return Err(invalid());
+        }
         if let Some(reservation) = &mut self.reservation {
-            let anchor = reservation.anchor();
-            // An independent admission binds the original operation and raw
-            // digest, resource reservation and supported immutable profile.
-            if anchor.operation != start.op_id
-                || anchor.digest != start.spec_digest
-                || anchor.bytes != start.spec.output_bytes
-                || start.spec.overflow != "block"
-                || start.spec.deadline_ms.is_none_or(|ms| ms > 86_400_000)
-                || start.spec.retention_ms > 60_000
-                || !start.spec.required_capabilities.is_empty()
-                || !supported(&start.spec)
-            {
-                return Err(invalid());
-            }
-            // Publish the conservative charge BEFORE any workload effect.
+            // Seal before acquisition. If a future is abandoned after seal,
+            // the same reactor has an absolute reconciliation wake source.
             reservation.seal()?;
+            self.acquisition_at = Some(Instant::now() + ACQUISITION_LIMIT);
         }
         self.sealed = true;
-        self.intent = Some((start.op_id.clone(), start.spec_digest.clone()));
+        self.intent = Some((start.op_id, start.spec_digest));
+        self.admitted_spec = Some(start.spec);
         self.sequence += 1;
         Ok(true)
     }
+    fn expire_acquisition(&mut self) -> io::Result<()> {
+        let entered = self
+            .reservation
+            .as_ref()
+            .ok_or_else(invalid)?
+            .acquisition_entered();
+        self.independent_acquisition_failed(entered)
+    }
     fn abort(&mut self) -> io::Result<()> {
+        self.admitted_spec = None;
+        self.acquisition_at = None;
         if let Some(reservation) = &mut self.reservation {
             // No cancellation can turn an ambiguous failed launch into
             // a negative receipt. Acquisition is owned, never retried.
@@ -301,7 +328,17 @@ impl Owner {
         self.sequence += 1;
         Ok(())
     }
-    async fn acquire(&mut self, spec: &Spec) -> io::Result<()> {
+    async fn acquire(&mut self) -> io::Result<()> {
+        self.acquire_with(Pipes::prepare).await
+    }
+    async fn acquire_with(
+        &mut self,
+        prepare: impl AsyncFnOnce(&Spec) -> io::Result<(Pipes, [File; 3])>,
+    ) -> io::Result<()> {
+        // This is the only path from admitted spec to native launch. Direct
+        // still races its outer VM witness; independent acquisition is never
+        // raced against the attachment. The seal has a separate fallback timer.
+        let spec = self.admitted_spec.take().ok_or_else(invalid)?;
         if let Some(reservation) = &mut self.reservation {
             if !self.sealed
                 || self.intent.is_none()
@@ -313,14 +350,34 @@ impl Owner {
             reservation.enter_acquisition()?;
         }
         let mut launch_attempted = false;
-        let result = self.acquire_inner(spec, &mut launch_attempted).await;
+        let result = self
+            .acquire_inner(&spec, &mut launch_attempted, prepare)
+            .await;
+        self.acquisition_at = None;
         if result.is_err() && self.reservation.is_some() {
-            self.independent_acquisition_failed(launch_attempted)?;
+            // A recorded acquisition failure is a normal START outcome; a
+            // failed reservation transition is fatal, not a peer disconnect.
+            return self.independent_acquisition_failed(launch_attempted);
         }
         result
     }
-    async fn acquire_inner(&mut self, spec: &Spec, launch_attempted: &mut bool) -> io::Result<()> {
-        let (pipes, stdio) = Pipes::prepare(spec).await?;
+    async fn acquire_inner(
+        &mut self,
+        spec: &Spec,
+        launch_attempted: &mut bool,
+        prepare: impl AsyncFnOnce(&Spec) -> io::Result<(Pipes, [File; 3])>,
+    ) -> io::Result<()> {
+        let (pipes, stdio) = if let Some(at) = self.acquisition_at {
+            if Instant::now() >= at {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            tokio::time::timeout_at(at, prepare(spec)).await??
+        } else {
+            prepare(spec).await?
+        };
+        if self.acquisition_at.is_some_and(|at| Instant::now() >= at) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let now = Instant::now();
         let deadline = spec
             .deadline_ms
@@ -532,11 +589,16 @@ impl Owner {
     fn profile_capabilities(&self) -> Value {
         let mut value = capabilities();
         if self.reservation.is_some() {
-            // Private bootstrap has no usable controller connection yet.
-            value["transport"] = json!("none");
-            value["supported"] = json!(false);
+            // Private engineering profile; public probe remains direct-only.
+            value["transport"] = json!(if cfg!(windows) {
+                "local_pipe"
+            } else {
+                "local_socket"
+            });
+            value["supported"] = json!(true);
             value["vm_death_watch"] = json!(false);
-            value["limitations"] = json!(["independent_bootstrap_only"]);
+            value["limitations"] =
+                json!(["private_local_independent", "trusted_principal", "ram_only"]);
         }
         value
     }
@@ -659,6 +721,7 @@ enum Next {
     Root(io::Result<ExitStatus>),
     Expired,
     ClaimExpired,
+    AcquisitionExpired,
     Deadline,
     Grace,
     Cleanup,
@@ -679,7 +742,8 @@ where
 {
     let observed = owner.status.is_some() || owner.root_wait_failed;
     let claim_at = owner.claim_at();
-    let mut expiration = pin!(timer(claim_at.or(owner.expires)));
+    let acquisition_at = owner.acquisition_at;
+    let mut expiration = pin!(timer(claim_at.or(acquisition_at).or(owner.expires)));
     let deadline_at = owner.deadline.into_iter().chain(owner.idle_at).min();
     let mut deadline = pin!(timer(deadline_at));
     let mut grace = pin!(timer(owner.grace.as_ref().map(Grace::at)));
@@ -700,6 +764,8 @@ where
         if expiration.as_mut().poll(cx).is_ready() {
             return Poll::Ready(if claim_at.is_some() {
                 Next::ClaimExpired
+            } else if acquisition_at.is_some() {
+                Next::AcquisitionExpired
             } else {
                 Next::Expired
             });
@@ -740,6 +806,31 @@ where
     .await
 }
 
+#[derive(Debug)]
+enum DriveError {
+    Peer(io::Error),
+    Owner(io::Error),
+}
+impl From<io::Error> for DriveError {
+    fn from(error: io::Error) -> Self {
+        if error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<OutboxFull>())
+        {
+            Self::Peer(error)
+        } else {
+            Self::Owner(error)
+        }
+    }
+}
+impl From<DriveError> for io::Error {
+    fn from(error: DriveError) -> Self {
+        match error {
+            DriveError::Peer(e) | DriveError::Owner(e) => e,
+        }
+    }
+}
+
 enum Step {
     Progress,
     Command(Frame),
@@ -752,16 +843,16 @@ enum Step {
 async fn step<I, O>(
     owner: &mut Owner,
     mut attachment: Option<&mut Attachment<I, O>>,
-) -> io::Result<Step>
+) -> Result<Step, DriveError>
 where
     I: Stream<Item = io::Result<Bytes>> + Unpin,
     O: Sink<Bytes, Error = io::Error> + Unpin,
 {
     tokio::task::consume_budget().await;
     if let Some(a) = &attachment {
-        owner.check_attachment(a)?;
+        owner.check_attachment(a).map_err(DriveError::Peer)?;
     } else if owner.attached {
-        return Err(invalid());
+        return Err(invalid().into());
     }
     let was_final = owner.final_result.is_some();
     owner.finalize();
@@ -805,9 +896,21 @@ where
             return Ok(Step::Command(f));
         }
     }
-    match next(owner, attachment.as_deref_mut()).await {
+    let ready = next(owner, attachment.as_deref_mut()).await;
+    apply_next(owner, attachment, ready)
+}
+
+// Error origin is preserved where an observation enters the owner, rather
+// than inferred from io::ErrorKind by the independent adapter.
+fn apply_next<I, O>(
+    owner: &mut Owner,
+    mut attachment: Option<&mut Attachment<I, O>>,
+    ready: Next,
+) -> Result<Step, DriveError> {
+    match ready {
         Next::Expired => return Ok(Step::Expired),
         Next::ClaimExpired => owner.expire_claim()?,
+        Next::AcquisitionExpired => owner.expire_acquisition()?,
         Next::Root(status) => {
             match status {
                 Ok(status) => owner.observe(status),
@@ -825,7 +928,9 @@ where
         Next::Grace => owner.advance_grace(),
         Next::Cleanup => owner.probe_cleanup(),
         Next::Sent(result) => {
-            if let Some(ticket) = result? {
+            let a = attachment.as_ref().ok_or_else(invalid)?;
+            owner.check_attachment(a).map_err(DriveError::Peer)?;
+            if let Some(ticket) = result.map_err(DriveError::Peer)? {
                 owner.pipes.as_mut().ok_or_else(invalid)?.settle(ticket)?;
             }
         }
@@ -834,7 +939,7 @@ where
                 a.favor_pipe = false;
             }
             owner.sequence += 1;
-            match result? {
+            match result.map_err(DriveError::Owner)? {
                 Progress::Activity => owner.activity(),
                 Progress::Changed => {}
                 Progress::Quota | Progress::Failed if owner.status.is_some() => {}
@@ -846,8 +951,8 @@ where
             }
         }
         Next::Input(bytes) => {
-            return match bytes? {
-                Some(b) => Ok(Step::Command(Frame::decode(b)?)),
+            return match bytes.map_err(DriveError::Peer)? {
+                Some(b) => Ok(Step::Command(Frame::decode(b).map_err(DriveError::Peer)?)),
                 None => Ok(Step::Closed),
             };
         }
@@ -858,13 +963,13 @@ where
 }
 
 // Admit a command only through the owner's current epoch. A fresh START
-// returns the sealed intent to the bootstrap adapter for acquisition.
+// leaves the actual verified intent in the owner for acquisition.
 fn dispatch<I, O>(
     owner: &mut Owner,
     attachment: &mut Attachment<I, O>,
     f: &Frame,
-) -> io::Result<Option<Start>> {
-    owner.check_order(attachment, f)?;
+) -> Result<Option<()>, DriveError> {
+    owner.check_order(attachment, f).map_err(DriveError::Peer)?;
     attachment.last = f.request;
     attachment.favor_pipe = true;
     let terminal_confirmed =
@@ -883,9 +988,12 @@ fn dispatch<I, O>(
                     f.reply_error("session_exists", "start", "incarnation_sealed")?
                 }
             }
+            Ok(start) if !owner.admits(&start) => {
+                f.reply_error("invalid_spec", "start", "admission_binding")?
+            }
             Ok(start) => {
-                assert!(owner.register(&start)?);
-                return Ok(Some(start));
+                assert!(owner.register(start)?);
+                return Ok(Some(()));
             }
         },
         SNAPSHOT => packet(SNAPSHOT_REPLY, f.request, owner.epoch, owner.snapshot())?,
@@ -961,12 +1069,12 @@ async fn acquire_direct<I, O>(
     vm: &VmWatch,
     attachment: &mut Attachment<I, O>,
     f: &Frame,
-    start: &Start,
 ) -> io::Result<bool>
 where
     I: Stream<Item = io::Result<Bytes>> + Unpin,
 {
-    if !supported(&start.spec) {
+    if !owner.admitted_spec.as_ref().is_some_and(supported) {
+        owner.admitted_spec = None;
         owner.failure = Some(("unsupported_capability", "startup_profile"));
         attachment.tx.push(start_reply(owner, f)?, None)?;
         return Ok(true);
@@ -981,7 +1089,7 @@ where
             owner.abort()?;
             return Ok(false);
         }
-        if owner.acquire(&start.spec).await.is_err() {
+        if owner.acquire().await.is_err() {
             if owner.root.is_some() {
                 owner.stop("spawn_error");
             }
@@ -1033,8 +1141,8 @@ async fn serve(owner: &mut Owner, vm: &VmWatch, vm_digest: &str) -> io::Result<(
             Step::Progress => {}
             Step::Closed | Step::Expired => return Ok(()),
             Step::Command(f) => {
-                if let Some(start) = dispatch(owner, &mut attachment, &f)?
-                    && !acquire_direct(owner, vm, &mut attachment, &f, &start).await?
+                if dispatch(owner, &mut attachment, &f)?.is_some()
+                    && !acquire_direct(owner, vm, &mut attachment, &f).await?
                 {
                     return Ok(());
                 }
@@ -1060,7 +1168,14 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
         };
     // The controller may disappear during force or drain. Keep original
     // custody and reconcile with timed observations, never reissue force.
-    owner.retire_attachment();
+    finish_owner(&mut owner, reason).await;
+    result
+}
+
+// Both adapters retain custody outside connection futures and reconcile an
+// owner-fatal exit with the existing force/observation path. No retry of force.
+async fn finish_owner(owner: &mut Owner, reason: &'static str) {
+    owner.retire_attachment(owner.epoch);
     owner.stop(reason);
     owner.pipes = None;
     while let Some(at) = owner.cleanup.as_ref().and_then(Cleanup::next_probe) {
@@ -1080,28 +1195,102 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
         }
         owner.probe_cleanup();
     }
-    result
 }
 
-// C2's private bootstrap can only prepare. Until C3 supplies reviewed
-// authentication there is deliberately no code path accepting START from
-// this process. The same owner step handles claim and negative expiry.
-pub(crate) async fn prepared(reservation: Reservation) -> io::Result<()> {
+// The owner outlives every peer. A single persistent handshake future is
+// polled alongside the existing owner step; slow peers never get a worker
+// or an owner-wide await. Acquisition is intentionally outside that race.
+pub(crate) async fn prepared(mut reservation: Reservation) -> io::Result<()> {
+    let (mut listener, authority) = reservation.listen()?;
     let mut owner = Owner::independent(reservation);
+    let result = independent(&mut owner, &mut listener, &authority).await;
+    // Drop rendezvous before releasing lifetime exclusion. Unknown custody
+    // or failed metadata publication remains charged in the reservation.
+    drop(listener);
+    finish_owner(&mut owner, "spawn_error").await;
+    result?;
+    owner
+        .reservation
+        .as_ref()
+        .ok_or_else(invalid)?
+        .retire_credentials()
+}
+
+async fn independent(
+    owner: &mut Owner,
+    listener: &mut crate::local::Listener,
+    authority: &crate::local::Authority,
+) -> io::Result<()> {
+    let mut current = None;
     loop {
-        match step::<
-            futures_util::stream::Pending<io::Result<Bytes>>,
-            tokio_util::codec::FramedWrite<
-                tokio::io::Sink,
-                tokio_util::codec::LengthDelimitedCodec,
-            >,
-        >(&mut owner, None)
-        .await?
-        {
-            Step::Progress => {}
-            Step::Expired => return Ok(()),
-            _ => return Err(invalid()),
+        let (input, out, takeover) = {
+            let mut incoming = pin!(listener.authenticated(authority));
+            loop {
+                let turn =
+                    match select(incoming.as_mut(), pin!(step(owner, current.as_mut()))).await {
+                        Either::Left((result, _)) => Either::Left(result),
+                        Either::Right((result, _)) => Either::Right(result),
+                    };
+                match turn {
+                    Either::Left(result) => break result?,
+                    Either::Right(result) => {
+                        let outcome = match result {
+                            Ok(Step::Command(f)) => {
+                                let a = current.as_mut().ok_or_else(invalid)?;
+                                match dispatch(owner, a, &f) {
+                                    Ok(Some(())) => {
+                                        // Accepted acquisition belongs to the owner. A
+                                        // peer loss here affects its receipt, not launch.
+                                        owner.acquire().await?;
+                                        a.tx.push(start_reply(owner, &f)?, None)
+                                            .map(|()| Step::Progress)
+                                            .map_err(DriveError::from)
+                                    }
+                                    Ok(None) => Ok(Step::Progress),
+                                    Err(error) => Err(error),
+                                }
+                            }
+                            other => other,
+                        };
+                        match outcome {
+                            Ok(Step::Progress) => {}
+                            Ok(Step::Expired) => return Ok(()),
+                            Ok(Step::Closed) | Err(DriveError::Peer(_)) => {
+                                if let Some(old) = current.take() {
+                                    owner.retire_attachment(old.epoch);
+                                }
+                            }
+                            Err(DriveError::Owner(error)) => return Err(error),
+                            Ok(Step::Command(_)) => return Err(invalid()),
+                        }
+                    }
+                }
+            }
+        };
+        // An authenticated peer needs explicit takeover permission to displace
+        // a live writer. Check epoch exhaustion before revoking anyone.
+        if owner.epoch == u64::MAX || (owner.attached && !takeover) {
+            continue;
         }
+        if let Some(old) = current.take() {
+            owner.retire_attachment(old.epoch);
+        }
+        let mut a = owner.attach(input, out, 2)?;
+        a.tx.push(
+            packet(
+                ATTACHED,
+                2,
+                owner.epoch,
+                json!({
+                    "attachment_epoch":owner.epoch.to_string(),
+                    "guardian_build":env!("CARGO_PKG_VERSION"),
+                    "capabilities":owner.profile_capabilities(), "state_summary":owner.snapshot()
+                }),
+            )?,
+            None,
+        )?;
+        // The old authority is gone even if this ATTACHED never flushes.
+        current = Some(a);
     }
 }
 
