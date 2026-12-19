@@ -171,6 +171,9 @@ fn read_record(dir: &Path, ns: &str, sid: &str) -> io::Result<Record> {
     let mut entries = 0;
     for item in fs::read_dir(dir)? {
         entries += 1;
+        if entries > 4 {
+            return Err(invalid("reservation metadata entry limit"));
+        }
         let item = item?;
         let name = item.file_name();
         if name == "socket" && cfg!(target_os = "linux") {
@@ -179,7 +182,7 @@ fn read_record(dir: &Path, ns: &str, sid: &str) -> io::Result<Record> {
             {
                 return Err(e);
             }
-        } else if entries > 4 || !matches!(name.to_str(), Some("record" | "life" | "credential")) {
+        } else if !matches!(name.to_str(), Some("record" | "life" | "credential")) {
             return Err(invalid("interrupted or unexpected reservation metadata"));
         }
     }
@@ -210,6 +213,53 @@ fn publish(dir: &Path, record: &Record) -> io::Result<()> {
     drop(file);
     fs::rename(next, dir.join("record"))?;
     platform::sync_directory(dir)
+}
+
+// One bounded census under the native namespace guard. A lock is exclusion,
+// not proof of a running root. Unlocked PREPARED is still charged until
+// positive pre-effect reclamation has published a negative tombstone.
+#[derive(Default, Debug, PartialEq, Eq, Serialize)]
+struct Capacity {
+    records: usize,
+    resident: usize,
+    bytes: u64,
+    locked: usize,
+    unlocked_debt: usize,
+    reclaimable_prepared: usize,
+    tombstones: usize,
+    reserved: usize,
+    prepared: usize,
+    sealed: usize,
+    never_started: usize,
+    settled: usize,
+}
+impl Capacity {
+    fn account(&mut self, record: &Record, vacant: bool) -> io::Result<()> {
+        match record.phase {
+            Phase::Reserved => self.reserved += 1,
+            Phase::Prepared => self.prepared += 1,
+            Phase::Sealed => self.sealed += 1,
+            Phase::NeverStarted => self.never_started += 1,
+            Phase::Settled => self.settled += 1,
+        }
+        if !vacant {
+            self.locked += 1;
+        } else if matches!(record.phase, Phase::NeverStarted | Phase::Settled) {
+            self.tombstones += 1;
+            return Ok(());
+        } else {
+            self.unlocked_debt += 1;
+            if record.phase == Phase::Prepared {
+                self.reclaimable_prepared += 1;
+            }
+        }
+        self.resident += 1;
+        self.bytes = self
+            .bytes
+            .checked_add(record.anchor.bytes)
+            .ok_or_else(|| invalid("reservation overflow"))?;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -264,6 +314,55 @@ impl Namespace {
         platform::check_directory(&path)?;
         Ok(path)
     }
+    // Caller holds the structural guard. At most MAX_RECORDS complete
+    // records are opened; the next entry fails closed. No census result
+    // survives the guard or authorizes a subsequent reservation.
+    fn census(&self, requested: Option<&str>, reclaim: bool) -> io::Result<Capacity> {
+        let mut capacity = Capacity::default();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == "admission.lock" {
+                continue;
+            }
+            capacity.records += 1;
+            if capacity.records > MAX_RECORDS
+                || (requested.is_some() && capacity.records == MAX_RECORDS)
+            {
+                return Err(busy("namespace record limit"));
+            }
+            let sid = name
+                .to_str()
+                .ok_or_else(|| invalid("unexpected namespace entry"))?;
+            if requested == Some(sid) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "session identity reserved",
+                ));
+            }
+            let dir = self.dir(sid)?;
+            let mut record = read_record(&dir, &self.id, sid)?;
+            let life = open_file(&dir.join("life"), false, false, true)?;
+            let vacant = lock(&life)?;
+            if reclaim && vacant && record.phase != Phase::Reserved {
+                platform::retire_stale_endpoint(&dir)?;
+                remove_credential(&dir, &record)?;
+            }
+            // PREPARED cannot have acquired a root without SEALED. Preserve
+            // the original negative publication rule; never forgive RESERVED
+            // or SEALED just because the lifetime exclusion is vacant.
+            if reclaim && vacant && record.phase == Phase::Prepared {
+                record.phase = Phase::NeverStarted;
+                publish(&dir, &record)?;
+            }
+            capacity.account(&record, vacant)?;
+        }
+        Ok(capacity)
+    }
+    fn capacity(&self) -> io::Result<Capacity> {
+        let _guard = self.guard()?;
+        self.census(None, false)
+    }
     fn reserve(&self, anchor: &Anchor, launch: &[u8; 32], key: &[u8; 32]) -> io::Result<()> {
         self.reserve_with_byte_limit(anchor, launch, key, MAX_BYTES)
     }
@@ -280,52 +379,10 @@ impl Namespace {
         }
         let commitment = local::digest(launch);
         let _guard = self.guard()?;
-        let mut records = 0;
-        let mut resident = 0;
-        let mut bytes = 0u64;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name == "admission.lock" {
-                continue;
-            }
-            records += 1;
-            if records >= MAX_RECORDS {
-                return Err(busy("namespace record limit"));
-            }
-            let sid = name
-                .to_str()
-                .ok_or_else(|| invalid("unexpected namespace entry"))?;
-            if sid == anchor.ids[1] {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "session identity reserved",
-                ));
-            }
-            let dir = self.dir(sid)?;
-            let mut record = read_record(&dir, &self.id, sid)?;
-            let life = open_file(&dir.join("life"), false, false, true)?;
-            let vacant = lock(&life)?;
-            if vacant && record.phase != Phase::Reserved {
-                platform::retire_stale_endpoint(&dir)?;
-                remove_credential(&dir, &record)?;
-            }
-            // A well-formed PREPARED with no lifetime holder can never have
-            // acquired a root: every START must first publish SEALED. The
-            // record is never claimable again. RESERVED and SEALED are debt.
-            if vacant && record.phase == Phase::Prepared {
-                record.phase = Phase::NeverStarted;
-                publish(&dir, &record)?;
-            }
-            if !vacant || !matches!(record.phase, Phase::NeverStarted | Phase::Settled) {
-                resident += 1;
-                bytes = bytes
-                    .checked_add(record.anchor.bytes)
-                    .ok_or_else(|| invalid("reservation overflow"))?;
-            }
-        }
-        if resident >= MAX_RESIDENT
-            || bytes
+        let capacity = self.census(Some(&anchor.ids[1]), true)?;
+        if capacity.resident >= MAX_RESIDENT
+            || capacity
+                .bytes
                 .checked_add(anchor.bytes)
                 .is_none_or(|n| n > byte_limit)
         {
@@ -744,6 +801,18 @@ pub fn command(args: &[String]) -> io::Result<()> {
         return Err(invalid("unsupported receipt mode"));
     }
     match args {
+        [mode, path, ns] if mode == "independent-admission" => {
+            let namespace = Namespace::open(Path::new(path), ns)?;
+            let capacity = namespace.capacity()?;
+            let report = serde_json::json!({
+                "schema": 1,
+                "limits": {"records": MAX_RECORDS, "resident": MAX_RESIDENT, "bytes": MAX_BYTES},
+                "capacity": capacity,
+            });
+            let mut out = io::stdout().lock();
+            writeln!(out, "{}", report)?;
+            out.flush()
+        }
         [mode, path, ns, sid]
             if matches!(mode.as_str(), "independent-inspect" | "independent-resolve") =>
         {

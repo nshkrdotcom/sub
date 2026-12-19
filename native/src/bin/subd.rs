@@ -102,6 +102,7 @@ fn main() -> io::Result<()> {
         [
             "independent-prepare"
             | "independent-owner"
+            | "independent-admission"
             | "independent-inspect"
             | "independent-resolve"
             | "independent-bridge",

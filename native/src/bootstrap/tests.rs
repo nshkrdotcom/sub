@@ -195,9 +195,26 @@ fn bootstrap_bounded_records_and_metadata() -> io::Result<()> {
         )?;
     }
     assert!(f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32]).is_err());
+    let capacity = f.namespace.capacity()?;
+    assert_eq!(
+        (capacity.records, capacity.tombstones, capacity.resident),
+        (MAX_RECORDS, MAX_RECORDS, 0)
+    );
     // The requested ID remains discoverable at the cap; no enumeration is
     // necessary for a known recovery anchor.
     let a = alternate(&f, MAX_RECORDS - 1);
+    let mut record = f.namespace.inspect(&a.ids[1])?.record;
+    assert_eq!(record.anchor, a);
+    // Even a valid extra tombstone must not permit unbounded enumeration.
+    record.anchor = alternate(&f, MAX_RECORDS);
+    let dir = f.namespace.root.join(&record.anchor.ids[1]);
+    platform::create_directory(&dir)?;
+    open_file(&dir.join("life"), false, true, true)?;
+    publish(&dir, &record)?;
+    assert_eq!(
+        f.namespace.capacity().unwrap_err().to_string(),
+        "namespace record limit"
+    );
     assert_eq!(f.namespace.inspect(&a.ids[1])?.record.anchor, a);
     Ok(())
 }
@@ -344,5 +361,134 @@ fn bootstrap_transition_validation_is_not_contention() -> io::Result<()> {
         read_record(&owner.dir, &f.namespace.id, &f.anchor.ids[1])?,
         changed
     );
+    Ok(())
+}
+
+#[test]
+fn bootstrap_capacity_census_preserves_debt() -> io::Result<()> {
+    let f = fixture()?;
+    let owner = f.reserve_and_claim()?;
+    let capacity = f.namespace.capacity()?;
+    assert_eq!(
+        (
+            capacity.records,
+            capacity.resident,
+            capacity.bytes,
+            capacity.locked
+        ),
+        (1, 1, f.anchor.bytes, 1)
+    );
+    assert_eq!(capacity.prepared, 1);
+    drop(owner);
+    let capacity = f.namespace.capacity()?;
+    assert_eq!(
+        (
+            capacity.resident,
+            capacity.unlocked_debt,
+            capacity.reclaimable_prepared
+        ),
+        (1, 1, 1)
+    );
+    // Diagnostics must not mutate the record or credential.
+    f.assert_state("prepared", false)?;
+    assert!(
+        f.namespace
+            .dir(&f.anchor.ids[1])?
+            .join("credential")
+            .exists()
+    );
+    let a = alternate(&f, 1);
+    f.namespace.reserve(&a, &[1; 32], &[2; 32])?;
+    f.assert_state("never_started", false)?;
+    let mut owner = f.namespace.claim(&a, &[1; 32])?;
+    assert_eq!(owner.seal()?, SealOutcome::Sealed);
+    // This fixture never enters acquisition. Exercise the retained terminal
+    // accounting rule while keeping lifetime exclusion, not custody claims.
+    assert!(owner.settled()?);
+    let capacity = f.namespace.capacity()?;
+    assert_eq!(
+        (
+            capacity.settled,
+            capacity.locked,
+            capacity.resident,
+            capacity.tombstones
+        ),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(capacity.bytes, a.bytes);
+    drop(owner);
+    let capacity = f.namespace.capacity()?;
+    assert_eq!(
+        (capacity.resident, capacity.bytes, capacity.tombstones),
+        (0, 0, 2)
+    );
+    assert_eq!(capacity.records, 2);
+    Ok(())
+}
+
+#[test]
+fn bootstrap_contested_byte_budget() -> io::Result<()> {
+    let f = fixture()?;
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|i| {
+            let ns = f.namespace.clone();
+            let a = alternate(&f, i);
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                ns.reserve_with_byte_limit(&a, &[1; 32], &[2; 32], 98_304)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    let loser = results.iter().find_map(|r| r.as_ref().err()).unwrap();
+    assert_eq!(loser.kind(), io::ErrorKind::WouldBlock);
+    let capacity = f.namespace.capacity()?;
+    assert_eq!(
+        (
+            capacity.records,
+            capacity.resident,
+            capacity.bytes,
+            capacity.unlocked_debt
+        ),
+        (1, 1, 65_536, 1)
+    );
+    // Independently verify capacity refusal, not merely a transient lock loss.
+    assert_eq!(
+        f.namespace
+            .reserve_with_byte_limit(&alternate(&f, 2), &[1; 32], &[2; 32], 98_304)
+            .unwrap_err()
+            .to_string(),
+        "namespace resident or retained-byte limit"
+    );
+    assert!(!f.namespace.root.join(&alternate(&f, 2).ids[1]).exists());
+    Ok(())
+}
+
+#[test]
+fn bootstrap_failed_publication_retains_charge() -> io::Result<()> {
+    let f = fixture()?;
+    f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
+    let dir = f.namespace.dir(&f.anchor.ids[1])?;
+    let original = fs::read(dir.join("record"))?;
+    let mut next = read_record(&dir, &f.namespace.id, &f.anchor.ids[1])?;
+    next.phase = Phase::NeverStarted;
+    {
+        let _guard = f.namespace.guard()?;
+        // A previous interrupted publication occupies the exclusive next path.
+        open_file(&dir.join("next"), false, true, true)?;
+        assert!(publish(&dir, &next).is_err());
+    }
+    assert_eq!(fs::read(dir.join("record"))?, original);
+    assert!(f.namespace.capacity().is_err());
+    assert!(
+        f.namespace
+            .reserve(&alternate(&f, 1), &[1; 32], &[2; 32])
+            .is_err()
+    );
+    assert!(!f.namespace.root.join(&alternate(&f, 1).ids[1]).exists());
+    assert!(dir.join("next").exists());
     Ok(())
 }
