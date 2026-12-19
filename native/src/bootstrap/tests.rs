@@ -49,8 +49,12 @@ impl Fixture {
         result
     }
     pub(crate) fn reserve_and_claim(&self) -> io::Result<Reservation> {
-        self.namespace.reserve(&self.anchor, &[1; 32], &[2; 32])?;
-        self.namespace.claim(&self.anchor, &[1; 32])
+        // Windows rendezvous names are global to the local pipe namespace,
+        // not scoped to this fixture's private directory. Independent tests
+        // may listen concurrently; use the same fresh launch proof as prepare.
+        let launch = local::random()?;
+        self.namespace.reserve(&self.anchor, &launch, &[2; 32])?;
+        self.namespace.claim(&self.anchor, &launch)
     }
     pub(crate) fn assert_state(&self, phase: &str, locked: bool) -> io::Result<()> {
         let observation = self.namespace.inspect(&self.anchor.ids[1])?;
@@ -64,6 +68,34 @@ impl Fixture {
     }
     pub(crate) fn hold_admission(&self) -> io::Result<File> {
         self.namespace.guard()
+    }
+    pub(crate) fn endpoint(&self) -> io::Result<String> {
+        self.namespace
+            .inspect(&self.anchor.ids[1])?
+            .record
+            .endpoint
+            .ok_or_else(|| invalid("fixture listener not published"))
+    }
+    pub(crate) fn assert_expired_debt(&self) -> io::Result<()> {
+        self.assert_state("sealed", false)?;
+        let dir = self.namespace.dir(&self.anchor.ids[1])?;
+        let record = self.namespace.inspect(&self.anchor.ids[1])?.record;
+        assert_eq!(credential(&dir, &record)?, [2; 32]);
+        let error = self.namespace.retire(&self.anchor.ids[2]).unwrap_err();
+        assert_eq!(
+            ReserveRefusal::from_error(&error),
+            Some(ReserveRefusal::NotQuiescent)
+        );
+        assert_eq!(self.namespace.generation()?, self.anchor.ids[2]);
+        assert!(!dir.join("credential").exists());
+        self.assert_state("sealed", false)?;
+        let c = self.namespace.capacity()?;
+        assert_eq!((c.records, c.resident, c.bytes), (1, 1, self.anchor.bytes));
+        assert_eq!(
+            (c.locked, c.unlocked_debt, c.sealed, c.tombstones),
+            (0, 1, 1, 0)
+        );
+        Ok(())
     }
     pub(crate) fn missing_executable(&self) -> PathBuf {
         self.root.join("missing-executable")

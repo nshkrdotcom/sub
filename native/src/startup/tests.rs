@@ -971,6 +971,222 @@ fn independent_final_retained_while_settlement_pending() -> io::Result<()> {
 }
 
 #[test]
+fn independent_authenticated_adverse_peers() -> io::Result<()> {
+    for wave in 0..2 {
+        run(async {
+            let mut value = spec("hold", Some(10_000))?;
+            value["retention_ms"] = json!(2000);
+            let f = independent_fixture(&value, 5000)?;
+            let mut reservation = f.reserve_and_claim()?;
+            eprintln!("adverse peer wave {wave}: binding private listener");
+            let (mut listener, authority) = reservation.listen()?;
+            let endpoint = f.endpoint()?;
+            let anchor = f.anchor.clone();
+            let mut owner = Owner::independent(reservation);
+            let client = tokio::task::spawn_blocking(move || {
+                adverse_peer_trial(&endpoint, &anchor, &value, wave)
+            });
+            let (served, client) = futures_util::future::join(
+                independent(&mut owner, &mut listener, &authority),
+                client,
+            )
+            .await;
+            drop(listener);
+            finish_owner(&mut owner, "spawn_error").await;
+            if let Err(error) = &served {
+                eprintln!("adverse peer wave {wave}: owner error: {error:?}");
+            }
+            let (pid, frozen) = client.map_err(io::Error::other)??;
+            served?;
+            assert_eq!(owner.pid, Some(pid));
+            assert_eq!(owner.final_result, Some(frozen));
+            assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
+            assert!(owner.settlement.is_none());
+            assert!(owner.reservation.as_ref().unwrap().retire_credentials()?);
+            drop(owner);
+            f.assert_state("settled", false)?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn adverse_peer_trial(
+    endpoint: &str,
+    anchor: &crate::bootstrap::Anchor,
+    value: &Value,
+    wave: usize,
+) -> io::Result<(u32, Value)> {
+    use crate::local::tests::RawPeer;
+    let key = [2; 32];
+    eprintln!("adverse peer wave {wave}: opening and authenticating original peer");
+    let mut active = RawPeer::open(endpoint)?;
+    active.attach(anchor, &key, false, 1)?;
+    eprintln!("adverse peer wave {wave}: starting workload");
+    let started = active.call(start(3, 1, value, START_OP)?, REPLY)?;
+    let receipt = started.value()?;
+    assert_eq!(receipt["status"], "ok");
+    let original = &receipt["result"];
+    let pid = u32::try_from(original["pid"].as_u64().unwrap()).map_err(io::Error::other)?;
+    let identity = vm_identity(pid)?;
+    let live = |state: &Value| {
+        assert_eq!(state["namespace_id"], anchor.ids[0]);
+        assert_eq!(state["session_id"], anchor.ids[1]);
+        assert_eq!(state["incarnation"], anchor.ids[2]);
+        assert_eq!(state["pid"], pid);
+        assert_eq!(state["startup_operation"], START_OP);
+        assert_eq!(state["phase"], "running");
+        assert_eq!(state["control_request"], "none");
+        assert!(state["root_exit"].is_null());
+        assert_eq!(vm_identity(pid).unwrap(), identity);
+    };
+    live(original);
+    active.consume_event(1)?;
+
+    // Refused identities and proofs cannot replace a live attachment.
+    eprintln!("adverse peer wave {wave}: refusing wrong identity");
+    RawPeer::open(endpoint)?.wrong_identity(anchor)?;
+    eprintln!("adverse peer wave {wave}: refusing wrong proof");
+    let mut rejected = RawPeer::open(endpoint)?;
+    let proof = rejected.challenge(anchor, &key, true)?;
+    let wrong = if proof.starts_with('0') { "1" } else { "0" };
+    rejected.prove(&format!("{wrong}{}", &proof[1..]))?;
+    rejected.expect_closed(false)?;
+    drop(rejected);
+
+    // A valid candidate occupies a real handshake instance but has no
+    // takeover permission. The original writer still receives its reply.
+    eprintln!("adverse peer wave {wave}: authenticating without takeover");
+    let mut candidate = RawPeer::open(endpoint)?;
+    let proof = candidate.challenge(anchor, &key, false)?;
+    #[cfg(windows)]
+    {
+        eprintln!("adverse peer wave {wave}: occupying third pipe instance");
+        let waiting = RawPeer::open(endpoint)?;
+        match RawPeer::try_open(endpoint) {
+            Err(error) => assert_eq!(error.raw_os_error(), Some(231)),
+            Ok(_) => panic!("fourth pipe connection admitted"),
+        }
+        drop(waiting);
+    }
+    eprintln!("adverse peer wave {wave}: checking original peer while candidate waits");
+    let ping = json!({"witness":"original writer"});
+    let pong = active.call(control(PING, 4, 1, ping.clone())?, PONG)?;
+    assert_eq!(pong.value()?, &ping);
+    eprintln!("adverse peer wave {wave}: refusing authenticated non-takeover");
+    candidate.prove(&proof)?;
+    candidate.expect_closed(false)?;
+    drop(candidate);
+    let state = active.call(control(SNAPSHOT, 5, 1, json!({}))?, SNAPSHOT_REPLY)?;
+    live(state.value()?);
+
+    // Real non-consuming kernel peek; never read the PONG on this peer
+    // before fencing it. This does not assert a pending kernel write.
+    eprintln!("adverse peer wave {wave}: observing unread correlated reply");
+    let payload = json!({"data":"x".repeat(180_000)});
+    active.send(control(PING, 6, 1, payload.clone())?)?;
+    let (unread_ms, initial, last) = active.unread_pong(control(PONG, 6, 1, payload)?)?;
+    active.send_partial(cancel(CANCEL, 7, 1)?)?;
+
+    eprintln!("adverse peer wave {wave}: taking over with unread old reply");
+    let mut replacement = RawPeer::open(endpoint)?;
+    let attached = replacement.attach(anchor, &key, true, 2)?;
+    live(&attached.value()?["state_summary"]);
+    active.expect_closed(true)?;
+    drop(active);
+    replacement.consume_event(2)?;
+    // A fully formed old-epoch cancellation on the new connection is not
+    // authorized either. No mutation may survive either rejected request.
+    eprintln!("adverse peer wave {wave}: rejecting stale epoch");
+    replacement.send(cancel(CANCEL, 3, 1)?)?;
+    replacement.expect_closed(false)?;
+    drop(replacement);
+    eprintln!("adverse peer wave {wave}: recovering original root at epoch 3");
+    let mut recovered = RawPeer::open(endpoint)?;
+    let attached = recovered.attach(anchor, &key, true, 3)?;
+    live(&attached.value()?["state_summary"]);
+
+    eprintln!("adverse peer wave {wave}: authorizing cancel and observing final");
+    let accepted = recovered.call(cancel(CANCEL, 3, 3)?, REPLY)?;
+    assert_eq!(accepted.value()?["status"], "ok");
+    assert_eq!(accepted.value()?["result"]["control_request"], "cancel");
+    let mut req = 4;
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    let frozen = loop {
+        let state = recovered.call(control(SNAPSHOT, req, 3, json!({}))?, SNAPSHOT_REPLY)?;
+        req += 1;
+        let snap = state.value()?;
+        assert_eq!(snap["pid"], pid);
+        if !snap["final"].is_null() {
+            assert_eq!(snap["cleanup"], json!(["confirmed", actual()]));
+            assert_eq!(snap["final"]["termination_reason"], "cancelled");
+            break snap["final"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "cleanup observation timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let repeated = recovered.call(cancel(CANCEL, req, 3)?, REPLY)?;
+    assert_eq!(repeated.value()?["status"], "ok");
+    assert_eq!(repeated.value()?["result"]["final"], frozen);
+    eprintln!(
+        "adverse peer wave {wave}: root={pid}, unread_ms={unread_ms}, peek_bytes={initial}/{last}, epochs=1/2/3"
+    );
+    Ok((pid, frozen))
+}
+
+#[test]
+fn independent_final_expiry_preserves_unsettled_debt() -> io::Result<()> {
+    for wave in 0..2 {
+        run(async {
+            let mut value = spec("hold", Some(5000))?;
+            value["retention_ms"] = json!(1000);
+            let f = independent_fixture(&value, 30_000)?;
+            let mut reservation = f.reserve_and_claim()?;
+            eprintln!("settlement expiry wave {wave}: binding private listener");
+            let (listener, _) = reservation.listen()?;
+            let mut owner = Owner::independent(reservation);
+            let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
+            assert!(owner.register(intent)?);
+            owner.acquire().await?;
+            eprintln!("settlement expiry wave {wave}: holding admission across cleanup");
+            let guard = f.hold_admission()?;
+            owner.stop("cancelled");
+            while owner.final_result.is_none() {
+                detached(&mut owner).await?;
+            }
+            assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
+            assert!(owner.settlement.is_some());
+            let frozen = owner.final_result.clone();
+            let expiry = owner.expires.unwrap();
+            eprintln!("settlement expiry wave {wave}: waiting for retention expiry");
+            loop {
+                match step::<Pending<io::Result<Bytes>>, TestSink>(&mut owner, None).await? {
+                    Step::Expired => break,
+                    Step::Progress => {}
+                    _ => panic!("unexpected detached owner step"),
+                }
+            }
+            assert!(Instant::now() >= expiry);
+            assert_eq!(owner.expires, Some(expiry));
+            assert_eq!(owner.final_result, frozen);
+            assert!(owner.settlement.is_some());
+            drop(listener);
+            finish_owner(&mut owner, "spawn_error").await;
+            assert!(!owner.reservation.as_ref().unwrap().retire_credentials()?);
+            drop(owner);
+            drop(guard);
+            eprintln!("settlement expiry wave {wave}: checking retired owner debt");
+            f.assert_expired_debt()?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn state_request_close_lost_reply_preserves_pending_write() -> io::Result<()> {
     run(async {
         let mut owner = Owner::direct(ids());

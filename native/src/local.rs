@@ -465,8 +465,339 @@ pub(crate) async fn bridge(endpoint: &str) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::{
+        io::{Read, Write},
+        thread,
+        time::Instant,
+    };
+
+    // Use the OS client directly, without a framed reader or an asynchronous
+    // read-ahead buffer. A successful peek must be actual unread kernel data.
+    #[cfg(target_os = "linux")]
+    type RawClient = std::os::unix::net::UnixStream;
+    #[cfg(windows)]
+    type RawClient = std::fs::File;
+
+    pub(crate) struct RawPeer {
+        client: RawClient,
+        event_seen: bool,
+    }
+
+    const PEER_WAIT: Duration = Duration::from_secs(5);
+
+    fn wait_peer(until: Instant) -> io::Result<()> {
+        if Instant::now() >= until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(2));
+        Ok(())
+    }
+
+    fn closed(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected
+        ) || (cfg!(windows) && matches!(error.raw_os_error(), Some(109 | 232 | 233)))
+    }
+
+    impl RawPeer {
+        pub(crate) fn try_open(endpoint: &str) -> io::Result<Self> {
+            #[cfg(target_os = "linux")]
+            let client = {
+                let stream = RawClient::connect(endpoint)?;
+                stream.set_write_timeout(Some(PEER_WAIT))?;
+                stream
+            };
+            #[cfg(windows)]
+            let client = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(endpoint)?;
+            Ok(Self {
+                client,
+                event_seen: false,
+            })
+        }
+
+        pub(crate) fn open(endpoint: &str) -> io::Result<Self> {
+            let until = Instant::now() + PEER_WAIT;
+            loop {
+                match Self::try_open(endpoint) {
+                    Err(error) if cfg!(windows) && error.raw_os_error() == Some(231) => {
+                        // Allow the owner to replenish a retired instance.
+                        // Deliberate exhaustion uses try_open, without retries.
+                        wait_peer(until)?;
+                    }
+                    result => return result,
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the socket and writable buffer remain live throughout
+            // the synchronous non-consuming, non-blocking recv.
+            let n = unsafe {
+                libc::recv(
+                    self.client.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    return Ok(0);
+                }
+                return Err(error);
+            }
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(n as usize)
+        }
+
+        #[cfg(windows)]
+        fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+            use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+            use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+            let mut copied = 0;
+            // SAFETY: the synchronous client and writable buffer remain live.
+            if unsafe {
+                PeekNamedPipe(
+                    self.client.as_raw_handle(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut copied,
+                    null_mut(),
+                    null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(copied as usize)
+        }
+
+        fn read_some(&mut self, buf: &mut [u8], until: Instant) -> io::Result<usize> {
+            loop {
+                let available = self.peek(buf)?;
+                if available > 0 {
+                    let n = self.client.read(&mut buf[..available])?;
+                    return if n == 0 {
+                        Err(io::ErrorKind::UnexpectedEof.into())
+                    } else {
+                        Ok(n)
+                    };
+                }
+                wait_peer(until)?;
+            }
+        }
+
+        fn fill(&mut self, mut buf: &mut [u8], until: Instant) -> io::Result<()> {
+            while !buf.is_empty() {
+                let n = self.read_some(buf, until)?;
+                buf = &mut buf[n..];
+            }
+            Ok(())
+        }
+
+        fn receive(&mut self) -> io::Result<Frame> {
+            let until = Instant::now() + PEER_WAIT;
+            let mut prefix = [0; 4];
+            self.fill(&mut prefix, until)?;
+            let size = u32::from_be_bytes(prefix) as usize;
+            if !(24..=crate::MAX_PACKET).contains(&size) {
+                return Err(invalid());
+            }
+            let mut body = vec![0; size];
+            self.fill(&mut body, until)?;
+            Frame::decode(Bytes::from(body))
+        }
+
+        pub(crate) fn send(&mut self, frame: Frame) -> io::Result<()> {
+            let body = frame.into_packet();
+            let mut packet = Vec::with_capacity(4 + body.len());
+            packet.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            packet.extend_from_slice(&body);
+            self.client.write_all(&packet)
+        }
+
+        pub(crate) fn send_partial(&mut self, frame: Frame) -> io::Result<()> {
+            let body = frame.into_packet();
+            // Send the actual length and SP1 header, withholding the complete
+            // control body. It is not an accepted command.
+            assert!(body.len() > 24);
+            let mut packet = Vec::with_capacity(28);
+            packet.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            packet.extend_from_slice(&body[..24]);
+            self.client.write_all(&packet)
+        }
+
+        fn hello(&mut self, anchor: &Anchor, takeover: bool) -> io::Result<LocalHello> {
+            let hello = LocalHello {
+                namespace_id: anchor.ids[0].clone(),
+                session_id: anchor.ids[1].clone(),
+                incarnation: anchor.ids[2].clone(),
+                artifact: anchor.artifact.clone(),
+                minor: 0,
+                client_nonce: hex(&random()?),
+                takeover,
+            };
+            let payload = json!({
+                "namespace_id":hello.namespace_id,"session_id":hello.session_id,
+                "incarnation":hello.incarnation,"artifact":hello.artifact,
+                "minor":hello.minor,"client_nonce":hello.client_nonce,
+                "takeover":hello.takeover
+            });
+            self.send(Frame::decode(crate::streaming::packet(
+                HELLO, 1, 0, payload,
+            )?)?)?;
+            Ok(hello)
+        }
+
+        pub(crate) fn wrong_identity(&mut self, anchor: &Anchor) -> io::Result<()> {
+            let mut wrong = anchor.clone();
+            wrong.artifact = "ff".repeat(32);
+            self.hello(&wrong, true)?;
+            self.expect_closed(false)
+        }
+
+        pub(crate) fn challenge(
+            &mut self,
+            anchor: &Anchor,
+            key: &[u8; 32],
+            takeover: bool,
+        ) -> io::Result<String> {
+            let hello = self.hello(anchor, takeover)?;
+            let response = self.receive()?;
+            assert_eq!(
+                (response.kind, response.request, response.epoch),
+                (CHALLENGE, 1, 0)
+            );
+            let payload = response.value()?;
+            let nonce = payload["server_nonce"].as_str().ok_or_else(invalid)?;
+            assert!(fixed_hex(nonce, 32));
+            let authority = Authority::new(anchor.clone(), *key);
+            let transcript = authority.transcript(&hello, nonce);
+            let server = payload["proof"].as_str().ok_or_else(invalid)?;
+            assert!(matches_proof(server, &mac(key, &transcript, b"server")));
+            Ok(hex(&mac(key, &transcript, b"client")))
+        }
+
+        pub(crate) fn prove(&mut self, proof: &str) -> io::Result<()> {
+            self.send(Frame::decode(crate::streaming::packet(
+                AUTH,
+                2,
+                0,
+                json!({"proof":proof}),
+            )?)?)
+        }
+
+        pub(crate) fn attach(
+            &mut self,
+            anchor: &Anchor,
+            key: &[u8; 32],
+            takeover: bool,
+            epoch: u64,
+        ) -> io::Result<Frame> {
+            let proof = self.challenge(anchor, key, takeover)?;
+            self.prove(&proof)?;
+            let attached = self.receive()?;
+            assert_eq!(
+                (attached.kind, attached.request, attached.epoch),
+                (ATTACHED, 2, epoch)
+            );
+            assert_eq!(attached.value()?["attachment_epoch"], epoch.to_string());
+            Ok(attached)
+        }
+
+        pub(crate) fn call(&mut self, frame: Frame, expected: u8) -> io::Result<Frame> {
+            let (request, epoch) = (frame.request, frame.epoch);
+            self.send(frame)?;
+            loop {
+                let response = self.receive()?;
+                assert_eq!(response.epoch, epoch);
+                if response.kind == EVENT {
+                    assert!(!self.event_seen, "second unacknowledged event");
+                    assert_eq!(response.request, 0);
+                    self.event_seen = true;
+                    continue;
+                }
+                assert_eq!((response.kind, response.request), (expected, request));
+                return Ok(response);
+            }
+        }
+
+        pub(crate) fn consume_event(&mut self, epoch: u64) -> io::Result<()> {
+            // Leave the one event unacknowledged. No unrelated event may be
+            // queued ahead of the deliberately unread correlated PONG.
+            if !self.event_seen {
+                let frame = self.receive()?;
+                assert_eq!((frame.kind, frame.request, frame.epoch), (EVENT, 0, epoch));
+                self.event_seen = true;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn unread_pong(&self, expected: Frame) -> io::Result<(u128, usize, usize)> {
+            let body = expected.into_packet();
+            let mut header = Vec::with_capacity(28);
+            header.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            header.extend_from_slice(&body[..24]);
+            let mut buf = vec![0; crate::MAX_PACKET + 4];
+            let until = Instant::now() + PEER_WAIT;
+            let mut first = None;
+            loop {
+                let n = self.peek(&mut buf)?;
+                if n >= header.len() {
+                    assert_eq!(
+                        &buf[..header.len()],
+                        header.as_slice(),
+                        "wrong unread response"
+                    );
+                    let (started, initial) = *first.get_or_insert((Instant::now(), n));
+                    let elapsed = started.elapsed();
+                    if elapsed >= Duration::from_millis(150) {
+                        return Ok((elapsed.as_millis(), initial, n));
+                    }
+                } else {
+                    assert!(first.is_none(), "unread response disappeared: {n}");
+                }
+                wait_peer(until)?;
+            }
+        }
+
+        pub(crate) fn expect_closed(&mut self, drain: bool) -> io::Result<()> {
+            let until = Instant::now() + PEER_WAIT;
+            let mut buf = [0; 4096];
+            let mut total = 0;
+            loop {
+                match self.read_some(&mut buf, until) {
+                    Ok(n) => {
+                        assert!(drain, "refused peer received {n} unexpected bytes");
+                        total += n;
+                        assert!(
+                            total <= crate::MAX_PACKET + 4,
+                            "unexpected retired-peer backlog"
+                        );
+                    }
+                    Err(error) if closed(&error) => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn local_windows_listener_survives_instance_exhaustion() -> io::Result<()> {
@@ -477,11 +808,24 @@ mod tests {
 
         let fixture = Fixture::new(&"11".repeat(16), &"22".repeat(32), 30_000)?;
         let mut reservation = fixture.reserve_and_claim()?;
+        let other_fixture = Fixture::new(&"11".repeat(16), &"22".repeat(32), 30_000)?;
+        let mut other_reservation = other_fixture.reserve_and_claim()?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(async {
                 let (mut listener, _) = reservation.listen()?;
+                // Separate private directories with the same fixture
+                // namespace/session IDs must bind simultaneously on Windows.
+                let (mut other, _) = other_reservation.listen()?;
+                assert_ne!(listener.name, other.name);
+                let mut other_client = ClientOptions::new().open(&other.name)?;
+                let mut other_peer = timeout(AUTH_LIMIT, other.accept()).await??;
+                timeout(AUTH_LIMIT, other_peer.write_all(b"c")).await??;
+                let mut witness = [0];
+                timeout(AUTH_LIMIT, other_client.read_exact(&mut witness)).await??;
+                assert_eq!(&witness, b"c");
+
                 let mut client = ClientOptions::new().open(&listener.name)?;
                 let mut active = timeout(AUTH_LIMIT, listener.accept()).await??;
                 // The second client occupies the only waiting instance.
@@ -517,6 +861,9 @@ mod tests {
                 // peer or starting an additional owner or task.
                 drop(active);
                 drop(next);
+                drop(other_client);
+                drop(other_peer);
+                drop(other);
                 Ok(())
             })
     }
