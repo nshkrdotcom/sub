@@ -194,6 +194,11 @@ defmodule Sub.DirectTest do
 
   defp admission(h) do
     [{pid, {^h, table}}] = Registry.lookup(Sub.Runtime.Registry, {h.namespace, h.id})
+
+    # START replies before the actor finishes releasing its admission row.
+    # Cross that actor boundary before injecting a full-capacity fixture.
+    :sys.get_state(pid)
+    assert :ets.info(table, :size) == 0
     {pid, table}
   end
 
