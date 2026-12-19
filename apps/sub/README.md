@@ -1,55 +1,59 @@
-# Sub — direct foundation
+<p align="center">
+  <a href="https://github.com/nshkrdotcom/sub/tree/main/apps/sub"><img src="assets/sub.svg" width="200" height="200" alt="Sub" /></a>
+</p>
+<p align="center">
+  <a href="https://github.com/nshkrdotcom/sub"><img alt="GitHub" src="https://img.shields.io/badge/GitHub-sub-30363d?logo=github" /></a>
+  <a href="https://github.com/nshkrdotcom/sub/blob/main/apps/sub/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-64748b" /></a>
+</p>
 
-Sub supervises subprocesses from Elixir on x86-64 Linux and Windows.
-The public API runs direct, VM-bound sessions. Independent local recovery is
-private engineering work. Distribution, terminals and privileged launch are
-outside the current source-build profile.
+# Sub
 
-## Develop
+Sub lets Elixir applications start a subprocess, send it binary input and
+read stdout and stderr independently. A native helper supervises the process
+for the lifetime of the BEAM VM.
 
-Install the pinned native toolchain (`native/rust-toolchain.toml`), Elixir and OTP
-from `.tool-versions`. On Linux, run from `apps/sub`:
+**In development.** The current source build supports direct sessions on
+x86-64 Linux and Windows. Sessions cannot be recovered after a VM restart.
+Independent recovery is experimental and private. Distribution, terminal
+sessions and privileged launch are outside the current build.
 
-```sh
-mix deps.get --only test
-mix test --warnings-as-errors
-```
+## Working with a session
 
-On Windows, enter the signed development session with `scripts/dev.ps1` from
-repository root, then run the same Mix commands in `apps/sub`. Use your normal
-approved signing certificate; do not disable Windows policy. The Mix compiler
-builds `subd` and the test witness from the actual single native package.
-An optional external `CARGO_TARGET_DIR` (Linux) or `SUB_DEV_CACHE_ROOT` (Windows)
-keeps compilation caches out of the checkout. Use a private, single-writer cache.
+1. Call `Sub.spawn/3` with an absolute executable path and a list of binary
+   arguments. Sub passes the arguments directly to the executable without a shell.
+2. Send input with `Sub.write/3`. Use the operation ID with `Sub.await_write/3`
+   to check pipe delivery. Close stdin with `Sub.close_stdin/2` when finished.
+3. Drain captured channels with `Sub.read/4`, concurrently when both can fill.
+   After processing consecutive bytes, acknowledge the cursor for that channel
+   with `Sub.ack/3`. Both channels share the retained output budget.
+4. Use `Sub.status/1` for a snapshot or `Sub.monitor/1` for notifications.
+   Call `Sub.wait/2` for the final result. Check cleanup and stream outcomes
+   alongside the exit code. Call `Sub.forget/1` only after confirmed cleanup.
 
-Run `cargo test --locked` from `native` for native ownership, retention and
-protocol tests. The Mix suite creates isolated private directories for live
-conformance tests. No separate namespace setup or test launcher is needed.
-See [maintenance](../../docs/maintenance.md) for the qualification boundary.
+Use positive timeouts up to 60 seconds for reads and waits. A wait timeout
+leaves the process running. Request a graceful stop with `Sub.cancel/2` or
+escalate with `Sub.kill/2`. Repeating a cancellation preserves the original
+grace deadline. Start and ordered writes use operation IDs. Closing stdin,
+cancelling and killing request changes to session state.
 
-## Direct sessions
+## Process ownership
 
-Use an absolute executable path and a binary argument vector. Sub never inserts
-a shell. `Sub.spawn/3`, `write/3`, `await_write/3`, `close_stdin/2`, `read/4`,
-`ack/3`, `status/1`, `wait/2`, `cancel/2`, `kill/2`, `monitor/1`, and `forget/1`
-are the foundation. Consume captured stdout and stderr concurrently where needed;
-ACK contiguous delivered cursors to release the shared output budget.
-Operation IDs identify START and ordered writes. Close, cancel and kill are
-state requests. Repeating cancel preserves the grace deadline. Use kill for
-explicit escalation and wait for the native final result. A wait timeout is not a kill. `forget` requires confirmed owned cleanup.
-Use bounded positive caller timeouts (up to 60 seconds for read/wait requests).
+| Platform | What Sub owns |
+| --- | --- |
+| Linux | The root process only. Sub uses a pidfd to watch the VM, a parent-death signal and the unreaped child's identity. Descendants can outlive the root. |
+| Windows | A private Windows Job for the session. |
 
-Linux owns only the root (pidfd VM watch, parent-death signal and unreaped child
-identity); descendants are outside its ownership guarantee. Windows uses a private
-Job. A root exit is not evidence that inherited output reached EOF. Drain timeout
-can produce truncated output. This is **not** a portable whole-tree supervisor yet.
+A descendant can keep an inherited pipe open after the root exits. If the
+drain deadline expires, output may be truncated even after a successful exit.
+
+## Session limits and cleanup
 
 Direct sessions have no persistent recovery. The namespace reserves retained-output capacity,
 not total RSS. Unknown acquisition/custody can retain admission debt until VM
 restart; a lost controller is not a confirmed cleanup. Resource and failure
 qualification continues for the private independent profile.
 
-### Admission failure boundary
+### Admission failures
 
 The registry, admission ledger and session supervisor restart together. If the
 admission ledger is lost while any reservation is outstanding, new spawns fail
@@ -57,6 +61,8 @@ with `:namespace_unverifiable` for the rest of that VM. This is intentional
 fail-closed behavior, not automatic recovery. Restart the VM after investigating
 owned-process cleanup. A caller-abandoned START is closed instead of leaving an
 unclaimed live session. A startup reservation that never receives START expires.
+
+### Startup slots
 
 Before validation, spawn acquires one of 32 transient startup slots. Only a
 bounded validated configuration can enter its slot; the supervisor receives
@@ -66,6 +72,8 @@ Expired tickets cannot start a new workload. A stalled OTP supervisor can
 still delay the caller returning; the deadline does not interrupt its call.
 Namespace custody/output quotas remain separate from these transient slots.
 
+### Request slots
+
 Per session, request admission has 60 ordinary slots, three progress slots and
 one stop-only slot. Progress and stop requests may also use ordinary capacity.
 A request rejected with `:busy` has not been submitted. A bounded request is
@@ -73,7 +81,11 @@ stored in the session's ETS table before a small notification is sent; dead or
 expired unclaimed submissions are reclaimed on demand. Once claimed, only the
 session releases the slot, including after caller loss. Cancellation can pass
 queued observations and input work but cannot interrupt a native request
-already in flight. A correlated native round trip has an independent five-second
+already in flight.
+
+### Native transport
+
+A correlated native round trip has an independent five-second
 transport deadline. A missing or invalid receipt closes that connection rather
 than resending a possibly committed operation. The linked I/O executor directly
 owns the linked OTP port; there is no separate forwarding actor. Native
@@ -81,3 +93,33 @@ transport loss does not prove cleanup and cannot release uncertain custody.
 The local BEAM is a trusted boundary. These limits bound
 admitted payloads, not arbitrary BEAM mailboxes, stale ticket traffic,
 caller memory, or total RSS.
+
+## Build and test
+
+From the repository root, install the Elixir and OTP versions in
+`.tool-versions` and the Rust toolchain in `native/rust-toolchain.toml`.
+On Windows, first enter the signed development session with `scripts/dev.ps1`
+using your approved signing certificate. Keep Windows policy enabled.
+
+```sh
+cd apps/sub
+mix deps.get --only test
+mix test --warnings-as-errors
+```
+
+Mix builds `subd` and the test witness from the same native package. Live
+conformance tests use isolated private directories without a separate
+launcher or namespace setup. For an external compilation cache, set
+`CARGO_TARGET_DIR` on Linux or `SUB_DEV_CACHE_ROOT` on Windows. Use a private
+cache with a single writer.
+
+Run `cargo test --locked` in the repository's `native` directory to test
+ownership, retention and the native protocol. The [maintenance guide](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md)
+describes which guarantees have been verified.
+
+To build the API reference locally, run `mix deps.get` and
+`mix docs` in `apps/sub`, then open `doc/index.html`.
+
+## License
+
+MIT - Copyright (c) 2026 nshkrdotcom. See [LICENSE](LICENSE).

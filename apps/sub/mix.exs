@@ -17,23 +17,29 @@ defmodule Sub.MixProject do
         licenses: ["MIT"],
         links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"},
         files:
-          ~w(lib scripts/prerequisites.exs native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml .tool-versions native/src native/examples priv/native-manifest.json priv/artifacts .formatter.exs mix.exs README.md LICENSE CHANGELOG.md guides NOTICE)
+          ~w(lib scripts/prerequisites.exs native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml .tool-versions native/src native/examples priv/native-manifest.json priv/artifacts .formatter.exs mix.exs README.md LICENSE CHANGELOG.md assets guides NOTICE)
       ],
       boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],
       docs: [
         main: "readme",
+        logo: "assets/sub.svg",
+        assets: %{"assets" => "assets"},
+        source_ref: "main",
+        source_url_pattern:
+          "https://github.com/nshkrdotcom/sub/blob/main/apps/sub/%{path}#L%{line}",
         extras:
           ["README.md", "CHANGELOG.md", {"LICENSE", [title: "License", filename: "license"]}] ++
             guides(),
         groups_for_extras: [
-          Introduction: ["README.md"],
+          "Getting started": ["README.md"],
           Guides: ~r/^guides\//,
           Project: ["CHANGELOG.md", "LICENSE"]
         ],
         groups_for_modules: [
           "Public API": [Sub],
-          "Contracts and types": ~r/^Sub\.Contract\./,
-          "Developer tooling": ~r/^Mix\.Tasks\.Sub\./
+          "Session lifecycle":
+            ~r/^Sub\.Contract\.(Capabilities|SpawnSpec|Handle|Status|Event|Result|Error)$/,
+          "Input and output": ~r/^Sub\.Contract\.(Cursor|ReadResult|WriteReceipt|WriteStatus)$/
         ]
       ]
     ]
