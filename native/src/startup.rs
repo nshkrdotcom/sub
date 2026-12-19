@@ -1,9 +1,10 @@
-//! One native owner, with direct attachment and VM-bound cleanup policy.
+//! One native owner. Direct VM watch and independent preparation are adapters.
 #[cfg(target_os = "linux")]
 use crate::linux::{Root, VmWatch, vm_watch_available};
 #[cfg(windows)]
 use crate::windows::{Root, VmWatch, vm_watch_available};
 use crate::{
+    bootstrap::{NEGATIVE_TTL, Reservation},
     lifecycle::{Cleanup, CleanupState, Grace, Population},
     spec::{Spec, Start},
     streaming::{Outbox, Pipes, Progress, packet, reply},
@@ -112,6 +113,8 @@ fn launch(spec: &Spec, stdio: [File; 3]) -> io::Result<Root> {
 
 #[derive(Default)]
 struct Owner {
+    // Identity is chosen once by the bootstrap, never by an attachment.
+    ids: [String; 3],
     // Only the owner issues epochs. Retirement revokes the current epoch
     // without resetting its counter or any session-lifetime facts.
     epoch: u64,
@@ -139,6 +142,9 @@ struct Owner {
     retention_ms: u64,
     final_result: Option<Value>,
     expires: Option<Instant>,
+    // Drop last, after root, pipes and retained data. Direct has no lock
+    // or allocation here.
+    reservation: Option<Box<Reservation>>,
 }
 fn wall_ms() -> u64 {
     SystemTime::now()
@@ -154,6 +160,57 @@ fn record_root_time(started: Option<(Instant, u64)>, finished: &mut Option<(u64,
 }
 
 impl Owner {
+    fn direct(ids: [String; 3]) -> Self {
+        Self {
+            ids,
+            ..Self::default()
+        }
+    }
+    fn independent(reservation: Reservation) -> Self {
+        Self {
+            ids: reservation.anchor().ids.clone(),
+            reservation: Some(Box::new(reservation)),
+            ..Self::default()
+        }
+    }
+    fn claim_at(&self) -> Option<Instant> {
+        self.reservation.as_ref().and_then(|r| r.claim_at())
+    }
+    // Expiry and START admission share one owner and its immutable clock.
+    fn expire_claim(&mut self) -> io::Result<()> {
+        let reservation = self.reservation.as_mut().ok_or_else(invalid)?;
+        reservation.never_started()?;
+        self.sealed = true;
+        self.failure = Some(("spawn_failed", "claim_expired"));
+        self.sequence += 1;
+        self.expires = Some(Instant::now() + NEGATIVE_TTL);
+        Ok(())
+    }
+    // An observed failure before process creation is a negative receipt.
+    // After entering native launch, an absent handle is NOT proof of no effect.
+    // Keep the sealed reservation on ambiguous failure. Reconcile any root
+    // we actually acquired through the original owner cleanup machinery.
+    fn independent_acquisition_failed(&mut self, launch_attempted: bool) -> io::Result<()> {
+        if let Some(reservation) = &mut self.reservation {
+            self.failure = Some((
+                "spawn_failed",
+                if launch_attempted {
+                    "acquisition"
+                } else {
+                    "no_root_acquired"
+                },
+            ));
+            if !launch_attempted {
+                reservation.never_started()?;
+            }
+            if self.root.is_none() {
+                self.expires = Some(Instant::now() + NEGATIVE_TTL);
+            } else {
+                self.stop("spawn_error");
+            }
+        }
+        Ok(())
+    }
     fn attach<I, O>(
         &mut self,
         input: I,
@@ -198,21 +255,71 @@ impl Owner {
         }
         Ok(())
     }
-    fn register(&mut self, start: &Start) -> bool {
+    fn register(&mut self, start: &Start) -> io::Result<bool> {
         if self.sealed {
-            return false;
+            return Ok(false);
+        }
+        if let Some(reservation) = &mut self.reservation {
+            let anchor = reservation.anchor();
+            // An independent admission binds the original operation and raw
+            // digest, resource reservation and supported immutable profile.
+            if anchor.operation != start.op_id
+                || anchor.digest != start.spec_digest
+                || anchor.bytes != start.spec.output_bytes
+                || start.spec.overflow != "block"
+                || start.spec.deadline_ms.is_none_or(|ms| ms > 86_400_000)
+                || start.spec.retention_ms > 60_000
+                || !start.spec.required_capabilities.is_empty()
+                || !supported(&start.spec)
+            {
+                return Err(invalid());
+            }
+            // Publish the conservative charge BEFORE any workload effect.
+            reservation.seal()?;
         }
         self.sealed = true;
         self.intent = Some((start.op_id.clone(), start.spec_digest.clone()));
         self.sequence += 1;
-        true
+        Ok(true)
     }
-    fn abort(&mut self) {
+    fn abort(&mut self) -> io::Result<()> {
+        if let Some(reservation) = &mut self.reservation {
+            // No cancellation can turn an ambiguous failed launch into
+            // a negative receipt. Acquisition is owned, never retried.
+            if self.root.is_none() && self.failure.is_none() {
+                if !reservation.acquisition_entered() {
+                    reservation.never_started()?;
+                }
+                self.expires = Some(Instant::now() + NEGATIVE_TTL);
+            }
+            if self.failure.is_some() {
+                return Ok(());
+            }
+        }
         self.sealed = true;
         self.failure = Some(("spawn_failed", "cancelled_before_publication"));
         self.sequence += 1;
+        Ok(())
     }
     async fn acquire(&mut self, spec: &Spec) -> io::Result<()> {
+        if let Some(reservation) = &mut self.reservation {
+            if !self.sealed
+                || self.intent.is_none()
+                || self.root.is_some()
+                || self.failure.is_some()
+            {
+                return Err(invalid());
+            }
+            reservation.enter_acquisition()?;
+        }
+        let mut launch_attempted = false;
+        let result = self.acquire_inner(spec, &mut launch_attempted).await;
+        if result.is_err() && self.reservation.is_some() {
+            self.independent_acquisition_failed(launch_attempted)?;
+        }
+        result
+    }
+    async fn acquire_inner(&mut self, spec: &Spec, launch_attempted: &mut bool) -> io::Result<()> {
         let (pipes, stdio) = Pipes::prepare(spec).await?;
         let now = Instant::now();
         let deadline = spec
@@ -227,6 +334,7 @@ impl Owner {
             .map(|duration| now.checked_add(duration).ok_or_else(invalid))
             .transpose()?;
         // Store custody before any fallible query, response or await.
+        *launch_attempted = true;
         self.root = Some(launch(spec, stdio)?);
         self.deadline = deadline;
         self.idle_duration = idle_duration;
@@ -395,7 +503,7 @@ impl Owner {
     // and every captured stream's terminal observation. ACKs may subsequently
     // change live retention, never the frozen result. Unconfirmed custody
     // cannot release namespace capacity.
-    fn finalize(&mut self, id: &[String; 3]) {
+    fn finalize(&mut self) {
         if self.final_result.is_some() || self.cleanup_state() == CleanupState::Pending {
             return;
         }
@@ -411,7 +519,7 @@ impl Owner {
             return;
         }
         self.sequence += 1;
-        self.final_result = Some(json!({"id":id[1],"incarnation":id[2],
+        self.final_result = Some(json!({"id":self.ids[1],"incarnation":self.ids[2],
             "root_exit":exit_value(status),"termination_reason":self.stop_reason.unwrap_or("natural"),
             "started_at_wall_ms":started,"finished_at_wall_ms":finished,"elapsed_ms":elapsed,
             "stream_summaries":pipes.streams(),"output_complete":pipes.output_complete(),
@@ -421,7 +529,18 @@ impl Owner {
             self.expires = Some(Instant::now() + Duration::from_millis(self.retention_ms));
         }
     }
-    fn snapshot(&self, id: &[String; 3]) -> Value {
+    fn profile_capabilities(&self) -> Value {
+        let mut value = capabilities();
+        if self.reservation.is_some() {
+            // Private bootstrap has no usable controller connection yet.
+            value["transport"] = json!("none");
+            value["supported"] = json!(false);
+            value["vm_death_watch"] = json!(false);
+            value["limitations"] = json!(["independent_bootstrap_only"]);
+        }
+        value
+    }
+    fn snapshot(&self) -> Value {
         let phase = if self.final_result.is_some() {
             "finalized"
         } else if self.status.is_some()
@@ -441,14 +560,14 @@ impl Owner {
             .pipes
             .as_ref()
             .map_or((0, 0, true), Pipes::input_status);
-        json!({"namespace_id":id[0],"session_id":id[1],"incarnation":id[2],"phase":phase,
+        json!({"namespace_id":self.ids[0],"session_id":self.ids[1],"incarnation":self.ids[2],"phase":phase,
             "pid":self.pid,"containment_actual":self.pid.map(|_| actual()),"root_exit":self.status.map(exit_value),"final":self.final_result,
             "startup_operation":self.intent.as_ref().map(|(op,_)|op),"startup_failure":self.failure.map(|(code,_)|code),
             "cleanup":self.cleanup_value(),
             "accepted_input":accepted.to_string(),"written_input":written.to_string(),"stdin_closed":closed,"event_seq":self.sequence,
             "stop_reason":self.stop_reason,
             "attachment_epoch":self.epoch.to_string(),"attached":self.attached,"freshness":"authoritative","streams":self.pipes.as_ref().map_or(json!({}),Pipes::streams),"retained_bytes":self.pipes.as_ref().map_or(0,Pipes::retained),
-            "capabilities":capabilities()})
+            "capabilities":self.profile_capabilities()})
     }
 }
 fn exit_value(status: ExitStatus) -> Value {
@@ -472,10 +591,10 @@ fn exit_value(status: ExitStatus) -> Value {
         json!(["unknown", "exit_status"])
     }
 }
-fn start_reply(owner: &Owner, f: &Frame, id: &[String; 3]) -> io::Result<Bytes> {
+fn start_reply(owner: &Owner, f: &Frame) -> io::Result<Bytes> {
     match owner.failure {
         Some((code, detail)) => f.reply_error(code, "start", detail),
-        None => reply(f, owner.snapshot(id)),
+        None => reply(f, owner.snapshot()),
     }
 }
 fn cancel_frame(f: &Frame) -> bool {
@@ -539,6 +658,7 @@ where
 enum Next {
     Root(io::Result<ExitStatus>),
     Expired,
+    ClaimExpired,
     Deadline,
     Grace,
     Cleanup,
@@ -558,7 +678,8 @@ where
     O: Sink<Bytes, Error = io::Error> + Unpin,
 {
     let observed = owner.status.is_some() || owner.root_wait_failed;
-    let mut expiration = pin!(timer(owner.expires));
+    let claim_at = owner.claim_at();
+    let mut expiration = pin!(timer(claim_at.or(owner.expires)));
     let deadline_at = owner.deadline.into_iter().chain(owner.idle_at).min();
     let mut deadline = pin!(timer(deadline_at));
     let mut grace = pin!(timer(owner.grace.as_ref().map(Grace::at)));
@@ -577,7 +698,11 @@ where
     });
     poll_fn(|cx| {
         if expiration.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Next::Expired);
+            return Poll::Ready(if claim_at.is_some() {
+                Next::ClaimExpired
+            } else {
+                Next::Expired
+            });
         }
         if let Poll::Ready(result) = root.as_mut().poll(cx) {
             return Poll::Ready(Next::Root(result));
@@ -626,7 +751,6 @@ enum Step {
 // are unchanged; there is simply no parser, reply flush or event backlog.
 async fn step<I, O>(
     owner: &mut Owner,
-    id: &[String; 3],
     mut attachment: Option<&mut Attachment<I, O>>,
 ) -> io::Result<Step>
 where
@@ -640,7 +764,22 @@ where
         return Err(invalid());
     }
     let was_final = owner.final_result.is_some();
-    owner.finalize(id);
+    owner.finalize();
+    // Cold metadata settlement only. A timeout or failed observation never
+    // releases capacity. Keep unresolved debt in the descriptor, not a
+    // resident helper forever. Direct's retention behavior is unchanged.
+    let cleanup_state = owner.cleanup_state();
+    if let Some(reservation) = &mut owner.reservation
+        && cleanup_state != CleanupState::Pending
+    {
+        if cleanup_state == CleanupState::Confirmed && owner.final_result.is_some() {
+            if reservation.is_sealed() {
+                reservation.settled()?;
+            }
+        } else if owner.expires.is_none() && owner.pipes.as_ref().is_none_or(Pipes::drained) {
+            owner.expires = Some(Instant::now() + NEGATIVE_TTL);
+        }
+    }
     // Return the newly frozen observation even without a connection; the
     // caller need not wait for the final-retention timer to observe it.
     if attachment.is_none() && !was_final && owner.final_result.is_some() {
@@ -656,7 +795,7 @@ where
                     owner.epoch,
                     json!({"event_seq":a.notified,
                         "tag":if owner.final_result.is_some() {"finalized"} else {"snapshot"},
-                        "snapshot":owner.snapshot(id),"data":null}),
+                        "snapshot":owner.snapshot(),"data":null}),
                 )?,
                 None,
             )?;
@@ -668,6 +807,7 @@ where
     }
     match next(owner, attachment.as_deref_mut()).await {
         Next::Expired => return Ok(Step::Expired),
+        Next::ClaimExpired => owner.expire_claim()?,
         Next::Root(status) => {
             match status {
                 Ok(status) => owner.observe(status),
@@ -721,7 +861,6 @@ where
 // returns the sealed intent to the bootstrap adapter for acquisition.
 fn dispatch<I, O>(
     owner: &mut Owner,
-    id: &[String; 3],
     attachment: &mut Attachment<I, O>,
     f: &Frame,
 ) -> io::Result<Option<Start>> {
@@ -739,21 +878,21 @@ fn dispatch<I, O>(
                     .as_ref()
                     .is_some_and(|(op, dg)| *op == start.op_id && *dg == start.spec_digest)
                 {
-                    start_reply(owner, f, id)?
+                    start_reply(owner, f)?
                 } else {
                     f.reply_error("session_exists", "start", "incarnation_sealed")?
                 }
             }
             Ok(start) => {
-                assert!(owner.register(&start));
+                assert!(owner.register(&start)?);
                 return Ok(Some(start));
             }
         },
-        SNAPSHOT => packet(SNAPSHOT_REPLY, f.request, owner.epoch, owner.snapshot(id))?,
+        SNAPSHOT => packet(SNAPSHOT_REPLY, f.request, owner.epoch, owner.snapshot())?,
         PING => packet(PONG, f.request, owner.epoch, f.value()?.clone())?,
         CANCEL | KILL if cancel_frame(f) => {
             if owner.root.is_none() {
-                owner.abort();
+                owner.abort()?;
             } else {
                 let reason = if f.value()?["reason"] == "owner_down" {
                     "owner_down"
@@ -767,8 +906,8 @@ fn dispatch<I, O>(
                 }
             }
             // Acceptance, not completion. Final is observed separately.
-            owner.finalize(id);
-            reply(f, owner.snapshot(id))?
+            owner.finalize();
+            reply(f, owner.snapshot())?
         }
         EVENT_ACK => {
             let seq = f.value()?["event_seq"].as_u64();
@@ -786,7 +925,7 @@ fn dispatch<I, O>(
                 .as_ref()
                 .is_some_and(|(id, _)| Some(id.as_str()) == op)
             {
-                start_reply(owner, f, id)?
+                start_reply(owner, f)?
             } else if let Some(value) = op.and_then(|op| owner.pipes.as_ref()?.status(op)) {
                 reply(f, value)?
             } else {
@@ -819,7 +958,6 @@ fn dispatch<I, O>(
 // also races the whole connection against VM death, with custody outside it.
 async fn acquire_direct<I, O>(
     owner: &mut Owner,
-    id: &[String; 3],
     vm: &VmWatch,
     attachment: &mut Attachment<I, O>,
     f: &Frame,
@@ -830,17 +968,17 @@ where
 {
     if !supported(&start.spec) {
         owner.failure = Some(("unsupported_capability", "startup_profile"));
-        attachment.tx.push(start_reply(owner, f, id)?, None)?;
+        attachment.tx.push(start_reply(owner, f)?, None)?;
         return Ok(true);
     }
     if vm.dead()? {
-        owner.abort();
+        owner.abort()?;
         return Ok(false);
     }
     let mut cancel = attachment.queued(owner).await?;
     if cancel.is_none() {
         if vm.dead()? {
-            owner.abort();
+            owner.abort()?;
             return Ok(false);
         }
         if owner.acquire(&start.spec).await.is_err() {
@@ -857,28 +995,23 @@ where
             ));
         }
         if vm.dead()? {
-            owner.abort();
+            owner.abort()?;
             return Ok(false);
         }
         cancel = attachment.queued(owner).await?;
     }
     if let Some(c) = cancel {
-        owner.abort();
+        owner.abort()?;
         owner.stop("cancelled");
-        attachment.tx.push(start_reply(owner, f, id)?, None)?;
-        attachment.tx.push(reply(&c, owner.snapshot(id))?, None)?;
+        attachment.tx.push(start_reply(owner, f)?, None)?;
+        attachment.tx.push(reply(&c, owner.snapshot())?, None)?;
     } else {
-        attachment.tx.push(start_reply(owner, f, id)?, None)?;
+        attachment.tx.push(start_reply(owner, f)?, None)?;
     }
     Ok(true)
 }
 
-async fn serve(
-    owner: &mut Owner,
-    id: &[String; 3],
-    vm: &VmWatch,
-    vm_digest: &str,
-) -> io::Result<()> {
+async fn serve(owner: &mut Owner, vm: &VmWatch, vm_digest: &str) -> io::Result<()> {
     let (mut input, out) = crate::open()?;
     let hello = Frame::decode(
         timeout(IO_LIMIT, input.try_next())
@@ -886,21 +1019,22 @@ async fn serve(
             .ok_or(io::ErrorKind::UnexpectedEof)?,
     )?;
     let h = Hello::parse(&hello)?;
-    if [&h.namespace_id, &h.session_id, &h.incarnation] != [&id[0], &id[1], &id[2]]
+    if [&h.namespace_id, &h.session_id, &h.incarnation]
+        != [&owner.ids[0], &owner.ids[1], &owner.ids[2]]
         || h.vm_identity != vm_digest
         || vm.dead()?
     {
         return Err(invalid());
     }
     let mut attachment = owner.attach(input, out, hello.request)?;
-    send(&mut attachment.out,packet(ATTACHED,hello.request,owner.epoch,json!({"attachment_epoch":owner.epoch.to_string(),"guardian_build":env!("CARGO_PKG_VERSION"),"capabilities":capabilities(),"state_summary":owner.snapshot(id)}))?).await?;
+    send(&mut attachment.out,packet(ATTACHED,hello.request,owner.epoch,json!({"attachment_epoch":owner.epoch.to_string(),"guardian_build":env!("CARGO_PKG_VERSION"),"capabilities":capabilities(),"state_summary":owner.snapshot()}))?).await?;
     loop {
-        match step(owner, id, Some(&mut attachment)).await? {
+        match step(owner, Some(&mut attachment)).await? {
             Step::Progress => {}
             Step::Closed | Step::Expired => return Ok(()),
             Step::Command(f) => {
-                if let Some(start) = dispatch(owner, id, &mut attachment, &f)?
-                    && !acquire_direct(owner, id, vm, &mut attachment, &f, &start).await?
+                if let Some(start) = dispatch(owner, &mut attachment, &f)?
+                    && !acquire_direct(owner, vm, &mut attachment, &f, &start).await?
                 {
                     return Ok(());
                 }
@@ -917,17 +1051,13 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
         return Err(invalid());
     }
     let vm = VmWatch::open(pid, identity)?;
-    let mut owner = Owner::default();
+    let mut owner = Owner::direct(ids);
     let vm_digest = digest(pid.to_string().as_bytes());
-    let (result, reason) = match select(
-        pin!(vm.wait()),
-        pin!(serve(&mut owner, &ids, &vm, &vm_digest)),
-    )
-    .await
-    {
-        Either::Left((r, _)) => (r, "vm_down"),
-        Either::Right((r, _)) => (r, "cancelled"),
-    };
+    let (result, reason) =
+        match select(pin!(vm.wait()), pin!(serve(&mut owner, &vm, &vm_digest))).await {
+            Either::Left((r, _)) => (r, "vm_down"),
+            Either::Right((r, _)) => (r, "cancelled"),
+        };
     // The controller may disappear during force or drain. Keep original
     // custody and reconcile with timed observations, never reissue force.
     owner.retire_attachment();
@@ -951,6 +1081,28 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
         owner.probe_cleanup();
     }
     result
+}
+
+// C2's private bootstrap can only prepare. Until C3 supplies reviewed
+// authentication there is deliberately no code path accepting START from
+// this process. The same owner step handles claim and negative expiry.
+pub(crate) async fn prepared(reservation: Reservation) -> io::Result<()> {
+    let mut owner = Owner::independent(reservation);
+    loop {
+        match step::<
+            futures_util::stream::Pending<io::Result<Bytes>>,
+            tokio_util::codec::FramedWrite<
+                tokio::io::Sink,
+                tokio_util::codec::LengthDelimitedCodec,
+            >,
+        >(&mut owner, None)
+        .await?
+        {
+            Step::Progress => {}
+            Step::Expired => return Ok(()),
+            _ => return Err(invalid()),
+        }
+    }
 }
 
 #[cfg(test)]

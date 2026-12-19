@@ -1,0 +1,238 @@
+use super::*;
+use std::sync::{
+    Arc, Barrier,
+    atomic::{AtomicU32, Ordering},
+};
+
+static SERIAL: AtomicU32 = AtomicU32::new(0);
+pub(crate) struct Fixture {
+    root: PathBuf,
+    namespace: Namespace,
+    pub(crate) anchor: Anchor,
+}
+impl Fixture {
+    pub(crate) fn new(operation: &str, digest: &str, claim_ms: u64) -> io::Result<Self> {
+        let base = std::env::var_os("SUB_C2_TEST_ROOT")
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .canonicalize()?;
+        let root = base.join(format!(
+            "sub-c2-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        platform::create_test_root(&root, true)?;
+        let ids = ["aa".repeat(16), "bb".repeat(16), "cc".repeat(16)];
+        let path = root.join(&ids[0]);
+        let result = (|| {
+            platform::create_directory(&path)?;
+            let namespace = Namespace::open(&path, &ids[0])?;
+            let anchor = Anchor {
+                ids,
+                operation: operation.into(),
+                digest: digest.into(),
+                bytes: 65536,
+                claim_ms,
+                artifact: "dd".repeat(32),
+            };
+            Ok(Self {
+                root: root.clone(),
+                namespace,
+                anchor,
+            })
+        })();
+        if result.is_err() {
+            fs::remove_dir_all(&root)?;
+        }
+        result
+    }
+    pub(crate) fn reserve_and_claim(&self) -> io::Result<Reservation> {
+        self.namespace.reserve(&self.anchor)?;
+        self.namespace.claim(&self.anchor)
+    }
+    pub(crate) fn assert_state(&self, phase: &str, locked: bool) -> io::Result<()> {
+        let observation = self.namespace.inspect(&self.anchor.ids[1])?;
+        assert_eq!(
+            serde_json::to_value(observation.record.phase).map_err(io::Error::other)?,
+            phase
+        );
+        assert_eq!(observation.lifetime_locked, locked);
+        assert_eq!(observation.record.anchor, self.anchor);
+        Ok(())
+    }
+    pub(crate) fn missing_executable(&self) -> PathBuf {
+        self.root.join("missing-executable")
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // Fixture owns only this fresh root; no production namespace removal.
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+fn fixture() -> io::Result<Fixture> {
+    Fixture::new(&"11".repeat(16), &"22".repeat(32), 30_000)
+}
+fn alternate(f: &Fixture, i: usize) -> Anchor {
+    let mut a = f.anchor.clone();
+    a.ids[1] = format!("{i:032x}");
+    a
+}
+
+#[test]
+fn bootstrap_anchor_and_exclusion() -> io::Result<()> {
+    let f = fixture()?;
+    f.namespace.reserve(&f.anchor)?;
+    f.assert_state("reserved", false)?;
+    for field in 0..4 {
+        let mut other = f.anchor.clone();
+        match field {
+            0 => other.ids[2] = "ee".repeat(16),
+            1 => other.operation = "ee".repeat(16),
+            2 => other.digest = "ee".repeat(32),
+            _ => other.artifact = "ee".repeat(32),
+        }
+        assert!(f.namespace.claim(&other).is_err());
+    }
+    let mut owner = f.namespace.claim(&f.anchor)?;
+    f.assert_state("prepared", true)?;
+    assert!(f.namespace.claim(&f.anchor).is_err());
+    assert!(f.namespace.reserve(&f.anchor).is_err());
+    owner.seal()?;
+    assert!(owner.seal().is_err());
+    f.assert_state("sealed", true)?;
+    drop(owner);
+    f.assert_state("sealed", false)?;
+    assert!(f.namespace.claim(&f.anchor).is_err());
+    assert!(f.namespace.reject_unclaimed(&f.anchor).is_err());
+    Ok(())
+}
+
+#[test]
+fn bootstrap_contested_claim() -> io::Result<()> {
+    let f = fixture()?;
+    f.namespace.reserve(&f.anchor)?;
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let ns = f.namespace.clone();
+            let anchor = f.anchor.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                ns.claim(&anchor)
+            })
+        })
+        .collect();
+    // Hold the winning reservation while both attempts finish.
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    f.assert_state("prepared", true)?;
+    drop(results);
+    f.assert_state("prepared", false)?;
+    assert!(f.namespace.claim(&f.anchor).is_err());
+    Ok(())
+}
+
+#[test]
+fn bootstrap_capacity_and_debt() -> io::Result<()> {
+    let f = fixture()?;
+    let owner = f.reserve_and_claim()?;
+    drop(owner); // witnessed pre-effect state; no future claim of this ID
+    let sealed = alternate(&f, 0);
+    f.namespace.reserve(&sealed)?;
+    let mut owner = f.namespace.claim(&sealed)?;
+    owner.seal()?;
+    drop(owner); // unknown acquisition, must remain charged
+    for i in 1..MAX_RESIDENT {
+        f.namespace.reserve(&alternate(&f, i))?;
+    }
+    f.assert_state("never_started", false)?; // reclaimed during admission
+    assert!(f.namespace.reserve(&alternate(&f, MAX_RESIDENT)).is_err());
+    f.namespace.reject_unclaimed(&alternate(&f, 1))?;
+    f.namespace.reserve(&alternate(&f, MAX_RESIDENT))?;
+    assert!(
+        f.namespace
+            .reserve(&alternate(&f, MAX_RESIDENT + 1))
+            .is_err()
+    );
+    assert_eq!(
+        f.namespace.inspect(&sealed.ids[1])?.record.phase,
+        Phase::Sealed
+    );
+    Ok(())
+}
+
+#[test]
+fn bootstrap_bounded_records_and_metadata() -> io::Result<()> {
+    let f = fixture()?;
+    // Construct bounded, valid tombstones without quadratic fixture setup.
+    for i in 0..MAX_RECORDS {
+        let a = alternate(&f, i);
+        let dir = f.namespace.root.join(&a.ids[1]);
+        platform::create_directory(&dir)?;
+        open_file(&dir.join("life"), false, true, true)?;
+        publish(
+            &dir,
+            &Record {
+                schema: 1,
+                profile: "local_vm_independent".into(),
+                containment: containment().into(),
+                anchor: a,
+                phase: Phase::NeverStarted,
+                owner: None,
+            },
+        )?;
+    }
+    assert!(f.namespace.reserve(&f.anchor).is_err());
+    // The requested ID remains discoverable at the cap; no enumeration is
+    // necessary for a known recovery anchor.
+    let a = alternate(&f, MAX_RECORDS - 1);
+    assert_eq!(f.namespace.inspect(&a.ids[1])?.record.anchor, a);
+    Ok(())
+}
+
+#[test]
+fn bootstrap_rejects_incomplete_swapped_and_oversized_records() -> io::Result<()> {
+    let f = fixture()?;
+    f.namespace.reserve(&f.anchor)?;
+    let other = alternate(&f, 1);
+    f.namespace.reserve(&other)?;
+    let dir = f.namespace.dir(&f.anchor.ids[1])?;
+    let record = dir.join("record");
+    let original = fs::read(&record)?;
+    fs::copy(f.namespace.dir(&other.ids[1])?.join("record"), &record)?;
+    assert!(f.namespace.inspect(&f.anchor.ids[1]).is_err());
+    assert!(f.namespace.reserve(&alternate(&f, 2)).is_err());
+    fs::write(&record, vec![b'x'; MAX_RECORD as usize + 1])?;
+    assert!(f.namespace.inspect(&f.anchor.ids[1]).is_err());
+    fs::write(&record, &original)?;
+    open_file(&dir.join("next"), false, true, true)?;
+    assert!(f.namespace.inspect(&f.anchor.ids[1]).is_err());
+    assert!(f.namespace.reserve(&alternate(&f, 2)).is_err());
+    fs::remove_file(dir.join("next"))?;
+    fs::remove_file(dir.join("life"))?;
+    assert!(f.namespace.inspect(&f.anchor.ids[1]).is_err());
+    assert!(f.namespace.reserve(&alternate(&f, 2)).is_err());
+    Ok(())
+}
+
+#[test]
+fn bootstrap_rejects_insecure_namespace() -> io::Result<()> {
+    let f = fixture()?;
+    let id = "ee".repeat(16);
+    let path = f.root.join(&id);
+    platform::create_test_root(&path, false)?;
+    assert!(Namespace::open(&path, &id).is_err());
+    assert!(!path.join("admission.lock").exists());
+    #[cfg(target_os = "linux")]
+    {
+        let link_id = "ff".repeat(16);
+        let link = f.root.join(&link_id);
+        std::os::unix::fs::symlink(&f.namespace.root, &link)?;
+        assert!(Namespace::open(&link, &link_id).is_err());
+        // A symlink in a trusted namespace is not followed either.
+        std::os::unix::fs::symlink(&path, f.namespace.root.join("admission.lock"))?;
+        assert!(f.namespace.reserve(&f.anchor).is_err());
+    }
+    Ok(())
+}

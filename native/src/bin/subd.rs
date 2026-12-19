@@ -99,6 +99,10 @@ fn main() -> io::Result<()> {
                 .filter(|n| (1..=256).contains(n))
                 .ok_or_else(invalid)?,
         ),
+        [
+            "independent-prepare" | "independent-owner" | "independent-inspect",
+            ..,
+        ] => sub_native::bootstrap::command(&args),
         _ => Err(invalid()),
     }
 }

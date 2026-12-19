@@ -152,25 +152,17 @@ type TestAttachment = Attachment<Pending<io::Result<Bytes>>, TestSink>;
 fn attach(owner: &mut Owner) -> io::Result<TestAttachment> {
     owner.attach(stream::pending(), TestSink::default(), 1)
 }
-async fn detached(owner: &mut Owner, id: &[String; 3]) -> io::Result<()> {
+async fn detached(owner: &mut Owner) -> io::Result<()> {
     assert!(matches!(
-        step::<Pending<io::Result<Bytes>>, TestSink>(owner, id, None).await?,
+        step::<Pending<io::Result<Bytes>>, TestSink>(owner, None).await?,
         Step::Progress
     ));
     Ok(())
 }
-async fn receive(
-    owner: &mut Owner,
-    id: &[String; 3],
-    a: &mut TestAttachment,
-    req: u64,
-) -> io::Result<Vec<Frame>> {
+async fn receive(owner: &mut Owner, a: &mut TestAttachment, req: u64) -> io::Result<Vec<Frame>> {
     let mut frames = Vec::new();
     loop {
-        assert!(matches!(
-            step(owner, id, Some(&mut *a)).await?,
-            Step::Progress
-        ));
+        assert!(matches!(step(owner, Some(&mut *a)).await?, Step::Progress));
         for p in a.out.flushed.drain(..) {
             let f = Frame::decode(p)?;
             assert_eq!(f.epoch, a.epoch);
@@ -182,14 +174,9 @@ async fn receive(
         }
     }
 }
-async fn command(
-    owner: &mut Owner,
-    id: &[String; 3],
-    a: &mut TestAttachment,
-    f: &Frame,
-) -> io::Result<Vec<Frame>> {
-    assert!(dispatch(owner, id, a, f)?.is_none());
-    receive(owner, id, a, f.request).await
+async fn command(owner: &mut Owner, a: &mut TestAttachment, f: &Frame) -> io::Result<Vec<Frame>> {
+    assert!(dispatch(owner, a, f)?.is_none());
+    receive(owner, a, f.request).await
 }
 fn result(frames: &[Frame]) -> &Value {
     let v = frames.last().unwrap().value().unwrap();
@@ -217,8 +204,7 @@ fn output(frames: &[Frame], channel: u8, from: u64) -> Vec<u8> {
 #[test]
 fn attachment_lookahead_and_owner_epoch_fence() -> io::Result<()> {
     run(async {
-        let id = ids();
-        let mut owner = Owner::default();
+        let mut owner = Owner::direct(ids());
         let ping = control(PING, 11, 1, json!({}))?;
         let stop = cancel(CANCEL, 12, 1)?;
         let mut old = owner.attach(
@@ -230,18 +216,18 @@ fn attachment_lookahead_and_owner_epoch_fence() -> io::Result<()> {
         assert!(old.queued(&owner).await?.is_none());
         assert_eq!(old.last, 10); // lookahead does not consume a held request
         assert!(old.queued(&owner).await?.is_none()); // only one held frame
-        let Step::Command(held) = step(&mut owner, &id, Some(&mut old)).await? else {
+        let Step::Command(held) = step(&mut owner, Some(&mut old)).await? else {
             panic!("held request lost")
         };
         assert_eq!(held.request, 11);
-        assert!(dispatch(&mut owner, &id, &mut old, &held)?.is_none());
-        assert!(dispatch(&mut owner, &id, &mut old, &held).is_err());
+        assert!(dispatch(&mut owner, &mut old, &held)?.is_none());
+        assert!(dispatch(&mut owner, &mut old, &held).is_err());
         assert_eq!(old.queued(&owner).await?.unwrap().request, 12);
         assert_eq!(old.last, 12); // lookahead cancellation consumed once
         old.held = Some(control(PING, 13, 1, json!({}))?);
         owner.retire_attachment();
         assert!(old.queued(&owner).await.is_err());
-        assert!(dispatch(&mut owner, &id, &mut old, &cancel(CANCEL, 14, 1)?).is_err());
+        assert!(dispatch(&mut owner, &mut old, &cancel(CANCEL, 14, 1)?).is_err());
         let mut new = owner.attach(
             stream::iter([Ok(cancel(KILL, 20, 1)?.into_packet())]),
             TestSink::default(),
@@ -250,26 +236,25 @@ fn attachment_lookahead_and_owner_epoch_fence() -> io::Result<()> {
         assert_eq!(new.epoch, 2);
         assert!(new.queued(&owner).await.is_err()); // old queued kill, higher request
         assert_eq!(new.last, 1);
-        assert!(step(&mut owner, &id, Some(&mut old)).await.is_err());
+        assert!(step(&mut owner, Some(&mut old)).await.is_err());
         assert!(old.held.is_some()); // never dispatched old lookahead
-        assert!(dispatch(&mut owner, &id, &mut old, &cancel(KILL, 21, 2)?).is_err());
+        assert!(dispatch(&mut owner, &mut old, &cancel(KILL, 21, 2)?).is_err());
         assert!(
             dispatch(
                 &mut owner,
-                &id,
                 &mut new,
                 &start(99, 1, &spec("echo", None)?, START_OP)?
             )
             .is_err()
         );
         for epoch in [0, 3] {
-            assert!(dispatch(&mut owner, &id, &mut new, &cancel(CANCEL, 99, epoch)?).is_err());
+            assert!(dispatch(&mut owner, &mut new, &cancel(CANCEL, 99, epoch)?).is_err());
         }
         assert!(!owner.sealed && owner.failure.is_none());
         let p = control(PING, 2, 2, json!({"test":true}))?;
-        assert!(dispatch(&mut owner, &id, &mut new, &p)?.is_none());
-        assert!(dispatch(&mut owner, &id, &mut new, &p).is_err());
-        assert!(dispatch(&mut owner, &id, &mut new, &control(PING, 1, 2, json!({}))?).is_err());
+        assert!(dispatch(&mut owner, &mut new, &p)?.is_none());
+        assert!(dispatch(&mut owner, &mut new, &p).is_err());
+        assert!(dispatch(&mut owner, &mut new, &control(PING, 1, 2, json!({}))?).is_err());
         owner.retire_attachment();
         owner.epoch = u64::MAX;
         assert!(attach(&mut owner).is_err());
@@ -281,8 +266,7 @@ fn attachment_lookahead_and_owner_epoch_fence() -> io::Result<()> {
 #[test]
 fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
     run(async {
-        let id = ids();
-        let mut owner = Owner::default();
+        let mut owner = Owner::direct(ids());
         let (pipes, [_input, mut stdout, mut stderr]) =
             Pipes::prepare(&serde_json::from_value(spec("echo", None)?).map_err(io::Error::other)?)
                 .await?;
@@ -290,15 +274,15 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
         stdout.write_all(b"abcdef")?;
         stderr.write_all(b"XYZ")?;
         while owner.pipes.as_ref().unwrap().retained() < 9 {
-            detached(&mut owner, &id).await?;
+            detached(&mut owner).await?;
         }
         let mut first = attach(&mut owner)?;
         let f = credit(2, first.epoch, 1, 0, 4)?;
-        let delivered = command(&mut owner, &id, &mut first, &f).await?;
+        let delivered = command(&mut owner, &mut first, &f).await?;
         assert_eq!(output(&delivered, 1, 0).as_slice(), b"abcd");
         let f = ack(3, first.epoch, 1, 2)?;
         assert_eq!(
-            result(&command(&mut owner, &id, &mut first, &f).await?)["ack"],
+            result(&command(&mut owner, &mut first, &f).await?)["ack"],
             "2"
         );
         let mut facts = owner.pipes.as_ref().unwrap().streams();
@@ -314,26 +298,26 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
                     for _ in 0..32 {
                         old.tx.push(Bytes::from_static(b"x"), None)?;
                     }
-                    assert!(dispatch(&mut owner, &id, &mut old, &f).is_err());
+                    assert!(dispatch(&mut owner, &mut old, &f).is_err());
                 }
                 1 => {
                     // enqueued but never submitted
-                    assert!(dispatch(&mut owner, &id, &mut old, &f)?.is_none());
+                    assert!(dispatch(&mut owner, &mut old, &f)?.is_none());
                 }
                 2 => {
                     // popped from FIFO; start_send fails
                     old.out.mode = SinkMode::FailSend;
-                    assert!(dispatch(&mut owner, &id, &mut old, &f)?.is_none());
-                    assert!(step(&mut owner, &id, Some(&mut old)).await.is_err());
+                    assert!(dispatch(&mut owner, &mut old, &f)?.is_none());
+                    assert!(step(&mut owner, Some(&mut old)).await.is_err());
                 }
                 3 => {
                     // in flight; interrupted flush
                     old.out.mode = SinkMode::Stall;
-                    assert!(dispatch(&mut owner, &id, &mut old, &f)?.is_none());
+                    assert!(dispatch(&mut owner, &mut old, &f)?.is_none());
                     // A stalled flush must not prevent actual native pipe progress.
                     stderr.write_all(b"!")?;
                     assert!(matches!(
-                        step(&mut owner, &id, Some(&mut old)).await?,
+                        step(&mut owner, Some(&mut old)).await?,
                         Step::Progress
                     ));
                     assert!(old.out.flight.is_some());
@@ -341,24 +325,21 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
                     facts = owner.pipes.as_ref().unwrap().streams();
                     bytes += 1;
                     assert!(
-                        timeout(
-                            Duration::from_millis(20),
-                            step(&mut owner, &id, Some(&mut old))
-                        )
-                        .await
-                        .is_err()
+                        timeout(Duration::from_millis(20), step(&mut owner, Some(&mut old)))
+                            .await
+                            .is_err()
                     );
                 }
                 4 => {
                     // in flight; flush fails
                     old.out.mode = SinkMode::FailFlush;
-                    assert!(dispatch(&mut owner, &id, &mut old, &f)?.is_none());
-                    assert!(step(&mut owner, &id, Some(&mut old)).await.is_err());
+                    assert!(dispatch(&mut owner, &mut old, &f)?.is_none());
+                    assert!(step(&mut owner, Some(&mut old)).await.is_err());
                     assert!(old.out.flight.is_some());
                 }
                 _ => {
                     // flushed to old peer but not acknowledged
-                    let replay = command(&mut owner, &id, &mut old, &f).await?;
+                    let replay = command(&mut owner, &mut old, &f).await?;
                     assert_eq!(output(&replay, 1, 2).as_slice(), b"cdef");
                 }
             }
@@ -368,18 +349,15 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
             assert_eq!(owner.pipes.as_ref().unwrap().retained(), bytes);
             let mut new = attach(&mut owner)?;
             let f = ack(2, new.epoch, 1, 4)?;
-            error(
-                &command(&mut owner, &id, &mut new, &f).await?,
-                "invalid_spec",
-            );
+            error(&command(&mut owner, &mut new, &f).await?, "invalid_spec");
             let f = credit(3, new.epoch, 1, 2, 4)?;
             assert_eq!(
-                output(&command(&mut owner, &id, &mut new, &f).await?, 1, 2).as_slice(),
+                output(&command(&mut owner, &mut new, &f).await?, 1, 2).as_slice(),
                 b"cdef"
             );
             let f = credit(4, new.epoch, 2, 0, 3)?;
             assert_eq!(
-                output(&command(&mut owner, &id, &mut new, &f).await?, 2, 0).as_slice(),
+                output(&command(&mut owner, &mut new, &f).await?, 2, 0).as_slice(),
                 b"XYZ"
             );
             owner.retire_attachment();
@@ -390,18 +368,13 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
 
 // A test-only bootstrap substitutes authorization for C1, but performs the
 // production start seal and actual acquisition. No VM witness is invented.
-async fn acquire(
-    owner: &mut Owner,
-    id: &[String; 3],
-    a: &mut TestAttachment,
-    spec: &Value,
-) -> io::Result<()> {
+async fn acquire(owner: &mut Owner, a: &mut TestAttachment, spec: &Value) -> io::Result<()> {
     let f = start(2, a.epoch, spec, START_OP)?;
-    let intent = dispatch(owner, id, a, &f)?.expect("fresh start");
+    let intent = dispatch(owner, a, &f)?.expect("fresh start");
     assert!(supported(&intent.spec));
     owner.acquire(&intent.spec).await?;
-    a.tx.push(start_reply(owner, &f, id)?, None)?;
-    let r = receive(owner, id, a, 2).await?;
+    a.tx.push(start_reply(owner, &f)?, None)?;
+    let r = receive(owner, a, 2).await?;
     assert_eq!(result(&r)["phase"], "running");
     Ok(())
 }
@@ -409,14 +382,13 @@ async fn acquire(
 #[test]
 fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
     run(async {
-        let id = ids();
-        let mut owner = Owner::default();
+        let mut owner = Owner::direct(ids());
         let spec = spec("echo", None)?;
         let mut old = attach(&mut owner)?;
-        acquire(&mut owner, &id, &mut old, &spec).await?;
+        acquire(&mut owner, &mut old, &spec).await?;
         let pid = owner.pid.unwrap();
         let f = write(3, old.epoch, 0x22, 0, INPUT)?;
-        assert!(dispatch(&mut owner, &id, &mut old, &f)?.is_none());
+        assert!(dispatch(&mut owner, &mut old, &f)?.is_none());
         let pipes = owner.pipes.as_ref().unwrap();
         assert_eq!(pipes.input_status(), (6, 0, false));
         assert_eq!(pipes.status(WRITE_OP).unwrap()["state"], "accepted");
@@ -427,14 +399,14 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
             let p = owner.pipes.as_ref().unwrap();
             p.input_status().1 != 6 || p.streams()["stderr"]["next"] != "6"
         } {
-            detached(&mut owner, &id).await?;
+            detached(&mut owner).await?;
         }
         assert!(owner.sequence > seq);
         assert_eq!(owner.pid, Some(pid));
         assert!(owner.status.is_none());
         let mut a = attach(&mut owner)?;
         assert_eq!(a.epoch, 2);
-        let facts = owner.snapshot(&id);
+        let facts = owner.snapshot();
         let stale = [
             start(99, 1, &spec, START_OP)?,
             write(99, 1, 0x33, 6, b"bad")?,
@@ -447,12 +419,12 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
             control(OP_STATUS, 99, 1, json!({"op_id":WRITE_OP}))?,
         ];
         for f in stale {
-            assert!(dispatch(&mut owner, &id, &mut a, &f).is_err());
+            assert!(dispatch(&mut owner, &mut a, &f).is_err());
             assert_eq!(a.last, 1);
-            assert_eq!(owner.snapshot(&id), facts);
+            assert_eq!(owner.snapshot(), facts);
         }
         assert!(matches!(
-            step(&mut owner, &id, Some(&mut a)).await?,
+            step(&mut owner, Some(&mut a)).await?,
             Step::Progress
         ));
         let event = Frame::decode(a.out.flushed.pop().expect("fresh snapshot event"))?;
@@ -461,69 +433,56 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
         assert_eq!(event.value()?["snapshot"]["attachment_epoch"], "2");
         let pending = a.event_pending.expect("current event pending");
         let stale_ack = control(EVENT_ACK, 99, 1, json!({"event_seq":pending}))?;
-        assert!(dispatch(&mut owner, &id, &mut a, &stale_ack).is_err());
+        assert!(dispatch(&mut owner, &mut a, &stale_ack).is_err());
         assert_eq!(a.event_pending, Some(pending));
         let f = control(OP_STATUS, 2, 2, json!({"op_id":WRITE_OP}))?;
-        let known = result(&command(&mut owner, &id, &mut a, &f).await?).clone();
+        let known = result(&command(&mut owner, &mut a, &f).await?).clone();
         assert_eq!(known["state"], "written");
         assert_eq!(known["written_bytes"], 6);
         let f = write(3, 2, 0x22, 0, INPUT)?;
-        assert_eq!(result(&command(&mut owner, &id, &mut a, &f).await?), &known);
+        assert_eq!(result(&command(&mut owner, &mut a, &f).await?), &known);
         error(
-            &command(&mut owner, &id, &mut a, &write(4, 2, 0x22, 0, b"bad")?).await?,
+            &command(&mut owner, &mut a, &write(4, 2, 0x22, 0, b"bad")?).await?,
             "invalid_spec",
         );
         error(
-            &command(&mut owner, &id, &mut a, &write(5, 2, 0x33, 0, INPUT)?).await?,
+            &command(&mut owner, &mut a, &write(5, 2, 0x33, 0, INPUT)?).await?,
             "operation_expired",
         );
-        let again = command(&mut owner, &id, &mut a, &start(6, 2, &spec, START_OP)?).await?;
+        let again = command(&mut owner, &mut a, &start(6, 2, &spec, START_OP)?).await?;
         assert_eq!(result(&again)["pid"], pid);
         assert_eq!(result(&again)["attachment_epoch"], "2");
         error(
-            &command(
-                &mut owner,
-                &id,
-                &mut a,
-                &start(7, 2, &spec, &"55".repeat(16))?,
-            )
-            .await?,
+            &command(&mut owner, &mut a, &start(7, 2, &spec, &"55".repeat(16))?).await?,
             "session_exists",
         );
         assert_eq!(owner.pipes.as_ref().unwrap().input_status(), (6, 6, false));
-        let frames = command(
-            &mut owner,
-            &id,
-            &mut a,
-            &control(SNAPSHOT, 8, 2, json!({}))?,
-        )
-        .await?;
+        let frames = command(&mut owner, &mut a, &control(SNAPSHOT, 8, 2, json!({}))?).await?;
         assert_eq!(frames.last().unwrap().kind, SNAPSHOT_REPLY);
         assert_eq!(frames.last().unwrap().value()?["attachment_epoch"], "2");
         let frames = command(
             &mut owner,
-            &id,
             &mut a,
             &control(PING, 9, 2, json!({"ok":true}))?,
         )
         .await?;
         assert_eq!(frames.last().unwrap().kind, PONG);
         assert_eq!(frames.last().unwrap().value()?["ok"], true);
-        let frames = command(&mut owner, &id, &mut a, &credit(10, 2, 2, 0, 6)?).await?;
+        let frames = command(&mut owner, &mut a, &credit(10, 2, 2, 0, 6)?).await?;
         assert_eq!(output(&frames, 2, 0).as_slice(), INPUT);
         // This ACK would be valid in the current epoch; the stale epoch must
         // be rejected even though the cursor is eligible for acknowledgment.
-        assert!(dispatch(&mut owner, &id, &mut a, &ack(99, 1, 2, 6)?).is_err());
+        assert!(dispatch(&mut owner, &mut a, &ack(99, 1, 2, 6)?).is_err());
         assert_eq!(
             owner.pipes.as_ref().unwrap().streams()["stderr"]["ack"],
             "0"
         );
         let close = control(CLOSE_STDIN, 11, 2, json!({"op_id":"66".repeat(16)}))?;
-        assert!(dispatch(&mut owner, &id, &mut a, &close)?.is_none());
+        assert!(dispatch(&mut owner, &mut a, &close)?.is_none());
         owner.retire_attachment();
         drop(a);
         while owner.final_result.is_none() {
-            detached(&mut owner, &id).await?;
+            detached(&mut owner).await?;
         }
         assert_eq!(owner.status.unwrap().code(), Some(42));
         assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
@@ -535,22 +494,22 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
         assert_eq!(a.epoch, 3);
         // Old flushed stderr has not been ACKed; it must replay.
         error(
-            &command(&mut owner, &id, &mut a, &ack(2, 3, 2, 6)?).await?,
+            &command(&mut owner, &mut a, &ack(2, 3, 2, 6)?).await?,
             "invalid_spec",
         );
-        let frames = command(&mut owner, &id, &mut a, &credit(3, 3, 2, 0, 6)?).await?;
+        let frames = command(&mut owner, &mut a, &credit(3, 3, 2, 0, 6)?).await?;
         assert_eq!(output(&frames, 2, 0).as_slice(), INPUT);
         assert_eq!(
-            result(&command(&mut owner, &id, &mut a, &ack(4, 3, 2, 6)?).await?)["ack"],
+            result(&command(&mut owner, &mut a, &ack(4, 3, 2, 6)?).await?)["ack"],
             "6"
         );
-        let frames = command(&mut owner, &id, &mut a, &credit(5, 3, 1, 0, 65536)?).await?;
+        let frames = command(&mut owner, &mut a, &credit(5, 3, 1, 0, 65536)?).await?;
         let out = output(&frames, 1, 0);
         // libtest emits its own header on stdout; fixture's raw bytes are
         // the suffix. stderr has no harness prefix and was checked exactly.
         assert!(out.ends_with(INPUT));
         assert_eq!(
-            result(&command(&mut owner, &id, &mut a, &ack(6, 3, 1, out.len() as u64)?).await?)["ack"],
+            result(&command(&mut owner, &mut a, &ack(6, 3, 1, out.len() as u64)?).await?)["ack"],
             out.len().to_string()
         );
         assert_eq!(owner.pipes.as_ref().unwrap().retained(), 0);
@@ -562,16 +521,15 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
 #[test]
 fn attachment_unattached_deadline_cleans_real_root() -> io::Result<()> {
     run(async {
-        let id = ids();
-        let mut owner = Owner::default();
+        let mut owner = Owner::direct(ids());
         let mut a = attach(&mut owner)?;
-        acquire(&mut owner, &id, &mut a, &spec("hold", Some(3000))?).await?;
+        acquire(&mut owner, &mut a, &spec("hold", Some(3000))?).await?;
         assert!(owner.stop_reason.is_none() && owner.status.is_none());
         assert!(owner.deadline.is_some_and(|at| at > Instant::now()));
         owner.retire_attachment();
         drop(a);
         while owner.final_result.is_none() {
-            detached(&mut owner, &id).await?;
+            detached(&mut owner).await?;
         }
         assert_eq!(owner.stop_reason, Some("deadline"));
         assert!(owner.status.is_some());
@@ -587,8 +545,7 @@ fn attachment_unattached_deadline_cleans_real_root() -> io::Result<()> {
 #[test]
 fn attachment_fragmented_input_survives_pipe_progress_but_not_retirement() -> io::Result<()> {
     run(async {
-        let id = ids();
-        let mut owner = Owner::default();
+        let mut owner = Owner::direct(ids());
         let (pipes, [_input, mut stdout, _stderr]) =
             Pipes::prepare(&serde_json::from_value(spec("echo", None)?).map_err(io::Error::other)?)
                 .await?;
@@ -600,26 +557,26 @@ fn attachment_fragmented_input_survives_pipe_progress_but_not_retirement() -> io
         peer.write_all(&bytes[..5]).await?;
         stdout.write_all(b"a")?;
         assert!(matches!(
-            step(&mut owner, &id, Some(&mut a)).await?,
+            step(&mut owner, Some(&mut a)).await?,
             Step::Progress
         ));
         assert_eq!(owner.pipes.as_ref().unwrap().retained(), 1);
         peer.write_all(&bytes[5..]).await?;
-        let Step::Command(f) = step(&mut owner, &id, Some(&mut a)).await? else {
+        let Step::Command(f) = step(&mut owner, Some(&mut a)).await? else {
             panic!("partial frame lost")
         };
         assert_eq!(f.value()?["marker"], "split");
-        assert!(dispatch(&mut owner, &id, &mut a, &f)?.is_none());
+        assert!(dispatch(&mut owner, &mut a, &f)?.is_none());
         // Flush its response before priming the next partial frame.
         assert!(matches!(
-            step(&mut owner, &id, Some(&mut a)).await?,
+            step(&mut owner, Some(&mut a)).await?,
             Step::Progress
         ));
         assert_eq!(Frame::decode(a.out.flushed.pop().unwrap())?.kind, PONG);
         // A native action resets the ordinary pipe-first fairness turn.
         stdout.write_all(b"b")?;
         assert!(matches!(
-            step(&mut owner, &id, Some(&mut a)).await?,
+            step(&mut owner, Some(&mut a)).await?,
             Step::Progress
         ));
         assert!(!a.favor_pipe);
@@ -627,7 +584,7 @@ fn attachment_fragmented_input_survives_pipe_progress_but_not_retirement() -> io
         peer.write_all(&bytes[..5]).await?;
         stdout.write_all(b"c")?;
         assert!(matches!(
-            step(&mut owner, &id, Some(&mut a)).await?,
+            step(&mut owner, Some(&mut a)).await?,
             Step::Progress
         ));
         assert_eq!(owner.pipes.as_ref().unwrap().retained(), 3);
@@ -640,11 +597,145 @@ fn attachment_fragmented_input_survives_pipe_progress_but_not_retirement() -> io
             .write_all(&(packet.len() as u32).to_be_bytes())
             .await?;
         fresh.write_all(&packet).await?;
-        let Step::Command(f) = step(&mut owner, &id, Some(&mut a)).await? else {
+        let Step::Command(f) = step(&mut owner, Some(&mut a)).await? else {
             panic!("replacement parser not fresh")
         };
         assert_eq!(f.epoch, 2);
         assert_eq!(f.value()?["marker"], "fresh");
+        Ok(())
+    })
+}
+
+// These fixtures are native tests of the production reservation and owner
+// transitions. There is no test authentication bypass in the executable.
+use crate::bootstrap::tests::Fixture as BootstrapFixture;
+
+fn independent_fixture(value: &Value, claim_ms: u64) -> io::Result<BootstrapFixture> {
+    BootstrapFixture::new(
+        START_OP,
+        &digest(&serde_json::to_vec(value).map_err(io::Error::other)?),
+        claim_ms,
+    )
+}
+
+#[test]
+fn independent_claim_deadline_and_negative_retention() -> io::Result<()> {
+    run(async {
+        let value = spec("hold", Some(3000))?;
+        let f = independent_fixture(&value, 100)?;
+        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let original = owner.claim_at().unwrap();
+        // Simulated authenticated command admission after the absolute claim
+        // deadline, before the timer is selected, cannot acquire a workload.
+        sleep_until(original).await;
+        let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
+        assert!(owner.register(&intent).is_err());
+        assert!(owner.root.is_none());
+        detached(&mut owner).await?;
+        assert_eq!(owner.failure, Some(("spawn_failed", "claim_expired")));
+        f.assert_state("never_started", true)?;
+        assert!(!owner.register(&intent)?);
+        assert!(owner.acquire(&intent.spec).await.is_err());
+        assert!(matches!(
+            step::<Pending<io::Result<Bytes>>, TestSink>(&mut owner, None).await?,
+            Step::Expired
+        ));
+        drop(owner);
+        f.assert_state("never_started", false)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn independent_seal_and_failed_start_accounting() -> io::Result<()> {
+    run(async {
+        let value = spec("hold", Some(3000))?;
+        let f = independent_fixture(&value, 30_000)?;
+        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let at = owner.claim_at();
+        let wrong = verified_start(&start(2, 1, &value, WRITE_OP)?)?;
+        assert!(owner.register(&wrong).is_err());
+        assert_eq!(owner.claim_at(), at);
+        f.assert_state("prepared", true)?;
+        let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
+        assert!(owner.register(&intent)?);
+        assert!(owner.claim_at().is_none());
+        f.assert_state("sealed", true)?;
+        // Inject failure at the exact known pre-effect branch. This is
+        // not a claim to have forced OS allocator or pipe failure.
+        owner.independent_acquisition_failed(false)?;
+        f.assert_state("never_started", true)?;
+        assert!(owner.acquire(&intent.spec).await.is_err());
+        drop(owner);
+        f.assert_state("never_started", false)?;
+
+        // A dropped acquisition future is not a pre-effect witness. Entering
+        // the real acquisition guard then retiring without a returned result
+        // must bar any second attempt and keep the sealed charge.
+        let f = independent_fixture(&value, 30_000)?;
+        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
+        assert!(owner.register(&intent)?);
+        owner.reservation.as_mut().unwrap().enter_acquisition()?;
+        assert!(owner.acquire(&intent.spec).await.is_err());
+        owner.abort()?;
+        f.assert_state("sealed", true)?;
+        drop(owner);
+        f.assert_state("sealed", false)?;
+
+        // Actual launch failure: no handle is returned. Conservatively keep
+        // sealed debt even for this deliberately missing executable.
+        let mut missing = value;
+        let temporary = independent_fixture(&missing, 30_000)?;
+        missing["executable"] = json!(temporary.missing_executable());
+        let f = independent_fixture(&missing, 30_000)?;
+        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let intent = verified_start(&start(2, 1, &missing, START_OP)?)?;
+        assert!(owner.register(&intent)?);
+        assert!(owner.acquire(&intent.spec).await.is_err());
+        assert!(owner.root.is_none());
+        assert!(!owner.register(&intent)?);
+        owner.abort()?; // cannot turn unknown launch into a negative receipt
+        f.assert_state("sealed", true)?;
+        assert!(matches!(
+            step::<Pending<io::Result<Bytes>>, TestSink>(&mut owner, None).await?,
+            Step::Expired
+        ));
+        drop(owner);
+        f.assert_state("sealed", false)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn independent_failure_after_acquisition_settles_real_root() -> io::Result<()> {
+    run(async {
+        let mut value = spec("hold", Some(5000))?;
+        value["retention_ms"] = json!(1000);
+        let f = independent_fixture(&value, 30_000)?;
+        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
+        assert!(owner.register(&intent)?);
+        f.assert_state("sealed", true)?;
+        owner.acquire(&intent.spec).await?;
+        let pid = owner.pid.unwrap();
+        assert!(!owner.register(&intent)?);
+        assert!(owner.acquire(&intent.spec).await.is_err());
+        // Inject a publication failure after a real native root was acquired.
+        // The ordinary shared cleanup/progress path must settle that root.
+        owner.independent_acquisition_failed(true)?;
+        while owner.final_result.is_none() {
+            detached(&mut owner).await?;
+        }
+        assert_eq!(owner.pid, Some(pid));
+        assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
+        let final_result = owner.final_result.as_ref().unwrap();
+        assert_eq!(final_result["id"], f.anchor.ids[1]);
+        assert_eq!(final_result["incarnation"], f.anchor.ids[2]);
+        assert_eq!(final_result["termination_reason"], "spawn_error");
+        f.assert_state("settled", true)?;
+        drop(owner);
+        f.assert_state("settled", false)?;
         Ok(())
     })
 }
