@@ -9,7 +9,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use tokio::sync::Notify;
-use windows_spawn::{Child, Command, Job, SpawnOptions};
+use windows_spawn::{Child, Command, CreationFlags, Job, SpawnOptions};
 use windows_sys::Win32::System::{
     JobObjects::{
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
@@ -70,7 +70,12 @@ impl Root {
     /// Consume the command so its copies of the child ends close on return.
     pub fn pipes(mut command: Command, [input, output, error]: [File; 3]) -> io::Result<Self> {
         command.stdin(input).stdout(output).stderr(error);
-        Self::spawn(command, SpawnOptions::new())
+        // Pipe mode has no console contract. A console-subsystem image started
+        // by a detached owner must not allocate a new console by default.
+        Self::spawn(
+            command,
+            SpawnOptions::new().creation_flags(CreationFlags::DETACHED_PROCESS),
+        )
     }
 
     fn spawn(mut command: Command, options: SpawnOptions<'_>) -> io::Result<Self> {

@@ -70,6 +70,14 @@ fn main() -> io::Result<()> {
     let [mode, marker] = args.as_slice() else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        // SAFETY: this query takes no handles and has no side effects.
+        if !unsafe { GetConsoleWindow() }.is_null() {
+            return Err(io::Error::other("pipe workload has an attached console"));
+        }
+    }
     let mut out = OpenOptions::new().create(true).append(true).open(marker)?;
     writeln!(
         out,
@@ -86,9 +94,15 @@ fn main() -> io::Result<()> {
     }
     if mode == "descendant" {
         let ready = format!("{marker}.descendant");
-        let mut child = std::process::Command::new(env::current_exe()?)
-            .args(["linger", &ready])
-            .spawn()?;
+        let mut command = std::process::Command::new(env::current_exe()?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+            // This is our own drain witness, not a restriction on arbitrary descendants.
+            command.creation_flags(DETACHED_PROCESS);
+        }
+        let mut child = command.args(["linger", &ready]).spawn()?;
         for _ in 0..200 {
             if std::path::Path::new(&ready).is_file() {
                 // Intentionally exit before the child, as the drain witness.

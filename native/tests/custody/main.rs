@@ -79,7 +79,29 @@ fn image(mode: &str) -> io::Result<std::path::PathBuf> {
     }
     Ok(path)
 }
+fn fixture_command() -> io::Result<std::process::Command> {
+    let command = std::process::Command::new(env::current_exe()?);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+        let mut command = command;
+        command.creation_flags(DETACHED_PROCESS);
+        command
+    };
+    Ok(command)
+}
+
 fn child(mode: &str) -> E {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        // SAFETY: query only the current process's console association.
+        assert!(
+            unsafe { GetConsoleWindow() }.is_null(),
+            "pipe child has a console"
+        );
+    }
     if matches!(mode, "gate" | "code" | "idle") {
         io::stdout().write_all(b"!")?;
         io::stdout().flush()?;
@@ -102,9 +124,8 @@ fn child(mode: &str) -> E {
         io::stdout().write_all(&std::process::id().to_le_bytes())?;
         io::stdout().flush()?;
         if mode == "tree" {
-            std::process::Command::new(env::current_exe()?)
-                .arg("leaf")
-                .status()?;
+            let status = fixture_command()?.arg("leaf").status()?;
+            assert!(status.success(), "leaf: {status}");
         } else {
             std::thread::sleep(Duration::from_secs(8));
         }
@@ -124,9 +145,7 @@ fn child(mode: &str) -> E {
         io::stdin().read_exact(&mut bytes)?;
         assert!(bytes.iter().all(|b| *b == 3));
         // Deliberate orphan. The independent subreaper or Job owns its remaining lifetime.
-        let _tail = std::process::Command::new(env::current_exe()?)
-            .args(["tail", mode])
-            .spawn()?;
+        let _tail = fixture_command()?.args(["tail", mode]).spawn()?;
         std::process::exit(0);
     } else {
         io::stdout().write_all(b"!")?;
@@ -237,8 +256,8 @@ async fn exercise(mode: &str) -> E {
 // A separate witness kills the launcher without running any of its destructors.
 // The root and descendant announce themselves using their actual workload stdout.
 fn witness() -> E {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(env::current_exe()?);
+    use std::process::Stdio;
+    let mut cmd = fixture_command()?;
     cmd.arg("owner").stdout(Stdio::piped());
     #[cfg(target_os = "linux")]
     linux::prepare()?;

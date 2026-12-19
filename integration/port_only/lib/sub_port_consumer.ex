@@ -139,7 +139,14 @@ defmodule SubPortConsumer do
 
     IO.puts(
       "SUB_CONSUMER_ARTIFACT " <>
-        JSON.encode!(%{path: path, sha256: hash, target: manifest["target"], vm: System.pid()})
+        JSON.encode!(%{
+          path: path,
+          sha256: hash,
+          target: manifest["target"],
+          vm: System.pid(),
+          visible_build_tools:
+            Map.new(~w(mix elixir cargo rustc rustup), &{&1, System.find_executable(&1)})
+        })
     )
 
     :ok

@@ -7,7 +7,10 @@ profile is direct, tied to the controller VM. Supported targets are
 `x86_64-unknown-linux-gnu` (root-only custody) and `x86_64-pc-windows-msvc` (private
 Job custody), with the pinned native and BEAM toolchains. Use a native local
 filesystem and a trusted local BEAM. Nested Windows Job restrictions may prevent
-launch; do not weaken containment to make a launch succeed.
+launch; do not weaken containment to make a launch succeed. Windows pipe-mode
+roots launch detached from the console, with the same explicit standard handles
+and private Job. This prevents implicit allocation of a console at launch; it
+does not prohibit an application from creating its own windows or consoles.
 
 Private independent execution is an engineering profile, not a public option.
 The public attach and detach operations change local owner monitoring, not the
