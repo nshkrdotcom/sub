@@ -144,6 +144,32 @@ fn main() -> io::Result<()> {
     if mode == "both_stream_pressure" {
         return both_stream_pressure(marker);
     }
+    if mode == "gated_echo" {
+        // Withhold reads until the replacement VM has reconciled the close
+        // barrier. Bound input and runtime even if either controller fails.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(40));
+            std::process::exit(97);
+        });
+        let release = format!("{marker}.read-go");
+        for _ in 0..3000 {
+            if std::path::Path::new(&release).is_file() {
+                let mut data = Vec::new();
+                io::stdin().take(4 * 65_536 + 1).read_to_end(&mut data)?;
+                if data.is_empty() || data.len() > 4 * 65_536 {
+                    return Err(io::Error::other("gated input exceeded fixture bound"));
+                }
+                // An actual EOF is required before either output is emitted.
+                io::stdout().write_all(&data)?;
+                io::stdout().flush()?;
+                io::stderr().write_all(&data)?;
+                io::stderr().flush()?;
+                std::process::exit(42);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        return Err(io::Error::other("gated input release timed out"));
+    }
     if mode == "echo" {
         let mut data = Vec::new();
         io::stdin().take(128 * 1024).read_to_end(&mut data)?;

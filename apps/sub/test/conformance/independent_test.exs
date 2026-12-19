@@ -170,3 +170,85 @@ defmodule Sub.IndependentTest do
     assert {:close, gen} in effects
   end
 end
+
+# A separate real-process predicate, not another pure-client model test.
+defmodule Sub.IndependentMutationTest do
+  use ExUnit.Case, async: false
+
+  @app Path.expand("../..", __DIR__)
+  @fixture Path.join(@app, "test_fixtures/mutation_recovery.exs")
+
+  @tag timeout: 90_000
+  test "lost correlated CLOSE reply reconciles a pending write in a fresh VM" do
+    ns = Sub.TestFixture.private_dir!()
+    dir = Sub.TestFixture.private_dir!()
+    run_vm("lose_close", ns, dir)
+    run_vm("recover_close", ns, dir)
+  end
+
+  defp run_vm(phase, ns, dir) do
+    erl = System.find_executable("erl") || raise "erl missing"
+    # Bootstrap only the installed Elixir distribution. Let the normal Mix
+    # loader select this project's already compiled, signed test application.
+    lib = :code.lib_dir(:elixir) |> to_string() |> Path.dirname()
+    paths = Enum.flat_map(Path.wildcard(Path.join(lib, "*/ebin")), &["-pa", &1])
+    priv = Path.expand(to_string(:code.priv_dir(:sub)))
+    assert {:ok, %{path: helper, sha256: digest}} = Sub.Transport.Artifacts.verified()
+
+    script = """
+    [file, phase, ns, dir, fixture, priv, helper, digest] = System.argv()
+    Mix.start()
+    Mix.env(:test)
+
+    Mix.Project.in_project(:sub, ".", fn _ ->
+      # Programmatic Mix entry does not perform the CLI's config-loading step.
+      Mix.Task.run("loadconfig")
+      true = Application.get_env(:sub, :transport_reply_loss_test_hook)
+      Mix.Task.run("app.start", ["--no-compile"])
+      actual_priv = Path.expand(to_string(:code.priv_dir(:sub)))
+      artifact = Sub.Transport.Artifacts.verified()
+      IO.inspect(%{expected_priv: priv, actual_priv: actual_priv,
+        app_path: Mix.Project.app_path(), artifact: artifact},
+        label: "child VM application selection")
+      ^priv = actual_priv
+      {:ok, %{path: selected, sha256: ^digest}} = artifact
+      ^helper = Path.expand(selected)
+      true = Application.get_env(:sub, :transport_reply_loss_test_hook)
+      Code.require_file(file)
+      Sub.TestMutationRecovery.run(phase, ns, dir, fixture)
+    end)
+
+    System.halt(0)
+    """
+
+    {output, status} =
+      System.cmd(
+        erl,
+        ["-noshell", "+S", "2:2"] ++
+          paths ++
+          [
+            "-s",
+            "elixir",
+            "start_cli",
+            "-extra",
+            "-e",
+            script,
+            "--",
+            @fixture,
+            phase,
+            ns,
+            dir,
+            Path.expand(Sub.TestFixture.path()),
+            priv,
+            Path.expand(helper),
+            digest
+          ],
+        cd: @app,
+        stderr_to_stdout: true
+      )
+
+    IO.write(output)
+    assert status == 0, "#{phase} VM failed (#{status}): #{output}"
+    IO.puts("#{phase} child VM exited with status #{status}")
+  end
+end
