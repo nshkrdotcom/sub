@@ -206,8 +206,21 @@ struct Peer(PipeServer);
 #[cfg(windows)]
 impl Drop for Peer {
     fn drop(&mut self) {
-        // Disconnect can report that the client has already left. Drop still
-        // releases the instance. No effect or session authority lives here.
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::CancelIoEx;
+
+        // Explicitly cancel server-side IOCP operations, including writes.
+        // Dropping a Mio pipe can deliberately leave writes in flight. Keep
+        // buffers owned by Tokio/Mio until completion; we never reuse this
+        // pipe or its OVERLAPPED structures for a replacement attachment.
+        // SAFETY: this is the live server handle; null selects its pending
+        // operations. Cancellation is a request, not a completion witness.
+        unsafe {
+            CancelIoEx(self.0.as_raw_handle(), std::ptr::null());
+        }
+        // Force the client off without waiting for it to consume old output.
+        // Already-disconnected peers may report an error; drop still retires
+        // this handle. No authority or retained bytes live in this wrapper.
         let _ = self.0.disconnect();
     }
 }
@@ -312,7 +325,24 @@ impl Listener {
                 Err(e) if matches!(e.raw_os_error(), Some(109 | 232 | 233)) => false,
                 Err(e) => return Err(e),
             };
-            let next = pipe(&self.name, &self.dir, false)?;
+            // A retired handle can still be counted by the kernel until
+            // overlapped completion is processed. Do not turn temporary
+            // exhaustion of our three-instance cap into owner death. The
+            // pending listener future sleeps alongside normal owner progress.
+            // Keep the already connected instance; no repeated ConnectNamedPipe
+            // or authentication before the next listening instance exists.
+            use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+            let mut retry = Duration::from_millis(5);
+            let next = loop {
+                match pipe(&self.name, &self.dir, false) {
+                    Ok(next) => break next,
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                        tokio::time::sleep(retry).await;
+                        retry = (retry * 2).min(Duration::from_millis(50));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             let old = std::mem::replace(&mut self.next, next);
             if connected {
                 return Ok(Peer(old));
@@ -437,6 +467,60 @@ pub(crate) async fn bridge(endpoint: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn local_windows_listener_survives_instance_exhaustion() -> io::Result<()> {
+        use crate::bootstrap::tests::Fixture;
+        use std::pin::pin;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let fixture = Fixture::new(&"11".repeat(16), &"22".repeat(32), 30_000)?;
+        let mut reservation = fixture.reserve_and_claim()?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let (mut listener, _) = reservation.listen()?;
+                let mut client = ClientOptions::new().open(&listener.name)?;
+                let mut active = timeout(AUTH_LIMIT, listener.accept()).await??;
+                // The second client occupies the only waiting instance.
+                let mut candidate = ClientOptions::new().open(&listener.name)?;
+                // Deliberately occupy the third kernel slot before accept
+                // tries to replenish it. This fails immediately on C.
+                let occupied = pipe(&listener.name, &listener.dir, false)?;
+                match pipe(&listener.name, &listener.dir, false) {
+                    Err(e) => assert_eq!(
+                        e.raw_os_error(),
+                        Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32)
+                    ),
+                    Ok(_) => panic!("kernel instance cap was not enforced"),
+                }
+                let mut accept = pin!(listener.accept());
+                assert!(
+                    timeout(Duration::from_millis(60), accept.as_mut())
+                        .await
+                        .is_err(),
+                    "instance exhaustion must wait rather than end the owner"
+                );
+                // Existing connections are still usable during replenishment.
+                timeout(AUTH_LIMIT, active.write_all(b"a")).await??;
+                let mut byte = [0];
+                timeout(AUTH_LIMIT, client.read_exact(&mut byte)).await??;
+                assert_eq!(&byte, b"a");
+                drop(occupied);
+                let mut next = timeout(AUTH_LIMIT, accept).await??;
+                timeout(AUTH_LIMIT, next.write_all(b"b")).await??;
+                timeout(AUTH_LIMIT, candidate.read_exact(&mut byte)).await??;
+                assert_eq!(&byte, b"b");
+                // A new listener was created without replacing the first
+                // peer or starting an additional owner or task.
+                drop(active);
+                drop(next);
+                Ok(())
+            })
+    }
+
     #[test]
     fn local_hmac_known_answer() {
         let mut key = [0; 32];
