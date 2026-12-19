@@ -481,11 +481,10 @@ defmodule Sub.Runtime.Session do
   end
 
   defp operation_id({:command, _, _, op, _}) do
-    if operation_name(op) in [:start, :write, :close_stdin, :control],
+    if operation_name(op) in [:start, :write],
       do: :crypto.strong_rand_bytes(16)
   end
 
-  defp operation_id({:owner_down, _}), do: :crypto.strong_rand_bytes(16)
   defp operation_id(_), do: nil
   defp monitor_ref({:command, _, _, :monitor, _}), do: make_ref()
   defp monitor_ref(_), do: nil

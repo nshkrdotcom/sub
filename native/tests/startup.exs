@@ -27,7 +27,7 @@ defmodule NativeStartupTest do
   @incarnation String.duplicate("03", 16)
   @op String.duplicate("04", 16)
   @other_op String.duplicate("05", 16)
-  @cancel %{op_id: String.duplicate("06", 16), scope: "containment"}
+  @cancel %{scope: "containment"}
 
   def run(helper, fixture) do
     dir =
@@ -188,7 +188,7 @@ defmodule NativeStartupTest do
       send_frame(p, :cancel, 3, 1, @cancel)
       %{kind: :reply, request: 2, epoch: 1, payload: first} = frame(p)
       true = first["status"] in ["ok", "error"]
-      %{"phase" => phase, "pid" => pid} = ok(p, 3)
+      %{"phase" => phase, "pid" => pid, "control_request" => "cancel"} = ok(p, 3)
       true = phase in ["finalizing", "finalized"]
 
       req =
@@ -331,11 +331,13 @@ defmodule NativeStartupTest do
       %{"input_offset" => "0", "accepted_bytes" => ^n} = ok(p, 5)
       send_frame(p, :write, 6, 1, <<op::binary, 0::64, 9>>)
       error(p, 6, "invalid_spec")
-      send_frame(p, :close_stdin, 7, 1, %{op_id: String.duplicate("09", 16)})
-      _ = ok(p, 7)
+      send_frame(p, :close_stdin, 7, 1, %{op_id: Base.encode16(op, case: :lower)})
+      error(p, 7, "invalid_spec")
+      send_frame(p, :close_stdin, 8, 1, %{})
+      %{"stdin_close_requested" => true} = ok(p, 8)
 
       {^data, req} =
-        read_all(p, 8, :stdout, 0, <<>>, System.monotonic_time(:millisecond) + 10_000)
+        read_all(p, 9, :stdout, 0, <<>>, System.monotonic_time(:millisecond) + 10_000)
 
       {<<0, 255, 13, 10, "err">>, req} =
         read_all(p, req, :stderr, 0, <<>>, System.monotonic_time(:millisecond) + 10_000)
@@ -352,6 +354,8 @@ defmodule NativeStartupTest do
         "root_exit" => [^exit_kind, 42],
         "retained_bytes" => 0,
         "stdin_closed" => true,
+        "stdin_close_requested" => true,
+        "control_request" => "none",
         "streams" => streams
       } = snap
 
@@ -676,13 +680,15 @@ defmodule NativeStartupTest do
 
         for req <- [3, 4] do
           send_frame(p, :cancel, req, 1, @cancel)
-          %{"phase" => "finalizing", "root_exit" => nil} = ok(p, req)
+
+          %{"phase" => "finalizing", "root_exit" => nil, "control_request" => "cancel"} =
+            ok(p, req)
         end
 
         send_frame(p, :snapshot, 5, 1, %{})
         %{kind: :snapshot_reply, request: 5, payload: %{"root_exit" => nil}} = frame(p)
-        send_frame(p, :kill, 6, 1, %{@cancel | op_id: @other_op})
-        %{"stop_reason" => "cancelled"} = ok(p, 6)
+        send_frame(p, :kill, 6, 1, @cancel)
+        %{"stop_reason" => "cancelled", "control_request" => "kill"} = ok(p, 6)
         true = System.monotonic_time(:millisecond) - started < 6000
         snap = wait_snapshot(p, 7, System.monotonic_time(:millisecond) + 10_000)
 

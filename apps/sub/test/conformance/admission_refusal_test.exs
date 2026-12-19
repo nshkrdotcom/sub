@@ -4,9 +4,7 @@ defmodule Sub.AdmissionRefusalTest do
   alias Sub.Runtime
   alias Sub.Transport.Artifacts
 
-  @private_root System.get_env("SUB_LOOKUP_TEST_ROOT")
   @windows match?({:win32, _}, :os.type())
-  @moduletag skip: is_nil(@private_root)
   @moduletag timeout: 120_000
 
   test "native resident refusal carries the requested identity and permits only same-intent retry" do
@@ -18,8 +16,6 @@ defmodule Sub.AdmissionRefusalTest do
 
     assert {:error, %Error{code: :namespace_not_quiescent, retry: :safe}} =
              Runtime.retire_independent_namespace(requested.path, requested.handle.incarnation)
-
-    IO.puts("ADMISSION_RESIDENT_REFUSAL_PASS")
   end
 
   test "native record limit refusal is distinct from resident debt" do
@@ -30,7 +26,6 @@ defmodule Sub.AdmissionRefusalTest do
     requested = anchor(context)
     refused!(requested, :quota_exceeded, :safe, "record_limit")
     refute File.exists?(directory(requested))
-    IO.puts("ADMISSION_RECORD_REFUSAL_PASS")
 
     assert {:ok, current} =
              Runtime.retire_independent_namespace(old.path, old.handle.incarnation)
@@ -52,8 +47,6 @@ defmodule Sub.AdmissionRefusalTest do
 
     assert {:ok, ^artifact, ^current} =
              Sub.Transport.Independent.generation(old.path, old.handle.namespace)
-
-    IO.puts("ADMISSION_GENERATION_RETIREMENT_PASS")
   end
 
   test "duplicate and interrupted identities do not permit a fresh reservation" do
@@ -76,7 +69,6 @@ defmodule Sub.AdmissionRefusalTest do
 
     assert File.exists?(Path.join(directory(existing), "next"))
     assert File.read!(Path.join(directory(existing), "record")) == original
-    IO.puts("ADMISSION_METADATA_REFUSAL_PASS")
   end
 
   defp refused!(anchor, code, retry, reason) do
@@ -95,10 +87,7 @@ defmodule Sub.AdmissionRefusalTest do
   end
 
   defp namespace do
-    path = Path.join(System.fetch_env!("SUB_LOOKUP_TEST_ROOT"), hex(fresh()))
-    private_directory(path)
-    # This private test directory may contain a real reservation if a gate fails.
-    # Preserve it for custody reconciliation; the external run owns its lifetime.
+    path = Sub.TestDirectory.new!()
     {:ok, %{sha256: digest}} = Artifacts.verified()
     {:ok, ns} = Base.decode16(Path.basename(path), case: :lower)
     {:ok, ^digest, incarnation} = Sub.Transport.Independent.generation(path, ns)

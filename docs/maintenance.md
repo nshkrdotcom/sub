@@ -62,14 +62,14 @@ signatures. Public publication and
 trusted distribution signing require separate approval and evidence; no public
 package or precompiled installation is qualified by the local source build.
 
-The lookup identity regression includes deterministic registry boundary tests
-and live direct/independent collision tests. To enable the live cases, set
-`SUB_LOOKUP_TEST_ROOT` to a new, absolute directory on the native filesystem
-with owner-only access (0700 on Linux; owner and SYSTEM only, with inheritable
-ACEs, on Windows). Use a short path and the signed test fixture on Windows.
-Without this explicit test-only prerequisite, the live cases are skipped; the
-registry and namespace-generation tests still run. Do not use a real session
-namespace as test data. The private profile is not a public API.
+Run the complete suite with `mix test --warnings-as-errors` in `apps/sub`.
+The test-only startup fixture creates fresh private directories for live lookup,
+admission and artifact tests. Rust tests use the same directory creation code.
+Linux uses mode 0700 under /tmp to bound socket paths. Windows uses an
+inheritable user/SYSTEM DACL on a local drive. Setup failures fail the test.
+A failed suite preserves its private directories for custody investigation.
+Never upload those directories or point tests at operator session data.
+The independent profile remains private.
 
 ## Custody and failure boundaries
 
@@ -77,7 +77,8 @@ Direct owners and private independent owners retain native process authority.
 A bridge or controller cannot launch a replacement workload during attachment.
 The BEAM actor handles correlation, local ownership and bounded request slots.
 An accepted request is not proof that its side effect completed. A missing
-receipt is not permission to resend an operation or release uncertain custody.
+receipt is not permission to resend START or invent a write offset, or release
+uncertain custody. The state-request reconciliation contract below is distinct.
 
 Native independent execution retains stream data in bounded local RAM; local
 bootstrap metadata is not durable session storage. It has finite preparation,
@@ -161,3 +162,39 @@ reconciliation. The bounded lifecycle does not promise indefinite progress
 while debt remains or automatic retirement with live owners. The private
 controller must schedule positive quiescence before a full generation can
 retire, and must not use a new generation to retry an uncertain old intent.
+
+### Mutation identity and reconciliation
+
+Only START and ordered WRITE carry 128-bit operation IDs. START binds its
+original admitted spec digest for the incarnation; reconcile private START with
+`reconcile_start`, never a replacement launch. A WRITE ID binds offset, length
+and payload digest within the retained 4096-record history. It cannot reuse the
+START ID. An exact retained repeat returns its current receipt; a conflicting
+retained ID is refused. A write at an old accepted offset is refused even after
+history eviction; the ID is not a permanent deduplication ledger. Do not reuse
+an evicted ID at a fresh offset. Reconcile retained writes through
+`Sub.write_status/2` or `Sub.await_write/3`. Kernel write progress does not
+establish application consumption or exactly-once application effects.
+
+CLOSE_STDIN, CANCEL and KILL are monotonic state requests in both profiles. No
+operation ID is accepted or generated for them. CLOSE_STDIN has an empty wire
+map and queues the existing ordered barrier; its receipt and authoritative
+status distinguish `stdin_close_requested` from `stdin_closed`. Closing can be
+accepted while a write is pending. Cancellation or natural exit can close stdin
+without a CLOSE request. The status fields are not per-caller attribution.
+CANCEL and KILL carry containment scope only (the internal owner-death CANCEL
+may identify its reason). The accepted `control_request` rank is none, cancel,
+kill; repeating a request or requesting a lower rank does not issue a fresh
+signal or restart grace. Explicit KILL may escalate CANCEL, without resetting
+its cleanup budget or first termination reason. Observe completion through root
+and cleanup/final facts, not the accepted request rank. A pre-START abort or
+failed launch still requires the applicable negative receipt and native custody
+evidence; request acceptance never establishes no-effect settlement.
+
+On a missing state-request reply, obtain an authoritative snapshot on the
+original attachment or exact-anchor recovery. A matching desired state is
+sufficient even without per-caller attribution. If still necessary, repeat the
+same state request; do not turn retrying CANCEL into KILL. A local timeout
+remains distinct from transport loss and from the effect. Stale snapshots do not
+establish acceptance. Obsolete token-bearing state requests are explicitly
+rejected; there is no dual wire contract. Final results remain immutable.

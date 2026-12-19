@@ -262,10 +262,26 @@ defmodule Sub.DirectTest do
     {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: ^n}} =
       Sub.write(h, data, op_id: op, expected_offset: 0)
 
-    {:ok, %WriteStatus{op_id: ^op, state: :written, written_bytes: ^n}} =
+    {:ok, %WriteStatus{op_id: ^op, state: :written, written_bytes: ^n} = written} =
       Sub.await_write(h, op, 10_000)
 
-    {:ok, _} = Sub.close_stdin(h)
+    # The old contract accepted this exact WRITE ID as a second effect (EOF).
+    assert {:error, %Error{code: :invalid_spec}} = Sub.close_stdin(h, op_id: op)
+    assert {:error, %Error{code: :invalid_spec}} = Sub.cancel(h, op_id: op)
+    assert {:error, %Error{code: :invalid_spec}} = Sub.kill(h, op_id: op)
+
+    assert {:ok,
+            %Status{
+              phase: :running,
+              stdin_closed?: false,
+              stdin_close_requested?: false,
+              control_request: :none
+            }} = Sub.status(h)
+
+    assert {:ok, ^written} = Sub.write_status(h, op)
+
+    assert {:ok, %{"stdin_close_requested" => true}} = Sub.close_stdin(h)
+    assert {:ok, %{"stdin_close_requested" => true}} = Sub.close_stdin(h)
     ^data = Task.await(stdout, 15_000)
     <<0, 255, 13, 10, "err">> = Task.await(stderr, 15_000)
 
@@ -277,8 +293,19 @@ defmodule Sub.DirectTest do
     true = result.id == h.id and result.incarnation == h.incarnation
     true = is_integer(result.elapsed_ms) and result.elapsed_ms >= 0
     true = is_integer(result.started_at_wall_ms) and is_integer(result.finished_at_wall_ms)
-    {:ok, %Status{phase: :finalized, final: ^result, retained_bytes: retained}} = Sub.status(h)
+
+    {:ok,
+     %Status{
+       phase: :finalized,
+       final: ^result,
+       retained_bytes: retained,
+       stdin_closed?: true,
+       stdin_close_requested?: true,
+       control_request: :none
+     }} = Sub.status(h)
+
     true = retained == n + 7
+    assert {:ok, ^written} = Sub.write_status(h, op)
     :ok = Sub.ack(h, :stdout, 17)
     {:ok, %ReadResult{gap: {0, 17, "acknowledged"}}} = Sub.read(h, :stdout, 0)
     {:ok, %Status{final: ^result, retained_bytes: after_ack}} = Sub.status(h)
@@ -286,15 +313,11 @@ defmodule Sub.DirectTest do
     :ok = Sub.ack(h, :stdout, n)
     :ok = Sub.ack(h, :stderr, 7)
     {:ok, ^result} = Sub.wait(h)
-    {:ok, _} = Sub.cancel(h)
+    assert {:ok, %{"control_request" => "cancel"}} = Sub.cancel(h)
     {:ok, ^result} = Sub.wait(h)
     receive_final(monitor, h.id, result, System.monotonic_time(:millisecond) + 5000)
     :ok = Sub.demonitor(monitor)
     forget(h)
-
-    IO.puts(
-      "SESSION public concurrent duplex, write receipt, partial ACK, typed final, late cancel and monitor settlement"
-    )
   end
 
   defp saturated_cancel(fixture, dir) do
@@ -317,7 +340,6 @@ defmodule Sub.DirectTest do
     check_cleanup(final.cleanup)
     {:ok, ^final} = Sub.wait(h)
     forget(h)
-    IO.puts("SESSION public cancellation while output window is saturated")
   end
 
   defp descendant(fixture, dir) do
@@ -345,10 +367,6 @@ defmodule Sub.DirectTest do
     {:ok, _} = Sub.cancel(h)
     {:ok, ^final} = Sub.wait(h)
     forget(h)
-
-    IO.puts(
-      "SESSION root exit with real descendant holding output; native root cause remains natural"
-    )
   end
 
   defp deadline(fixture, dir) do
@@ -360,7 +378,6 @@ defmodule Sub.DirectTest do
     {:ok, _} = Sub.cancel(h)
     {:ok, ^result} = Sub.wait(h)
     forget(h)
-    IO.puts("SESSION passive wait timeout, independent total deadline and immutable result")
   end
 
   defp artifact_rejection(dir) do
@@ -381,7 +398,6 @@ defmodule Sub.DirectTest do
 
     {:ok, _} = Sub.capabilities()
     true = File.dir?(dir)
-    IO.puts("SESSION installed artifact checksum mismatch rejected by real verifier")
   end
 
   defp read_all(h, ch, at, acc) do

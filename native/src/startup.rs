@@ -138,6 +138,8 @@ struct Owner {
     root: Option<Root>,
     pipes: Option<Pipes>,
     stop_reason: Option<&'static str>,
+    // External requests are a monotonic desired state, not operation IDs.
+    control_request: Option<&'static str>,
     pid: Option<u32>,
     status: Option<ExitStatus>,
     failure: Option<(&'static str, &'static str)>,
@@ -673,6 +675,8 @@ impl Owner {
             "startup_operation":self.intent.as_ref().map(|(op,_)|op),"startup_failure":self.failure.map(|(code,_)|code),
             "cleanup":self.cleanup_value(),
             "accepted_input":accepted.to_string(),"written_input":written.to_string(),"stdin_closed":closed,"event_seq":self.sequence,
+            "stdin_close_requested":self.pipes.as_ref().is_some_and(Pipes::close_requested),
+            "control_request":self.control_request.unwrap_or("none"),
             "stop_reason":self.stop_reason,
             "attachment_epoch":self.epoch.to_string(),"attached":self.attached,"freshness":"authoritative","streams":self.pipes.as_ref().map_or(json!({}),Pipes::streams),"retained_bytes":self.pipes.as_ref().map_or(0,Pipes::retained),
             "capabilities":self.profile_capabilities()})
@@ -708,12 +712,11 @@ fn start_reply(owner: &Owner, f: &Frame) -> io::Result<Bytes> {
 fn cancel_frame(f: &Frame) -> bool {
     matches!(f.kind, CANCEL | KILL)
         && f.value().is_ok_and(|v| {
-            v.as_object().is_some_and(|m| {
-                m.keys()
-                    .all(|k| matches!(k.as_str(), "op_id" | "scope" | "reason"))
-            }) && v["op_id"].as_str().is_some_and(|s| fixed_hex(s, 16))
+            v.as_object()
+                .is_some_and(|m| m.keys().all(|k| matches!(k.as_str(), "scope" | "reason")))
                 && v["scope"] == "containment"
-                && v.get("reason").is_none_or(Value::is_string)
+                && v.get("reason")
+                    .is_none_or(|reason| f.kind == CANCEL && reason == "owner_down")
         })
 }
 async fn send(
@@ -1074,24 +1077,36 @@ fn dispatch<I, O>(
         },
         SNAPSHOT => packet(SNAPSHOT_REPLY, f.request, owner.epoch, owner.snapshot())?,
         PING => packet(PONG, f.request, owner.epoch, f.value()?.clone())?,
-        CANCEL | KILL if cancel_frame(f) => {
-            if owner.root.is_none() {
-                owner.abort()?;
+        CANCEL | KILL => {
+            if !cancel_frame(f) {
+                f.reply_error("invalid_spec", "control", "state_request")?
             } else {
-                let reason = if f.value()?["reason"] == "owner_down" {
-                    "owner_down"
-                } else {
-                    "cancelled"
-                };
-                if f.kind == KILL {
-                    owner.stop(reason);
-                } else {
-                    owner.cancel(reason);
+                let requested = if f.kind == KILL { "kill" } else { "cancel" };
+                if owner.control_request.is_none()
+                    || (owner.control_request == Some("cancel") && requested == "kill")
+                {
+                    if owner.root.is_none() {
+                        owner.abort()?;
+                    } else {
+                        let reason = if f.value()?["reason"] == "owner_down" {
+                            "owner_down"
+                        } else {
+                            "cancelled"
+                        };
+                        if f.kind == KILL {
+                            owner.stop(reason);
+                        } else {
+                            owner.cancel(reason);
+                        }
+                    }
+                    owner.control_request = Some(requested);
+                    owner.sequence += 1;
                 }
+                // Acceptance, not completion. Neither repeat nor downgrade
+                // invokes cancellation or extends the original grace budget.
+                owner.finalize();
+                reply(f, owner.snapshot())?
             }
-            // Acceptance, not completion. Final is observed separately.
-            owner.finalize();
-            reply(f, owner.snapshot())?
         }
         EVENT_ACK => {
             let seq = f.value()?["event_seq"].as_u64();
@@ -1120,8 +1135,12 @@ fn dispatch<I, O>(
             Some(pipes) => match f.kind {
                 WRITE => pipes.write(f, owner.intent.as_ref().map(|(op, _)| op.as_str()))?,
                 CLOSE_STDIN => {
-                    owner.sequence += 1;
-                    pipes.close(f)?
+                    let before = pipes.close_requested();
+                    let response = pipes.close(f)?;
+                    if pipes.close_requested() != before {
+                        owner.sequence += 1;
+                    }
+                    response
                 }
                 CREDIT => pipes.credit(f, &mut attachment.tx)?,
                 _ => {
@@ -1186,7 +1205,16 @@ where
     }
     if let Some(c) = cancel {
         owner.abort()?;
-        owner.stop("cancelled");
+        owner.stop(if c.value()?["reason"] == "owner_down" {
+            "owner_down"
+        } else {
+            "cancelled"
+        });
+        // START lookahead has already consumed the correlated control frame.
+        // Preserve acquisition rollback, and publish the same acceptance fact
+        // as ordinary dispatch before returning its receipt.
+        owner.control_request = Some(if c.kind == KILL { "kill" } else { "cancel" });
+        owner.sequence += 1;
         attachment.tx.push(start_reply(owner, f)?, None)?;
         attachment.tx.push(reply(&c, owner.snapshot())?, None)?;
     } else {

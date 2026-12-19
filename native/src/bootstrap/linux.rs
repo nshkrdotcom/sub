@@ -111,18 +111,6 @@ pub(super) fn spawn(
     command.spawn()
 }
 
-#[cfg(test)]
-pub(super) fn create_test_root(path: &Path, private: bool) -> io::Result<()> {
-    DirBuilder::new()
-        .mode(if private { 0o700 } else { 0o755 })
-        .create(path)?;
-    if !private {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
-}
-
 pub(super) fn endpoint(dir: &Path, _commitment: &str) -> io::Result<String> {
     let path = dir.join("socket");
     let text = path.to_str().ok_or_else(|| invalid("non-UTF8 endpoint"))?;

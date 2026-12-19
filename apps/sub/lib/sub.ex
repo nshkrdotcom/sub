@@ -88,7 +88,7 @@ defmodule Sub do
   def await_write(handle, id, timeout),
     do: wait_request(handle, {:await_write, id}, timeout, :write)
 
-  @doc "Queue an ordered stdin close barrier after accepted writes."
+  @doc "Request a monotonic stdin close barrier. Observe stdin_close_requested? and stdin_closed? via status; no operation ID."
   @spec close_stdin(handle(), keyword()) :: outcome(map())
   def close_stdin(handle, opts \\ []), do: invoke(handle, {:close_stdin, opts}, opts)
   @doc "Demand the next bounded bytes, a gap, or EOF at a channel cursor."
@@ -163,10 +163,11 @@ defmodule Sub do
     end
   end
 
-  @doc "Request forceful termination of the owned scope."
+  @doc "Request forceful termination of the owned scope. Observe control_request and cleanup via status; no operation ID."
   @spec kill(handle(), keyword()) :: outcome(map())
   def kill(handle, opts \\ []), do: invoke(handle, {:control, :kill, opts}, opts)
-  @doc "Request native monotonic cancellation escalation."
+
+  @doc "Request native monotonic cancellation. Repeating it does not escalate or restart grace; use kill to force. No operation ID."
   @spec cancel(handle(), keyword()) :: outcome(map())
   def cancel(handle, opts \\ []), do: invoke(handle, {:control, :cancel, opts}, opts)
   @doc "Release verified terminal state; never discard a live or unresolved session."

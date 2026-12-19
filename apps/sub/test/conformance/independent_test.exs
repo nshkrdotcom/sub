@@ -44,6 +44,8 @@ defmodule Sub.IndependentTest do
       "accepted_input" => "0",
       "written_input" => "0",
       "stdin_closed" => true,
+      "stdin_close_requested" => false,
+      "control_request" => "none",
       "streams" => %{},
       "retained_bytes" => 0
     }

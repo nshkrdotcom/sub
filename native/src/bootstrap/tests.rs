@@ -1,3 +1,5 @@
+#[path = "../../examples/support/private_root.rs"]
+mod private_root;
 use super::*;
 use std::sync::{
     Arc, Barrier,
@@ -20,7 +22,7 @@ impl Fixture {
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
-        platform::create_test_root(&root, true)?;
+        private_root::create_test_root(&root, true)?;
         let mut ids = ["aa".repeat(16), "bb".repeat(16), String::new()];
         let path = root.join(&ids[0]);
         let result = (|| {
@@ -262,7 +264,7 @@ fn bootstrap_rejects_insecure_namespace() -> io::Result<()> {
     let f = fixture()?;
     let id = "ee".repeat(16);
     let path = f.root.join(&id);
-    platform::create_test_root(&path, false)?;
+    private_root::create_test_root(&path, false)?;
     assert!(Namespace::open(&path, &id, &"dd".repeat(32)).is_err());
     assert!(!path.join("admission.lock").exists());
     #[cfg(target_os = "linux")]

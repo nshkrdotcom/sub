@@ -348,6 +348,9 @@ impl Pipes {
     pub(crate) fn input_status(&self) -> (u64, u64, bool) {
         (self.accepted, self.written, self.writer.is_none())
     }
+    pub(crate) fn close_requested(&self) -> bool {
+        self.closing
+    }
     pub(crate) fn drained(&self) -> bool {
         self.readers.iter().all(Option::is_none) && self.writer.is_none()
     }
@@ -423,13 +426,8 @@ impl Pipes {
         reply(f, self.history.back().unwrap().value())
     }
     pub(crate) fn close(&mut self, f: &Frame) -> io::Result<Bytes> {
-        if !f.value()?.as_object().is_some_and(|m| {
-            m.len() == 1
-                && m.get("op_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| fixed_hex(s, 16))
-        }) {
-            return f.reply_error("invalid_spec", "close_stdin", "operation");
+        if !f.value()?.as_object().is_some_and(|m| m.is_empty()) {
+            return f.reply_error("invalid_spec", "close_stdin", "state_request");
         }
         self.closing = true;
         if self.write.is_none() {
@@ -437,7 +435,7 @@ impl Pipes {
         }
         reply(
             f,
-            json!({"stdin_closed":self.writer.is_none(),"accepted_input":self.accepted.to_string()}),
+            json!({"stdin_close_requested":self.closing,"stdin_closed":self.writer.is_none(),"accepted_input":self.accepted.to_string()}),
         )
     }
     pub(crate) fn credit(&mut self, f: &Frame, tx: &mut Outbox) -> io::Result<Bytes> {

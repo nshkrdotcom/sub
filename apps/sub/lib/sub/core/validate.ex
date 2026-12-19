@@ -174,11 +174,11 @@ defmodule Sub.Core.Validate do
   def operation({:write, _, _}), do: {:error, Error.new(:invalid_spec, :write)}
 
   def operation({:close_stdin, opts}) do
-    with {:ok, opts} <- request_options(opts, [:op_id, :timeout]), do: {:ok, {:close_stdin, opts}}
+    with {:ok, opts} <- request_options(opts, [:timeout]), do: {:ok, {:close_stdin, opts}}
   end
 
   def operation({:control, kind, opts}) when kind in [:kill, :cancel] do
-    with {:ok, opts} <- request_options(opts, [:op_id, :scope, :timeout]),
+    with {:ok, opts} <- request_options(opts, [:scope, :timeout]),
          do: {:ok, {:control, kind, opts}}
   end
 

@@ -5,19 +5,13 @@ defmodule Sub.LookupIdentityTest do
   alias Sub.Runtime.Namespace
 
   @registry Sub.Runtime.Registry
-  @private_root System.get_env("SUB_LOOKUP_TEST_ROOT")
   @suffix if(match?({:win32, _}, :os.type()), do: ".exe", else: "")
 
-  @tag :lookup_before
   test "private-only registration is never publicly discoverable" do
     id = fresh()
     h = handle(fresh(), id)
     register(h, {h, make_ref(), :private_anchor})
-    result = Sub.lookup(id)
-
-    if result == {:ok, h}, do: IO.puts("LOOKUP_BEFORE_WRONG_PRIVATE_HANDLE")
-
-    assert {:error, %Error{code: :not_found}} = result
+    assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
   end
 
   test "key and full direct handle shape must agree" do
@@ -49,8 +43,6 @@ defmodule Sub.LookupIdentityTest do
     assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
   end
 
-  @tag :lookup_before
-  @tag skip: is_nil(@private_root)
   test "live private-only workload is not discoverable by bare ID" do
     id = fresh()
 
@@ -58,17 +50,35 @@ defmodule Sub.LookupIdentityTest do
       assert %Status{pid: pid, phase: :running, accepted_input: 0} = status(h)
       assert is_integer(pid) and pid > 0
       witness(h, pid)
-      result = Sub.lookup(id)
-
-      if result == {:ok, h}, do: IO.puts("LOOKUP_BEFORE_LIVE_WRONG_PRIVATE_HANDLE")
-
-      assert {:error, %Error{code: :not_found}} = result
+      assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
       assert %Status{pid: ^pid, phase: :running, accepted_input: 0} = status(h)
-      IO.puts("LOOKUP_PRIVATE_ONLY_PASS")
+
+      # The dialogue witness needs two complete exchanges before EOF.
+      for offset <- [0, 256] do
+        op = fresh()
+        data = :binary.copy(<<0, 255, 13, 10>>, 64)
+        assert {:ok, _} = Sub.write(h, data, op_id: op, expected_offset: offset)
+        assert {:ok, %WriteStatus{state: :written}} = Sub.await_write(h, op, 5000)
+      end
+
+      assert {:ok, %{"stdin_close_requested" => true}} = Sub.close_stdin(h)
+
+      assert {:ok,
+              %Result{root_exit: exit, termination_reason: :natural, cleanup: {:confirmed, _}} =
+                final} = Sub.wait(h, timeout: 10_000)
+
+      assert exit in [{:code, 42}, {:windows_code, 42}]
+
+      assert %Status{
+               pid: ^pid,
+               final: ^final,
+               stdin_close_requested?: true,
+               stdin_closed?: true,
+               control_request: :none
+             } = status(h)
     end)
   end
 
-  @tag skip: is_nil(@private_root)
   test "mixed live workloads stay isolated in both creation orders" do
     for order <- [:direct_first, :private_first] do
       id = fresh()
@@ -122,7 +132,6 @@ defmodule Sub.LookupIdentityTest do
             assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
             assert %Status{pid: ^private_pid, phase: :running, accepted_input: 0} = status(p)
             assert %Status{pid: ^other_pid, phase: :running, accepted_input: 0} = status(q)
-            IO.puts("LOOKUP_LIVE_ISOLATION_PASS #{order}")
           end)
         end)
       end)
@@ -177,7 +186,6 @@ defmodule Sub.LookupIdentityTest do
     h = handle(new_ns, id)
     register(h, {h, make_ref()})
     assert {:ok, ^h} = Sub.lookup(id)
-    IO.puts("LOOKUP_NAMESPACE_RESTART_PASS")
   end
 
   defp fresh, do: :crypto.strong_rand_bytes(16)
@@ -191,14 +199,6 @@ defmodule Sub.LookupIdentityTest do
     Path.join([to_string(:code.priv_dir(:sub)), "test-fixtures", "startup_fixture" <> @suffix])
   end
 
-  defp workload_dir do
-    root = System.fetch_env!("SUB_LOOKUP_TEST_ROOT")
-    dir = Path.join(root, Base.encode16(fresh(), case: :lower))
-    File.mkdir!(dir)
-    if @suffix == "", do: File.chmod!(dir, 0o700)
-    dir
-  end
-
   defp options(id, dir) do
     [
       session_id: id,
@@ -207,12 +207,12 @@ defmodule Sub.LookupIdentityTest do
       deadline_ms: 60_000,
       drain_timeout_ms: 1000,
       cancel_plan: [kill: 0],
-      output: %{bytes: 65_536, overflow: :block, retention_ms: 60_000}
+      output: %{bytes: 65_536, overflow: :block, retention_ms: 5000}
     ]
   end
 
   defp direct(id) do
-    dir = workload_dir()
+    dir = Sub.TestDirectory.new!()
     marker = Path.join(dir, "root")
     assert {:ok, h} = Sub.spawn(fixture(), ["dialogue", marker], options(id, dir))
     Process.put({__MODULE__, h}, marker)
@@ -220,8 +220,8 @@ defmodule Sub.LookupIdentityTest do
   end
 
   defp independent(id) do
-    ns = workload_dir()
-    dir = workload_dir()
+    ns = Sub.TestDirectory.new!()
+    dir = Sub.TestDirectory.new!()
     marker = Path.join(dir, "root")
 
     assert {:ok, anchor, raw} =
@@ -251,7 +251,6 @@ defmodule Sub.LookupIdentityTest do
         {:ok, raw} ->
           if String.ends_with?(raw, "\n") do
             assert String.trim(raw) == expected
-            IO.puts("LOOKUP_ROOT #{Base.encode16(h.namespace, case: :lower)} #{expected}")
             true
           else
             false
@@ -282,7 +281,7 @@ defmodule Sub.LookupIdentityTest do
         :ok
 
       {:ok, %Status{}} ->
-        assert {:ok, _} = Sub.kill(h, op_id: fresh())
+        assert {:ok, _} = Sub.kill(h)
         assert {:ok, %Result{cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 10_000)
         assert :ok = Sub.forget(h)
     end

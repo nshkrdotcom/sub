@@ -98,12 +98,7 @@ fn ack(req: u64, epoch: u64, ch: u8, through: u64) -> io::Result<Frame> {
     Frame::decode(Frame::encode(ACK, req, epoch, &p)?)
 }
 fn cancel(kind: u8, req: u64, epoch: u64) -> io::Result<Frame> {
-    control(
-        kind,
-        req,
-        epoch,
-        json!({"op_id":"44".repeat(16),"scope":"containment"}),
-    )
+    control(kind, req, epoch, json!({"scope":"containment"}))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -410,7 +405,7 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
         let stale = [
             start(99, 1, &spec, START_OP)?,
             write(99, 1, 0x33, 6, b"bad")?,
-            control(CLOSE_STDIN, 99, 1, json!({"op_id":"33".repeat(16)}))?,
+            control(CLOSE_STDIN, 99, 1, json!({}))?,
             credit(99, 1, 1, 0, 1)?,
             ack(99, 1, 1, 1)?,
             control(EVENT_ACK, 99, 1, json!({"event_seq":owner.sequence}))?,
@@ -477,7 +472,7 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
             owner.pipes.as_ref().unwrap().streams()["stderr"]["ack"],
             "0"
         );
-        let close = control(CLOSE_STDIN, 11, 2, json!({"op_id":"66".repeat(16)}))?;
+        let close = control(CLOSE_STDIN, 11, 2, json!({}))?;
         assert!(dispatch(&mut owner, &mut a, &close)?.is_none());
         owner.retire_attachment(owner.epoch);
         drop(a);
@@ -971,6 +966,119 @@ fn independent_final_retained_while_settlement_pending() -> io::Result<()> {
         f.assert_state("settled", true)?;
         drop(owner);
         f.assert_state("settled", false)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn state_request_close_lost_reply_preserves_pending_write() -> io::Result<()> {
+    run(async {
+        let mut owner = Owner::direct(ids());
+        let mut a = attach(&mut owner)?;
+        acquire(&mut owner, &mut a, &spec("echo", None)?).await?;
+        let pid = owner.pid;
+        // Dispatch without polling native pipes: deterministic accepted write.
+        assert!(dispatch(&mut owner, &mut a, &write(3, 1, 0x22, 0, INPUT)?)?.is_none());
+        let seq = owner.sequence;
+        let bad = control(CLOSE_STDIN, 4, 1, json!({"op_id":WRITE_OP}))?;
+        assert!(dispatch(&mut owner, &mut a, &bad)?.is_none());
+        assert!(!owner.pipes.as_ref().unwrap().close_requested());
+        assert_eq!(owner.sequence, seq);
+        assert!(dispatch(&mut owner, &mut a, &control(CLOSE_STDIN, 5, 1, json!({}))?)?.is_none());
+        assert_eq!(owner.snapshot()["stdin_close_requested"], true);
+        assert_eq!(owner.snapshot()["stdin_closed"], false);
+        assert_eq!(owner.pipes.as_ref().unwrap().input_status(), (6, 0, false));
+        let seq = owner.sequence;
+        assert!(dispatch(&mut owner, &mut a, &control(CLOSE_STDIN, 6, 1, json!({}))?)?.is_none());
+        assert_eq!(owner.sequence, seq);
+        owner.retire_attachment(1); // acceptance replies never delivered
+        drop(a);
+        while owner.final_result.is_none() {
+            detached(&mut owner).await?;
+        }
+        let final_facts = owner.final_result.clone();
+        assert_eq!(owner.pid, pid);
+        assert_eq!(owner.status.unwrap().code(), Some(42));
+        assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
+        let mut a = attach(&mut owner)?;
+        assert_eq!(a.epoch, 2);
+        let snap = owner.snapshot();
+        assert_eq!(snap["stdin_close_requested"], true);
+        assert_eq!(snap["stdin_closed"], true);
+        assert_eq!(snap["control_request"], "none");
+        let receipt = command(
+            &mut owner,
+            &mut a,
+            &control(OP_STATUS, 2, 2, json!({"op_id":WRITE_OP}))?,
+        )
+        .await?;
+        assert_eq!(result(&receipt)["state"], "written");
+        assert_eq!(result(&receipt)["written_bytes"], 6);
+        let receipt = command(&mut owner, &mut a, &control(CLOSE_STDIN, 3, 2, json!({}))?).await?;
+        assert_eq!(result(&receipt)["stdin_close_requested"], true);
+        assert_eq!(result(&receipt)["stdin_closed"], true);
+        assert_eq!(owner.final_result, final_facts);
+        Ok(())
+    })
+}
+
+#[test]
+fn state_request_cancel_lost_reply_force_is_monotonic() -> io::Result<()> {
+    run(async {
+        let mut owner = Owner::direct(ids());
+        let mut a = attach(&mut owner)?;
+        acquire(&mut owner, &mut a, &spec("hold", None)?).await?;
+        let pid = owner.pid;
+        let initial = owner.snapshot();
+        let bad = control(
+            CANCEL,
+            3,
+            1,
+            json!({"op_id":START_OP,"scope":"containment"}),
+        )?;
+        error(&command(&mut owner, &mut a, &bad).await?, "invalid_spec");
+        assert_eq!(owner.snapshot()["control_request"], "none");
+        assert_eq!(owner.pid, pid);
+        assert!(owner.status.is_none());
+        // Deterministic in-progress grace on both platforms. The actual
+        // staged signals/force are separately exercised by startup.exs.
+        let mut grace = Grace::new(
+            vec![("interrupt".into(), 6000), ("kill".into(), 0)],
+            Instant::now(),
+            CLEANUP_LIMIT,
+        );
+        grace.defer(Instant::now(), 3000);
+        let original_at = grace.at();
+        owner.grace = Some(grace);
+        owner.stop_reason = Some("cancelled");
+        assert!(dispatch(&mut owner, &mut a, &cancel(CANCEL, 4, 1)?)?.is_none());
+        assert_eq!(owner.snapshot()["control_request"], "cancel");
+        assert_eq!(owner.grace.as_ref().unwrap().at(), original_at);
+        owner.retire_attachment(1);
+        drop(a);
+        let mut a = attach(&mut owner)?;
+        assert_eq!(a.epoch, 2);
+        let seq = owner.sequence;
+        assert!(dispatch(&mut owner, &mut a, &cancel(CANCEL, 2, 2)?)?.is_none());
+        assert_eq!(owner.sequence, seq);
+        assert_eq!(owner.grace.as_ref().unwrap().at(), original_at);
+        assert!(dispatch(&mut owner, &mut a, &cancel(KILL, 3, 2)?)?.is_none());
+        assert_eq!(owner.snapshot()["control_request"], "kill");
+        assert!(owner.grace.is_none());
+        assert!(owner.cleanup.is_some());
+        let seq = owner.sequence;
+        assert!(dispatch(&mut owner, &mut a, &cancel(CANCEL, 4, 2)?)?.is_none());
+        assert!(dispatch(&mut owner, &mut a, &cancel(KILL, 5, 2)?)?.is_none());
+        assert_eq!(owner.sequence, seq);
+        assert_eq!(owner.snapshot()["control_request"], "kill");
+        owner.retire_attachment(2);
+        drop(a);
+        while owner.final_result.is_none() {
+            detached(&mut owner).await?;
+        }
+        assert_eq!(owner.pid, pid);
+        assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
+        assert_eq!(initial["pid"], owner.snapshot()["pid"]);
         Ok(())
     })
 }

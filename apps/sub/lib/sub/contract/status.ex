@@ -15,6 +15,8 @@ defmodule Sub.Contract.Status do
     :accepted_input,
     :written_input,
     :stdin_closed?,
+    :stdin_close_requested?,
+    :control_request,
     :streams,
     :retained_bytes,
     :pid,
@@ -43,6 +45,13 @@ defmodule Sub.Contract.Status do
       accepted_input: Sub.Contract.Cursor.parse(m["accepted_input"] || "0"),
       written_input: Sub.Contract.Cursor.parse(m["written_input"] || "0"),
       stdin_closed?: m["stdin_closed"],
+      stdin_close_requested?: m["stdin_close_requested"],
+      control_request:
+        Enum.find(
+          [:none, :cancel, :kill],
+          :unknown,
+          &(Atom.to_string(&1) == m["control_request"])
+        ),
       streams: m["streams"],
       retained_bytes: m["retained_bytes"],
       pid: m["pid"],

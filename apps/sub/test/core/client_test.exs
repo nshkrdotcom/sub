@@ -32,6 +32,8 @@ defmodule Sub.ClientTest do
         "accepted_input" => "0",
         "written_input" => "0",
         "stdin_closed" => false,
+        "stdin_close_requested" => false,
+        "control_request" => "none",
         "streams" => %{
           "stdout" => %{"ack" => "0", "earliest" => "0", "next" => "0", "eof" => false}
         },
@@ -141,6 +143,9 @@ defmodule Sub.ClientTest do
           {:write, <<1>>, [expected_offset: -1]},
           {:write, <<1>>, [timeout: 1, timeout: 2]},
           {:control, :kill, [scope: big]},
+          {:close_stdin, [op_id: @op_id]},
+          {:control, :cancel, [op_id: @op_id]},
+          {:control, :kill, [op_id: @op_id]},
           {:read, :stdout, 0, 131_073},
           {:ack, :stdout, -1}
         ] do
@@ -175,5 +180,39 @@ defmodule Sub.ClientTest do
     assert :stop in effects
     assert {:release, :starter} in effects
     refute :release_unstarted in effects
+  end
+
+  test "lost state request reply carries no operation ID; accepted close is separate from closure" do
+    {s, [{:io, token, {:request, 1, :close_stdin, %{}}, 100}]} =
+      step(connected(), {:command, :closer, self(), {:close_stdin, []}, 100})
+
+    {s,
+     [{:reply, :closer, {:error, %Error{code: :timeout, operation_id: nil, retry: :reconcile}}}]} =
+      step(s, {:expire, :closer, :timeout}, 101)
+
+    {s, [{:release, :closer}]} =
+      step(
+        s,
+        {:completed, token,
+         {:ok,
+          %{"stdin_close_requested" => true, "stdin_closed" => false, "accepted_input" => "0"},
+          []}, :connected},
+        102
+      )
+
+    {s, [{:io, token, {:request, 1, :snapshot, %{}}, _}]} =
+      step(s, {:command, :observer, self(), :status, 200}, 103)
+
+    {_, effects} =
+      step(
+        s,
+        {:completed, token, {:ok, snapshot(2, 1, %{"stdin_close_requested" => true}), []},
+         :connected},
+        104
+      )
+
+    assert {:finish, :observer,
+            {:ok, %Status{stdin_close_requested?: true, stdin_closed?: false}}} =
+             List.last(effects)
   end
 end

@@ -1,4 +1,6 @@
 //! Independent bounded startup witness, never installed as the Sub helper.
+#[path = "support/private_root.rs"]
+mod private_root;
 use std::{
     env,
     fs::OpenOptions,
@@ -7,6 +9,38 @@ use std::{
 };
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if let [mode, path] = args.as_slice()
+        && mode == "private-dir"
+    {
+        return private_root::create_test_root(std::path::Path::new(path), true);
+    }
+    // A final result can outlive the client. Wait for its owner before
+    // deleting any test namespace, including on Unix where unlink would work.
+    if let [mode, path] = args.as_slice()
+        && mode == "wait-retired"
+    {
+        let until = std::time::Instant::now() + Duration::from_secs(12);
+        for dir in std::fs::read_dir(path)? {
+            let dir = dir?;
+            if !dir.file_type()?.is_dir() {
+                continue;
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.path().join("life"))?;
+            loop {
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        return Ok(());
+    }
     if let [mode, pid] = args.as_slice()
         && matches!(mode.as_str(), "watch" | "kill")
     {

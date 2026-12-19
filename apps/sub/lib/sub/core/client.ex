@@ -223,8 +223,8 @@ defmodule Sub.Core.Client do
   defp reduce(%{connection: %{generation: gen}} = s, {:event, gen, _, _}, _f), do: disconnect(s)
   defp reduce(s, {:event, _, _, _}, _f), do: {s, []}
 
-  defp reduce(%{owner: %{token: token}} = s, {:owner_down, token}, f) do
-    action = if s.owner_death == :terminate, do: {:cancel, f.op_id}, else: :detach
+  defp reduce(%{owner: %{token: token}} = s, {:owner_down, token}, _f) do
+    action = if s.owner_death == :terminate, do: :cancel, else: :detach
     {%{s | owner: nil, owner_action: action}, []}
   end
 
@@ -256,14 +256,14 @@ defmodule Sub.Core.Client do
       :detach ->
         pump(s, f)
 
-      {:cancel, op} ->
+      :cancel ->
         if s.connection do
           s = internal(s, :owner_cancel, f)
 
           request(
             s,
             :cancel,
-            %{op_id: hex(op), scope: :containment, reason: :owner_down},
+            %{scope: :containment, reason: :owner_down},
             :internal,
             :local,
             f
@@ -429,17 +429,8 @@ defmodule Sub.Core.Client do
     request(s, :snapshot, %{}, {:write_offset, op, bytes, opts}, :observe, f)
   end
 
-  defp command(%{lifetime: :independent} = s, {:close_stdin, opts}, f) do
-    case Keyword.get(opts, :op_id) do
-      <<_::128>> = op -> request(s, :close_stdin, %{op_id: hex(op)}, {:mutation, op}, :mutate, f)
-      _ -> finish(s, error(:invalid_spec, :close_stdin), f)
-    end
-  end
-
-  defp command(s, {:close_stdin, opts}, f) do
-    op = Keyword.get(opts, :op_id, s.active.op_id)
-
-    request(s, :close_stdin, %{op_id: hex(op)}, :value, :mutate, f)
+  defp command(s, {:close_stdin, _opts}, f) do
+    request(s, :close_stdin, %{}, {:state_request, :close_stdin}, :mutate, f)
   end
 
   defp command(s, {:op_status, <<_::128>> = op}, f),
@@ -463,19 +454,8 @@ defmodule Sub.Core.Client do
     request(s, :ack, <<ch, cursor::64>>, {:ack, cursor}, :mutate, f)
   end
 
-  defp command(%{lifetime: :independent} = s, {:control, kind, opts}, f) do
-    case Keyword.get(opts, :op_id) do
-      <<_::128>> = op ->
-        request(s, kind, %{op_id: hex(op), scope: :containment}, {:mutation, op}, :mutate, f)
-
-      _ ->
-        finish(s, error(:invalid_spec, :control), f)
-    end
-  end
-
-  defp command(s, {:control, kind, opts}, f) do
-    op = Keyword.get(opts, :op_id, s.active.op_id)
-    request(s, kind, %{op_id: hex(op), scope: :containment}, :value, :mutate, f)
+  defp command(s, {:control, kind, _opts}, f) do
+    request(s, kind, %{scope: :containment}, {:state_request, kind}, :mutate, f)
   end
 
   defp command(s, _, f), do: finish(s, error(:invalid_spec, :request), f)
@@ -583,10 +563,32 @@ defmodule Sub.Core.Client do
     end
   end
 
-  defp continue(s, {:mutation, _}, {:ok, value, _}, f), do: finish(s, {:ok, value}, f)
+  defp continue(s, {:state_request, :close_stdin}, {:ok, value, _}, f) do
+    valid =
+      try do
+        is_map(value) and value["stdin_close_requested"] == true and
+          is_boolean(value["stdin_closed"]) and cursor?(Cursor.parse(value["accepted_input"]))
+      rescue
+        _ -> false
+      end
 
-  defp continue(s, {:mutation, op}, {:error, e}, f),
-    do: finish(s, {:error, %{e | operation_id: op, session_id: s.handle.id}}, f)
+    if valid,
+      do: finish(s, {:ok, value}, f),
+      else: finish(s, error(:protocol_mismatch, :close_stdin, :reconcile), f)
+  end
+
+  defp continue(s, {:state_request, kind}, {:ok, value, _}, f) when kind in [:cancel, :kill] do
+    with {:ok, snap} <- decode_snapshot(s, value),
+         true <- control_rank(snap.control_request) >= control_rank(kind),
+         {:ok, s, effects} <- accept_snapshot(s, value) do
+      prepend(finish(s, {:ok, value}, f), effects)
+    else
+      _ -> finish(s, error(:protocol_mismatch, :control, :reconcile), f)
+    end
+  end
+
+  defp continue(s, {:state_request, _}, {:error, e}, f),
+    do: finish(s, {:error, %{e | operation_id: nil, session_id: s.handle.id}}, f)
 
   defp continue(s, :start_connected, {:ok, _}, f) do
     spec = s.spec
@@ -704,7 +706,6 @@ defmodule Sub.Core.Client do
     end
   end
 
-  defp continue(s, :value, {:ok, value, _}, f), do: finish(s, {:ok, value}, f)
   defp continue(s, :ok, {:ok, _, _}, f), do: finish(s, :ok, f)
 
   defp continue(s, {:event_ack, seq}, {:ok, %{"event_seq" => seq}, _}, f),
@@ -790,6 +791,8 @@ defmodule Sub.Core.Client do
            cursor?(snap.accepted_input) and cursor?(snap.written_input) and
              snap.written_input <= snap.accepted_input,
          true <- is_boolean(snap.attached?),
+         true <- is_boolean(snap.stdin_closed?) and is_boolean(snap.stdin_close_requested?),
+         true <- snap.control_request in [:none, :cancel, :kill],
          true <- phase == :finalized == match?(%Result{}, snap.final),
          true <-
            is_nil(snap.final) or
@@ -813,6 +816,10 @@ defmodule Sub.Core.Client do
 
   defp independent_snapshot?(_, _), do: true
 
+  defp control_rank(:none), do: 0
+  defp control_rank(:cancel), do: 1
+  defp control_rank(:kill), do: 2
+
   defp accept_snapshot(s, v) do
     case decode_snapshot(s, v) do
       {:ok, snap} ->
@@ -824,6 +831,11 @@ defmodule Sub.Core.Client do
             {:ok, s, []}
 
           s.snapshot && s.snapshot.final && snap.final != s.snapshot.final ->
+            :error
+
+          s.snapshot &&
+              ((s.snapshot.stdin_close_requested? and not snap.stdin_close_requested?) or
+                 control_rank(snap.control_request) < control_rank(s.snapshot.control_request)) ->
             :error
 
           true ->
@@ -988,8 +1000,6 @@ defmodule Sub.Core.Client do
     op_id =
       case call.op do
         {:write, _, opts} -> Keyword.get(opts, :op_id, call.op_id)
-        {:close_stdin, opts} -> Keyword.get(opts, :op_id, call.op_id)
-        {:control, _, opts} -> Keyword.get(opts, :op_id, call.op_id)
         {:independent_start, _} -> s.anchor.operation_id
         :reconcile_start -> s.anchor.operation_id
         _ -> nil

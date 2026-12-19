@@ -5,7 +5,6 @@ defmodule Sub.ArtifactBoundaryTest do
   alias Sub.Transport.Artifacts
   alias Sub.Transport.Independent
 
-  @private_root System.get_env("SUB_LOOKUP_TEST_ROOT")
   @windows match?({:win32, _}, :os.type())
   @suffix if(@windows, do: ".exe", else: "")
 
@@ -69,7 +68,6 @@ defmodule Sub.ArtifactBoundaryTest do
     end
 
     assert {:ok, %{path: ^path, sha256: ^digest}} = Artifacts.verified()
-    IO.puts("ARTIFACT_CURRENT_MANIFEST_PASS")
   end
 
   test "obsolete files and receipts cannot select a helper for any bootstrap operation" do
@@ -95,16 +93,13 @@ defmodule Sub.ArtifactBoundaryTest do
       File.rm(receipt)
       File.rm(obsolete)
     end
-
-    IO.puts("ARTIFACT_STALE_RECEIPTS_PASS")
   end
 
-  @tag skip: is_nil(@private_root)
   test "changed current digest refuses an original live owner without takeover" do
     {manifest, original, current} = installed()
     {alternate, receipt, fake} = inert_artifact(current)
-    ns = private_dir()
-    dir = private_dir()
+    ns = Sub.TestDirectory.new!()
+    dir = Sub.TestDirectory.new!()
     id = fresh()
     root = Path.join(dir, "root")
     fixture = Path.join([priv(), "test-fixtures", "startup_fixture" <> @suffix])
@@ -122,7 +117,7 @@ defmodule Sub.ArtifactBoundaryTest do
                    deadline_ms: 60_000,
                    drain_timeout_ms: 1000,
                    cancel_plan: [kill: 0],
-                   output: %{bytes: 65_536, overflow: :block, retention_ms: 60_000}
+                   output: %{bytes: 65_536, overflow: :block, retention_ms: 5000}
                  ],
                  fresh(),
                  15_000
@@ -164,9 +159,8 @@ defmodule Sub.ArtifactBoundaryTest do
                  Sub.status(h)
 
         witness(root, "#{pid} #{hex(id)}", System.monotonic_time(:millisecond) + 5000)
-        IO.puts("ARTIFACT_LIVE_MISMATCH_PASS #{pid} #{epoch}")
       after
-        assert {:ok, _} = Sub.kill(h, op_id: fresh())
+        assert {:ok, _} = Sub.kill(h)
         assert {:ok, %Result{cleanup: {:confirmed, _}}} = Sub.wait(h, timeout: 10_000)
         assert :ok = Sub.forget(h)
       end
@@ -224,13 +218,6 @@ defmodule Sub.ArtifactBoundaryTest do
       bytes: 65_536,
       claim_ms: 1000
     }
-  end
-
-  defp private_dir do
-    path = Path.join(System.fetch_env!("SUB_LOOKUP_TEST_ROOT"), hex(fresh()))
-    File.mkdir!(path)
-    unless @windows, do: File.chmod!(path, 0o700)
-    path
   end
 
   defp witness(path, expected, deadline) do
