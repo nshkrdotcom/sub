@@ -186,6 +186,14 @@ defmodule Sub.IndependentMutationTest do
     run_vm("recover_close", ns, dir)
   end
 
+  @tag timeout: 90_000
+  test "lost correlated CANCEL reply reconciles the original root in a fresh VM" do
+    ns = Sub.TestFixture.private_dir!()
+    dir = Sub.TestFixture.private_dir!()
+    run_vm("lose_cancel", ns, dir)
+    run_vm("recover_cancel", ns, dir)
+  end
+
   defp run_vm(phase, ns, dir) do
     erl = System.find_executable("erl") || raise "erl missing"
     # Bootstrap only the installed Elixir distribution. Let the normal Mix

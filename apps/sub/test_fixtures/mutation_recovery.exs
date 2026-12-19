@@ -52,61 +52,17 @@ defmodule Sub.TestMutationRecovery do
     assert %Status{accepted_input: ^accepted, written_input: written} = status(h)
     assert written < accepted, "fixture did not establish pending input"
 
-    [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, {h.namespace, id})
-    worker = :sys.get_state(actor).worker
-    observer = self()
+    {frame, reply_hash} =
+      lose_reply(h, anchor, :close_stdin, fn -> Sub.close_stdin(h, timeout: 3000) end)
 
-    :persistent_term.put({Transport, worker}, fn conn, kind, _deadline ->
-      if kind == :close_stdin do
-        case queued_reply(conn) do
-          :event ->
-            # The normal receive path must handle the event and rearm an
-            # active-once socket before the following correlated reply can arrive.
-            # receive_response invokes this hook again after the event.
-            :ok
+    request = frame.request
 
-          {frame, bytes} ->
-            send(observer, {:close_reply, self(), conn.port, frame, hash(bytes)})
+    assert %{
+             "stdin_close_requested" => true,
+             "stdin_closed" => false,
+             "accepted_input" => ^accepted_wire
+           } = frame.payload["result"]
 
-            # Keep the real executor and its unread native frame parked even
-            # after the caller times out. The VM is halted without disconnect.
-            receive do
-              :release_unexpected -> raise "reply-loss barrier was released"
-            after
-              15_000 -> raise "reply-loss barrier expired"
-            end
-        end
-      end
-    end)
-
-    caller = Task.async(fn -> Sub.close_stdin(h, timeout: 3000) end)
-
-    assert_receive {:close_reply, ^worker, port,
-                    %{
-                      kind: :reply,
-                      request: request,
-                      epoch: 1,
-                      payload: %{
-                        "status" => "ok",
-                        "result" => %{
-                          "stdin_close_requested" => true,
-                          "stdin_closed" => false,
-                          "accepted_input" => ^accepted_wire
-                        }
-                      }
-                    } = frame, reply_hash},
-                   3000
-
-    assert request > 0
-
-    assert {:error, %Error{code: :timeout, retry: :reconcile, operation_id: nil, session_id: ^id}} =
-             Task.await(caller, 5000)
-
-    # Prove the cut is after native acceptance and before BEAM consumption.
-    # No synthetic frame, caller alias alone, or post-return hook qualifies.
-    assert Process.alive?(actor) and Process.alive?(worker)
-    assert {^frame, bytes} = matching_reply(worker, request, 1, port)
-    assert hash(bytes) == reply_hash
     assert identity(pid) == root
     refute File.exists?(marker <> ".read-go")
 
@@ -270,6 +226,315 @@ defmodule Sub.TestMutationRecovery do
     )
   end
 
+  @grace_ms 12_000
+  @dialogue_bytes 512
+
+  def run("lose_cancel", ns, dir, fixture) do
+    id = fresh()
+    marker = Path.join(dir, "root")
+
+    # Linux has a real graceful signal stage; Windows explicitly skips it.
+    # Reuse the existing exec/ignored-signal pattern from native startup tests.
+    {exe, args} =
+      if windows?() do
+        {fixture, ["dialogue_hold_after_eof", marker]}
+      else
+        {"/bin/sh",
+         ["-c", "trap '' INT; exec \"$1\" dialogue_hold_after_eof \"$2\"", "sh", fixture, marker]}
+      end
+
+    opts = [
+      session_id: id,
+      cwd: dir,
+      env: %{"SUB_STARTUP_TOKEN" => hex(id)},
+      deadline_ms: 45_000,
+      drain_timeout_ms: 1000,
+      cancel_plan: [interrupt: @grace_ms, kill: 0],
+      output: %{bytes: 65_536, overflow: :block, retention_ms: 10_000}
+    ]
+
+    assert {:ok, anchor, raw} = Runtime.plan_independent(ns, exe, args, opts, fresh(), 15_000)
+    save(dir, "anchor", anchor)
+    assert {:ok, ^anchor} = Runtime.prepare_independent(anchor, timeout: 10_000)
+    assert {:ok, h} = Runtime.connect_independent(anchor)
+
+    assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
+             Runtime.start_independent(h, raw)
+
+    assert {:ok, vm} = Transport.vm_identity(self())
+    await_marker(marker, "#{pid} #{hex(id)}\n")
+    root = identity(pid)
+    assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+
+    writes =
+      for offset <- [0, 256] do
+        op = fresh()
+
+        assert {:ok, %WriteReceipt{op_id: ^op, input_offset: ^offset, accepted_bytes: 256}} =
+                 Sub.write(h, dialogue_data(offset), op_id: op, expected_offset: offset)
+
+        assert {:ok, %WriteStatus{state: :written, written_bytes: 256}} =
+                 Sub.await_write(h, op, 5000)
+
+        {op, offset}
+      end
+
+    await_marker(marker <> ".progress", "1\n2\n")
+    assert {:ok, %{"stdin_close_requested" => true}} = Sub.close_stdin(h)
+    await_marker(marker <> ".eof", "#{pid}\n")
+
+    assert %Status{
+             phase: :running,
+             control_request: :none,
+             pid: ^pid,
+             accepted_input: @dialogue_bytes,
+             written_input: @dialogue_bytes,
+             stdin_closed?: true,
+             stdin_close_requested?: true
+           } = status(h)
+
+    {frame, reply_hash} = lose_reply(h, anchor, :cancel, fn -> Sub.cancel(h, timeout: 3000) end)
+    reply = frame.payload["result"]
+    assert reply["namespace_id"] == hex(h.namespace)
+    assert reply["startup_operation"] == hex(anchor.operation_id)
+    inc = h.incarnation
+
+    assert %Status{
+             id: ^id,
+             incarnation: ^inc,
+             pid: ^pid,
+             attachment_epoch: 1,
+             freshness: :authoritative,
+             control_request: :cancel,
+             accepted_input: @dialogue_bytes,
+             written_input: @dialogue_bytes,
+             stdin_closed?: true,
+             stdin_close_requested?: true
+           } = cut = Status.from_wire(reply)
+
+    assert cut.phase in [:finalizing, :finalized]
+
+    unless windows?() do
+      assert %Status{phase: :finalizing, root_exit: nil, final: nil} = cut
+      assert identity(pid) == root
+    end
+
+    save(dir, "cut", %{
+      vm: vm,
+      vm_pid: System.pid(),
+      pid: pid,
+      root: root,
+      writes: writes,
+      status: cut
+    })
+
+    IO.inspect(
+      Map.merge(facts(anchor, writes, vm, pid, root), %{
+        request: frame.request,
+        epoch: 1,
+        reply_sha256: reply_hash,
+        control_request: :cancel,
+        caller_retry: :reconcile,
+        phase: cut.phase,
+        root_exit: cut.root_exit,
+        cleanup: cut.cleanup,
+        event_seq: cut.event_seq,
+        accepted_input: cut.accepted_input,
+        written_input: cut.written_input,
+        final_observed: not is_nil(cut.final)
+      }),
+      label: "CANCEL cut"
+    )
+  end
+
+  def run("recover_cancel", _ns, dir, _fixture) do
+    anchor = load(dir, "anchor")
+
+    %{vm: old_vm, vm_pid: old_vm_pid, pid: pid, root: root, writes: writes, status: cut} =
+      load(dir, "cut")
+
+    h = anchor.handle
+    id = h.id
+    inc = h.incarnation
+    marker = Path.join(dir, "root")
+    assert {:ok, vm} = Transport.vm_identity(self())
+    refute vm == old_vm
+    refute System.pid() == old_vm_pid
+    assert {:ok, ^h} = Runtime.reconnect_independent(anchor, timeout: 10_000)
+    assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+
+    assert {:ok, %Status{pid: ^pid, incarnation: ^inc, attachment_epoch: 2}} =
+             Runtime.reconcile_start(h)
+
+    assert %Status{
+             id: ^id,
+             incarnation: ^inc,
+             pid: ^pid,
+             attachment_epoch: 2,
+             freshness: :authoritative,
+             control_request: :cancel,
+             accepted_input: @dialogue_bytes,
+             written_input: @dialogue_bytes,
+             stdin_closed?: true,
+             stdin_close_requested?: true
+           } = recovered = status(h)
+
+    assert recovered.event_seq >= cut.event_seq
+
+    # On Linux, force must act on the still-live original root before the
+    # original grace budget could expire. On Windows CANCEL already forces;
+    # wait for the actual final before assessing idempotent replay there.
+    before_force =
+      if windows?() do
+        assert {:ok, %Result{} = result} = Sub.wait(h, timeout: 10_000)
+        if cut.final, do: assert(result == cut.final)
+        assert %Status{final: ^result, control_request: :cancel} = current = status(h)
+        current
+      else
+        assert %Status{phase: :finalizing, root_exit: nil, final: nil} = recovered
+        assert identity(pid) == root
+        recovered
+      end
+
+    seq = before_force.event_seq
+
+    for _ <- 1..2 do
+      assert {:ok, %{"control_request" => "cancel", "event_seq" => ^seq, "pid" => ^pid}} =
+               Sub.cancel(h)
+    end
+
+    # A duplicate old token must not be reinterpreted as a new control effect.
+    {op, _} = List.last(writes)
+    assert {:error, %Error{code: :invalid_spec}} = Sub.kill(h, op_id: op)
+    assert %Status{control_request: :cancel, event_seq: ^seq} = status(h)
+    assert {:ok, %{"control_request" => "kill", "pid" => ^pid}} = Sub.kill(h)
+
+    assert {:ok,
+            %Result{
+              id: ^id,
+              incarnation: ^inc,
+              termination_reason: :cancelled,
+              cleanup: {:confirmed, scope},
+              root_exit: exit,
+              output_complete?: true
+            } = final} =
+             Sub.wait(h, timeout: 10_000)
+
+    if windows?() do
+      assert exit == {:windows_code, 1} and scope == :strong
+      assert final == before_force.final
+    else
+      assert exit == {:signal, 9, nil, false} and scope == :root
+      # elapsed_ms is native START-to-root-exit time, not cross-VM wall time.
+      # This is stronger than merely observing KILL before a later final.
+      assert final.elapsed_ms < @grace_ms, "force did not preempt the original grace"
+    end
+
+    for {op, offset} <- writes do
+      assert {:ok,
+              %WriteStatus{
+                op_id: ^op,
+                state: :written,
+                input_offset: ^offset,
+                accepted_bytes: 256,
+                written_bytes: 256
+              }} = Sub.write_status(h, op)
+    end
+
+    expected = IO.iodata_to_binary(Enum.map(writes, fn {_, offset} -> dialogue_data(offset) end))
+
+    for channel <- [:stdout, :stderr] do
+      assert read_all(h, channel, 0, [], @dialogue_bytes) == expected
+    end
+
+    assert %Status{
+             control_request: :kill,
+             final: ^final,
+             event_seq: final_seq,
+             accepted_input: @dialogue_bytes,
+             written_input: @dialogue_bytes
+           } = status(h)
+
+    assert {:ok, %{"control_request" => "kill", "event_seq" => ^final_seq}} = Sub.cancel(h)
+    assert {:ok, %{"control_request" => "kill", "event_seq" => ^final_seq}} = Sub.kill(h)
+    assert {:ok, ^final} = Sub.wait(h)
+    assert File.read!(marker) == "#{pid} #{hex(id)}\n"
+    assert File.read!(marker <> ".progress") == "1\n2\n"
+    assert File.read!(marker <> ".eof") == "#{pid}\n"
+    refute File.exists?(marker <> ".release")
+    assert :ok = Sub.forget(h)
+
+    IO.inspect(
+      Map.merge(facts(anchor, writes, vm, pid, root), %{
+        original_vm_pid: old_vm_pid,
+        epoch: 2,
+        cut_seq: cut.event_seq,
+        retry_seq: seq,
+        final_seq: final_seq,
+        control_request: :kill,
+        root_exit: exit,
+        cleanup: scope,
+        final_elapsed_ms: final.elapsed_ms,
+        accepted_input: @dialogue_bytes,
+        written_input: @dialogue_bytes,
+        stdout_bytes: @dialogue_bytes,
+        stderr_bytes: @dialogue_bytes,
+        each_stream_sha256: hash(expected),
+        live_force: not windows?(),
+        final_preserved: true
+      }),
+      label: "CANCEL recovered"
+    )
+  end
+
+  defp windows?, do: match?({:win32, _}, :os.type())
+  defp dialogue_data(offset), do: :binary.copy(<<div(offset, 256) + 1, 255, 13, 10>>, 64)
+
+  # Shared receiver-side cut: only an actual correlated native success reply
+  # is parked; the normal transport still consumes any preceding event.
+  defp lose_reply(h, anchor, kind, command) do
+    id = h.id
+    [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, {h.namespace, id})
+    worker = :sys.get_state(actor).worker
+    observer = self()
+
+    :persistent_term.put({Transport, worker}, fn conn, request_kind, _deadline ->
+      if request_kind == kind do
+        case queued_reply(conn) do
+          :event ->
+            :ok
+
+          {frame, bytes} ->
+            send(observer, {:mutation_reply, self(), conn.port, frame, hash(bytes)})
+
+            # Park the executor through caller abandonment and actual VM exit.
+            receive do
+              :release_unexpected -> raise "reply-loss barrier was released"
+            after
+              15_000 -> raise "reply-loss barrier expired"
+            end
+        end
+      end
+    end)
+
+    caller = Task.async(command)
+
+    assert_receive {:mutation_reply, ^worker, port,
+                    %{kind: :reply, request: request, epoch: 1, payload: %{"status" => "ok"}} =
+                      frame, reply_hash},
+                   3000
+
+    assert request > 0
+
+    assert {:error, %Error{code: :timeout, retry: :reconcile, operation_id: nil, session_id: ^id}} =
+             Task.await(caller, 5000)
+
+    assert Process.alive?(actor) and Process.alive?(worker)
+    assert {^frame, bytes} = matching_reply(worker, request, 1, port)
+    assert hash(bytes) == reply_hash
+    {frame, reply_hash}
+  end
+
   defp fill(h, writes) do
     offset = length(writes) * @chunk
     assert length(writes) < @max_chunks, "fixture could not fill the stdin pipe within bound"
@@ -324,7 +589,7 @@ defmodule Sub.TestMutationRecovery do
       case Wire.decode(bytes) do
         {:ok, %{kind: :reply, request: ^request, epoch: ^epoch} = frame} -> {frame, bytes}
         {:ok, %{kind: :event, request: 0, epoch: ^epoch}} -> :event
-        other -> flunk("unexpected frame before CLOSE reply: #{inspect(other)}")
+        other -> flunk("unexpected frame before mutation reply: #{inspect(other)}")
       end
     end
   end
