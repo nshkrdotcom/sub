@@ -492,3 +492,18 @@ fn bootstrap_failed_publication_retains_charge() -> io::Result<()> {
     assert!(dir.join("next").exists());
     Ok(())
 }
+
+#[test]
+fn artifact_size_matches_installer_bound() -> io::Result<()> {
+    let fixture = Fixture::new(&"ab".repeat(16), &"cd".repeat(32), 1000)?;
+    let path = fixture.root.join("artifact-test");
+    fs::write(&path, b"abc")?;
+    assert_eq!(artifact(&path)?, format!("{:x}", Sha256::digest(b"abc")));
+    fs::write(&path, b"")?;
+    let error = artifact(&path).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    File::create(&path)?.set_len(64 * 1024 * 1024 + 1)?;
+    let error = artifact(&path).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    Ok(())
+}

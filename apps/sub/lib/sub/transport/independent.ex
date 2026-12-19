@@ -16,7 +16,9 @@ defmodule Sub.Transport.Independent do
     end
   end
 
-  defp artifact(anchor) do
+  defp artifact(anchor), do: Sub.Transport.Artifacts.recovery_executable(anchor.artifact)
+
+  defp current_artifact(anchor) do
     with {:ok, path} <- Transport.artifact(),
          {:ok, digest} <- digest_file(path),
          true <- digest == anchor.artifact do
@@ -31,7 +33,7 @@ defmodule Sub.Transport.Independent do
     deadline = now() + timeout
 
     with true <- RecoveryAnchor.valid?(anchor),
-         {:ok, path} <- artifact(anchor),
+         {:ok, path} <- current_artifact(anchor),
          [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"],
          {:ok, record} <-
            command(
@@ -69,7 +71,7 @@ defmodule Sub.Transport.Independent do
     deadline = now() + timeout
 
     with true <- RecoveryAnchor.valid?(anchor),
-         {:ok, path} <- artifact(anchor),
+         {:ok, path} <- if(takeover, do: artifact(anchor), else: current_artifact(anchor)),
          [ns, sid, _] = RecoveryAnchor.wire(anchor)["ids"],
          {:ok, record} <-
            command(

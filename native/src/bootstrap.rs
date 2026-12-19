@@ -651,20 +651,30 @@ pub(crate) fn check_rendezvous_dir(dir: &Path) -> io::Result<()> {
 }
 
 fn artifact(exe: &Path) -> io::Result<String> {
-    let mut file = File::open(exe)?.take(128 * 1024 * 1024 + 1);
+    // Match the installer and BEAM verifier's executable size contract.
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let file = File::open(exe)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !(1..=MAX_BYTES).contains(&metadata.len()) {
+        return Err(invalid("native artifact size outside bound"));
+    }
+    let mut file = file.take(MAX_BYTES + 1);
     let mut hash = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
-    let mut size = 0usize;
+    let mut size = 0u64;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        size += n;
-        if size > 128 * 1024 * 1024 {
+        size += n as u64;
+        if size > MAX_BYTES {
             return Err(invalid("native artifact exceeds bound"));
         }
         hash.update(&buf[..n]);
+    }
+    if size != metadata.len() {
+        return Err(invalid("native artifact size changed"));
     }
     Ok(format!("{:x}", hash.finalize()))
 }

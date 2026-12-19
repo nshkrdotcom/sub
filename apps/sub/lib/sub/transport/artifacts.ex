@@ -48,6 +48,61 @@ defmodule Sub.Transport.Artifacts do
     result
   end
 
+  # Recovery is bound to the original helper, not the currently installed
+  # build. Retained manifests are created only by the verified installer.
+  def recovery_executable(hash) do
+    with true <- is_binary(hash) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash),
+         {:ok, current} <- executable(),
+         {:ok, binary} <- File.read(current) do
+      if Base.encode16(:crypto.hash(:sha256, binary), case: :lower) == hash do
+        {:ok, current}
+      else
+        retained_executable(hash)
+      end
+    else
+      {:error, %Error{} = error} -> {:error, error}
+      _ -> {:error, Error.new(:artifact_integrity, :recover)}
+    end
+  end
+
+  defp retained_executable(hash) do
+    with {:ok, target} <- target(),
+         priv when is_list(priv) <- :code.priv_dir(:sub),
+         dir = Path.join(List.to_string(priv), "native"),
+         manifest = Path.join(dir, "verified-#{hash}.json"),
+         {:ok, %File.Stat{type: :regular, size: manifest_size}} <- File.lstat(manifest),
+         true <- manifest_size in 1..8192,
+         {:ok, raw} <- File.read(manifest),
+         {:ok,
+          %{
+            "target" => ^target,
+            "name" => name,
+            "size" => size,
+            "sha256" => ^hash,
+            "protocol_major" => 1,
+            "package_version" => version,
+            "provenance" => provenance
+          }} <- JSON.decode(raw),
+         true <- is_binary(version) and Regex.match?(~r/\A[0-9A-Za-z.+-]{1,64}\z/, version),
+         windows = match?({:win32, _}, :os.type()),
+         expected = if(windows, do: "source-development-signed", else: "source"),
+         true <- provenance == expected,
+         suffix = if(windows, do: ".exe", else: ""),
+         true <- name == "subd-#{version}-#{target}-#{hash}#{suffix}",
+         true <- is_integer(size) and size in 1..(64 * 1024 * 1024),
+         path = Path.join(dir, name),
+         {:ok, %File.Stat{type: :regular, size: ^size}} <- File.lstat(path),
+         {:ok, binary} <- File.read(path),
+         true <- byte_size(binary) == size,
+         true <- Base.encode16(:crypto.hash(:sha256, binary), case: :lower) == hash do
+      {:ok, path}
+    else
+      {:error, :enoent} -> {:error, Error.new(:artifact_missing, :recover)}
+      {:error, %Error{} = error} -> {:error, error}
+      _ -> {:error, Error.new(:artifact_integrity, :recover)}
+    end
+  end
+
   defp verified_executable do
     with {:ok, target} <- target(),
          priv when is_list(priv) <- :code.priv_dir(:sub),
