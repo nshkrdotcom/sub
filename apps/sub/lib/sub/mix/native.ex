@@ -114,8 +114,9 @@ defmodule Sub.Mix.Native do
 
   def verify!(path, %{"size" => size, "sha256" => hash}) do
     with {:ok, %File.Stat{type: :regular, size: ^size}} <- File.lstat(path),
-         {:ok, binary} <- File.read(path),
-         true <- digest(binary) == hash do
+         true <- size in 1..@max_bytes,
+         {:ok, binary} <- File.open(path, [:read, :binary], &IO.binread(&1, size + 1)),
+         true <- is_binary(binary) and byte_size(binary) == size and digest(binary) == hash do
       binary
     else
       _ -> Mix.raise("native artifact integrity failure: #{Path.basename(path)}")
@@ -147,6 +148,7 @@ defmodule Sub.Mix.Native do
 
     manifest =
       Map.merge(asset, %{
+        "schema" => 1,
         "name" => name,
         "target" => target,
         "protocol_major" => 1,
@@ -154,75 +156,7 @@ defmodule Sub.Mix.Native do
         "package_version" => version()
       })
 
-    current = Path.join(priv(), "installed-native.json")
-    windows = String.contains?(target, "windows")
-
-    if (windows and signing != nil and provenance == "source-development-signed") or
-         (not windows and provenance == "source") do
-      retain_previous!(current, dir, target, provenance, hash, signing)
-      retain_verified!(dir, manifest)
-    end
-
-    atomic!(current, JSON.encode!(manifest))
-  end
-
-  # Register the previous selected helper before changing the current pointer.
-  # An absent or invalid manifest is not an authority to execute a file.
-  defp retain_previous!(current, dir, target, provenance, hash, signing) do
-    with {:ok, %File.Stat{type: :regular, size: size}} <- File.lstat(current),
-         true <- size in 1..8192,
-         {:ok, raw} <- File.read(current),
-         {:ok, %{"target" => ^target, "provenance" => ^provenance} = manifest} <-
-           JSON.decode(raw),
-         true <- manifest["sha256"] != hash do
-      retain!(dir, manifest, signing)
-    else
-      _ -> :ok
-    end
-  end
-
-  defp retain!(dir, manifest, signing) do
-    with %{
-           "target" => target,
-           "name" => name,
-           "size" => size,
-           "sha256" => hash,
-           "protocol_major" => 1,
-           "package_version" => version,
-           "provenance" => provenance
-         } <- manifest,
-         true <- target in @targets,
-         true <- is_binary(hash) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash),
-         true <- is_binary(version) and Regex.match?(~r/\A[0-9A-Za-z.+-]{1,64}\z/, version),
-         windows = String.contains?(target, "windows"),
-         expected = if(windows, do: "source-development-signed", else: "source"),
-         true <- provenance == expected,
-         true <- not windows or not is_nil(signing),
-         suffix = if(windows, do: ".exe", else: ""),
-         true <- name == "subd-#{version}-#{target}-#{hash}#{suffix}",
-         true <- is_integer(size) and size in 1..@max_bytes,
-         path = Path.join(dir, name),
-         {:ok, %File.Stat{type: :regular, size: ^size}} <- File.lstat(path),
-         {:ok, binary} <- File.read(path),
-         true <- byte_size(binary) == size and digest(binary) == hash do
-      verify_development_artifact!(signing, path)
-      retain_verified!(dir, manifest)
-    else
-      _ -> :ok
-    end
-  end
-
-  defp retain_verified!(dir, %{"sha256" => hash} = manifest) do
-    receipt = Path.join(dir, "verified-#{hash}.json")
-    encoded = JSON.encode!(manifest)
-    size = byte_size(encoded)
-
-    with {:ok, %File.Stat{type: :regular, size: ^size}} <- File.lstat(receipt),
-         {:ok, ^encoded} <- File.read(receipt) do
-      :ok
-    else
-      _ -> atomic!(receipt, encoded)
-    end
+    atomic!(Path.join(priv(), "installed-native.json"), JSON.encode!(manifest))
   end
 
   def digest(binary), do: Base.encode16(:crypto.hash(:sha256, binary), case: :lower)

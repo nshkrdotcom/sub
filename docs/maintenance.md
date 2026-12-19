@@ -43,8 +43,15 @@ On Windows use `scripts/dev.ps1` with the approved development certificate and
 existing private signed cache. The compiler wrapper signs emitted PE files;
 Mix verifies the signature before installing the final bytes. Do not disable
 policy or mutate installed executables. Native source-build manifest identity
-includes the target, protocol major, exact size and SHA-256. Windows development
-signatures are not public distribution signatures. Public publication and
+includes schema 1, package version, provenance, target, protocol major, exact
+size and SHA-256. The Windows reference qualification requires the approved
+signed development session; the existing unsigned source-build mode remains
+available for CI. Linux accepts only source provenance. The installer records
+the actual signing mode; runtime checks the target-specific provenance.
+Manifest and executable reads are bounded. The matching manifest is a
+consistency check within the trusted local installation, not an independent
+signature authority. Windows development signatures are not public distribution
+signatures. Public publication and
 trusted distribution signing require separate approval and evidence; no public
 package or precompiled installation is qualified by the local source build.
 
@@ -68,9 +75,13 @@ receipt is not permission to resend an operation or release uncertain custody.
 Native independent execution retains stream data in bounded local RAM; local
 bootstrap metadata is not durable session storage. It has finite preparation,
 workload and final retention limits; an exact anchor identifies the original
-owner and operation. Use the verified installed helper identified by the anchor.
-Do not substitute a different binary, extend retention on attachment, or infer
-cleanup from a connection failure. Native admission and BEAM-local admission are
+owner and operation. Only the verified current installed helper may prepare or attach. A different
+anchor digest is a terminal `build_mismatch` at `recover` with retry `never` and
+the original session, operation, namespace and incarnation identities. No native
+helper or endpoint is invoked on that mismatch. The original owner enforces
+its existing deadlines. There is no historical executable registration or
+fallback; leftover build files are inert. Do not substitute a different binary,
+extend retention on attachment, or infer cleanup from a connection failure. Native admission and BEAM-local admission are
 separate. Preserve uncertain custody instead of deleting evidence or respawning.
 
 The repository tests and numbered C5 evidence describe the actual exercised

@@ -2,30 +2,27 @@ defmodule Sub.Transport.Independent do
   @moduledoc false
   alias Sub.Contract.{Error, RecoveryAnchor}
   alias Sub.Transport
+  alias Sub.Transport.Artifacts
   alias Sub.NativeCommand
   alias Sub.Wire
 
   def artifact_digest do
-    with {:ok, path} <- Transport.artifact(), do: digest_file(path)
+    with {:ok, %{sha256: digest}} <- Artifacts.verified(), do: {:ok, digest}
   end
-
-  defp digest_file(path) do
-    case File.read(path) do
-      {:ok, data} -> {:ok, hash(data)}
-      _ -> {:error, Error.new(:artifact_integrity, :artifact)}
-    end
-  end
-
-  defp artifact(anchor), do: Sub.Transport.Artifacts.recovery_executable(anchor.artifact)
 
   defp current_artifact(anchor) do
-    with {:ok, path} <- Transport.artifact(),
-         {:ok, digest} <- digest_file(path),
-         true <- digest == anchor.artifact do
-      {:ok, path}
-    else
-      {:error, %Error{} = error} -> {:error, error}
-      _ -> {:error, Error.new(:artifact_integrity, :recover)}
+    with {:ok, %{path: path, sha256: digest}} <- Artifacts.verified() do
+      if digest == anchor.artifact do
+        {:ok, path}
+      else
+        {:error,
+         Error.new(:build_mismatch, :recover, :never, %{
+           namespace: anchor.handle.namespace,
+           incarnation: anchor.handle.incarnation,
+           expected: anchor.artifact,
+           current: digest
+         })}
+      end
     end
   end
 
@@ -71,7 +68,7 @@ defmodule Sub.Transport.Independent do
     deadline = now() + timeout
 
     with true <- RecoveryAnchor.valid?(anchor),
-         {:ok, path} <- if(takeover, do: artifact(anchor), else: current_artifact(anchor)),
+         {:ok, path} <- current_artifact(anchor),
          [ns, sid, _] = RecoveryAnchor.wire(anchor)["ids"],
          {:ok, record} <-
            command(

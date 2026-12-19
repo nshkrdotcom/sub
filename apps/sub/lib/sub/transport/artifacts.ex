@@ -1,6 +1,8 @@
 defmodule Sub.Transport.Artifacts do
   @moduledoc false
   alias Sub.Contract.Error
+  @max_manifest 8192
+  @max_bytes 64 * 1024 * 1024
 
   def target do
     arch = :erlang.system_info(:system_architecture) |> List.to_string()
@@ -24,6 +26,11 @@ defmodule Sub.Transport.Artifacts do
   defp unsupported, do: {:error, Error.new(:unsupported_platform, :artifact)}
 
   def executable do
+    with {:ok, %{path: path}} <- verified(), do: {:ok, path}
+  end
+
+  # Return the selected path and its digest from the same bounded verification.
+  def verified do
     started = System.monotonic_time()
     result = verified_executable()
 
@@ -48,90 +55,106 @@ defmodule Sub.Transport.Artifacts do
     result
   end
 
-  # Recovery is bound to the original helper, not the currently installed
-  # build. Retained manifests are created only by the verified installer.
-  def recovery_executable(hash) do
-    with true <- is_binary(hash) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash),
-         {:ok, current} <- executable(),
-         {:ok, binary} <- File.read(current) do
-      if Base.encode16(:crypto.hash(:sha256, binary), case: :lower) == hash do
-        {:ok, current}
-      else
-        retained_executable(hash)
-      end
-    else
-      {:error, %Error{} = error} -> {:error, error}
-      _ -> {:error, Error.new(:artifact_integrity, :recover)}
-    end
-  end
-
-  defp retained_executable(hash) do
-    with {:ok, target} <- target(),
-         priv when is_list(priv) <- :code.priv_dir(:sub),
-         dir = Path.join(List.to_string(priv), "native"),
-         manifest = Path.join(dir, "verified-#{hash}.json"),
-         {:ok, %File.Stat{type: :regular, size: manifest_size}} <- File.lstat(manifest),
-         true <- manifest_size in 1..8192,
-         {:ok, raw} <- File.read(manifest),
-         {:ok,
-          %{
-            "target" => ^target,
-            "name" => name,
-            "size" => size,
-            "sha256" => ^hash,
-            "protocol_major" => 1,
-            "package_version" => version,
-            "provenance" => provenance
-          }} <- JSON.decode(raw),
-         true <- is_binary(version) and Regex.match?(~r/\A[0-9A-Za-z.+-]{1,64}\z/, version),
-         windows = match?({:win32, _}, :os.type()),
-         expected = if(windows, do: "source-development-signed", else: "source"),
-         true <- provenance == expected,
-         suffix = if(windows, do: ".exe", else: ""),
-         true <- name == "subd-#{version}-#{target}-#{hash}#{suffix}",
-         true <- is_integer(size) and size in 1..(64 * 1024 * 1024),
-         path = Path.join(dir, name),
-         {:ok, %File.Stat{type: :regular, size: ^size}} <- File.lstat(path),
-         {:ok, binary} <- File.read(path),
-         true <- byte_size(binary) == size,
-         true <- Base.encode16(:crypto.hash(:sha256, binary), case: :lower) == hash do
-      {:ok, path}
-    else
-      {:error, :enoent} -> {:error, Error.new(:artifact_missing, :recover)}
-      {:error, %Error{} = error} -> {:error, error}
-      _ -> {:error, Error.new(:artifact_integrity, :recover)}
-    end
-  end
-
   defp verified_executable do
     with {:ok, target} <- target(),
          priv when is_list(priv) <- :code.priv_dir(:sub),
          dir = List.to_string(priv),
-         {:ok, raw} <- File.read(Path.join(dir, "installed-native.json")),
-         {:ok,
-          %{
-            "target" => ^target,
-            "name" => name,
-            "size" => size,
-            "sha256" => hash,
-            "protocol_major" => 1
-          }} <- JSON.decode(raw),
-         true <-
-           is_binary(name) and name == Path.basename(name) and String.starts_with?(name, "subd-"),
-         true <- is_integer(size) and size in 1..(64 * 1024 * 1024),
-         true <- is_binary(hash) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash),
+         {:ok, raw, _} <-
+           read_regular(Path.join(dir, "installed-native.json"), @max_manifest, :manifest),
+         {:ok, manifest} <- decode_manifest(raw),
+         {:ok, name, size, hash} <- validate_manifest(manifest, target),
          path = Path.join([dir, "native", name]),
-         {:ok, %File.Stat{type: :regular, size: ^size}} <- File.lstat(path),
-         {:ok, binary} <- File.read(path),
-         true <- byte_size(binary) == size,
-         true <- Base.encode16(:crypto.hash(:sha256, binary), case: :lower) == hash do
-      {:ok, path}
+         {:ok, binary, stat} <- read_regular(path, @max_bytes, :helper),
+         :ok <- verify_helper(binary, stat, size, hash) do
+      {:ok, %{path: path, sha256: hash}}
     else
       {:error, %Error{} = error} -> {:error, error}
-      {:error, :enoent} -> {:error, Error.new(:artifact_missing, :artifact)}
-      _ -> {:error, Error.new(:artifact_integrity, :artifact)}
+      _ -> integrity(:helper_identity)
     end
   end
+
+  defp decode_manifest(raw) do
+    case JSON.decode(raw) do
+      {:ok, manifest} when is_map(manifest) -> {:ok, manifest}
+      _ -> integrity(:manifest_json)
+    end
+  end
+
+  defp validate_manifest(manifest, target) do
+    windows = target == "x86_64-pc-windows-msvc"
+    suffix = if windows, do: ".exe", else: ""
+    provenances = if windows, do: ["source", "source-development-signed"], else: ["source"]
+    version = to_string(Application.spec(:sub, :vsn))
+
+    with %{
+           "schema" => 1,
+           "target" => ^target,
+           "name" => name,
+           "size" => size,
+           "sha256" => hash,
+           "protocol_major" => 1,
+           "package_version" => ^version,
+           "provenance" => provenance
+         }
+         when map_size(manifest) == 8 <- manifest,
+         true <- provenance in provenances,
+         true <- Regex.match?(~r/\A[0-9A-Za-z.+-]{1,64}\z/, version),
+         true <- is_binary(hash) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash),
+         true <- is_integer(size) and size in 1..@max_bytes,
+         true <- name == "subd-#{version}-#{target}-#{hash}#{suffix}" do
+      {:ok, name, size, hash}
+    else
+      _ -> integrity(:manifest_identity)
+    end
+  end
+
+  defp read_regular(path, limit, kind) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular, size: size} = stat} when size > 0 and size <= limit ->
+        case File.open(path, [:read, :binary], &IO.binread(&1, size + 1)) do
+          {:ok, bytes} when is_binary(bytes) and byte_size(bytes) == size ->
+            {:ok, bytes, stat}
+
+          _ ->
+            integrity({kind, :read})
+        end
+
+      {:error, :enoent} ->
+        {:error, Error.new(:artifact_missing, :artifact, :never, %{part: kind})}
+
+      {:ok, %File.Stat{type: :regular}} ->
+        integrity({kind, :size})
+
+      {:ok, _} ->
+        integrity({kind, :type})
+
+      {:error, _} ->
+        integrity({kind, :unavailable})
+    end
+  end
+
+  defp verify_helper(binary, stat, size, hash) do
+    cond do
+      byte_size(binary) != size ->
+        integrity(:helper_size)
+
+      not executable_mode?(stat) ->
+        integrity(:helper_mode)
+
+      Base.encode16(:crypto.hash(:sha256, binary), case: :lower) != hash ->
+        integrity(:helper_digest)
+
+      true ->
+        :ok
+    end
+  end
+
+  defp executable_mode?(stat) do
+    match?({:win32, _}, :os.type()) or :erlang.band(stat.mode, 0o100) != 0
+  end
+
+  defp integrity(reason),
+    do: {:error, Error.new(:artifact_integrity, :artifact, :never, %{reason: reason})}
 
   def vm_identity(controller) do
     with {:ok, path} <- executable(),
