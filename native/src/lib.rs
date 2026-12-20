@@ -92,11 +92,11 @@ compile_error!("Sub native currently supports Linux and Windows only");
 
 #[doc(hidden)]
 pub mod bootstrap;
-pub mod lifecycle;
+pub use sub_core::lifecycle;
 #[cfg(target_os = "linux")]
 pub mod linux;
 mod local;
-pub mod retention;
+pub use sub_core::retention;
 pub mod spec;
 pub mod startup;
 mod streaming;

@@ -47,7 +47,15 @@ defmodule Sub.Mix.Native do
         lock = Path.join(workspace, "Cargo.lock")
         cargo = fn args -> cargo!(report, args) end
 
-        unless File.regular?(lock), do: Mix.raise("source build requires Cargo.lock")
+        for path <- [
+              lock,
+              Path.join(workspace, "core/Cargo.toml"),
+              Path.join(workspace, "core/src/lib.rs")
+            ] do
+          unless File.regular?(path),
+            do: Mix.raise("source build requires #{Path.relative_to(path, workspace)}")
+        end
+
         build_fixture? = Mix.env() == :test
         signing = report.signing
 

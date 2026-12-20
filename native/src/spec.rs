@@ -73,7 +73,44 @@ fn valid_plan(plan: &[(String, u64)]) -> bool {
         }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    Capture,
+    Merge,
+    Discard,
+}
+
+pub(crate) struct Layout {
+    pub input: bool,
+    pub stdout: bool,
+    pub stderr: Route,
+}
+
 impl Spec {
+    pub(crate) fn layout(&self) -> Option<Layout> {
+        let input = match self.stdin.as_str() {
+            "pipe" => true,
+            "closed" => false,
+            _ => return None,
+        };
+        let stdout = match self.stdout.as_str() {
+            "capture" => true,
+            "discard" => false,
+            _ => return None,
+        };
+        let stderr = match self.stderr.as_str() {
+            "capture" => Route::Capture,
+            "merge" if stdout => Route::Merge,
+            "discard" => Route::Discard,
+            _ => return None,
+        };
+        Some(Layout {
+            input,
+            stdout,
+            stderr,
+        })
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         let text = |s: &str| !s.contains('\0');
         if !Path::new(&self.cwd).is_absolute() || !text(&self.cwd) {
@@ -104,10 +141,7 @@ impl Spec {
             || self.args.len() > 4096
             || self.args.iter().any(|s| !text(s))
             || !matches!(self.containment.as_str(), "root" | "group" | "strong")
-            || !matches!(self.stdin.as_str(), "pipe" | "closed")
-            || !matches!(self.stdout.as_str(), "capture" | "discard")
-            || !matches!(self.stderr.as_str(), "capture" | "discard" | "merge")
-            || self.stderr == "merge" && self.stdout != "capture"
+            || self.layout().is_none()
             || !matches!(
                 self.overflow.as_str(),
                 "terminate" | "drop_oldest" | "block"

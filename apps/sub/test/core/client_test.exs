@@ -84,6 +84,18 @@ defmodule Sub.ClientTest do
   defp busy(s, token),
     do: step(s, {:completed, token, {:error, Error.new(:busy, :read, :safe)}, :connected})
 
+  test "independent credit returns once after both monitors in either order" do
+    a = make_ref()
+    w = make_ref()
+
+    for {first, last} <- [{a, w}, {w, a}] do
+      {:keep, slots} = Core.down(%{self() => %{actor: a, worker: w}}, first)
+      assert :unrelated = Core.down(slots, first)
+      assert {:release, %{}} = Core.down(slots, last)
+      assert :unrelated = Core.down(%{}, last)
+    end
+  end
+
   test "parked read has no retry timer and wakes on the next native event" do
     {s, [{:io, token, {:request, 1, :credit, _}, 100}]} = read(connected())
     {s, []} = busy(s, token)

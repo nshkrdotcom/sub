@@ -447,7 +447,7 @@ impl Retention {
 
     /// Revoke the departing attachment's delivery rights. The confirmed ACK,
     /// retained bytes, gaps, terminal facts and monotonic ticket source survive.
-    pub(crate) fn retire_attachment(&mut self) {
+    pub fn retire_attachment(&mut self) {
         for stream in self.streams.iter_mut().flatten() {
             stream.pending = None;
             stream.delivered = stream.summary.ack;

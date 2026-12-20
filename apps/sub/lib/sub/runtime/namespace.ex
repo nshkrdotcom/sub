@@ -9,7 +9,6 @@ defmodule Sub.Runtime.Namespace do
   @start_table :sub_pending_starts
   @start_slots 1..32
   # Private engineering ceiling, not a native reservation or a deployment default.
-  @independent_limit 64
 
   # Bound concurrent spawn preparation before validation or supervisor calls.
   # The table belongs to this namespace generation. Supervisor requests carry
@@ -160,7 +159,7 @@ defmodule Sub.Runtime.Namespace do
   end
 
   def handle_call({:reserve_independent, pid, config}, _from, s) do
-    if map_size(s.independent) < @independent_limit and not Map.has_key?(s.independent, pid) do
+    if Core.independent?(s.independent, pid) do
       # Charge before creating either attachment resources or a worker. The
       # worker links to the actor, not the namespace. Monitor both before the
       # actor can submit I/O. A lost local ledger fails closed in this VM;
@@ -182,12 +181,7 @@ defmodule Sub.Runtime.Namespace do
   end
 
   def handle_call({:reserve, pid, bytes}, _from, s) do
-    charged = Enum.sum(for {_pid, {_ref, n, _active}} <- s.slots, do: n)
-    active = Enum.count(s.slots, fn {_pid, {_ref, _n, state}} -> state != :inactive end)
-
-    if active < s.capacity.max_active and map_size(s.slots) < s.capacity.max_records and
-         charged + bytes <= s.capacity.bytes and
-         not Map.has_key?(s.slots, pid) do
+    if Core.direct?(s.slots, s.capacity, pid, bytes) do
       # Charge before returning permission to acquire native custody. A
       # crash between the counter and map update can overcharge, never erase debt.
       :atomics.add(s.count, 1, 1)
@@ -243,23 +237,15 @@ defmodule Sub.Runtime.Namespace do
   def handle_info({:DOWN, ref, :process, pid, _}, s) do
     # Local credit returns only after both actor and its port-owning worker
     # have exited. It cannot alter the separate direct or native ledgers.
-    case Enum.find(s.independent, fn {_actor, refs} ->
-           refs.actor == ref or refs.worker == ref
-         end) do
-      {actor, refs} ->
-        refs = if refs.actor == ref, do: %{refs | actor: nil}, else: %{refs | worker: nil}
+    case Core.down(s.independent, ref) do
+      {:release, slots} ->
+        :atomics.sub(s.independent_count, 1, 1)
+        {:noreply, %{s | independent: slots}}
 
-        independent =
-          if is_nil(refs.actor) and is_nil(refs.worker) do
-            :atomics.sub(s.independent_count, 1, 1)
-            Map.delete(s.independent, actor)
-          else
-            Map.put(s.independent, actor, refs)
-          end
+      {:keep, slots} ->
+        {:noreply, %{s | independent: slots}}
 
-        {:noreply, %{s | independent: independent}}
-
-      nil ->
+      :unrelated ->
         direct_down(s, ref, pid)
     end
   end

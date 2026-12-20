@@ -245,6 +245,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sub-core"
+version = "0.1.0"
+
+[[package]]
 name = "sub-native"
 version = "0.1.0"
 dependencies = [
@@ -255,6 +259,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sub-core",
  "tokio",
  "tokio-util",
  "windows-spawn",

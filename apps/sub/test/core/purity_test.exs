@@ -66,6 +66,8 @@ defmodule Sub.PurityTest do
   test "client core and wire code contain no effects or dynamic dispatch" do
     files =
       [Path.join(@root, "lib/sub/core.ex"), Path.join(@root, "lib/sub/wire.ex")] ++
+        [Path.join(@root, "lib/sub/contract.ex")] ++
+        Path.wildcard(Path.join(@root, "lib/sub/contract/**/*.ex")) ++
         Path.wildcard(Path.join(@root, "lib/sub/core/**/*.ex")) ++
         Path.wildcard(Path.join(@root, "lib/sub/wire/**/*.ex"))
 
@@ -88,7 +90,14 @@ defmodule Sub.PurityTest do
       |> Code.string_to_quoted!()
 
     assert Enum.sort(violations(ast)) ==
-             Enum.sort(["File", ":erlang.monotonic_time", "apply", "send"])
+             Enum.sort([
+               "File",
+               ":erlang.monotonic_time",
+               "apply",
+               "send",
+               "dynamic dispatch",
+               ":os.timestamp"
+             ])
   end
 
   @tag :tmp_dir
@@ -138,6 +147,14 @@ defmodule Sub.PurityTest do
 
     Enum.uniq(found)
   end
+
+  defp forbidden({{:., _, [{name, _, ctx}, fun]}, meta, _})
+       when is_atom(name) and is_atom(ctx) and is_atom(fun),
+       do:
+         if(name not in [:__MODULE__, :__ENV__] and not Keyword.get(meta, :no_parens, false),
+           do: "dynamic dispatch",
+           else: nil
+         )
 
   defp forbidden({:__aliases__, _, parts}) do
     name = parts |> Enum.reject(&(&1 == :"Elixir")) |> Enum.join(".")

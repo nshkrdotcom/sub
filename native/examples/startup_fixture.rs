@@ -551,34 +551,39 @@ fn transport(fault: &str) -> io::Result<()> {
         output.flush()
     };
     match fault {
-        "valid" => packet(&Frame::encode(PONG, request.request, request.epoch, b"{}")?)?,
+        "valid" => packet(&Frame::encode(
+            PONG,
+            request.request(),
+            request.epoch(),
+            b"{}",
+        )?)?,
         "wrong_kind" => packet(&Frame::encode(
             SNAPSHOT_REPLY,
-            request.request,
-            request.epoch,
+            request.request(),
+            request.epoch(),
             b"{}",
         )?)?,
         "wrong_epoch" => packet(&Frame::encode(
             PONG,
-            request.request,
-            request.epoch + 1,
+            request.request(),
+            request.epoch() + 1,
             b"{}",
         )?)?,
         "stale" => packet(&Frame::encode(
             PONG,
-            request.request - 1,
-            request.epoch,
+            request.request() - 1,
+            request.epoch(),
             b"{}",
         )?)?,
         "malformed" => packet(b"not SP1")?,
         "bad_error" => packet(&Frame::encode(
             REPLY,
-            request.request,
-            request.epoch,
+            request.request(),
+            request.epoch(),
             br#"{"status":"error","error":7}"#,
         )?)?,
         "double_event" => {
-            let event = Frame::encode(EVENT, 0, request.epoch, br#"{"event_seq":1}"#)?;
+            let event = Frame::encode(EVENT, 0, request.epoch(), br#"{"event_seq":1}"#)?;
             packet(&event)?;
             packet(&event)?;
         }

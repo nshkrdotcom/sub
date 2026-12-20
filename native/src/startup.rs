@@ -130,37 +130,44 @@ fn launch(spec: &Spec, stdio: [File; 3]) -> io::Result<Root> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Acquisition {
-    #[default]
-    Refused,
-    Uncertain,
-    NoExecution,
-    Acquired,
+use sub_core::owner::{Acquisition, Control, OwnerPolicy};
+
+fn outcome(a: Acquisition) -> &'static str {
+    match a {
+        Acquisition::Refused => "refused",
+        Acquisition::Uncertain => "uncertain",
+        Acquisition::NoExecution => "no_execution",
+        Acquisition::Acquired => "acquired",
+    }
 }
 
-impl Acquisition {
-    fn negative(self) -> bool {
-        matches!(self, Self::Refused | Self::NoExecution)
+struct Origin(Instant);
+impl Default for Origin {
+    fn default() -> Self {
+        Self(Instant::now())
+    }
+}
+impl Origin {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn at(&self, tick: Duration) -> Instant {
+        self.0
+            .checked_add(tick)
+            .expect("validated lifecycle budget")
     }
 }
 
 #[derive(Default)]
 struct Owner {
-    acquisition: Acquisition,
+    origin: Origin,
+    policy: OwnerPolicy,
     #[cfg(test)]
     fenced_flush: Option<Duration>,
     #[cfg(test)]
     flush_probe: Option<(u64, std::sync::mpsc::Sender<()>)>,
     // Identity is chosen once by the bootstrap, never by an attachment.
     ids: [String; 3],
-    // Only the owner issues epochs. Retirement revokes the current epoch
-    // without resetting its counter or any session-lifetime facts.
-    epoch: u64,
-    attached: bool,
-    // Once sealed, no later request can acquire another root, including failure.
-    sealed: bool,
     intent: Option<(String, String)>,
     // Move the verified spec into the owner at admission; acquisition cannot
     // accept a second, freely supplied Spec. No extra spec clone on direct.
@@ -169,8 +176,6 @@ struct Owner {
     root: Option<Root>,
     pipes: Option<Pipes>,
     stop_reason: Option<&'static str>,
-    // External requests are a monotonic desired state, not operation IDs.
-    control_request: Option<&'static str>,
     pid: Option<u32>,
     status: Option<ExitStatus>,
     launch_error: Option<Value>,
@@ -182,7 +187,6 @@ struct Owner {
     cancel_plan: Vec<(String, u64)>,
     grace: Option<Grace>,
     root_wait_failed: bool,
-    sequence: u64,
     started: Option<(Instant, u64)>,
     finished: Option<(u64, u64)>,
     containment_requested: Option<String>,
@@ -224,7 +228,7 @@ impl Owner {
         }
     }
     fn claim_at(&self) -> Option<Instant> {
-        if self.sealed {
+        if self.policy.sealed() {
             None
         } else {
             self.reservation.as_ref().and_then(|r| r.claim_at())
@@ -235,9 +239,9 @@ impl Owner {
         let at = self.claim_at().ok_or_else(invalid)?;
         let anchor = self.reservation.as_ref().ok_or_else(invalid)?.anchor();
         self.intent = Some((anchor.operation.clone(), anchor.digest.clone()));
-        self.sealed = true;
+        self.policy.seal();
         self.failure = Some(("spawn_failed", "claim_expired"));
-        self.sequence += 1;
+        self.policy.changed();
         self.expires = Some(at + NEGATIVE_TTL);
         self.begin_settlement(Settlement::NeverStarted)
     }
@@ -274,7 +278,7 @@ impl Owner {
         if self.reservation.is_some() {
             self.failure = Some((
                 "spawn_failed",
-                if !self.acquisition.negative() {
+                if !self.policy.acquisition().negative() {
                     "acquisition"
                 } else {
                     "no_root_acquired"
@@ -285,7 +289,7 @@ impl Owner {
             } else {
                 self.stop("spawn_error");
             }
-            if self.acquisition.negative() {
+            if self.policy.acquisition().negative() {
                 self.begin_settlement(Settlement::NeverStarted)?;
             }
         }
@@ -297,13 +301,9 @@ impl Owner {
         out: O,
         first_request: u64,
     ) -> io::Result<Attachment<I, O>> {
-        if self.attached {
-            return Err(invalid());
-        }
-        self.epoch = self.epoch.checked_add(1).ok_or_else(invalid)?;
-        self.attached = true;
+        self.policy.attach().ok_or_else(invalid)?;
         Ok(Attachment {
-            epoch: self.epoch,
+            epoch: self.policy.epoch(),
             last: first_request,
             held: None,
             tx: Outbox::new(),
@@ -317,24 +317,23 @@ impl Owner {
     // Invalidate delivery rights even if the connection future was dropped
     // or a prepared ticket never reached the queue. No queue walk is needed.
     fn retire_attachment(&mut self, expected_epoch: u64) -> bool {
-        if !self.attached || self.epoch != expected_epoch {
+        if !self.policy.retire(expected_epoch) {
             return false;
         }
-        self.attached = false;
         if let Some(pipes) = &mut self.pipes {
             pipes.retire_attachment();
         }
         true
     }
     fn check_attachment<I, O>(&self, attachment: &Attachment<I, O>) -> io::Result<()> {
-        if !self.attached || attachment.epoch != self.epoch {
+        if !self.policy.attached() || attachment.epoch != self.policy.epoch() {
             return Err(invalid());
         }
         Ok(())
     }
     fn check_order<I, O>(&self, attachment: &Attachment<I, O>, frame: &Frame) -> io::Result<()> {
         self.check_attachment(attachment)?;
-        if frame.epoch != self.epoch || frame.request <= attachment.last {
+        if frame.epoch != self.policy.epoch() || frame.request <= attachment.last {
             return Err(invalid());
         }
         Ok(())
@@ -353,7 +352,7 @@ impl Owner {
         })
     }
     fn register(&mut self, start: Start) -> io::Result<bool> {
-        if self.sealed {
+        if self.policy.sealed() {
             return Ok(false);
         }
         if !self.admits(&start) {
@@ -372,10 +371,10 @@ impl Owner {
             }
             self.acquisition_at = Some(Instant::now() + ACQUISITION_LIMIT);
         }
-        self.sealed = true;
+        self.policy.seal();
         self.intent = Some((start.op_id, start.spec_digest));
         self.admitted_spec = Some(start.spec);
-        self.sequence += 1;
+        self.policy.changed();
         Ok(true)
     }
     fn expire_acquisition(&mut self) -> io::Result<()> {
@@ -384,8 +383,11 @@ impl Owner {
             .as_ref()
             .ok_or_else(invalid)?
             .acquisition_entered();
-        if entered && self.acquisition == Acquisition::Refused {
-            self.acquisition = Acquisition::Uncertain;
+        if entered
+            && self.policy.acquisition() == Acquisition::Refused
+            && !self.policy.enter_launch()
+        {
+            return Err(invalid());
         }
         self.independent_acquisition_failed()
     }
@@ -406,9 +408,9 @@ impl Owner {
                 return Ok(());
             }
         }
-        self.sealed = true;
+        self.policy.seal();
         self.failure = Some(("spawn_failed", "cancelled_before_publication"));
-        self.sequence += 1;
+        self.policy.changed();
         Ok(())
     }
     fn scope(&self) -> &str {
@@ -442,7 +444,7 @@ impl Owner {
         // raced against the attachment. The seal has a separate fallback timer.
         let spec = self.admitted_spec.take().ok_or_else(invalid)?;
         if let Some(reservation) = &mut self.reservation {
-            if !self.sealed
+            if !self.policy.sealed()
                 || self.intent.is_none()
                 || self.root.is_some()
                 || self.failure.is_some()
@@ -512,16 +514,18 @@ impl Owner {
             return Err(io::ErrorKind::TimedOut.into());
         }
         // Store custody before any fallible query, response or await.
-        self.acquisition = Acquisition::Uncertain;
+        if !self.policy.enter_launch() {
+            return Err(invalid());
+        }
         // Both platform adapters return errors only before exec/create
         // succeeds. Windows spawn_with commits infallibly after CreateProcessW.
         // Linux registration is separate and always runs under owned custody.
         let root = launch(spec, stdio).inspect_err(|e| {
-            self.acquisition = Acquisition::NoExecution;
+            self.policy.complete_launch(false);
             self.record_failure("launch", e);
         })?;
         self.root = Some(root);
-        self.acquisition = Acquisition::Acquired;
+        self.policy.complete_launch(true);
         self.containment_requested = Some(spec.containment.clone());
         self.deadline = deadline;
         self.idle_duration = idle_duration;
@@ -536,7 +540,7 @@ impl Owner {
             .unwrap()
             .register(spec.containment == "group")?;
         self.pid = Some(self.root.as_ref().unwrap().pid()?);
-        self.sequence += 1;
+        self.policy.changed();
         Ok(())
     }
     fn observe(&mut self, status: ExitStatus) {
@@ -548,7 +552,7 @@ impl Owner {
         if let Some(pipes) = &mut self.pipes {
             pipes.begin_drain(false);
         }
-        self.sequence += 1;
+        self.policy.changed();
     }
     // A fresh stop samples native exit first; the first committed execution
     // decision and the original absolute cleanup budget cannot be replaced.
@@ -583,23 +587,24 @@ impl Owner {
         }
         self.grace = Some(Grace::new(
             std::mem::take(&mut self.cancel_plan),
-            Instant::now(),
+            self.origin.now(),
             CLEANUP_LIMIT,
         ));
-        self.sequence += 1;
+        self.policy.changed();
         self.advance_grace();
     }
     fn advance_grace(&mut self) {
         self.sample_root();
         if self.status.is_none() && !self.root_wait_failed {
-            while let Some((stage, ms)) = self.grace.as_mut().unwrap().next_stage(Instant::now()) {
+            while let Some((stage, ms)) = self.grace.as_mut().unwrap().next_stage(self.origin.now())
+            {
                 if stage == "kill" {
                     break;
                 }
                 let sent = self.root.as_ref().unwrap().grace_signal(&stage).is_ok();
-                self.sequence += 1;
+                self.policy.changed();
                 if sent && ms != 0 {
-                    self.grace.as_mut().unwrap().defer(Instant::now(), ms);
+                    self.grace.as_mut().unwrap().defer(self.origin.now(), ms);
                     return;
                 }
                 // Unsupported/failed/zero-duration stages do not add a wait.
@@ -636,12 +641,12 @@ impl Owner {
         if let Some(pipes) = &mut self.pipes {
             pipes.begin_drain(self.stop_reason.is_some());
         }
-        let now = Instant::now();
+        let now = self.origin.now();
         let budget = self
             .grace
             .take()
             .map_or(CLEANUP_LIMIT, |g| g.remaining_force(now));
-        let mut cleanup = Cleanup::new(now, budget);
+        let mut cleanup = Cleanup::new(now, budget, cfg!(windows));
         let root = self.root.as_ref().unwrap();
         // Jobs and pidfd-bound groups retain identity across leader exit.
         if (self.status.is_none() || self.scope() != "root")
@@ -651,7 +656,7 @@ impl Owner {
             cleanup.force_failed();
         }
         self.cleanup = Some(cleanup);
-        self.sequence += 1;
+        self.policy.changed();
         self.probe_cleanup();
     }
     fn probe_cleanup(&mut self) {
@@ -660,13 +665,13 @@ impl Owner {
         let cleanup = self.cleanup.as_mut().unwrap();
         let before = cleanup.state();
         cleanup.observe(
-            Instant::now(),
+            self.origin.now(),
             self.status.is_some(),
-            root.population(),
+            root.population().ok(),
             self.root_wait_failed,
         );
         if cleanup.state() != before {
-            self.sequence += 1;
+            self.policy.changed();
             if cleanup.state() == CleanupState::Confirmed && self.final_result.is_some() {
                 self.expires = Some(Instant::now() + Duration::from_millis(self.retention_ms));
             }
@@ -708,13 +713,13 @@ impl Owner {
         if !pipes.drained() {
             return;
         }
-        self.sequence += 1;
+        self.policy.changed();
         self.final_result = Some(json!({"id":self.ids[1],"incarnation":self.ids[2],
             "root_exit":exit_value(status),"termination_reason":self.stop_reason.unwrap_or("natural"),
             "started_at_wall_ms":started,"finished_at_wall_ms":finished,"elapsed_ms":elapsed,
             "stream_summaries":pipes.streams(),"output_complete":pipes.output_complete(),
             "containment_requested":self.containment_requested,"containment_actual":self.scope(),
-            "cleanup":self.cleanup_value(),"final_event_seq":self.sequence}));
+            "cleanup":self.cleanup_value(),"final_event_seq":self.policy.sequence()}));
         if self.cleanup_state() == CleanupState::Confirmed {
             self.expires = Some(Instant::now() + Duration::from_millis(self.retention_ms));
         }
@@ -747,7 +752,7 @@ impl Owner {
             "finalizing"
         } else if self.pid.is_some() {
             "running"
-        } else if self.sealed {
+        } else if self.policy.sealed() {
             "starting"
         } else {
             "prepared"
@@ -760,11 +765,11 @@ impl Owner {
             "pid":self.pid,"containment_actual":self.pid.map(|_| self.scope()),"root_exit":self.status.map(exit_value),"final":self.final_result,
             "startup_operation":self.intent.as_ref().map(|(op,_)|op),"startup_failure":self.failure.map(|(code,_)|code),
             "cleanup":self.cleanup_value(),
-            "accepted_input":accepted.to_string(),"written_input":written.to_string(),"stdin_closed":closed,"event_seq":self.sequence,
+            "accepted_input":accepted.to_string(),"written_input":written.to_string(),"stdin_closed":closed,"event_seq":self.policy.sequence(),
             "stdin_close_requested":self.pipes.as_ref().is_some_and(Pipes::close_requested),
-            "control_request":self.control_request.unwrap_or("none"),
+            "control_request":match self.policy.control() {Control::None=>"none",Control::Cancel=>"cancel",Control::Kill=>"kill"},
             "stop_reason":self.stop_reason,
-            "attachment_epoch":self.epoch.to_string(),"attached":self.attached,"freshness":"authoritative","streams":self.pipes.as_ref().map_or(json!({}),Pipes::streams),"retained_bytes":self.pipes.as_ref().map_or(0,Pipes::retained),
+            "attachment_epoch":self.policy.epoch().to_string(),"attached":self.policy.attached(),"freshness":"authoritative","streams":self.pipes.as_ref().map_or(json!({}),Pipes::streams),"retained_bytes":self.pipes.as_ref().map_or(0,Pipes::retained),
             "capabilities":self.profile_capabilities()})
     }
 }
@@ -796,7 +801,7 @@ fn start_reply(owner: &Owner, f: &Frame) -> io::Result<Bytes> {
             f.request,
             f.epoch,
             json!({"status":"error","error":{"code":code,"stage":"start","retry":"never",
-                "detail":{"reason":reason,"launch":owner.launch_error,"outcome":owner.acquisition,
+                "detail":{"reason":reason,"launch":owner.launch_error,"outcome":outcome(owner.policy.acquisition()),
                 "operation":owner.intent.as_ref().map(|(op,_)|op)}}}),
         ),
         None => reply(f, owner.snapshot()),
@@ -890,8 +895,14 @@ where
     let mut settlement = pin!(timer(owner.settlement.map(|(_, at)| at)));
     let deadline_at = owner.deadline.into_iter().chain(owner.idle_at).min();
     let mut deadline = pin!(timer(deadline_at));
-    let mut grace = pin!(timer(owner.grace.as_ref().map(Grace::at)));
-    let mut cleanup = pin!(timer(owner.cleanup.as_ref().and_then(Cleanup::next_probe)));
+    let mut grace = pin!(timer(owner.grace.as_ref().map(|g| owner.origin.at(g.at()))));
+    let mut cleanup = pin!(timer(
+        owner
+            .cleanup
+            .as_ref()
+            .and_then(Cleanup::next_probe)
+            .map(|tick| owner.origin.at(tick))
+    ));
     let root_slot = &mut owner.root;
     let pipes = &mut owner.pipes;
     let favor_pipe = attachment.as_ref().is_some_and(|a| a.favor_pipe);
@@ -1007,7 +1018,7 @@ where
     tokio::task::consume_budget().await;
     if let Some(a) = &attachment {
         owner.check_attachment(a).map_err(DriveError::Peer)?;
-    } else if owner.attached {
+    } else if owner.policy.attached() {
         return Err(invalid().into());
     }
     let was_final = owner.final_result.is_some();
@@ -1038,13 +1049,14 @@ where
         return Ok(Step::Progress);
     }
     if let Some(a) = &mut attachment {
-        if owner.pid.is_some() && a.event_pending.is_none() && owner.sequence > a.notified {
-            a.notified = owner.sequence;
+        if owner.pid.is_some() && a.event_pending.is_none() && owner.policy.sequence() > a.notified
+        {
+            a.notified = owner.policy.sequence();
             a.tx.push(
                 packet(
                     EVENT,
                     0,
-                    owner.epoch,
+                    owner.policy.epoch(),
                     json!({"event_seq":a.notified,
                         "tag":if owner.final_result.is_some() {"finalized"} else {"snapshot"},
                         "snapshot":owner.snapshot(),"data":null}),
@@ -1105,7 +1117,7 @@ fn apply_next<I, O>(
             if let Some(a) = &mut attachment {
                 a.favor_pipe = false;
             }
-            owner.sequence += 1;
+            owner.policy.changed();
             match result.map_err(DriveError::Owner)? {
                 Progress::Activity => owner.activity(),
                 Progress::Changed => {}
@@ -1144,7 +1156,7 @@ fn dispatch<I, O>(
     let response = match f.kind {
         START => match verified_start(f) {
             Err(_) => f.reply_error("invalid_spec", "start", "spec_or_digest")?,
-            Ok(start) if owner.sealed => {
+            Ok(start) if owner.policy.sealed() => {
                 if owner
                     .intent
                     .as_ref()
@@ -1162,7 +1174,7 @@ fn dispatch<I, O>(
                 if owner.register(start)? {
                     return Ok(Some(()));
                 }
-                if owner.sealed {
+                if owner.policy.sealed() {
                     start_reply(owner, f)?
                 } else {
                     // No seal, no accepted operation, no workload effect.
@@ -1170,15 +1182,20 @@ fn dispatch<I, O>(
                     packet(
                         REPLY,
                         f.request,
-                        owner.epoch,
+                        owner.policy.epoch(),
                         json!({"status":"error","error":{"code":"busy","stage":"start",
                             "retry":"safe","detail":{"reason":"admission_busy_unaccepted"}}}),
                     )?
                 }
             }
         },
-        SNAPSHOT => packet(SNAPSHOT_REPLY, f.request, owner.epoch, owner.snapshot())?,
-        PING => packet(PONG, f.request, owner.epoch, f.value()?.clone())?,
+        SNAPSHOT => packet(
+            SNAPSHOT_REPLY,
+            f.request,
+            owner.policy.epoch(),
+            owner.snapshot(),
+        )?,
+        PING => packet(PONG, f.request, owner.policy.epoch(), f.value()?.clone())?,
         INTERRUPT => {
             if f.value()? != &json!({"scope":"containment"}) {
                 f.reply_error("invalid_spec", "interrupt", "scope")?
@@ -1199,10 +1216,11 @@ fn dispatch<I, O>(
             if !cancel_frame(f) {
                 f.reply_error("invalid_spec", "control", "state_request")?
             } else {
-                let requested = if f.kind == KILL { "kill" } else { "cancel" };
-                if owner.control_request.is_none()
-                    || (owner.control_request == Some("cancel") && requested == "kill")
-                {
+                if owner.policy.request(if f.kind == KILL {
+                    Control::Kill
+                } else {
+                    Control::Cancel
+                }) {
                     if owner.root.is_none() {
                         owner.abort()?;
                     } else {
@@ -1217,8 +1235,6 @@ fn dispatch<I, O>(
                             owner.cancel(reason);
                         }
                     }
-                    owner.control_request = Some(requested);
-                    owner.sequence += 1;
                 }
                 // Acceptance, not completion. Neither repeat nor downgrade
                 // invokes cancellation or extends the original grace budget.
@@ -1256,13 +1272,13 @@ fn dispatch<I, O>(
                     let before = pipes.close_requested();
                     let response = pipes.close(f)?;
                     if pipes.close_requested() != before {
-                        owner.sequence += 1;
+                        owner.policy.changed();
                     }
                     response
                 }
                 CREDIT => pipes.credit(f, &mut attachment.tx)?,
                 _ => {
-                    owner.sequence += 1;
+                    owner.policy.changed();
                     pipes.ack(f, terminal_confirmed)?
                 }
             },
@@ -1308,7 +1324,7 @@ where
             }
             owner.failure = Some((
                 "spawn_failed",
-                if owner.acquisition.negative() {
+                if owner.policy.acquisition().negative() {
                     "no_root_acquired"
                 } else {
                     "acquisition"
@@ -1331,8 +1347,11 @@ where
         // START lookahead has already consumed the correlated control frame.
         // Preserve acquisition rollback, and publish the same acceptance fact
         // as ordinary dispatch before returning its receipt.
-        owner.control_request = Some(if c.kind == KILL { "kill" } else { "cancel" });
-        owner.sequence += 1;
+        owner.policy.request(if c.kind == KILL {
+            Control::Kill
+        } else {
+            Control::Cancel
+        });
         attachment.tx.push(start_reply(owner, f)?, None)?;
         attachment.tx.push(reply(&c, owner.snapshot())?, None)?;
     } else {
@@ -1357,7 +1376,7 @@ async fn serve(owner: &mut Owner, vm: &VmWatch, vm_digest: &str) -> io::Result<(
         return Err(invalid());
     }
     let mut attachment = owner.attach(input, out, hello.request)?;
-    send(&mut attachment.out,packet(ATTACHED,hello.request,owner.epoch,json!({"attachment_epoch":owner.epoch.to_string(),"guardian_build":env!("CARGO_PKG_VERSION"),"capabilities":capabilities(),"state_summary":owner.snapshot()}))?).await?;
+    send(&mut attachment.out,packet(ATTACHED,hello.request,owner.policy.epoch(),json!({"attachment_epoch":owner.policy.epoch().to_string(),"guardian_build":env!("CARGO_PKG_VERSION"),"capabilities":capabilities(),"state_summary":owner.snapshot()}))?).await?;
     loop {
         match step(owner, Some(&mut attachment)).await? {
             Step::Progress => {}
@@ -1397,10 +1416,15 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
 // Both adapters retain custody outside connection futures and reconcile an
 // owner-fatal exit with the existing force/observation path. No retry of force.
 async fn finish_owner(owner: &mut Owner, reason: &'static str) {
-    owner.retire_attachment(owner.epoch);
+    owner.retire_attachment(owner.policy.epoch());
     owner.stop(reason);
     owner.pipes = None;
-    while let Some(at) = owner.cleanup.as_ref().and_then(Cleanup::next_probe) {
+    while let Some(at) = owner
+        .cleanup
+        .as_ref()
+        .and_then(Cleanup::next_probe)
+        .map(|tick| owner.origin.at(tick))
+    {
         if owner.status.is_none() && !owner.root_wait_failed {
             let root = owner.root.as_mut().unwrap();
             let observed = match select(pin!(root.wait()), pin!(sleep_until(at))).await {
@@ -1500,7 +1524,7 @@ async fn independent(
         };
         // An authenticated peer needs explicit takeover permission to displace
         // a live writer. Check epoch exhaustion before revoking anyone.
-        if owner.epoch == u64::MAX || (owner.attached && !takeover) {
+        if owner.policy.epoch() == u64::MAX || (owner.policy.attached() && !takeover) {
             continue;
         }
         if let Some(old) = current.take() {
@@ -1515,9 +1539,9 @@ async fn independent(
             packet(
                 ATTACHED,
                 2,
-                owner.epoch,
+                owner.policy.epoch(),
                 json!({
-                    "attachment_epoch":owner.epoch.to_string(),
+                    "attachment_epoch":owner.policy.epoch().to_string(),
                     "guardian_build":env!("CARGO_PKG_VERSION"),
                     "capabilities":owner.profile_capabilities(), "state_summary":owner.snapshot()
                 }),

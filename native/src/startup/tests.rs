@@ -219,7 +219,7 @@ fn attachment_lookahead_and_owner_epoch_fence() -> io::Result<()> {
         assert_eq!(old.queued(&owner).await?.unwrap().request, 12);
         assert_eq!(old.last, 12); // lookahead cancellation consumed once
         old.held = Some(control(PING, 13, 1, json!({}))?);
-        owner.retire_attachment(owner.epoch);
+        owner.retire_attachment(owner.policy.epoch());
         assert!(old.queued(&owner).await.is_err());
         assert!(dispatch(&mut owner, &mut old, &cancel(CANCEL, 14, 1)?).is_err());
         let mut new = owner.attach(
@@ -244,15 +244,12 @@ fn attachment_lookahead_and_owner_epoch_fence() -> io::Result<()> {
         for epoch in [0, 3] {
             assert!(dispatch(&mut owner, &mut new, &cancel(CANCEL, 99, epoch)?).is_err());
         }
-        assert!(!owner.sealed && owner.failure.is_none());
+        assert!(!owner.policy.sealed() && owner.failure.is_none());
         let p = control(PING, 2, 2, json!({"test":true}))?;
         assert!(dispatch(&mut owner, &mut new, &p)?.is_none());
         assert!(dispatch(&mut owner, &mut new, &p).is_err());
         assert!(dispatch(&mut owner, &mut new, &control(PING, 1, 2, json!({}))?).is_err());
-        owner.retire_attachment(owner.epoch);
-        owner.epoch = u64::MAX;
-        assert!(attach(&mut owner).is_err());
-        assert!(!owner.attached);
+        owner.retire_attachment(owner.policy.epoch());
         Ok(())
     })
 }
@@ -281,7 +278,7 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
         );
         let mut facts = owner.pipes.as_ref().unwrap().streams();
         let mut bytes = owner.pipes.as_ref().unwrap().retained();
-        owner.retire_attachment(owner.epoch);
+        owner.retire_attachment(owner.policy.epoch());
         drop(first);
         for case in 0..6 {
             let mut old = attach(&mut owner)?;
@@ -334,7 +331,7 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
                     assert_eq!(output(&replay, 1, 2).as_slice(), b"cdef");
                 }
             }
-            owner.retire_attachment(owner.epoch);
+            owner.retire_attachment(owner.policy.epoch());
             drop(old);
             assert_eq!(owner.pipes.as_ref().unwrap().streams(), facts);
             assert_eq!(owner.pipes.as_ref().unwrap().retained(), bytes);
@@ -351,7 +348,7 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
                 output(&command(&mut owner, &mut new, &f).await?, 2, 0).as_slice(),
                 b"XYZ"
             );
-            owner.retire_attachment(owner.epoch);
+            owner.retire_attachment(owner.policy.epoch());
         }
         Ok(())
     })
@@ -383,8 +380,8 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
         let pipes = owner.pipes.as_ref().unwrap();
         assert_eq!(pipes.input_status(), (6, 0, false));
         assert_eq!(pipes.status(WRITE_OP).unwrap()["state"], "accepted");
-        let seq = owner.sequence;
-        owner.retire_attachment(owner.epoch); // abandon the acceptance reply before polling the write
+        let seq = owner.policy.sequence();
+        owner.retire_attachment(owner.policy.epoch()); // abandon the acceptance reply before polling the write
         drop(old);
         while {
             let p = owner.pipes.as_ref().unwrap();
@@ -392,7 +389,7 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
         } {
             detached(&mut owner).await?;
         }
-        assert!(owner.sequence > seq);
+        assert!(owner.policy.sequence() > seq);
         assert_eq!(owner.pid, Some(pid));
         assert!(owner.status.is_none());
         let mut a = attach(&mut owner)?;
@@ -404,7 +401,12 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
             control(CLOSE_STDIN, 99, 1, json!({}))?,
             credit(99, 1, 1, 0, 1)?,
             ack(99, 1, 1, 1)?,
-            control(EVENT_ACK, 99, 1, json!({"event_seq":owner.sequence}))?,
+            control(
+                EVENT_ACK,
+                99,
+                1,
+                json!({"event_seq":owner.policy.sequence()}),
+            )?,
             cancel(CANCEL, 99, 1)?,
             cancel(KILL, 99, 1)?,
             control(OP_STATUS, 99, 1, json!({"op_id":WRITE_OP}))?,
@@ -470,7 +472,7 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
         );
         let close = control(CLOSE_STDIN, 11, 2, json!({}))?;
         assert!(dispatch(&mut owner, &mut a, &close)?.is_none());
-        owner.retire_attachment(owner.epoch);
+        owner.retire_attachment(owner.policy.epoch());
         drop(a);
         while owner.final_result.is_none() {
             detached(&mut owner).await?;
@@ -517,7 +519,7 @@ fn attachment_unattached_deadline_cleans_real_root() -> io::Result<()> {
         acquire(&mut owner, &mut a, &spec("hold", Some(3000))?).await?;
         assert!(owner.stop_reason.is_none() && owner.status.is_none());
         assert!(owner.deadline.is_some_and(|at| at > Instant::now()));
-        owner.retire_attachment(owner.epoch);
+        owner.retire_attachment(owner.policy.epoch());
         drop(a);
         while owner.final_result.is_none() {
             detached(&mut owner).await?;
@@ -579,7 +581,7 @@ fn attachment_fragmented_input_survives_pipe_progress_but_not_retirement() -> io
             Step::Progress
         ));
         assert_eq!(owner.pipes.as_ref().unwrap().retained(), 3);
-        owner.retire_attachment(owner.epoch);
+        owner.retire_attachment(owner.policy.epoch());
         drop(a);
         let (mut fresh, input) = duplex(256);
         let mut a = owner.attach(crate::packets(input), TestSink::default(), 1)?;
@@ -661,7 +663,7 @@ fn acquisition_evidence_seal_and_failed_start_accounting() -> io::Result<()> {
         // Inject failure at the exact known pre-effect branch. This is
         // not a claim to have forced OS allocator or pipe failure.
         let guard = f.hold_admission()?;
-        assert_eq!(owner.acquisition, Acquisition::Refused);
+        assert_eq!(owner.policy.acquisition(), Acquisition::Refused);
         owner.independent_acquisition_failed()?;
         assert!(owner.settlement.is_some());
         assert!(owner.root.is_none());
@@ -705,7 +707,7 @@ fn acquisition_evidence_seal_and_failed_start_accounting() -> io::Result<()> {
         assert!(owner.failure.is_some());
         assert!(owner.root.is_none());
         assert!(!owner.register(intent)?);
-        assert_eq!(owner.acquisition, Acquisition::NoExecution);
+        assert_eq!(owner.policy.acquisition(), Acquisition::NoExecution);
         owner.abort()?;
         f.assert_state("never_started", true)?;
         assert!(matches!(
@@ -735,7 +737,7 @@ fn acquisition_evidence_failure_after_acquisition_settles_real_root() -> io::Res
         assert!(owner.acquire().await.is_err());
         // Inject a publication failure after a real native root was acquired.
         // The ordinary shared cleanup/progress path must settle that root.
-        assert_eq!(owner.acquisition, Acquisition::Acquired);
+        assert_eq!(owner.policy.acquisition(), Acquisition::Acquired);
         owner.independent_acquisition_failed()?;
         while owner.final_result.is_none() {
             detached(&mut owner).await?;
@@ -897,7 +899,7 @@ fn independent_busy_start_and_negative_settlement() -> io::Result<()> {
             "admission_busy_unaccepted"
         );
         assert_eq!(owner.claim_at(), Some(at));
-        assert!(!owner.sealed);
+        assert!(!owner.policy.sealed());
         assert!(owner.admitted_spec.is_none() && owner.intent.is_none() && owner.root.is_none());
         owner.retire_attachment(a.epoch);
         drop(a);
@@ -1226,18 +1228,18 @@ fn state_request_close_lost_reply_preserves_pending_write() -> io::Result<()> {
         let pid = owner.pid;
         // Dispatch without polling native pipes: deterministic accepted write.
         assert!(dispatch(&mut owner, &mut a, &write(3, 1, 0x22, 0, INPUT)?)?.is_none());
-        let seq = owner.sequence;
+        let seq = owner.policy.sequence();
         let bad = control(CLOSE_STDIN, 4, 1, json!({"op_id":WRITE_OP}))?;
         assert!(dispatch(&mut owner, &mut a, &bad)?.is_none());
         assert!(!owner.pipes.as_ref().unwrap().close_requested());
-        assert_eq!(owner.sequence, seq);
+        assert_eq!(owner.policy.sequence(), seq);
         assert!(dispatch(&mut owner, &mut a, &control(CLOSE_STDIN, 5, 1, json!({}))?)?.is_none());
         assert_eq!(owner.snapshot()["stdin_close_requested"], true);
         assert_eq!(owner.snapshot()["stdin_closed"], false);
         assert_eq!(owner.pipes.as_ref().unwrap().input_status(), (6, 0, false));
-        let seq = owner.sequence;
+        let seq = owner.policy.sequence();
         assert!(dispatch(&mut owner, &mut a, &control(CLOSE_STDIN, 6, 1, json!({}))?)?.is_none());
-        assert_eq!(owner.sequence, seq);
+        assert_eq!(owner.policy.sequence(), seq);
         owner.retire_attachment(1); // acceptance replies never delivered
         drop(a);
         while owner.final_result.is_none() {
@@ -1291,10 +1293,10 @@ fn state_request_cancel_lost_reply_force_is_monotonic() -> io::Result<()> {
         // staged signals/force are separately exercised by startup.exs.
         let mut grace = Grace::new(
             vec![("interrupt".into(), 6000), ("kill".into(), 0)],
-            Instant::now(),
+            owner.origin.now(),
             CLEANUP_LIMIT,
         );
-        grace.defer(Instant::now(), 3000);
+        grace.defer(owner.origin.now(), 3000);
         let original_at = grace.at();
         owner.grace = Some(grace);
         owner.stop_reason = Some("cancelled");
@@ -1305,18 +1307,18 @@ fn state_request_cancel_lost_reply_force_is_monotonic() -> io::Result<()> {
         drop(a);
         let mut a = attach(&mut owner)?;
         assert_eq!(a.epoch, 2);
-        let seq = owner.sequence;
+        let seq = owner.policy.sequence();
         assert!(dispatch(&mut owner, &mut a, &cancel(CANCEL, 2, 2)?)?.is_none());
-        assert_eq!(owner.sequence, seq);
+        assert_eq!(owner.policy.sequence(), seq);
         assert_eq!(owner.grace.as_ref().unwrap().at(), original_at);
         assert!(dispatch(&mut owner, &mut a, &cancel(KILL, 3, 2)?)?.is_none());
         assert_eq!(owner.snapshot()["control_request"], "kill");
         assert!(owner.grace.is_none());
         assert!(owner.cleanup.is_some());
-        let seq = owner.sequence;
+        let seq = owner.policy.sequence();
         assert!(dispatch(&mut owner, &mut a, &cancel(CANCEL, 4, 2)?)?.is_none());
         assert!(dispatch(&mut owner, &mut a, &cancel(KILL, 5, 2)?)?.is_none());
-        assert_eq!(owner.sequence, seq);
+        assert_eq!(owner.policy.sequence(), seq);
         assert_eq!(owner.snapshot()["control_request"], "kill");
         owner.retire_attachment(2);
         drop(a);

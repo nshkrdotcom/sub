@@ -42,14 +42,23 @@ pub fn invalid() -> io::Error {
 /// remains a slice of the original packet, with no second payload copy.
 #[derive(Debug)]
 pub struct Frame {
-    pub kind: u8,
-    pub request: u64,
-    pub epoch: u64,
+    pub(crate) kind: u8,
+    pub(crate) request: u64,
+    pub(crate) epoch: u64,
     packet: Bytes,
     value: Option<Value>,
 }
 
 impl Frame {
+    pub fn request(&self) -> u64 {
+        self.request
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
     pub fn decode(packet: Bytes) -> io::Result<Self> {
         if !(24..=crate::MAX_PACKET).contains(&packet.len())
             || packet[0] != 1

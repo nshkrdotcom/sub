@@ -258,7 +258,7 @@ defmodule Sub.Runtime.Session do
   def handle_info({:retire_independent, token}, %{idle_timer: {token, _}} = s) do
     s = %{s | idle_timer: nil}
 
-    if idle_independent?(s) do
+    if Core.idle_independent?(s) do
       {:stop, :normal, stop_independent(s)}
     else
       {:noreply, refresh_idle(s)}
@@ -318,20 +318,8 @@ defmodule Sub.Runtime.Session do
     end
   end
 
-  # A disconnected snapshot is never a local authority, even if a caller or
-  # subscriber remains alive. A connected actor with neither owner nor
-  # subscribers retires when its outstanding requests have settled. The
-  # transport's independent deadline bounds an in-flight operation separately.
-  defp idle_independent?(%{client: %{lifetime: :independent} = c} = s) do
-    is_nil(s.startup_timer) and is_nil(c.flight) and is_nil(c.active) and
-      map_size(s.calls) == 0 and
-      (is_nil(c.connection) or (is_nil(c.owner) and map_size(c.monitors) == 0))
-  end
-
-  defp idle_independent?(_), do: false
-
   defp refresh_idle(s) do
-    case {idle_independent?(s), s.idle_timer} do
+    case {Core.idle_independent?(s), s.idle_timer} do
       {true, nil} ->
         token = make_ref()
         ref = Process.send_after(self(), {:retire_independent, token}, @independent_idle_ms)

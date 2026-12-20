@@ -2,7 +2,7 @@
 //! write, read buffer and retention cursor. No per-pipe worker or disk spool.
 use crate::{
     retention::{self, Append, Capture, Channel, Delivery, End, Gap, Overflow, Read, Retention},
-    spec::Spec,
+    spec::{Route, Spec},
     wire::*,
 };
 use bytes::{BufMut, Bytes, BytesMut};
@@ -88,7 +88,6 @@ async fn output_pair() -> io::Result<(Reader, File)> {
 }
 
 const CHANNELS: [Channel; 2] = [Channel::Stdout, Channel::Stderr];
-const HISTORY: usize = 4096;
 fn name(ch: Channel) -> &'static str {
     match ch {
         Channel::Stdout => "stdout",
@@ -123,21 +122,16 @@ fn gap_value(gap: Gap) -> &'static str {
     }
 }
 
-struct WriteRecord {
-    op: String,
-    digest: [u8; 32],
-    offset: u64,
-    len: usize,
-    written: usize,
-    complete: bool,
-    completion_unconfirmed: bool,
-}
-impl WriteRecord {
-    fn value(&self) -> Value {
-        json!({"op_id":self.op,"input_offset":self.offset.to_string(),"accepted_bytes":self.len,
-            "written_bytes":self.written,"completion_unconfirmed":self.completion_unconfirmed,
-            "state":if self.completion_unconfirmed {"unknown"} else if self.written == self.len {"written"} else if self.complete {"partial"} else {"accepted"}})
-    }
+use sub_core::input::{Completion, Cursor, Input, Operation, Receipt, Refusal};
+fn receipt(r: Receipt) -> Value {
+    let state = match r.state {
+        Completion::Pending => "accepted",
+        Completion::Written => "written",
+        Completion::Partial => "partial",
+        Completion::Unknown => "unknown",
+    };
+    json!({"op_id":format!("{:032x}",u128::from_be_bytes(r.op.0)),"input_offset":r.offset.0.to_string(),
+        "accepted_bytes":r.len,"written_bytes":r.written,"completion_unconfirmed":r.state==Completion::Unknown,"state":state})
 }
 
 pub(crate) enum Progress {
@@ -152,10 +146,7 @@ pub(crate) struct Pipes {
     retention: Retention,
     scratch: Vec<u8>,
     write: Option<Bytes>,
-    history: VecDeque<WriteRecord>,
-    closing: bool,
-    accepted: u64,
-    written: u64,
+    input: Input,
     turn: usize,
     drain_duration: Duration,
     drain: Option<Pin<Box<Sleep>>>,
@@ -163,9 +154,10 @@ pub(crate) struct Pipes {
 impl Pipes {
     pub(crate) async fn prepare(spec: &Spec) -> io::Result<(Self, [File; 3])> {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let layout = spec.layout().ok_or_else(invalid)?;
         let capture = Capture::Pipes {
-            stdout: spec.stdout == "capture",
-            stderr: spec.stderr == "capture",
+            stdout: layout.stdout,
+            stderr: layout.stderr == Route::Capture,
         };
         let policy = match spec.overflow.as_str() {
             "block" => Overflow::Block,
@@ -174,25 +166,25 @@ impl Pipes {
         };
         let retention =
             Retention::new(capture, spec.output_bytes as usize, policy).map_err(retention_error)?;
-        let (writer, input) = if spec.stdin == "pipe" {
+        let (writer, input) = if layout.input {
             let (w, f) = input_pair().await?;
             (Some(w), f)
         } else {
             (None, File::open(null)?)
         };
-        let (stdout, output) = if spec.stdout == "capture" {
+        let (stdout, output) = if layout.stdout {
             let (r, f) = output_pair().await?;
             (Some(r), f)
         } else {
             (None, File::options().write(true).open(null)?)
         };
-        let (stderr, error) = match spec.stderr.as_str() {
-            "capture" => {
+        let (stderr, error) = match layout.stderr {
+            Route::Capture => {
                 let (r, f) = output_pair().await?;
                 (Some(r), f)
             }
-            "merge" => (None, output.try_clone()?),
-            _ => (None, File::options().write(true).open(null)?),
+            Route::Merge => (None, output.try_clone()?),
+            Route::Discard => (None, File::options().write(true).open(null)?),
         };
         Ok((
             Self {
@@ -201,17 +193,14 @@ impl Pipes {
                 retention,
                 scratch: vec![
                     0;
-                    if spec.stdout == "capture" || spec.stderr == "capture" {
+                    if layout.stdout || layout.stderr == Route::Capture {
                         retention::CHUNK
                     } else {
                         0
                     }
                 ],
                 write: None,
-                history: VecDeque::new(),
-                closing: false,
-                accepted: 0,
-                written: 0,
+                input: Input::default(),
                 turn: 0,
                 drain_duration: Duration::from_millis(spec.drain_timeout_ms),
                 drain: None,
@@ -221,13 +210,8 @@ impl Pipes {
     }
     pub(crate) fn stop_input(&mut self) {
         self.writer = None;
-        if self.write.take().is_some() {
-            let record = self.history.back_mut().unwrap();
-            record.complete = true;
-            // The overlapped endpoint may have a write in flight. Preserve the
-            // observed prefix, but do not assert exact completion on forced close.
-            record.completion_unconfirmed = cfg!(windows);
-        }
+        self.write = None;
+        self.input.stop(cfg!(windows));
     }
     pub(crate) fn prepare_cancel(&mut self) {
         self.stop_input();
@@ -281,16 +265,15 @@ impl Pipes {
                 let (Some(w), Some(data)) = (&mut self.writer, &self.write) else {
                     continue;
                 };
-                let record = self.history.back_mut().unwrap();
+                let record = self.input.pending().ok_or_else(invalid)?;
                 let progress = match Pin::new(w).poll_write(cx, &data[record.written..]) {
                     Poll::Pending => continue,
                     Poll::Ready(Ok(n)) if n > 0 => {
-                        record.written += n;
-                        self.written += n as u64;
-                        if record.written == record.len {
-                            record.complete = true;
+                        if self.input.advance(record.op, n).ok_or_else(invalid)?
+                            == Completion::Written
+                        {
                             self.write = None;
-                            if self.closing {
+                            if self.input.closing() {
                                 self.writer = None;
                             }
                         }
@@ -346,10 +329,11 @@ impl Pipes {
         Poll::Pending
     }
     pub(crate) fn input_status(&self) -> (u64, u64, bool) {
-        (self.accepted, self.written, self.writer.is_none())
+        let (accepted, written) = self.input.offsets();
+        (accepted, written, self.writer.is_none())
     }
     pub(crate) fn close_requested(&self) -> bool {
-        self.closing
+        self.input.closing()
     }
     pub(crate) fn drained(&self) -> bool {
         self.readers.iter().all(Option::is_none) && self.writer.is_none()
@@ -373,69 +357,50 @@ impl Pipes {
         Value::Object(streams)
     }
     pub(crate) fn status(&self, op: &str) -> Option<Value> {
-        self.history
-            .iter()
-            .find(|r| r.op == op)
-            .map(WriteRecord::value)
+        let id = u128::from_str_radix(op, 16).ok()?;
+        self.input.status(Operation(id.to_be_bytes())).map(receipt)
     }
     pub(crate) fn write(&mut self, f: &Frame, start_op: Option<&str>) -> io::Result<Bytes> {
         let p = f.payload();
-        let op = p[..16]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        if start_op == Some(op.as_str()) {
+        let op = Operation(p[..16].try_into().map_err(|_| invalid())?);
+        if start_op.and_then(|s| u128::from_str_radix(s, 16).ok())
+            == Some(u128::from_be_bytes(op.0))
+        {
             return f.reply_error("invalid_spec", "write", "operation_conflict");
         }
-        let offset = cursor(&p[16..24]);
+        let offset = Cursor(cursor(&p[16..24]));
         let data = &p[24..];
-        let digest: [u8; 32] = Sha256::digest(data).into();
-        if let Some(r) = self.history.iter().find(|r| r.op == op) {
-            return if r.offset == offset && r.len == data.len() && r.digest == digest {
-                reply(f, r.value())
-            } else {
-                f.reply_error("invalid_spec", "write", "operation_conflict")
-            };
-        }
-        if offset < self.accepted {
-            return f.reply_error("operation_expired", "write", "old_offset");
-        }
-        if offset != self.accepted {
-            return f.reply_error("invalid_spec", "write", "offset");
-        }
-        if self.writer.is_none() || self.closing {
-            return f.reply_error("stdin_closed", "write", "closed");
-        }
-        if self.write.is_some() {
-            return busy(f, "write");
-        }
-        if self.history.len() == HISTORY {
-            self.history.pop_front();
-        }
-        self.accepted += data.len() as u64;
-        self.write = Some(Bytes::copy_from_slice(data));
-        self.history.push_back(WriteRecord {
+        match self.input.admit(
             op,
-            digest,
             offset,
-            len: data.len(),
-            written: 0,
-            complete: false,
-            completion_unconfirmed: false,
-        });
-        reply(f, self.history.back().unwrap().value())
+            data.len(),
+            Sha256::digest(data).into(),
+            self.writer.is_some(),
+        ) {
+            Ok((r, fresh)) => {
+                if fresh {
+                    self.write = Some(Bytes::copy_from_slice(data));
+                }
+                reply(f, receipt(r))
+            }
+            Err(Refusal::Conflict) => f.reply_error("invalid_spec", "write", "operation_conflict"),
+            Err(Refusal::Expired) => f.reply_error("operation_expired", "write", "old_offset"),
+            Err(Refusal::Offset) => f.reply_error("invalid_spec", "write", "offset"),
+            Err(Refusal::Closed) => f.reply_error("stdin_closed", "write", "closed"),
+            Err(Refusal::Busy) => busy(f, "write"),
+        }
     }
     pub(crate) fn close(&mut self, f: &Frame) -> io::Result<Bytes> {
         if !f.value()?.as_object().is_some_and(|m| m.is_empty()) {
             return f.reply_error("invalid_spec", "close_stdin", "state_request");
         }
-        self.closing = true;
+        self.input.close();
         if self.write.is_none() {
             self.writer = None;
         }
         reply(
             f,
-            json!({"stdin_close_requested":self.closing,"stdin_closed":self.writer.is_none(),"accepted_input":self.accepted.to_string()}),
+            json!({"stdin_close_requested":self.input.closing(),"stdin_closed":self.writer.is_none(),"accepted_input":self.input.offsets().0.to_string()}),
         )
     }
     pub(crate) fn credit(&mut self, f: &Frame, tx: &mut Outbox) -> io::Result<Bytes> {
@@ -666,26 +631,21 @@ mod tests {
                 // Seed a full history of completed one-byte effects, rather than
                 // doing 4096 unrelated real writes merely to reach the bound.
                 // Admission/eviction of the next write uses the production path.
+                use sub_core::input::HISTORY;
                 for i in 0..HISTORY {
-                    pipes.history.push_back(WriteRecord {
-                        op: format!("{i:032x}"),
-                        digest: Sha256::digest(b"x").into(),
-                        offset: i as u64,
-                        len: 1,
-                        written: 1,
-                        complete: true,
-                        completion_unconfirmed: false,
-                    });
+                    let op = Operation((i as u128).to_be_bytes());
+                    pipes
+                        .input
+                        .admit(op, Cursor(i as u64), 1, Sha256::digest(b"x").into(), true)
+                        .unwrap();
+                    pipes.input.advance(op, 1).unwrap();
                 }
-                pipes.accepted = HISTORY as u64;
-                pipes.written = HISTORY as u64;
                 let mut payload = vec![0xff; 16];
                 payload.extend_from_slice(&(HISTORY as u64).to_be_bytes());
                 payload.push(b'x');
                 let accepted = Frame::decode(Frame::encode(WRITE, 2, 1, &payload)?)?;
                 let receipt = Frame::decode(pipes.write(&accepted, None)?)?;
                 assert_eq!(receipt.value()?["result"]["state"], "accepted");
-                assert_eq!(pipes.history.len(), HISTORY);
                 assert!(pipes.status(&"00".repeat(16)).is_none());
                 let known = pipes.status(&"ff".repeat(16)).unwrap();
                 pipes.retire_attachment();
@@ -702,7 +662,6 @@ mod tests {
                 let expired = Frame::decode(Frame::encode(WRITE, 3, 2, &payload)?)?;
                 let receipt = Frame::decode(pipes.write(&expired, None)?)?;
                 assert_eq!(receipt.value()?["error"]["code"], "operation_expired");
-                assert_eq!(pipes.history.len(), HISTORY);
                 Ok(())
             })
     }
