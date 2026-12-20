@@ -36,7 +36,7 @@ defmodule Sub do
     WriteStatus
   }
 
-  alias Sub.Runtime
+  alias Sub.{Core, Runtime}
   @type handle :: Handle.t()
   @type error :: Error.t()
   @type channel :: :stdout | :stderr
@@ -94,33 +94,52 @@ defmodule Sub do
   @doc "Demand the next bounded bytes, a gap, or EOF at a channel cursor."
   @spec read(handle(), channel(), cursor(), keyword()) :: outcome(ReadResult.t())
   def read(handle, channel, cursor, opts \\ []) do
-    if Keyword.keyword?(opts) do
-      wait_request(
+    with {:ok, opts} <- Core.options(:read, opts) do
+      Runtime.call(
         handle,
         {:read, channel, cursor, Keyword.get(opts, :max_bytes, 65_536)},
-        Keyword.get(opts, :timeout, 5000),
-        :read
+        Keyword.get(opts, :timeout, 5000)
       )
-    else
-      {:error, Error.new(:invalid_spec, :read)}
     end
   end
 
   @doc "Acknowledge a delivered contiguous cursor. Acknowledgement permits memory reclamation."
   @spec ack(handle(), channel(), cursor()) :: :ok | {:error, error()}
   def ack(handle, channel, cursor), do: Runtime.call(handle, {:ack, channel, cursor})
-  @doc "Demand-driven enumerable of read results. ACK is explicit unless `ack: :on_next`."
+
+  @doc """
+  Read lazily from :cursor (default zero) with optional :max_bytes and :timeout.
+  ACK is manual by default. With :on_next, demanding another result acknowledges
+  the preceding data or gap. Halting early leaves the last item unacknowledged.
+  An invalid option or failed operation emits one error and stops.
+  """
   @spec stream(handle(), channel(), keyword()) :: Enumerable.t()
   def stream(handle, channel, opts \\ []) do
+    case Core.options(:stream, opts) do
+      {:ok, opts} ->
+        demand(
+          handle,
+          channel,
+          Keyword.get(opts, :cursor, 0),
+          Keyword.get(opts, :ack, :manual),
+          Keyword.take(opts, [:max_bytes, :timeout])
+        )
+
+      {:error, _} = error ->
+        [error]
+    end
+  end
+
+  defp demand(handle, channel, start, policy, opts) do
     Stream.resource(
-      fn -> {:next, Keyword.get(opts, :cursor, 0), nil} end,
+      fn -> {:next, start, nil} end,
       fn
         :done ->
           {:halt, :done}
 
         {:next, cursor, previous} ->
           ack_result =
-            if previous && Keyword.get(opts, :ack) == :on_next,
+            if previous && policy == :on_next,
               do: ack(handle, channel, previous),
               else: :ok
 
@@ -152,14 +171,12 @@ defmodule Sub do
   @doc "Wait for root exit or immutable final result. A local timeout does not cancel."
   @spec wait(handle(), keyword()) :: outcome(Result.t() | Result.exit_status())
   def wait(handle, opts \\ []) do
-    if Keyword.keyword?(opts) do
-      scope = Keyword.get(opts, :scope, :final)
-
-      if scope in [:root, :final],
-        do: wait_request(handle, {:wait, scope}, Keyword.get(opts, :timeout, 5000), :wait),
-        else: {:error, Error.new(:invalid_spec, :wait)}
-    else
-      {:error, Error.new(:invalid_spec, :wait)}
+    with {:ok, opts} <- Core.options(:wait, opts) do
+      Runtime.call(
+        handle,
+        {:wait, Keyword.get(opts, :scope, :final)},
+        Keyword.get(opts, :timeout, 5000)
+      )
     end
   end
 

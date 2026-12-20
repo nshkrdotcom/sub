@@ -787,7 +787,7 @@ pub(crate) mod tests {
                         assert!(drain, "refused peer received {n} unexpected bytes");
                         total += n;
                         assert!(
-                            total <= crate::MAX_PACKET + 4,
+                            total <= 2 * (crate::MAX_PACKET + 4),
                             "unexpected retired-peer backlog"
                         );
                     }

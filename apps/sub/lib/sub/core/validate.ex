@@ -188,20 +188,35 @@ defmodule Sub.Core.Validate do
 
   def operation(_), do: {:error, Error.new(:invalid_spec, :request)}
 
-  defp request_options(opts, keys) do
+  def options(:read, opts), do: request_options(opts, [:timeout, :max_bytes], :read)
+
+  def options(:stream, opts),
+    do: request_options(opts, [:timeout, :max_bytes, :cursor, :ack], :stream)
+
+  def options(:wait, opts), do: request_options(opts, [:timeout, :scope], :wait)
+  def options(:capabilities, opts), do: request_options(opts, [:transport], :transport_selection)
+
+  defp request_options(opts, keys, stage \\ :request) do
     if Keyword.keyword?(opts) and length(opts) <= length(keys) and
          Enum.uniq(Keyword.keys(opts)) == Keyword.keys(opts) and
-         Enum.all?(opts, fn {key, value} -> key in keys and request_value?(key, value) end) do
+         Enum.all?(opts, fn
+           {:scope, value} when stage == :wait -> value in [:root, :final]
+           {key, value} -> key in keys and request_value?(key, value)
+         end) do
       {:ok,
        Enum.map(opts, fn
          {:op_id, id} -> {:op_id, :binary.copy(id)}
          pair -> pair
        end)}
     else
-      {:error, Error.new(:invalid_spec, :request)}
+      {:error, Error.new(:invalid_spec, stage)}
     end
   end
 
+  defp request_value?(:max_bytes, v), do: is_integer(v) and v in 1..131_072
+  defp request_value?(:cursor, v), do: is_integer(v) and v in 0..@max_cursor
+  defp request_value?(:ack, v), do: v in [:manual, :on_next]
+  defp request_value?(:transport, v), do: v == :port
   defp request_value?(:owner, value), do: is_pid(value) or is_nil(value)
   defp request_value?(:op_id, value), do: match?(<<_::128>>, value)
   defp request_value?(:expected_offset, value), do: is_integer(value) and value in 0..@max_cursor

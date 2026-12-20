@@ -21,12 +21,13 @@ defmodule Sub.Runtime do
   end
 
   def capabilities(opts) do
-    case Keyword.get(opts, :transport, Application.get_env(:sub, :transport, :port)) do
-      :port ->
-        with {:ok, m} <- Transport.probe(), do: {:ok, Capabilities.from_wire(m)}
-
-      _ ->
-        {:error, Error.new(:invalid_spec, :transport_selection)}
+    with {:ok, opts} <- Core.options(:capabilities, opts),
+         :port <- Keyword.get(opts, :transport, Application.get_env(:sub, :transport, :port)),
+         {:ok, m} <- Transport.probe() do
+      {:ok, Capabilities.from_wire(m)}
+    else
+      {:error, %Error{}} = error -> error
+      _ -> {:error, Error.new(:invalid_spec, :transport_selection)}
     end
   end
 

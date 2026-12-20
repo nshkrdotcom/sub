@@ -1,6 +1,5 @@
-//! These tests use the same owner, command admission, pipe reactor and outbox
-//! as direct(). They simulate authorization only; there is no production test
-//! entry point, listener or independent bootstrap in C1.
+//! Shared owner and reactor tests, including authenticated local takeover
+//! through the native listener. Workload entry points exist only in test builds.
 use super::*;
 use futures_util::stream::{self, Pending};
 use std::{
@@ -33,7 +32,7 @@ fn run(test: impl Future<Output = io::Result<()>>) -> io::Result<()> {
 // executable under its actual native custody and with actual binary pipes.
 #[test]
 fn attachment_workload_fixture() -> io::Result<()> {
-    match std::env::var("SUB_C1_FIXTURE").as_deref() {
+    match std::env::var("SUB_ATTACHMENT_FIXTURE").as_deref() {
         Ok("echo") => {
             let mut received = [0; 6];
             io::stdin().read_exact(&mut received)?;
@@ -54,7 +53,7 @@ fn attachment_workload_fixture() -> io::Result<()> {
 }
 
 fn spec(mode: &str, deadline: Option<u64>) -> io::Result<Value> {
-    let mut env = vec![("SUB_C1_FIXTURE".to_string(), mode.to_string())];
+    let mut env = vec![("SUB_ATTACHMENT_FIXTURE".to_string(), mode.to_string())];
     // Preserve only the OS loader's usual Windows root, not caller secrets.
     if let Ok(root) = std::env::var("SystemRoot") {
         env.push(("SystemRoot".into(), root));
@@ -361,7 +360,7 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
     })
 }
 
-// A test-only bootstrap substitutes authorization for C1, but performs the
+// A test-only bootstrap substitutes authorization, but performs the
 // production start seal and actual acquisition. No VM witness is invented.
 async fn acquire(owner: &mut Owner, a: &mut TestAttachment, spec: &Value) -> io::Result<()> {
     let f = start(2, a.epoch, spec, START_OP)?;
@@ -774,7 +773,7 @@ fn independent_admission_binds_actual_start_and_post_seal_expiry() -> io::Result
         let fresh = start(3, a.epoch, &value, START_OP)?;
         assert!(dispatch(&mut owner, &mut a, &fresh)?.is_some());
         assert_eq!(
-            owner.admitted_spec.as_ref().unwrap().env["SUB_C1_FIXTURE"],
+            owner.admitted_spec.as_ref().unwrap().env["SUB_ATTACHMENT_FIXTURE"],
             "hold"
         );
         owner.retire_attachment(a.epoch);
@@ -998,6 +997,11 @@ fn independent_authenticated_adverse_peers() -> io::Result<()> {
             }
             let (pid, frozen) = client.map_err(io::Error::other)??;
             served?;
+            let stall = owner
+                .fenced_flush
+                .expect("takeover must fence a pending outbound flush");
+            eprintln!("adverse peer wave {wave}: fenced outbound flush pending for {stall:?}");
+            assert!(stall >= Duration::from_millis(50));
             assert_eq!(owner.pid, Some(pid));
             assert_eq!(owner.final_result, Some(frozen));
             assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
@@ -1080,13 +1084,15 @@ fn adverse_peer_trial(
     let state = active.call(control(SNAPSHOT, 5, 1, json!({}))?, SNAPSHOT_REPLY)?;
     live(state.value()?);
 
-    // Real non-consuming kernel peek; never read the PONG on this peer
-    // before fencing it. This does not assert a pending kernel write.
+    // Two legal replies fit the bounded outbox but exceed the local transport
+    // buffer. Peek without draining. The owner independently witnesses Pending
+    // through takeover, including when the pipe accepted the first frame.
     eprintln!("adverse peer wave {wave}: observing unread correlated reply");
-    let payload = json!({"data":"x".repeat(180_000)});
+    let payload = json!({"data":"x".repeat(230_000)});
     active.send(control(PING, 6, 1, payload.clone())?)?;
+    active.send(control(PING, 7, 1, payload.clone())?)?;
     let (unread_ms, initial, last) = active.unread_pong(control(PONG, 6, 1, payload)?)?;
-    active.send_partial(cancel(CANCEL, 7, 1)?)?;
+    active.send_partial(cancel(CANCEL, 8, 1)?)?;
 
     eprintln!("adverse peer wave {wave}: taking over with unread old reply");
     let mut replacement = RawPeer::open(endpoint)?;

@@ -2,6 +2,12 @@
 
 ## Supported deployment
 
+Use the source workspace. Clean and repeated consumer release checks cover
+the path dependency under integration/port_only. The native workspace and pins
+live outside apps/sub. An unpacked Hex source archive and precompiled release
+artifacts have no qualified assembly path yet.
+
+
 Sub is a greenfield, source-built Elixir process supervisor. The public execution
 profile is direct, tied to the controller VM. Supported targets are
 `x86_64-unknown-linux-gnu` (root-only custody) and `x86_64-pc-windows-msvc` (private

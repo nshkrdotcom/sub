@@ -15,9 +15,7 @@ defmodule Sub.MixProject do
       source_url: "https://github.com/nshkrdotcom/sub",
       package: [
         licenses: ["MIT"],
-        links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"},
-        files:
-          ~w(lib scripts/prerequisites.exs native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml .tool-versions native/src native/examples priv/native-manifest.json priv/artifacts .formatter.exs mix.exs README.md LICENSE CHANGELOG.md assets guides NOTICE)
+        links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"}
       ],
       boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],
       docs: [

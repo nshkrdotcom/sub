@@ -36,6 +36,23 @@ escalate with `Sub.kill/2`. Repeating a cancellation preserves the original
 grace deadline. Start and ordered writes use operation IDs. Closing stdin,
 cancelling and killing request changes to session state.
 
+### Launch and demand rules
+
+Use absolute executable and working directory paths for the execution host.
+Linux paths start with a slash. Windows accepts drive-rooted paths and ordinary
+UNC server/share paths. Device paths and drive-relative paths are unsupported.
+Use an explicit interpreter executable for scripts. The interpreter template
+expands `:executable` and `:args` literally, without shell interpolation by Sub.
+Cancellation takes an ordered subset of interrupt then terminate, followed
+by `kill: 0`. Windows skips unsupported signal stages.
+
+Use `Sub.stream/3` with a cursor and optional `:timeout` and `:max_bytes`.
+The default `ack: :manual` leaves acknowledgement to the caller.
+With `ack: :on_next`, asking for another item acknowledges the preceding
+data or gap. Early halt leaves the last item outstanding. An invalid option
+or failed operation yields one error and stops. Do not advance a second
+reader's ACK concurrently unless you coordinate their cursors.
+
 ## Process ownership
 
 | Platform | What Sub owns |

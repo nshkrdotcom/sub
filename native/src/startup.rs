@@ -113,6 +113,8 @@ fn launch(spec: &Spec, stdio: [File; 3]) -> io::Result<Root> {
 
 #[derive(Default)]
 struct Owner {
+    #[cfg(test)]
+    fenced_flush: Option<Duration>,
     // Identity is chosen once by the bootstrap, never by an attachment.
     ids: [String; 3],
     // Only the owner issues epochs. Retirement revokes the current epoch
@@ -1375,6 +1377,10 @@ async fn independent(
             continue;
         }
         if let Some(old) = current.take() {
+            #[cfg(test)]
+            if old.epoch == 1 {
+                owner.fenced_flush = old.tx.stalled_since.map(|start| start.elapsed());
+            }
             owner.retire_attachment(old.epoch);
         }
         let mut a = owner.attach(input, out, 2)?;

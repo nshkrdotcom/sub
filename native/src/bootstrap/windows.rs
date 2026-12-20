@@ -165,7 +165,7 @@ pub(super) fn create_directory(path: &Path) -> io::Result<()> {
 }
 pub(super) fn sync_directory(_path: &Path) -> io::Result<()> {
     // Atomic same-directory rename plus file flush covers controller/process
-    // loss. No power-loss or storage recovery guarantee in C2.
+    // loss. No power-loss or storage recovery guarantee.
     Ok(())
 }
 fn outside_jobs(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<()> {

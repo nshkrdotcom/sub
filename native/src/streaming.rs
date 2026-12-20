@@ -554,6 +554,8 @@ impl std::fmt::Display for OutboxFull {
 impl std::error::Error for OutboxFull {}
 
 pub(crate) struct Outbox {
+    #[cfg(test)]
+    pub(crate) stalled_since: Option<std::time::Instant>,
     queue: VecDeque<Queued>,
     flight: Option<(usize, Option<Delivery>)>,
     bytes: usize,
@@ -562,6 +564,8 @@ pub(crate) struct Outbox {
 impl Outbox {
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(test)]
+            stalled_since: None,
             queue: VecDeque::new(),
             flight: None,
             bytes: 0,
@@ -607,8 +611,17 @@ impl Outbox {
             self.flight = Some((n, q.ticket));
         }
         match Pin::new(out).poll_flush(cx) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                #[cfg(test)]
+                self.stalled_since
+                    .get_or_insert_with(std::time::Instant::now);
+                Poll::Pending
+            }
             Poll::Ready(result) => {
+                #[cfg(test)]
+                {
+                    self.stalled_since = None;
+                }
                 result?;
                 let (n, ticket) = self.flight.take().unwrap();
                 self.bytes -= n;

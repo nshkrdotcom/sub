@@ -51,6 +51,10 @@ defmodule Sub.DirectTest do
   test "unsupported modes are rejected before launch", %{fixture: fixture, dir: dir} do
     marker = Path.join(dir, "not-created")
 
+    for opts <- [[unknown: 1], [transport: :port, transport: :port], [:bad], nil] do
+      assert {:error, %Error{code: :invalid_spec}} = Sub.capabilities(opts)
+    end
+
     for opts <- [[io: :terminal], [lifetime: :recover], [containment: :group]] do
       {:error, %Error{code: :invalid_spec}} = Sub.spawn(fixture, ["hold", marker], opts)
       refute File.exists?(marker)
@@ -306,11 +310,48 @@ defmodule Sub.DirectTest do
     assert File.exists?(Path.join(dir, "duplex $&; space"))
     true = retained == n + 7
     assert {:ok, ^written} = Sub.write_status(h, op)
-    :ok = Sub.ack(h, :stdout, 17)
-    {:ok, %ReadResult{gap: {0, 17, "acknowledged"}}} = Sub.read(h, :stdout, 0)
-    {:ok, %Status{final: ^result, retained_bytes: after_ack}} = Sub.status(h)
-    true = after_ack == retained - 17
-    :ok = Sub.ack(h, :stdout, n)
+
+    for opts <- [[typo: 1], [timeout: 1, timeout: 2], [:bad], nil] do
+      assert {:error, %Error{code: :invalid_spec}} = Sub.read(h, :stdout, 0, opts)
+      assert {:error, %Error{code: :invalid_spec}} = Sub.wait(h, opts)
+    end
+
+    for opts <- [[ack: :on_nex], [cursor: -1], [max_bytes: 0], [ack: :manual, ack: :on_next], nil] do
+      assert [{:error, %Error{code: :invalid_spec}}] = Enum.to_list(Sub.stream(h, :stdout, opts))
+    end
+
+    # Default manual reads leave both channels untouched. Advance the confirmed
+    # cursor concurrently to force a stale ACK on the suspended enumeration.
+    assert [%ReadResult{next_cursor: 17}, %ReadResult{next_cursor: 34}] =
+             Enum.take(Sub.stream(h, :stdout, max_bytes: 17), 2)
+
+    assert {:ok, %Status{retained_bytes: ^retained}} = Sub.status(h)
+    auto = Sub.stream(h, :stdout, ack: :on_next, max_bytes: 17)
+
+    assert [%ReadResult{next_cursor: 17}, {:error, %Error{code: :invalid_spec}}] =
+             Enum.map(auto, fn
+               %ReadResult{next_cursor: 17} = item ->
+                 :ok = Sub.ack(h, :stdout, 34)
+                 item
+
+               other ->
+                 other
+             end)
+
+    assert [
+             %ReadResult{gap: {0, 34, "acknowledged"}},
+             %ReadResult{cursor: 34},
+             %ReadResult{cursor: 51}
+           ] =
+             Enum.take(auto, 3)
+
+    assert {:ok, %Status{final: ^result, retained_bytes: after_ack}} = Sub.status(h)
+    assert after_ack == retained - 51
+
+    items = Enum.to_list(Sub.stream(h, :stdout, cursor: 51, ack: :on_next))
+    assert %ReadResult{eof?: true, cursor: ^n} = List.last(items)
+    assert Enum.map_join(items, & &1.data) == binary_part(data, 51, n - 51)
+    assert {:ok, %Status{retained_bytes: 7}} = Sub.status(h)
     :ok = Sub.ack(h, :stderr, 7)
     {:ok, ^result} = Sub.wait(h)
     assert {:ok, %{"control_request" => "cancel"}} = Sub.cancel(h)
