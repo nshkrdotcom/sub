@@ -4,29 +4,60 @@ This project depends on `apps/sub` and uses only Sub's public direct-session API
 It uses the native source build, without a NIF companion or a library test fixture.
 On Windows use the repository's signed development session (`scripts/dev.ps1`).
 
-From this directory, with the pinned native and BEAM toolchains:
+The repository-owned qualification uses the existing native startup fixture as
+an external process witness. Build it with the pinned toolchains (on Windows,
+inside `scripts/dev.ps1`'s signed development session):
 
 ```sh
-mix test --warnings-as-errors
-MIX_ENV=prod mix release --path /absolute/private/new-release-output
+cd native
+cargo build --release --locked --example startup_fixture
+cd ../integration/port_only
+elixir qualify.exs ../../native/target/release/examples/startup_fixture
 ```
 
-On Windows set `MIX_ENV=prod` in PowerShell and choose a new absolute private
-output path. Never assemble over a previously assembled or running release. Existing
-fetched dependency sources and private native compilation caches may be reused.
-The consumer keeps its own Mix build directory and lockfile.
+Use the actual native cache path if `CARGO_TARGET_DIR` is set. For example,
+from the consumer directory in the signed PowerShell session:
 
-Run the assembled release launcher with `eval SubPortConsumer.release_smoke()`
-from outside the checkout. It checks the release-local native manifest and
-executable, ordinary argv (including a filename with spaces), stdin completion,
-ordered close, output, local detach/attach, immutable final result and forgetting.
-It refuses public independent lifetime selection and unsupported containment.
+```powershell
+elixir qualify.exs (Join-Path $env:CARGO_TARGET_DIR 'release\examples\startup_fixture.exe')
+```
 
-The `eval SubPortConsumer.release_hold()` entrypoint holds a default direct
-session for an external process-death witness. The harness must positively
-observe the VM and root alive, terminate the exact VM, and observe the root exit.
-The held session has a finite deadline as a failure safeguard, not a substitute
-for observing VM-death cleanup.
+The command fetches the consumer's test and production dependencies, runs its
+standalone tests with warnings as errors, and assembles a fresh production OTP
+release in a fixture-created private temporary directory. It executes the
+assembled launcher from outside the checkout with an OS-only PATH. The smoke
+checks the release-local manifest and native executable. The runner compares
+actual OTP runtime-root, application priv and helper paths against the fresh
+assembly by native filesystem object identity (including Windows short-name
+aliases), with positive and negative controls. It also checks ordinary argv
+(including a filename with spaces), stdin completion, ordered close, output,
+local detach/attach, immutable final result and forgetting. It refuses public
+independent lifetime selection and unsupported containment.
+
+The release-hold witness starts the actual assembled release and launches a
+finite sleeping native fixture as a default direct workload. That workload
+ignores stdin, including EOF; it cannot pass merely because a pipe closed.
+The release publishes its own and the workload's OS identities after verifying
+liveness and the exact workload readiness marker. The external runner pins
+both original processes using the existing pidfd or Windows handle witnesses,
+rechecks identity, terminates only the VM, and requires both exact exit waits
+before either fallback deadline. No missing-PID check substitutes for a wait.
+The fixture is never copied into the release. This test is unconditional on both
+Windows and Linux; it does not require independent placement or Job breakaway.
+
+Success emits `SUB_CONSUMER_QUALIFICATION_PASS` and removes only the fresh
+private output. Failure exits nonzero and preserves that output for local
+investigation. The VM and workload have finite fallback deadlines; these never
+count as successful custody observations. Do not upload private release
+contents (including its generated cookie). Both GitHub matrix jobs run the
+same qualification command.
+
+`release_smoke/0` remains usable separately for the in-release checks; only the
+qualification command independently binds the observed paths to its assembly.
+`release_hold/0` is an internal
+qualification entrypoint, now requiring the external fixture and marker paths
+provided by `qualify.exs`. External bridge callers should switch to the
+repository command rather than independently implementing the witness.
 
 The release configuration uses the current-only build-time assembly steps in
 `apps/sub/scripts/release.exs`. Before ordinary Mix assembly, those steps stage

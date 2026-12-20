@@ -51,8 +51,13 @@ Keep one writer per private persistent native build cache, and separate Mix
 build outputs by project and environment.
 
 The `integration/port_only` consumer is a path dependency of the current source
-and exercises the public direct API. See its README for local tests and assembly
-of a production OTP release. The reference release configuration stages only
+and exercises the public direct API. Its repository-owned `qualify.exs` command
+runs the consumer tests, fresh production OTP release assembly, release smoke,
+and exact external VM-death/direct-root exit witnesses. See its README for the
+native fixture prerequisite and signed Windows invocation. Both CI hosts run
+this command, including restricted Windows: direct custody does not require
+independent placement. The release-hold workload ignores stdin and cannot pass
+from EOF or its finite fallback deadline. No private bridge is required. The reference release configuration stages only
 the current verified helper and manifest, replaces the fresh assembled copy of
 Sub's priv directory with those files, and verifies the result. It never cleans
 historical build files or overwrites a previous release. Use a new private
@@ -102,8 +107,9 @@ forcing a live-tagged case onto a restricted host fails its setup prerequisite
 before creating a reservation. Placement scope lines report host eligibility,
 not completed qualification: targeted or filtered runs never establish full
 coverage. Full Windows qualification requires the unfiltered native trials,
-unfiltered `mix test --warnings-as-errors`, and signed consumer/release checks
-under `require-independent` on an unrestricted Windows reference host.
+unfiltered `mix test --warnings-as-errors`, and signed consumer/release
+qualification (`integration/port_only/qualify.exs`) under `require-independent`
+on an unrestricted Windows reference host.
 Diagnostic logs report placement scope without exposing credentials or private
 namespace contents.
 

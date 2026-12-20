@@ -39,3 +39,9 @@ jobs:
           MIX_ENV: test
       - run: mix test --warnings-as-errors
         working-directory: apps/sub
+      - name: Check standalone release qualification formatting
+        run: mix format --check-formatted qualify.exs lib/sub_port_consumer.ex lib/sub_port_consumer/witness.ex
+        working-directory: integration/port_only
+      - name: Qualify standalone consumer and assembled release custody
+        run: elixir qualify.exs ../../native/target/release/examples/startup_fixture${{ runner.os == 'Windows' && '.exe' || '' }}
+        working-directory: integration/port_only

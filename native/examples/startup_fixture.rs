@@ -16,6 +16,14 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [mode] if mode == "noop" => return Ok(()),
+        [mode, left, right, flag] if mode == "same-object" && flag == "--await-receipt" => {
+            let same = same_object(left, right)?;
+            let mut out = io::stdout().lock();
+            writeln!(out, "{}", if same { "same" } else { "different" })?;
+            out.flush()?;
+            drop(out);
+            return io::stdin().read_exact(&mut [0]);
+        }
         [mode] if mode == "independent-placement" => return placement::probe(false),
         [mode, flag] if mode == "independent-placement" && flag == "--await-receipt" => {
             return placement::probe(true);
@@ -287,11 +295,13 @@ fn main() -> io::Result<()> {
     if mode == "exit" {
         std::process::exit(42);
     }
-    if mode != "hold" {
+    if !matches!(mode.as_str(), "hold" | "release-hold") {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    // Bound even an orphaned test workload if the harness itself fails.
-    std::thread::sleep(Duration::from_secs(20));
+    // Ignore stdin (including EOF) and bound even an orphaned test workload.
+    // The release witness must observe VM-death cleanup well before 60 seconds.
+    let seconds = if mode == "release-hold" { 60 } else { 20 };
+    std::thread::sleep(Duration::from_secs(seconds));
     Ok(())
 }
 
@@ -342,6 +352,51 @@ fn pressure_write(marker: &str, stream: &str, mut output: impl Write, byte: u8) 
     output.write_all(&data)?;
     output.flush()?;
     pressure_marker(marker, &format!("{stream}-complete"), data.len())
+}
+
+// Qualification-only file identity. Open both objects before comparing their
+// native identifiers; short names and case aliases are not distinct objects.
+#[cfg(target_os = "linux")]
+fn same_object(left: &str, right: &str) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let left = std::fs::File::open(left)?;
+    let right = std::fs::File::open(right)?;
+    let a = left.metadata()?;
+    let b = right.metadata()?;
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+#[cfg(windows)]
+fn same_object(left: &str, right: &str) -> io::Result<bool> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+    let open = |path: &str| {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    };
+    let left = open(left)?;
+    let right = open(right)?;
+    let identity = |file: &std::fs::File| -> io::Result<_> {
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: the file handle and writable output structure remain live.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&mut info as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+    };
+    Ok(identity(&left)? == identity(&right)?)
 }
 
 // Independent death witness. Pin identity before allowing the test to inject

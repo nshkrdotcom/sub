@@ -1,5 +1,6 @@
 defmodule SubPortConsumer do
   @moduledoc "Standalone consumer of Sub's public direct port API."
+  alias SubPortConsumer.Witness
 
   def smoke! do
     {:ok, _} = Application.ensure_all_started(:sub_port_consumer)
@@ -88,21 +89,53 @@ defmodule SubPortConsumer do
 
   @doc "Exercise the public API using the assembled release's own native helper."
   def release_smoke do
-    installed!()
+    artifact = installed!()
     :ok = smoke!()
+    # A durable success receipt avoids the Windows stdout/exit ordering race.
+    if receipt = System.get_env("SUB_CONSUMER_SMOKE_RECEIPT") do
+      File.write!(receipt, JSON.encode!(artifact), [:exclusive])
+    end
+
     IO.puts("SUB_CONSUMER_RELEASE_PASS")
     :ok
   end
 
   @doc "Hold a default direct workload for an external VM-death witness."
   def release_hold do
-    installed!()
+    %{path: helper} = installed!()
     {:ok, _} = Application.ensure_all_started(:sub_port_consumer)
-    {sort, _newline, containment} = sort_command()
-    {:ok, handle} = Sub.spawn(sort, [], deadline_ms: 60_000)
-    {:ok, %{phase: :running, pid: pid, containment_actual: ^containment}} = Sub.status(handle)
+    {_sort, _newline, containment} = sort_command()
+    fixture = System.fetch_env!("SUB_CONSUMER_HOLD_FIXTURE")
+    marker = System.fetch_env!("SUB_CONSUMER_HOLD_MARKER")
+    token = unique_name()
+    true = Path.type(fixture) == :absolute and Path.type(marker) == :absolute
+    false = File.exists?(marker)
+
+    # A sleeping native fixture cannot accidentally pass because the launcher's
+    # stdin closed. It is external to the release and has its own finite deadline.
+    {:ok, handle} =
+      Sub.spawn(fixture, ["release-hold", marker],
+        env: %{"SUB_STARTUP_TOKEN" => token},
+        deadline_ms: 60_000
+      )
+
+    {:ok,
+     %{phase: :running, freshness: :authoritative, pid: pid, containment_actual: ^containment}} =
+      Sub.status(handle)
+
     true = is_integer(pid) and pid > 0
-    IO.puts("SUB_CONSUMER_LIVE " <> JSON.encode!(%{vm: System.pid(), root: pid}))
+    await_marker!(marker, "#{pid} #{token}\n", System.monotonic_time(:millisecond) + 5_000)
+    vm = System.pid()
+    vm_identity = Witness.identity!(helper, vm)
+    root_identity = Witness.identity!(helper, pid)
+
+    {:ok, %{phase: :running, freshness: :authoritative, pid: ^pid, stdin_closed?: false}} =
+      Sub.status(handle)
+
+    IO.puts(
+      "SUB_CONSUMER_LIVE " <>
+        JSON.encode!(%{vm: vm, root: pid, vm_identity: vm_identity, root_identity: root_identity})
+    )
 
     receive do
     after
@@ -110,13 +143,26 @@ defmodule SubPortConsumer do
     end
   end
 
+  defp await_marker!(path, expected, deadline) do
+    if System.monotonic_time(:millisecond) >= deadline, do: raise("held workload was not ready")
+
+    case File.read(path) do
+      {:ok, ^expected} ->
+        :ok
+
+      _ ->
+        Process.sleep(10)
+        await_marker!(path, expected, deadline)
+    end
+  end
+
   defp installed! do
     false = Code.ensure_loaded?(Mix)
-    root = System.fetch_env!("RELEASE_ROOT") |> Path.expand()
+    # The code server may use Windows short names for some components. The
+    # external qualification runner proves the root and priv by OS object
+    # identity; this process reports the paths it actually uses.
+    root = :code.root_dir() |> List.to_string() |> Path.expand()
     priv = :code.priv_dir(:sub) |> List.to_string() |> Path.expand()
-    ^root = :code.root_dir() |> List.to_string() |> Path.expand()
-    relative = Path.relative_to(priv, root)
-    true = Path.type(relative) == :relative and not String.starts_with?(relative, "../")
     %File.Stat{type: :directory} = File.lstat!(priv)
     true = Enum.sort(File.ls!(priv)) == ["installed-native.json", "native"]
     manifest = File.read!(Path.join(priv, "installed-native.json")) |> JSON.decode!()
@@ -138,19 +184,19 @@ defmodule SubPortConsumer do
 
     false = {:persistent_term, :get, 2} in imports
 
-    IO.puts(
-      "SUB_CONSUMER_ARTIFACT " <>
-        JSON.encode!(%{
-          path: path,
-          sha256: hash,
-          target: manifest["target"],
-          vm: System.pid(),
-          visible_build_tools:
-            Map.new(~w(mix elixir cargo rustc rustup), &{&1, System.find_executable(&1)})
-        })
-    )
+    artifact = %{
+      path: path,
+      priv: priv,
+      release_root: root,
+      sha256: hash,
+      target: manifest["target"],
+      vm: System.pid(),
+      visible_build_tools:
+        Map.new(~w(mix elixir cargo rustc rustup), &{&1, System.find_executable(&1)})
+    }
 
-    :ok
+    IO.puts("SUB_CONSUMER_ARTIFACT " <> JSON.encode!(artifact))
+    artifact
   end
 
   defp collect(handle, channel, cursor, acc, deadline) do
