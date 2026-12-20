@@ -72,7 +72,7 @@ fn main() -> io::Result<()> {
                     Ok(())
                 }
                 Some("fault-malformed") => writeln!(io::stdout(), "not JSON"),
-                Some("fault-schema") => writeln!(io::stdout(), "{{\"schema\":2}}"),
+                Some("fault-schema") => writeln!(io::stdout(), "{{\"schema\":0}}"),
                 Some("fault-exit") => Err(io::Error::other("injected admission failure")),
                 _ => Err(io::ErrorKind::InvalidInput.into()),
             };

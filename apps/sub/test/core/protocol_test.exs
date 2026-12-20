@@ -6,7 +6,8 @@ defmodule Sub.ProtocolTest do
 
   test "SP1 vectors agree across native and BEAM decoders" do
     path = Path.expand("../../../../native/tests/contracts/sp1.json", __DIR__)
-    %{"schema" => 1, "header_bytes" => 24} = cases = JSON.decode!(File.read!(path))
+    cases = JSON.decode!(File.read!(path))
+    assert %{"schema" => 1, "generation" => 1, "record" => 1, "header_bytes" => 24} = cases
 
     for c <- cases["frames"] do
       packet = Base.decode16!(c["hex"], case: :lower) <> :binary.copy(<<0>>, c["zero_bytes"])

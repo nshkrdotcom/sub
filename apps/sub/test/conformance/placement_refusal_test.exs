@@ -59,7 +59,7 @@ defmodule Sub.PlacementPolicyTest do
           {~s({"schema":1,"placement":"supported","reason":"outside_jobs"}\r\r\n), :windows},
           {"not-json\n", :windows},
           {~s({"schema":1,"placement":"supported","reason":"outside_jobs"}\nextra\n), :windows},
-          {~s({"schema":2,"placement":"supported","reason":"outside_jobs"}\n), :windows},
+          {~s({"schema":0,"placement":"supported","reason":"outside_jobs"}\n), :windows},
           {~s({"schema":1,"placement":"supported","reason":"outside_jobs","extra":1}\n),
            :windows},
           {~s({"schema":1,"placement":"supported","reason":"linux_reference"}\n), :windows},
@@ -216,7 +216,7 @@ defmodule Sub.PlacementRefusalTest do
 
     observation = Sub.TestFixture.inspect_independent!(anchor)
     assert %{"record" => record, "lifetime_locked" => false} = observation
-    assert record["schema"] == 3
+    assert record["schema"] == 1
     assert record["profile"] == "local_vm_independent"
     assert record["containment"] == "strong"
     assert record["anchor"] == RecoveryAnchor.wire(anchor)

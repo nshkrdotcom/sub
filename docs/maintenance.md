@@ -147,7 +147,7 @@ list of 16-byte namespace IDs before application startup.
 ```elixir
 config :sub, :independent_build,
   %{namespaces: [namespace_id], priv: absolute_private_installation,
-    sha256: verified_digest, protocol: {1, 0}, generation: 2, record: 3}
+    sha256: verified_digest, protocol: {1, 0}, generation: 1, record: 1}
 ```
 
 Pin the digest of the verified bytes at installation. Verify signing there
@@ -204,9 +204,10 @@ as independently accepted without the independent review.
 
 ### Private native namespace generation lifecycle
 
-Provision one stable private namespace directory on the local filesystem as
-before. Do not rename or delete it, its generation fence or its admission lock
-while any previously issued anchor can exist. The private `plan_independent/6`
+The namespace generation file and each session record use schema 1.
+Readers reject any other schema. Provision one stable private namespace
+directory on the local filesystem. Keep the directory, generation fence and
+admission lock in place while any issued anchor can exist. The private `plan_independent/6`
 operation takes path, executable, arguments, options, operation ID and claim
 budget. It obtains the current verified helper's native generation and uses
 that 128-bit value as the private handle's incarnation. It may initialize an

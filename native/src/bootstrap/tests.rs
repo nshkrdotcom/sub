@@ -283,7 +283,7 @@ fn bootstrap_bounded_records_and_metadata() -> io::Result<()> {
         publish(
             &dir,
             &Record {
-                schema: 3,
+                schema: RECORD_SCHEMA,
                 profile: "local_vm_independent".into(),
                 containment: DEFAULT_SCOPE.into(),
                 anchor: a,
@@ -699,7 +699,7 @@ fn terminal_record(f: &Fixture, i: usize) -> io::Result<Anchor> {
     publish(
         &dir,
         &Record {
-            schema: 3,
+            schema: RECORD_SCHEMA,
             profile: "local_vm_independent".into(),
             containment: DEFAULT_SCOPE.into(),
             anchor: anchor.clone(),

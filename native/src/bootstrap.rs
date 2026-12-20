@@ -19,6 +19,8 @@ mod platform;
 #[path = "bootstrap/windows.rs"]
 mod platform;
 
+const GENERATION_SCHEMA: u32 = 1;
+const RECORD_SCHEMA: u32 = 1;
 const MAX_RECORDS: usize = 256;
 const MAX_RESIDENT: usize = 32;
 const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -188,7 +190,7 @@ struct Record {
 impl Record {
     fn validate(&self, namespace: &str, session: &str) -> io::Result<()> {
         self.anchor.validate()?;
-        if self.schema != 3
+        if self.schema != RECORD_SCHEMA
             || !fixed_hex(&self.launch_commitment, 32)
             || !fixed_hex(&self.credential_digest, 32)
             || self.profile != "local_vm_independent"
@@ -372,7 +374,7 @@ const MAX_GENERATION: u64 = (MAX_RECORDS * 104 + 256) as u64;
 impl Generation {
     fn validate(&self) -> io::Result<()> {
         let deleting = self.retiring.as_deref().unwrap_or_default();
-        if self.schema != 2
+        if self.schema != GENERATION_SCHEMA
             || !fixed_hex(&self.incarnation, 16)
             || !fixed_hex(&self.artifact, 32)
             || self.survivors.len() + deleting.len() > MAX_RECORDS
@@ -504,7 +506,7 @@ impl Namespace {
                 let mut initial = [0; 16];
                 initial.copy_from_slice(&random[..16]);
                 let state = Generation {
-                    schema: 2,
+                    schema: GENERATION_SCHEMA,
                     maintenance: false,
                     survivors: Vec::new(),
                     artifact: self.artifact.clone(),
@@ -661,7 +663,7 @@ impl Namespace {
         census.survivors.sort_unstable();
         census.vacant.sort_unstable();
         let next = Generation {
-            schema: 2,
+            schema: GENERATION_SCHEMA,
             artifact: self.artifact.clone(),
             incarnation: next_generation(&state.incarnation)?,
             survivors: census.survivors,
@@ -881,7 +883,7 @@ impl Namespace {
         publish(
             &dir,
             &Record {
-                schema: 3,
+                schema: RECORD_SCHEMA,
                 profile: "local_vm_independent".into(),
                 containment: DEFAULT_SCOPE.into(),
                 anchor: anchor.clone(),

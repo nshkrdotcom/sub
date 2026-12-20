@@ -62,7 +62,7 @@ defmodule Sub.Transport.Artifacts do
       nil ->
         verified()
 
-      %{namespaces: ids, priv: dir, sha256: hash, protocol: {1, 0}, generation: 2, record: 3}
+      %{namespaces: ids, priv: dir, sha256: hash, protocol: {1, 0}, generation: 1, record: 1}
       when is_list(ids) and is_binary(dir) and is_binary(hash) ->
         if namespace in ids do
           with :absolute <- Path.type(dir),

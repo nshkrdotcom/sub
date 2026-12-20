@@ -471,7 +471,7 @@ defmodule Sub.IndependentMutationTest do
         %{"sha256"=>sha}=JSON.decode!(File.read!(Path.join(root,"installed-native.json")))
         true = sha != digest
         namespace=Base.decode16!(Path.basename(ns),case: :lower)
-        binding=%{priv: root, namespaces: [namespace], sha256: sha,protocol: {1,0},generation: 2,record: 3}
+        binding=%{priv: root, namespaces: [namespace], sha256: sha,protocol: {1,0},generation: 1,record: 1}
         Application.put_env(:sub,:independent_build,%{binding | sha256: String.duplicate("0",64)})
         {:error,%{code: :artifact_integrity}}=Sub.Transport.Artifacts.for_namespace(namespace)
         Application.put_env(:sub,:independent_build,binding)

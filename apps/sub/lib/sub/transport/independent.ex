@@ -215,7 +215,7 @@ defmodule Sub.Transport.Independent do
        )
        when is_map(record) and map_size(receipt) == 2 do
     if record["anchor"] == RecoveryAnchor.wire(anchor) and
-         record["schema"] == 3 and record["profile"] == "local_vm_independent" and
+         record["schema"] == 1 and record["profile"] == "local_vm_independent" and
          is_binary(record["endpoint"]) do
       {:ok, record}
     else

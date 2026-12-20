@@ -50,7 +50,7 @@ defmodule Sub.TestRecords do
     if phase == "reserved", do: private_file(Path.join(dir, "credential"), key)
 
     value = %{
-      "schema" => 3,
+      "schema" => 1,
       "profile" => "local_vm_independent",
       "containment" => if(@windows, do: "strong", else: "root"),
       "anchor" => RecoveryAnchor.wire(anchor),

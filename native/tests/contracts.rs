@@ -6,6 +6,8 @@ use sub_native::wire::Frame;
 fn sp1_shared_vectors() {
     let corpus: Value = serde_json::from_str(include_str!("contracts/sp1.json")).unwrap();
     assert_eq!(corpus["schema"], 1);
+    assert_eq!(corpus["generation"], 1);
+    assert_eq!(corpus["record"], 1);
     assert_eq!(corpus["header_bytes"], 24);
     for c in corpus["frames"].as_array().unwrap() {
         let hex = c["hex"].as_str().unwrap();
