@@ -1223,7 +1223,7 @@ fn dispatch<I, O>(
                     if owner.root.is_none() {
                         owner.abort()?;
                     } else {
-                        let reason = cancellation(&f.value()?);
+                        let reason = cancellation(f.value()?);
                         if f.kind == KILL {
                             owner.stop(reason);
                         } else {
@@ -1334,7 +1334,7 @@ where
     }
     if let Some(c) = cancel {
         owner.abort()?;
-        owner.stop(cancellation(&c.value()?));
+        owner.stop(cancellation(c.value()?));
         // START lookahead has already consumed the correlated control frame.
         // Preserve acquisition rollback, and publish the same acceptance fact
         // as ordinary dispatch before returning its receipt.
