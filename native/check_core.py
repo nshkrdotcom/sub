@@ -13,13 +13,22 @@ if core["dependencies"] or core["id"] not in metadata["workspace_default_members
 forbidden = re.compile(
     r"\b(?:fs|net|process|thread|os|io|env|sync|Instant|SystemTime|RandomState|"
     r"HashMap|HashSet|include|include_bytes|include_str|println|eprintln|dbg|"
-    r"option_env|global_asm|asm|extern)\b"
+    r"option_env|global_asm|asm|extern)\b|#\s*\[\s*path\s*="
 )
+
+
 def violation(text):
     code = re.sub(r'//[^\n]*|"(?:\\.|[^"\\])*"', "", text)
     return forbidden.search(code)
 
-for example in ["use std::{fs as files};", "std::time::Instant::now()", "include!(path);"]:
+
+for example in [
+    "use std::{fs as files};",
+    "std::time::Instant::now()",
+    "include!(path);",
+    '#[path = "../shell.rs"] mod helper;',
+    "mod helper { use std::time as t; pub fn read() { t::SystemTime::now(); } }",
+]:
     if not violation(example):
         raise SystemExit("ineffective effect check")
 for source in Path(core["manifest_path"]).parent.rglob("*.rs"):

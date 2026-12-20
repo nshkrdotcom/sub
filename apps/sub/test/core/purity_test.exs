@@ -82,6 +82,49 @@ defmodule Sub.PurityTest do
     end
   end
 
+  test "compiled policy imports stay inside the pure application graph" do
+    modules = Application.spec(:sub, :modules)
+    roots = Enum.filter(modules, &pure_module?/1)
+    assert Sub.Contract.Status in roots and Sub.Core.Client in roots and Sub.Wire.Codec in roots
+
+    for mod <- roots do
+      bad = forbidden_imports(mod, modules)
+      assert bad == [], "effectful imports in #{inspect(mod)}: #{inspect(bad)}"
+    end
+
+    # Real compiled shell code exercises the same rule as a negative control.
+    assert Enum.any?(forbidden_imports(Sub.Runtime.Namespace, modules), fn {mod, _, _} ->
+             mod == :atomics
+           end)
+  end
+
+  defp pure_module?(mod) do
+    name = Atom.to_string(mod)
+
+    Enum.any?([Sub.Core, Sub.Wire, Sub.Contract], fn root ->
+      root == mod or String.starts_with?(name, Atom.to_string(root) <> ".")
+    end)
+  end
+
+  defp forbidden_imports(mod, modules) do
+    {:ok, {^mod, [imports: imports]}} = :beam_lib.chunks(:code.which(mod), [:imports])
+
+    Enum.filter(imports, fn {target, fun, _arity} ->
+      name = target |> Atom.to_string() |> String.replace_prefix("Elixir.", "")
+
+      (target in modules and not pure_module?(target)) or
+        target in @effect_erlang or effect_module?(name) or
+        (target == :erlang and fun in @effect_bifs) or
+        (target == :crypto and fun != :hash) or
+        (target in [DateTime, NaiveDateTime, Date, Time] and
+           fun in [:utc_now, :local_now, :utc_today]) or
+        (target == Path and fun in [:expand, :absname])
+    end)
+  end
+
+  defp effect_module?(name),
+    do: Enum.any?(@effect_modules, &(name == &1 or String.starts_with?(name, &1 <> ".")))
+
   test "purity checker rejects direct and aliased effects" do
     ast =
       @root
@@ -158,7 +201,7 @@ defmodule Sub.PurityTest do
 
   defp forbidden({:__aliases__, _, parts}) do
     name = parts |> Enum.reject(&(&1 == :"Elixir")) |> Enum.join(".")
-    if Enum.any?(@effect_modules, &(name == &1 or String.starts_with?(name, &1 <> "."))), do: name
+    if effect_module?(name), do: name
   end
 
   defp forbidden({directive, _, [module | _]})
