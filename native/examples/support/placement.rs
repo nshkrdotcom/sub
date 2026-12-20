@@ -73,8 +73,8 @@ fn command(exe: impl AsRef<Path>) -> Command {
     {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
-        // No fixture breakaway and no console host allocation. Production
-        // independent-prepare alone decides whether its owner can break away.
+        // Helpers inherit the controller's Job policy. Only the gated test
+        // controller itself may request isolation from an ambient runner Job.
         cmd.creation_flags(DETACHED_PROCESS);
     }
     cmd.stdin(Stdio::null());
@@ -202,14 +202,15 @@ pub(super) fn run(helper: &str, root: &str) -> io::Result<()> {
 }
 
 fn trial(helper: &str, root: &Path, mode: &str, digest: &str) -> io::Result<()> {
-    let mut child = Controller(
-        command(std::env::current_exe()?)
-            .args(["placement-controller", helper, text(root)?])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()?,
-    );
+    let mut cmd = command(std::env::current_exe()?);
+    cmd.args(["placement-controller", helper, text(root)?])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    #[cfg(windows)]
+    let (mut child, mode) = win::spawn_controller(&mut cmd, mode)?;
+    #[cfg(target_os = "linux")]
+    let mut child = Controller(cmd.spawn()?);
     let pid = child.0.id();
     #[cfg(windows)]
     let jobs = win::Jobs::assign(&child.0, mode)?;
@@ -253,7 +254,7 @@ fn trial(helper: &str, root: &Path, mode: &str, digest: &str) -> io::Result<()> 
     );
     if !success {
         let error = report["receipt"]["error"].as_str().expect("prepare error");
-        if mode == "mixed" {
+        if matches!(mode, "mixed" | "ambient") {
             assert!(error.contains("residual_job"), "{error}");
             assert!(!error.contains("rollback unconfirmed"), "{error}");
         } else {
@@ -403,12 +404,42 @@ mod win {
             Ok(())
         }
     }
-    fn outside_jobs(handle: HANDLE) -> io::Result<()> {
+    fn in_job(handle: HANDLE) -> io::Result<bool> {
         let mut member = 0;
         // SAFETY: borrowed handle stays valid; output is writable.
         check(unsafe { IsProcessInJob(handle, null_mut(), &mut member) })?;
-        assert_eq!(member, 0, "owner remains in an enclosing Job");
-        Ok(())
+        Ok(member != 0)
+    }
+
+    pub(super) fn spawn_controller<'a>(
+        cmd: &mut Command,
+        mode: &'a str,
+    ) -> io::Result<(Controller, &'a str)> {
+        use std::os::windows::process::CommandExt;
+        // The negative cases always install a private restrictive outer Job.
+        // Only the positive case needs a controller free of ambient policy.
+        // SAFETY: GetCurrentProcess returns a borrowed pseudo-handle.
+        if mode != "allowed" || !in_job(unsafe { GetCurrentProcess() })? {
+            return Ok((Controller(cmd.spawn()?), mode));
+        }
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB);
+        let child = Controller(match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                cmd.creation_flags(DETACHED_PROCESS).spawn()?
+            }
+            Err(e) => return Err(e),
+        });
+        // Breakaway can stop partway up a nested chain. Check the exact
+        // controller before assigning our own Job and opening its stdin gate.
+        if in_job(child.0.as_raw_handle())? {
+            println!(
+                "PLACEMENT ambient Job retained; testing residual_job refusal. Allowed survival requires an unrestricted host."
+            );
+            Ok((child, "ambient"))
+        } else {
+            Ok((child, mode))
+        }
     }
     // Deliberately distinguish our TerminateJobObject result from EOF, a
     // helper error or a generic nonzero exit. No product exit-code contract.
@@ -417,10 +448,8 @@ mod win {
     pub(super) struct Jobs(Vec<Job>);
     impl Jobs {
         pub(super) fn assign(child: &Child, mode: &str) -> io::Result<Self> {
-            // Do not silently treat an ambient CI/terminal Job as a fixture.
-            outside_jobs(unsafe { GetCurrentProcess() })?;
             let policies: &[bool] = match mode {
-                "allowed" => &[true],
+                "allowed" | "ambient" => &[true],
                 "restrictive" => &[false],
                 "mixed" => &[false, true],
                 _ => return Err(io::ErrorKind::InvalidInput.into()),
@@ -537,7 +566,10 @@ mod win {
             let witness = Self(unsafe { OwnedHandle::from_raw_handle(raw) });
             witness.live()?;
             assert_eq!(sub_native::startup::vm_identity(pid)?, identity);
-            outside_jobs(witness.0.as_raw_handle())?;
+            assert!(
+                !in_job(witness.0.as_raw_handle())?,
+                "owner remains in an enclosing Job"
+            );
             Ok(witness)
         }
         pub(super) fn live(&self) -> io::Result<()> {
