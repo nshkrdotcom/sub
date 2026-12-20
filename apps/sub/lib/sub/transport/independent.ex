@@ -11,7 +11,7 @@ defmodule Sub.Transport.Independent do
 
     with {:ok, %{path: exe, sha256: digest}} <- Artifacts.verified(),
          {:ok, raw} <-
-           NativeCommand.run(exe, ["independent-generation", path, ns], 5000, max_bytes: 1024),
+           NativeCommand.run(exe, ["independent-generation", path, ns], 30_000, max_bytes: 1024),
          {:ok, receipt} <- JSON.decode(raw) do
       case receipt do
         %{"schema" => 1, "namespace" => ^ns, "artifact" => ^digest, "incarnation" => inc}
@@ -26,6 +26,7 @@ defmodule Sub.Transport.Independent do
           {code, retry} =
             case reason do
               "guard_busy" -> {:namespace_busy, :safe}
+              "record_limit" -> {:quota_exceeded, :safe}
               "generation_retiring" -> {:generation_retiring, :reconcile}
               "build_mismatch" -> {:build_mismatch, :never}
               _ -> {:namespace_unverifiable, :reconcile}

@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use sub_core::admission::{self, Charge};
 use tokio::time::Instant as Deadline;
 
 #[cfg(target_os = "linux")]
@@ -301,6 +302,10 @@ struct Capacity {
     sealed: usize,
     never_started: usize,
     settled: usize,
+    #[serde(skip)]
+    survivors: Vec<Slot>,
+    #[serde(skip)]
+    vacant: Vec<Slot>,
 }
 impl Capacity {
     fn account(&mut self, record: &Record, vacant: bool) -> io::Result<()> {
@@ -311,17 +316,26 @@ impl Capacity {
             Phase::NeverStarted => self.never_started += 1,
             Phase::Settled => self.settled += 1,
         }
-        if !vacant {
-            self.locked += 1;
-        } else if matches!(record.phase, Phase::NeverStarted | Phase::Settled) {
-            self.tombstones += 1;
-            return Ok(());
-        } else {
-            self.unlocked_debt += 1;
-            if record.phase == Phase::Prepared {
-                self.reclaimable_prepared += 1;
+        let slot = Slot::of(&record.anchor)?;
+        match admission::charge(
+            vacant,
+            matches!(record.phase, Phase::Settled | Phase::NeverStarted),
+            record.phase == Phase::Prepared,
+        ) {
+            Charge::Locked => self.locked += 1,
+            Charge::Reclaim => {
+                self.vacant.push(slot);
+                self.tombstones += 1;
+                return Ok(());
+            }
+            charge => {
+                self.unlocked_debt += 1;
+                if charge == Charge::Prepared {
+                    self.reclaimable_prepared += 1;
+                }
             }
         }
+        self.survivors.push(slot);
         self.resident += 1;
         self.bytes = self
             .bytes
@@ -331,33 +345,65 @@ impl Capacity {
     }
 }
 
-// The host issues one incarnation per logical namespace generation. Session
-// IDs are unique within it; a complete old handle can never be reused after
-// retirement. Only the structural guard authorizes changes to this fence.
+// Bind the immutable anchor (including operation, original incarnation and
+// artifact), never the mutable phase. Fixed lowercase hex needs no escaping.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Slot(String, String);
+impl Slot {
+    fn of(anchor: &Anchor) -> io::Result<Self> {
+        Ok(Self(
+            anchor.ids[1].clone(),
+            local::digest(&serde_json::to_vec(anchor).map_err(io::Error::other)?),
+        ))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Generation {
     schema: u32,
     artifact: String,
     incarnation: String,
-    // A published retirement is a positive quiescence witness for exactly
-    // these IDs. No new reservations are admitted until deletion completes.
-    retiring: Option<Vec<String>>,
+    survivors: Vec<Slot>,
+    retiring: Option<Vec<Slot>>,
+    maintenance: bool,
 }
 
-const MAX_GENERATION: u64 = 16 * 1024;
-
+// Each ["sid","digest"], costs 104 bytes. Two lists together hold at most
+// 256 entries. The envelope (including artifact and incarnation) fits in 256.
+const MAX_GENERATION: u64 = (MAX_RECORDS * 104 + 256) as u64;
 impl Generation {
     fn validate(&self) -> io::Result<()> {
-        if self.schema != 1 || !fixed_hex(&self.incarnation, 16) || !fixed_hex(&self.artifact, 32) {
-            return Err(invalid("invalid namespace generation"));
-        }
-        if let Some(ids) = &self.retiring
-            && (ids.len() > MAX_RECORDS
-                || !ids.iter().all(|id| fixed_hex(id, 16))
-                || !ids.windows(2).all(|pair| pair[0] < pair[1]))
+        let deleting = self.retiring.as_deref().unwrap_or_default();
+        if self.schema != 2
+            || !fixed_hex(&self.incarnation, 16)
+            || !fixed_hex(&self.artifact, 32)
+            || self.survivors.len() + deleting.len() > MAX_RECORDS
+            || (self.maintenance && deleting.is_empty())
+            || (!self.maintenance && self.retiring.is_some() && !self.survivors.is_empty())
+            || [self.survivors.as_slice(), deleting].iter().any(|slots| {
+                !slots
+                    .iter()
+                    .all(|s| fixed_hex(&s.0, 16) && fixed_hex(&s.1, 32))
+                    || !slots.windows(2).all(|p| p[0].0 < p[1].0)
+            })
+            || deleting
+                .iter()
+                .any(|s| self.survivors.binary_search_by(|v| v.0.cmp(&s.0)).is_ok())
         {
-            return Err(invalid("invalid retirement inventory"));
+            return Err(invalid("invalid generation inventory"));
+        }
+        Ok(())
+    }
+    fn verify(&self, a: &Anchor) -> io::Result<()> {
+        let survivor = self.survivors.binary_search_by(|s| s.0.cmp(&a.ids[1])).ok();
+        if a.artifact != self.artifact
+            || match survivor {
+                Some(i) => a.ids[2] >= self.incarnation || self.survivors[i] != Slot::of(a)?,
+                None => a.ids[2] != self.incarnation,
+            }
+        {
+            return Err(ReserveRefusal::GenerationRetired.error());
         }
         Ok(())
     }
@@ -369,7 +415,7 @@ fn next_generation(incarnation: &str) -> io::Result<String> {
     }
     u128::from_str_radix(incarnation, 16)
         .ok()
-        .and_then(|n| n.checked_add(1))
+        .and_then(admission::successor)
         .map(|n| format!("{n:032x}"))
         .ok_or_else(|| invalid("namespace generation exhausted"))
 }
@@ -461,7 +507,9 @@ impl Namespace {
                 let mut initial = [0; 16];
                 initial.copy_from_slice(&random[..16]);
                 let state = Generation {
-                    schema: 1,
+                    schema: 2,
+                    maintenance: false,
+                    survivors: Vec::new(),
                     artifact: self.artifact.clone(),
                     incarnation: format!("{:032x}", u128::from_be_bytes(initial)),
                     retiring: None,
@@ -504,13 +552,27 @@ impl Namespace {
     }
     fn generation(&self) -> io::Result<String> {
         let _guard = self.guard()?;
-        let state = self.generation_state(true)?;
+        let mut state = self.generation_state(true)?;
+        if state.maintenance {
+            return self.finish_retirement(state);
+        }
         if state.retiring.is_some() {
             return Err(ReserveRefusal::GenerationRetiring.error());
         }
+        // Only planning may advance the admission fence under record pressure.
+        if fs::read_dir(&self.root)?.take(MAX_RECORDS + 2).count() >= MAX_RECORDS + 2 {
+            let census = self.census(None, true, &state)?;
+            if census.records == MAX_RECORDS {
+                if census.vacant.is_empty() {
+                    return Err(ReserveRefusal::RecordLimit.error());
+                }
+                state = self.publish_inventory(&state, census, true)?;
+                return self.finish_retirement(state);
+            }
+        }
         Ok(state.incarnation)
     }
-    fn active_generation(&self, expected: Option<&str>) -> io::Result<String> {
+    fn active_generation(&self, expected: Option<&str>) -> io::Result<Generation> {
         let state = self.generation_state(false)?;
         if expected.is_some_and(|id| id != state.incarnation) {
             return Err(ReserveRefusal::GenerationRetired.error());
@@ -518,7 +580,20 @@ impl Namespace {
         if state.retiring.is_some() {
             return Err(ReserveRefusal::GenerationRetiring.error());
         }
-        Ok(state.incarnation)
+        Ok(state)
+    }
+    fn existing(&self, sid: &str, expected: Option<&str>) -> io::Result<(PathBuf, Record)> {
+        let state = self.generation_state(false)?;
+        if state.retiring.is_some() && !state.maintenance {
+            return Err(ReserveRefusal::GenerationRetiring.error());
+        }
+        let dir = self.dir(sid)?;
+        let record = read_record(&dir, &self.id, sid)?;
+        state.verify(&record.anchor)?;
+        if expected.is_some_and(|id| id != record.anchor.ids[2]) {
+            return Err(ReserveRefusal::GenerationRetired.error());
+        }
+        Ok((dir, record))
     }
     // Intentionally close a generation only after all custody and lifetime
     // credits are positively released. No age-based forgiveness. The fence
@@ -526,6 +601,9 @@ impl Namespace {
     fn retire(&self, expected: &str) -> io::Result<String> {
         let _guard = self.guard()?;
         let mut state = self.generation_state(false)?;
+        if state.maintenance {
+            return Err(ReserveRefusal::GenerationRetiring.error());
+        }
         if state.retiring.is_some() {
             if next_generation(expected)? != state.incarnation {
                 return Err(ReserveRefusal::GenerationRetired.error());
@@ -542,36 +620,29 @@ impl Namespace {
         // Reclaim positively pre-effect PREPARED records as usual. Every
         // RESERVED/SEALED debt, locked terminal or incomplete record blocks.
         let capacity = self
-            .census(None, true, &state.incarnation)
+            .census(None, true, state)
             .map_err(|_| invalid("cannot verify quiescence"))?;
         if capacity.resident != 0 || capacity.locked != 0 || capacity.records != capacity.tombstones
         {
             return Err(ReserveRefusal::NotQuiescent.error());
         }
-        let mut ids = Vec::with_capacity(capacity.records);
-        for entry in fs::read_dir(&self.root)? {
-            let name = entry?.file_name();
-            if matches!(name.to_str(), Some("admission.lock" | "generation")) {
-                continue;
-            }
-            let sid = name
-                .to_str()
-                .filter(|id| fixed_hex(id, 16))
-                .ok_or_else(|| invalid("unexpected namespace entry"))?;
-            if ids.len() >= MAX_RECORDS {
-                return Err(invalid("retirement inventory exceeds bound"));
-            }
-            ids.push(sid.to_owned());
-        }
-        ids.sort_unstable();
-        if ids.len() != capacity.records {
-            return Err(invalid("retirement inventory changed"));
-        }
+        self.publish_inventory(state, capacity, false)
+    }
+    fn publish_inventory(
+        &self,
+        state: &Generation,
+        mut census: Capacity,
+        maintenance: bool,
+    ) -> io::Result<Generation> {
+        census.survivors.sort_unstable();
+        census.vacant.sort_unstable();
         let next = Generation {
-            schema: 1,
+            schema: 2,
             artifact: self.artifact.clone(),
             incarnation: next_generation(&state.incarnation)?,
-            retiring: Some(ids),
+            survivors: census.survivors,
+            retiring: Some(census.vacant),
+            maintenance,
         };
         self.publish_generation(&next)?;
         Ok(next)
@@ -582,11 +653,12 @@ impl Namespace {
             .retiring
             .as_ref()
             .ok_or_else(|| invalid("retirement not published"))?;
-        let previous = u128::from_str_radix(&state.incarnation, 16)
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .map(|n| format!("{n:032x}"))
-            .ok_or_else(|| invalid("invalid retirement generation"))?;
+        for slot in &state.survivors {
+            let dir = self.dir(&slot.0)?;
+            let r = read_record(&dir, &self.id, &slot.0)?;
+            state.verify(&r.anchor)?;
+            open_file(&dir.join("life"), false, false, true)?;
+        }
         let mut count = 0;
         for entry in fs::read_dir(&self.root)? {
             let name = entry?.file_name();
@@ -597,11 +669,18 @@ impl Namespace {
             let id = name
                 .to_str()
                 .ok_or_else(|| invalid("unexpected namespace entry"))?;
-            if count > MAX_RECORDS || ids.binary_search_by(|s| s.as_str().cmp(id)).is_err() {
+            if count > MAX_RECORDS
+                || (ids.binary_search_by(|s| s.0.as_str().cmp(id)).is_err()
+                    && state
+                        .survivors
+                        .binary_search_by(|s| s.0.as_str().cmp(id))
+                        .is_err())
+            {
                 return Err(invalid("unexpected retirement entry"));
             }
         }
-        for sid in ids {
+        for slot in ids {
+            let sid = &slot.0;
             let dir = self.root.join(sid);
             match fs::symlink_metadata(&dir) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -620,7 +699,8 @@ impl Namespace {
             }
             if has_record {
                 let record = read_record(&dir, &self.id, sid)?;
-                if record.anchor.ids[2] != previous
+                if Slot::of(&record.anchor)? != *slot
+                    || record.anchor.ids[2] >= state.incarnation
                     || record.anchor.artifact != self.artifact
                     || !matches!(record.phase, Phase::NeverStarted | Phase::Settled)
                 {
@@ -646,6 +726,7 @@ impl Namespace {
         }
         platform::sync_directory(&self.root)?;
         state.retiring = None;
+        state.maintenance = false;
         self.publish_generation(&state)?;
         Ok(state.incarnation)
     }
@@ -664,7 +745,7 @@ impl Namespace {
         &self,
         requested: Option<&str>,
         reclaim: bool,
-        generation: &str,
+        generation: &Generation,
     ) -> io::Result<Capacity> {
         let mut capacity = Capacity::default();
         for entry in fs::read_dir(&self.root)? {
@@ -685,9 +766,7 @@ impl Namespace {
             }
             let dir = self.dir(sid)?;
             let mut record = read_record(&dir, &self.id, sid)?;
-            if record.anchor.ids[2] != generation || record.anchor.artifact != self.artifact {
-                return Err(invalid("record generation mismatch"));
-            }
+            generation.verify(&record.anchor)?;
             let life = open_file(&dir.join("life"), false, false, true)?;
             let vacant = lock(&life)?;
             if reclaim && vacant && record.phase != Phase::Reserved {
@@ -702,6 +781,11 @@ impl Namespace {
                 publish(&dir, &record)?;
             }
             capacity.account(&record, vacant)?;
+        }
+        for prior in &generation.survivors {
+            if !capacity.survivors.contains(prior) && !capacity.vacant.contains(prior) {
+                return Err(invalid("missing survivor"));
+            }
         }
         Ok(capacity)
     }
@@ -746,12 +830,13 @@ impl Namespace {
         if capacity.records >= MAX_RECORDS {
             return Err(ReserveRefusal::RecordLimit.error());
         }
-        if capacity.resident >= MAX_RESIDENT
-            || capacity
-                .bytes
-                .checked_add(anchor.bytes)
-                .is_none_or(|n| n > byte_limit)
-        {
+        if !admission::permits(
+            capacity.resident,
+            MAX_RESIDENT,
+            capacity.bytes,
+            anchor.bytes,
+            byte_limit,
+        ) {
             return Err(ReserveRefusal::ResourceLimit.error());
         }
         // No typed pre-effect refusal may originate past this boundary.
@@ -781,9 +866,7 @@ impl Namespace {
     }
     fn reject_unclaimed(&self, anchor: &Anchor) -> io::Result<()> {
         let _guard = self.guard()?;
-        self.active_generation(Some(&anchor.ids[2]))?;
-        let dir = self.dir(&anchor.ids[1])?;
-        let mut record = read_record(&dir, &self.id, &anchor.ids[1])?;
+        let (dir, mut record) = self.existing(&anchor.ids[1], Some(&anchor.ids[2]))?;
         let life = open_file(&dir.join("life"), false, false, true)?;
         if record.anchor != *anchor || record.phase != Phase::Reserved || !lock(&life)? {
             return Err(invalid("cannot prove unclaimed reservation"));
@@ -797,12 +880,7 @@ impl Namespace {
     }
     fn observe(&self, sid: &str, resolve: bool, expected: Option<&str>) -> io::Result<Observation> {
         let _guard = self.guard()?;
-        let generation = self.active_generation(expected)?;
-        let dir = self.dir(sid)?;
-        let record = read_record(&dir, &self.id, sid)?;
-        if record.anchor.ids[2] != generation || record.anchor.artifact != self.artifact {
-            return Err(invalid("record generation mismatch"));
-        }
+        let (dir, record) = self.existing(sid, expected)?;
         let life = open_file(&dir.join("life"), false, false, true)?;
         let lifetime_locked = !lock(&life)?;
         if resolve {
@@ -820,9 +898,7 @@ impl Namespace {
     }
     fn claim(&self, anchor: &Anchor, launch: &[u8; 32]) -> io::Result<Reservation> {
         let _guard = self.guard()?;
-        self.active_generation(Some(&anchor.ids[2]))?;
-        let dir = self.dir(&anchor.ids[1])?;
-        let mut record = read_record(&dir, &self.id, &anchor.ids[1])?;
+        let (dir, mut record) = self.existing(&anchor.ids[1], Some(&anchor.ids[2]))?;
         if record.anchor != *anchor
             || record.phase != Phase::Reserved
             || record.launch_commitment != local::digest(launch)
@@ -877,13 +953,10 @@ impl Reservation {
     // admission. A crash before publication cannot authorize workload effects.
     pub(crate) fn listen(&mut self) -> io::Result<(local::Listener, local::Authority)> {
         let _guard = self.namespace.guard()?;
-        self.namespace
-            .active_generation(Some(&self.record.anchor.ids[2]))?;
+        self.validate_current()?;
         if self.record.phase != Phase::Prepared
             || self.record.endpoint.is_some()
             || Deadline::now() >= self.claim_at
-            || read_record(&self.dir, &self.namespace.id, &self.record.anchor.ids[1])?
-                != self.record
         {
             return Err(invalid("invalid endpoint preparation"));
         }
@@ -914,12 +987,10 @@ impl Reservation {
     }
     // The caller holds the namespace guard through validation and publication.
     fn validate_current(&self) -> io::Result<()> {
-        self.namespace
-            .active_generation(Some(&self.record.anchor.ids[2]))?;
-        let dir = self.namespace.dir(&self.record.anchor.ids[1])?;
-        if dir != self.dir
-            || read_record(&dir, &self.namespace.id, &self.record.anchor.ids[1])? != self.record
-        {
+        let (dir, record) = self
+            .namespace
+            .existing(&self.record.anchor.ids[1], Some(&self.record.anchor.ids[2]))?;
+        if dir != self.dir || record != self.record {
             return Err(invalid("reservation changed outside owner"));
         }
         Ok(())

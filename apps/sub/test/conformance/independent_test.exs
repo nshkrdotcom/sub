@@ -283,7 +283,7 @@ defmodule Sub.IndependentMutationTest do
 
   @tag timeout: 120_000
   test "hard VM death kills the direct root but preserves independent pressure and fences stale epoch" do
-    for _wave <- 1..2 do
+    for wave <- 1..2 do
       ns = Sub.TestFixture.private_dir!()
       dir = Sub.TestFixture.private_dir!()
       task = Task.async(fn -> run_vm("lose_pressure", ns, dir, :terminated) end)
@@ -327,6 +327,11 @@ defmodule Sub.IndependentMutationTest do
         },
         label: "external VM and direct-root death witnesses"
       )
+
+      if wave == 2 do
+        for _ <- 1..2, do: :ok = Sub.TestRecords.rotate!(ns)
+        assert os_identity!(cut.pid) == cut.root
+      end
 
       recovery = Task.async(fn -> run_vm("recover_pressure", ns, dir) end)
       await_barrier!(Path.join(dir, "cancel-ready"), System.monotonic_time(:millisecond) + 25_000)

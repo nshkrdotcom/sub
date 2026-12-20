@@ -914,3 +914,88 @@ fn bootstrap_retirement_serializes_last_slot() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn foundation_turnover_two_rotations_with_live_reservation() -> io::Result<()> {
+    isolated_namespace!();
+    let mut f = fixture()?;
+    let original = f.anchor.clone();
+    let mut owner = f.reserve_and_claim()?;
+    for wave in 0..2 {
+        let old = terminal_record(&f, 0)?;
+        for i in 1..MAX_RECORDS - 1 {
+            terminal_record(&f, i)?;
+        }
+        let state = {
+            let _guard = f.namespace.guard()?;
+            let state = f.namespace.generation_state(false)?;
+            let census = f.namespace.census(None, true, &state)?;
+            assert_eq!(
+                (census.records, census.locked, census.tombstones),
+                (256, 1, 255)
+            );
+            f.namespace.publish_inventory(&state, census, true)?
+        };
+        assert!(serde_json::to_vec(&state)?.len() <= MAX_GENERATION as usize);
+        assert_eq!(
+            f.namespace.inspect(&original.ids[1])?.record.anchor,
+            original
+        );
+        if wave == 0 {
+            assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Sealed);
+        }
+        // Interrupt deletion after the life file. A second planner resumes
+        // only this inventory. The owner can still publish while pending.
+        fs::remove_file(f.namespace.dir(&old.ids[1])?.join("life"))?;
+        f.anchor.ids[2] = f.namespace.generation()?;
+        assert_eq!(f.anchor.ids[2], next_generation(&old.ids[2])?);
+        let c = f.namespace.capacity()?;
+        assert_eq!(
+            (c.records, c.locked, c.resident, c.bytes),
+            (1, 1, 1, original.bytes)
+        );
+        assert!(f.namespace.reserve(&old, &[1; 32], &[2; 32]).is_err());
+        assert!(f.namespace.claim(&old, &[1; 32]).is_err());
+    }
+    assert!(owner.settled()?);
+    drop(owner);
+    let mut current = original.clone();
+    current.ids[2] = f.anchor.ids[2].clone();
+    let next = f.namespace.retire(&current.ids[2])?;
+    current.ids[2] = next;
+    f.namespace.reserve(&current, &[1; 32], &[2; 32])?;
+    assert!(f.namespace.claim(&original, &[1; 32]).is_err());
+    assert_eq!(f.namespace.inspect(&current.ids[1])?.record.anchor, current);
+    Ok(())
+}
+
+#[test]
+fn foundation_turnover_rejects_missing_or_changed_survivor() -> io::Result<()> {
+    isolated_namespace!();
+    let f = fixture()?;
+    let owner = f.reserve_and_claim()?;
+    terminal_record(&f, 0)?;
+    let state = {
+        let _guard = f.namespace.guard()?;
+        let state = f.namespace.generation_state(false)?;
+        let census = f.namespace.census(None, true, &state)?;
+        f.namespace.publish_inventory(&state, census, true)?
+    };
+    let mut duplicate = state.clone();
+    duplicate
+        .retiring
+        .as_mut()
+        .unwrap()
+        .push(state.survivors[0].clone());
+    assert!(duplicate.validate().is_err());
+    assert!(next_generation(&"ff".repeat(16)).is_err());
+    drop(owner);
+    let dir = f.namespace.dir(&f.anchor.ids[1])?;
+    let mut record = read_record(&dir, &f.namespace.id, &f.anchor.ids[1])?;
+    record.anchor.operation = "ff".repeat(16);
+    publish(&dir, &record)?;
+    assert!(f.namespace.generation().is_err());
+    fs::remove_file(dir.join("record"))?;
+    assert!(f.namespace.generation().is_err());
+    Ok(())
+}

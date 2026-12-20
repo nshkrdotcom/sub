@@ -1,10 +1,10 @@
 defmodule Sub.AdmissionRefusalTest do
   use ExUnit.Case, async: true
-  alias Sub.Contract.{Error, Handle, RecoveryAnchor}
+  alias Sub.Contract.Error
+  import Sub.TestRecords
   alias Sub.Runtime
   alias Sub.Transport.Artifacts
 
-  @windows match?({:win32, _}, :os.type())
   @moduletag timeout: 120_000
 
   test "native resident refusal carries the requested identity and permits only same-intent retry" do
@@ -92,63 +92,4 @@ defmodule Sub.AdmissionRefusalTest do
     {:ok, ^digest, incarnation} = Sub.Transport.Independent.generation(path, ns)
     {path, ns, digest, incarnation}
   end
-
-  defp anchor({path, ns, digest, incarnation}) do
-    %RecoveryAnchor{
-      path: path,
-      handle: %Handle{namespace: ns, id: fresh(), incarnation: incarnation},
-      operation_id: fresh(),
-      digest: String.duplicate("a", 64),
-      artifact: digest,
-      bytes: 65_536,
-      claim_ms: 1000
-    }
-  end
-
-  defp records(anchors, phase) do
-    if @windows do
-      ids = Enum.map(anchors, &hex(&1.handle.id))
-
-      {_, 0} =
-        System.cmd(Sub.TestFixture.path(), ["owned-records", hd(anchors).path, phase | ids])
-    end
-
-    Enum.each(anchors, &record(&1, phase))
-  end
-
-  defp record(anchor, phase) do
-    dir = directory(anchor)
-
-    unless @windows do
-      File.mkdir!(dir)
-      File.chmod!(dir, 0o700)
-      private_file(Path.join(dir, "life"), "")
-    end
-
-    key = :crypto.strong_rand_bytes(32)
-    if phase == "reserved", do: private_file(Path.join(dir, "credential"), key)
-
-    value = %{
-      "schema" => 3,
-      "profile" => "local_vm_independent",
-      "containment" => if(@windows, do: "strong", else: "root"),
-      "anchor" => RecoveryAnchor.wire(anchor),
-      "phase" => phase,
-      "owner" => nil,
-      "launch_commitment" => String.duplicate("b", 64),
-      "credential_digest" => hex(:crypto.hash(:sha256, key)),
-      "endpoint" => nil
-    }
-
-    private_file(Path.join(dir, "record"), JSON.encode!(value))
-  end
-
-  defp private_file(path, data) do
-    File.write!(path, data, if(@windows, do: [:binary], else: [:binary, :exclusive]))
-    unless @windows, do: File.chmod!(path, 0o600)
-  end
-
-  defp directory(anchor), do: Path.join(anchor.path, hex(anchor.handle.id))
-  defp fresh, do: :crypto.strong_rand_bytes(16)
-  defp hex(bytes), do: Base.encode16(bytes, case: :lower)
 end
