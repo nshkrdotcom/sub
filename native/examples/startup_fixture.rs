@@ -13,7 +13,30 @@ use std::{
     time::Duration,
 };
 fn main() -> io::Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let raw_args: Vec<_> = env::args().skip(1).collect();
+    if raw_args.as_slice() == ["noop"] {
+        return Ok(());
+    }
+    let await_receipt = raw_args.last().is_some_and(|arg| arg == "--await-receipt");
+    let stripped = if await_receipt {
+        &raw_args[..raw_args.len() - 1]
+    } else {
+        raw_args.as_slice()
+    };
+    match stripped {
+        [mode] if mode == "independent-placement" => return placement::probe(await_receipt),
+        [mode, helper, ns_path, ns] if mode == "placement-admission" => {
+            return placement::admission_relay(helper, ns_path, ns, await_receipt);
+        }
+        _ if await_receipt => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported fixture receipt command",
+            ));
+        }
+        _ => (),
+    }
+    let args = raw_args;
     if let [mode, path] = args.as_slice()
         && mode == "private-dir"
     {

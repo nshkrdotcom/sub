@@ -226,6 +226,7 @@ end
 # A separate real-process predicate, not another pure-client model test.
 defmodule Sub.IndependentMutationTest do
   use ExUnit.Case, async: false
+  @moduletag :requires_independent_placement
 
   @app Path.expand("../..", __DIR__)
   @fixture Path.join(@app, "test_fixtures/mutation_recovery.exs")

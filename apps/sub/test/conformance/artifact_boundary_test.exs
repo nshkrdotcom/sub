@@ -95,6 +95,7 @@ defmodule Sub.ArtifactBoundaryTest do
     end
   end
 
+  @tag :requires_independent_placement
   test "changed current digest refuses an original live owner without takeover" do
     {manifest, original, current} = installed()
     {alternate, receipt, fake} = inert_artifact(current)

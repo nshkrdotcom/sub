@@ -14,6 +14,148 @@ use std::{
 const NS: &str = "abababababababababababababababab";
 const SID: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 const CLAIM_MS: &str = "10000";
+const POLICY_ENV: &str = "SUB_TEST_PLACEMENT_POLICY";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Policy {
+    RequireIndependent,
+    AllowRestricted,
+}
+
+impl Policy {
+    fn from_env() -> io::Result<Self> {
+        match std::env::var(POLICY_ENV) {
+            Err(std::env::VarError::NotPresent) => Ok(Self::RequireIndependent),
+            Err(std::env::VarError::NotUnicode(_)) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("non-unicode {POLICY_ENV}"),
+            )),
+            Ok(value) => Self::parse(&value),
+        }
+    }
+
+    fn parse(value: &str) -> io::Result<Self> {
+        match value {
+            "require-independent" => Ok(Self::RequireIndependent),
+            "allow-restricted" => Ok(Self::AllowRestricted),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid {POLICY_ENV}: {other:?}"),
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::RequireIndependent => "require-independent",
+            Self::AllowRestricted => "allow-restricted",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Observation {
+    placement: &'static str,
+    reason: &'static str,
+    os_code: Option<i32>,
+}
+
+impl Observation {
+    fn json(self) -> Value {
+        match self.os_code {
+            Some(code) => json!({
+                "schema": 1,
+                "placement": self.placement,
+                "reason": self.reason,
+                "os_code": code,
+            }),
+            None => json!({
+                "schema": 1,
+                "placement": self.placement,
+                "reason": self.reason,
+            }),
+        }
+    }
+}
+
+fn receipt_line(value: &Value, await_receipt: bool) -> io::Result<()> {
+    {
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string(value).map_err(io::Error::other)?
+        )?;
+        out.flush()?;
+    }
+    if await_receipt {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _reader = thread::Builder::new().spawn(move || {
+            let mut byte = [0];
+            let result = io::stdin().read_exact(&mut byte).and_then(|()| {
+                if byte == [1] {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid fixture command receipt",
+                    ))
+                }
+            });
+            let _ = tx.send(result);
+        })?;
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    }
+    Ok(())
+}
+
+fn classify() -> io::Result<Observation> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Observation {
+            placement: "supported",
+            reason: "linux_reference",
+            os_code: None,
+        })
+    }
+    #[cfg(windows)]
+    {
+        win::classify()
+    }
+}
+
+pub(super) fn probe(await_receipt: bool) -> io::Result<()> {
+    let obs = classify()?;
+    receipt_line(&obs.json(), await_receipt)
+}
+
+pub(super) fn admission_relay(
+    helper: &str,
+    ns_path: &str,
+    ns: &str,
+    await_receipt: bool,
+) -> io::Result<()> {
+    if !Path::new(ns_path).is_absolute()
+        || ns.len() != 32
+        || !ns
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid placement-admission arguments",
+        ));
+    }
+    let report = checked(invoke(helper, &["independent-admission", ns_path, ns])?)?;
+    if report["schema"] != 1 || !report["limits"].is_object() || !report["capacity"].is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid independent-admission report",
+        ));
+    }
+    receipt_line(&report, await_receipt)
+}
 
 // Child handles belong to the fixture, including failure paths before Job
 // assignment. The detached owner, if any, has its own finite claim deadline.
@@ -175,13 +317,44 @@ pub(super) fn controller(helper: &str, root: &str) -> io::Result<()> {
 }
 
 pub(super) fn run(helper: &str, root: &str) -> io::Result<()> {
+    let policy = Policy::from_env()?;
+    let obs = classify()?;
+    println!(
+        "PLACEMENT policy={} observation={} reason={} os_code={:?}",
+        policy.as_str(),
+        obs.placement,
+        obs.reason,
+        obs.os_code
+    );
     let root = Path::new(root);
     super::private_root::create_test_root(root, true)?;
     let root = root.canonicalize()?;
     println!("PLACEMENT fixture root {}", root.display());
     let digest = format!("{:x}", Sha256::digest(fs::read(helper)?));
     #[cfg(windows)]
-    let modes = ["allowed", "restrictive", "mixed"];
+    let modes = match (obs.placement, policy) {
+        ("supported", _) => ["allowed", "restrictive", "mixed"],
+        ("restricted", Policy::AllowRestricted) => {
+            println!(
+                "PLACEMENT allow-restricted: replacing allowed survival trial with ambient residual_job refusal"
+            );
+            ["ambient", "restrictive", "mixed"]
+        }
+        ("restricted", Policy::RequireIndependent) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Windows independent placement is restricted ({}) under {POLICY_ENV}=require-independent",
+                    obs.reason
+                ),
+            ));
+        }
+        (other, _) => {
+            return Err(io::Error::other(format!(
+                "unexpected placement observation: {other}"
+            )));
+        }
+    };
     #[cfg(target_os = "linux")]
     let modes = ["detached"];
     for wave in 0..2 {
@@ -208,7 +381,7 @@ fn trial(helper: &str, root: &Path, mode: &str, digest: &str) -> io::Result<()> 
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     #[cfg(windows)]
-    let (mut child, mode) = win::spawn_controller(&mut cmd, mode)?;
+    let mut child = win::spawn_controller(&mut cmd, mode)?;
     #[cfg(target_os = "linux")]
     let mut child = Controller(cmd.spawn()?);
     let pid = child.0.id();
@@ -388,10 +561,11 @@ use win::OwnerWitness;
 mod win {
     use super::*;
     use std::{
+        fs::OpenOptions,
         os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
         ptr::null_mut,
     };
-    use windows_spawn::Job;
+    use windows_spawn::{Command as WinCommand, CreationFlags, Job, SpawnOptions, SuspendedChild};
     use windows_sys::Win32::{
         Foundation::*,
         System::{JobObjects::*, Threading::*},
@@ -411,34 +585,130 @@ mod win {
         Ok(member != 0)
     }
 
-    pub(super) fn spawn_controller<'a>(
-        cmd: &mut Command,
-        mode: &'a str,
-    ) -> io::Result<(Controller, &'a str)> {
-        use std::os::windows::process::CommandExt;
-        // The negative cases always install a private restrictive outer Job.
-        // Only the positive case needs a controller free of ambient policy.
-        // SAFETY: GetCurrentProcess returns a borrowed pseudo-handle.
-        if mode != "allowed" || !in_job(unsafe { GetCurrentProcess() })? {
-            return Ok((Controller(cmd.spawn()?), mode));
+    fn probe_command(exe: &Path, cwd: &Path) -> io::Result<WinCommand> {
+        let (reader, _writer) = io::pipe()?;
+        let mut cmd = WinCommand::new(exe);
+        cmd.args(["noop"])
+            .current_dir(cwd)
+            .env_clear()
+            .stdin(std::fs::File::from(OwnedHandle::from(reader)))
+            .stdout(OpenOptions::new().write(true).open("NUL")?)
+            .stderr(OpenOptions::new().write(true).open("NUL")?);
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
         }
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB);
-        let child = Controller(match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-                cmd.creation_flags(DETACHED_PROCESS).spawn()?
+        Ok(cmd)
+    }
+
+    fn stop_suspended(suspended: SuspendedChild) -> io::Result<bool> {
+        let member = in_job(suspended.as_handle().as_raw_handle());
+        let witness = suspended.as_handle().try_clone_to_owned()?;
+        drop(suspended);
+        // SAFETY: independently owned handle to the exact suspended process.
+        if unsafe { WaitForSingleObject(witness.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
+            return Err(io::Error::other(
+                "suspended placement probe rollback unconfirmed",
+            ));
+        }
+        member
+    }
+
+    pub(super) fn classify() -> io::Result<Observation> {
+        let exe = std::env::current_exe()?;
+        let cwd = std::env::temp_dir();
+        // SAFETY: GetCurrentProcess returns a borrowed pseudo-handle.
+        let parent_in_job = in_job(unsafe { GetCurrentProcess() })?;
+        let flags = CreationFlags::BREAKAWAY_FROM_JOB
+            | CreationFlags::DETACHED_PROCESS
+            | CreationFlags::NEW_PROCESS_GROUP;
+        let mut cmd = probe_command(&exe, &cwd)?;
+        match cmd.spawn_suspended_with(SpawnOptions::new().creation_flags(flags)) {
+            Ok(suspended) => {
+                let child_in_job = stop_suspended(suspended)?;
+                if !child_in_job {
+                    Ok(Observation {
+                        placement: "supported",
+                        reason: "outside_jobs",
+                        os_code: None,
+                    })
+                } else if parent_in_job {
+                    Ok(Observation {
+                        placement: "restricted",
+                        reason: "residual_job",
+                        os_code: None,
+                    })
+                } else {
+                    Err(io::Error::other(
+                        "probe child retained Job membership despite outside-Job parent",
+                    ))
+                }
             }
-            Err(e) => return Err(e),
-        });
-        // Breakaway can stop partway up a nested chain. Check the exact
-        // controller before assigning our own Job and opening its stdin gate.
-        if in_job(child.0.as_raw_handle())? {
-            println!(
-                "PLACEMENT ambient Job retained; testing residual_job refusal. Allowed survival requires an unrestricted host."
-            );
-            Ok((child, "ambient"))
-        } else {
-            Ok((child, mode))
+            Err(e) if parent_in_job && e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                let control_flags =
+                    CreationFlags::DETACHED_PROCESS | CreationFlags::NEW_PROCESS_GROUP;
+                let mut control = probe_command(&exe, &cwd)?;
+                let suspended = control
+                    .spawn_suspended_with(SpawnOptions::new().creation_flags(control_flags))?;
+                let control_in_job = stop_suspended(suspended)?;
+                if !control_in_job {
+                    return Err(io::Error::other(
+                        "control launch outside Jobs contradicts breakaway access denial",
+                    ));
+                }
+                Ok(Observation {
+                    placement: "restricted",
+                    reason: "breakaway_denied",
+                    os_code: Some(ERROR_ACCESS_DENIED as i32),
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn spawn_controller(cmd: &mut Command, mode: &str) -> io::Result<Controller> {
+        use std::os::windows::process::CommandExt;
+        // SAFETY: GetCurrentProcess returns a borrowed pseudo-handle.
+        let parent_in_job = in_job(unsafe { GetCurrentProcess() })?;
+        match mode {
+            "allowed" => {
+                let child = if parent_in_job {
+                    cmd.creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB)
+                        .spawn()?
+                } else {
+                    cmd.spawn()?
+                };
+                let controller = Controller(child);
+                if in_job(controller.0.as_raw_handle())? {
+                    return Err(io::Error::other(
+                        "allowed controller retained enclosing Job despite supported placement",
+                    ));
+                }
+                Ok(controller)
+            }
+            "ambient" => {
+                if !parent_in_job {
+                    return Err(io::Error::other(
+                        "ambient trial selected when parent is outside all Jobs",
+                    ));
+                }
+                cmd.creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB);
+                let child = match cmd.spawn() {
+                    Ok(child) => child,
+                    Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                        cmd.creation_flags(DETACHED_PROCESS).spawn()?
+                    }
+                    Err(e) => return Err(e),
+                };
+                let controller = Controller(child);
+                if !in_job(controller.0.as_raw_handle())? {
+                    return Err(io::Error::other(
+                        "ambient controller unexpectedly escaped enclosing Job",
+                    ));
+                }
+                Ok(controller)
+            }
+            "restrictive" | "mixed" => Ok(Controller(cmd.spawn()?)),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
         }
     }
     // Deliberately distinguish our TerminateJobObject result from EOF, a

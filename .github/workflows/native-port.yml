@@ -11,6 +11,8 @@ jobs:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    env:
+      SUB_TEST_PLACEMENT_POLICY: ${{ matrix.os == 'windows-2025' && 'allow-restricted' || 'require-independent' }}
     defaults:
       run:
         working-directory: native

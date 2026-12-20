@@ -89,6 +89,18 @@ A failed suite preserves its private directories for custody investigation.
 Never upload those directories or point tests at operator session data.
 The independent profile remains private.
 
+Native placement and ExUnit conformance enforce `SUB_TEST_PLACEMENT_POLICY`.
+The default `require-independent` requires an execution host that allows
+independent-owner placement outside enclosing Windows Jobs and runs the full
+live-independent suite. Hosted Windows CI sets `allow-restricted`, which
+permits only a positively probed ambient Windows Job restriction: it runs all
+direct, pure, pre-reservation and restricted-placement refusal assertions while
+excluding live-independent survival cases. Probe, setup or cleanup errors fail
+under both policies. Hosted restricted Windows conformance is not a substitute
+for full signed native Windows qualification on an unrestricted reference host.
+Diagnostic logs report placement scope without exposing credentials or private
+namespace contents.
+
 ## Custody and failure boundaries
 
 Direct owners and private independent owners retain native process authority.

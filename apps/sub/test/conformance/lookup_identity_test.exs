@@ -42,6 +42,7 @@ defmodule Sub.LookupIdentityTest do
     assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
   end
 
+  @tag :requires_independent_placement
   test "private workload stays hidden across half-close and recovery" do
     id = fresh()
 
@@ -87,7 +88,7 @@ defmodule Sub.LookupIdentityTest do
     end)
   end
 
-  test "private option rejection precedes reservation, START and takeover" do
+  test "private option rejection precedes reservation" do
     ns = Sub.TestFixture.private_dir!()
     dir = Sub.TestFixture.private_dir!()
     id = fresh()
@@ -118,22 +119,12 @@ defmodule Sub.LookupIdentityTest do
     end
 
     assert Enum.sort(File.ls!(ns)) == initial
-    assert {:ok, anchor, raw} = plan.(opts)
+    assert {:ok, anchor, _raw} = plan.(opts)
     h = anchor.handle
     key = {h.namespace, id}
     reservation = Path.join(ns, Base.encode16(id, case: :lower))
 
-    invalid = [
-      [owner: self()],
-      [unknown: true],
-      [timeout: 1000, timeout: 2000],
-      [timeout: 0],
-      [timeout: 60_001],
-      [:timeout],
-      nil
-    ]
-
-    for bad <- invalid do
+    for bad <- invalid_independent_opts() do
       assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
                Runtime.prepare_independent(anchor, bad)
 
@@ -143,6 +134,34 @@ defmodule Sub.LookupIdentityTest do
       assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
                Runtime.reconnect_independent(anchor, bad)
     end
+
+    refute File.exists?(reservation)
+    assert Registry.lookup(@registry, key) == []
+  end
+
+  @tag :requires_independent_placement
+  test "private option rejection precedes START and takeover" do
+    ns = Sub.TestFixture.private_dir!()
+    dir = Sub.TestFixture.private_dir!()
+    id = fresh()
+    marker = Path.join(dir, "root")
+    op = fresh()
+    opts = options(id, dir)
+
+    assert {:ok, anchor, raw} =
+             Runtime.plan_independent(
+               ns,
+               Sub.TestFixture.path(),
+               ["dialogue", marker],
+               opts,
+               op,
+               15_000
+             )
+
+    h = anchor.handle
+    key = {h.namespace, id}
+    reservation = Path.join(ns, Base.encode16(id, case: :lower))
+    invalid = invalid_independent_opts()
 
     refute File.exists?(reservation)
     assert Registry.lookup(@registry, key) == []
@@ -183,6 +202,7 @@ defmodule Sub.LookupIdentityTest do
     end
   end
 
+  @tag :requires_independent_placement
   test "mixed live workloads stay isolated in both creation orders" do
     for order <- [:direct_first, :private_first] do
       id = fresh()
@@ -297,6 +317,18 @@ defmodule Sub.LookupIdentityTest do
 
   defp fresh, do: :crypto.strong_rand_bytes(16)
   defp handle(ns, id), do: %Handle{namespace: ns, id: id, incarnation: fresh()}
+
+  defp invalid_independent_opts do
+    [
+      [owner: self()],
+      [unknown: true],
+      [timeout: 1000, timeout: 2000],
+      [timeout: 0],
+      [timeout: 60_001],
+      [:timeout],
+      nil
+    ]
+  end
 
   defp register(h, value) do
     assert {:ok, _} = Registry.register(@registry, {h.namespace, h.id}, value)
