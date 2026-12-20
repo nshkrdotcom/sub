@@ -1,9 +1,10 @@
 //! Root or pidfd-bound process group. A process that leaves the group is outside it.
 use crate::lifecycle::Population;
 use rustix::process::{self, Pid, Signal};
+use std::process::{Child, Command};
 use std::{ffi::CString, os::fd::OwnedFd, os::unix::ffi::OsStrExt};
 use std::{fs::File, io, os::fd::AsRawFd, os::unix::process::CommandExt, process::ExitStatus};
-use tokio::process::{Child, Command};
+use tokio::io::unix::AsyncFd;
 
 // Linux PIDFD_SIGNAL_PROCESS_GROUP targets the pinned struct pid even after
 // reaping the leader. Never fall back to a potentially recycled numeric PGID.
@@ -49,7 +50,9 @@ pub(crate) fn prepare_group() -> io::Result<()> {
 
 pub struct Root {
     child: Child,
-    group: Option<OwnedFd>,
+    wait: Option<AsyncFd<OwnedFd>>,
+    group: bool,
+    reaped: bool,
     pin_failed: bool,
 }
 
@@ -61,12 +64,11 @@ impl Root {
             .stdin(input)
             .stdout(output)
             .stderr(error)
-            .process_group(0)
-            .kill_on_drop(true);
+            .process_group(0);
         // execvp may run an unrecognized file through /bin/sh on ENOEXEC.
         // Supply the already resolved argv and complete explicit environment
         // to execve instead. Build all strings before fork.
-        let cmd = command.as_std();
+        let cmd = &command;
         let args = std::iter::once(cmd.get_program())
             .chain(cmd.get_args())
             .map(|s| CString::new(s.as_bytes()))
@@ -83,7 +85,7 @@ impl Root {
         let owner = process::getpid();
         // SAFETY: only direct syscalls and stack values between fork and exec.
         unsafe {
-            command.as_std_mut().pre_exec(move || {
+            command.pre_exec(move || {
                 process::set_parent_process_death_signal(Some(Signal::KILL))?;
                 if process::getppid() != Some(owner) {
                     return Err(rustix::io::Errno::SRCH.into());
@@ -101,44 +103,89 @@ impl Root {
                 Err(io::Error::last_os_error())
             });
         }
+        // std returns the raw child directly. No fallible runtime registration
+        // can separate successful exec from this owner's kill/reap guard.
         Ok(Self {
             child: command.spawn()?,
-            group: None,
+            wait: None,
+            group: false,
+            reaped: false,
             pin_failed: false,
         })
     }
 
-    pub(crate) fn pin_group(&mut self) -> io::Result<()> {
-        self.pin_failed = true;
+    pub(crate) fn register(&mut self, group: bool) -> io::Result<()> {
+        self.group = group;
         let leader = pid(self.pid()?)?;
-        match process::pidfd_open(leader, process::PidfdFlags::empty()) {
-            Ok(fd) => self.group = Some(fd),
-            Err(e) => {
-                // Roll back only while the child is still unreaped and pins
-                // its numeric identity. Never report proven group cleanup.
-                let _ = process::kill_process_group(leader, Signal::KILL);
-                return Err(e.into());
+        self.pin_failed = group;
+        let registration = process::pidfd_open(leader, process::PidfdFlags::empty())
+            .map_err(io::Error::from)
+            .and_then(|fd| {
+                // SAFETY: this registration owns the pidfd until deregistration.
+                unsafe { AsyncFd::register(fd) }
+            });
+        match registration {
+            Ok(fd) => {
+                self.wait = Some(fd);
+                self.pin_failed = false;
+                Ok(())
+            }
+            Err(err) => {
+                // Only while unreaped, the leader pins this group number.
+                if group {
+                    let _ = process::kill_process_group(leader, Signal::KILL);
+                }
+                let _ = self.child.kill();
+                Err(err)
             }
         }
-        self.pin_failed = false;
-        Ok(())
     }
+
     pub(crate) fn pid(&self) -> io::Result<u32> {
-        self.child.id().ok_or(io::ErrorKind::NotFound.into())
+        if self.reaped {
+            Err(io::ErrorKind::NotFound.into())
+        } else {
+            Ok(self.child.id())
+        }
     }
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+        let status = self.child.try_wait()?;
+        self.reaped = status.is_some();
+        Ok(status)
     }
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.child.wait().await
+        if let Some(status) = self.try_wait()? {
+            return Ok(status);
+        }
+        if self.wait.is_none() {
+            if self.pin_failed {
+                return Err(io::Error::other("unverified group"));
+            }
+            self.register(false)?;
+        }
+        let wait = self.wait.as_ref().unwrap();
+        loop {
+            let mut ready = wait.readable().await?;
+            if let Some(status) = self.child.try_wait()? {
+                self.reaped = true;
+                return Ok(status);
+            }
+            ready.clear_ready();
+        }
+    }
+    fn group_fd(&self) -> Option<&OwnedFd> {
+        self.wait
+            .as_ref()
+            .filter(|_| self.group)
+            .map(AsyncFd::get_ref)
     }
     pub(crate) fn population(&self) -> io::Result<Population> {
         if self.pin_failed {
             return Err(io::ErrorKind::Other.into());
         }
-        if let Some(fd) = &self.group {
-            if self.child.id().is_none() {
-                // Only after Tokio collected the root. Bound each reactor turn.
+        if let Some(fd) = self.group_fd() {
+            if self.reaped {
+                // Only after the owner collected the root. Bound each reactor turn.
                 for _ in 0..64 {
                     // SAFETY: no status pointer, only this guardian's children.
                     let reaped = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
@@ -149,23 +196,23 @@ impl Root {
             }
             return match group_signal(fd, 0) {
                 Ok(()) => Ok(Population::Populated),
-                Err(e) if e.raw_os_error() == Some(libc::ESRCH) && self.child.id().is_none() => {
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) && self.reaped => {
                     Ok(Population::Empty)
                 }
                 Err(e) => Err(e),
             };
         }
-        Ok(if self.child.id().is_some() {
+        Ok(if !self.reaped {
             Population::Populated
         } else {
             Population::Empty
         })
     }
     pub fn terminate(&self) -> io::Result<()> {
-        if let Some(fd) = &self.group {
+        if let Some(fd) = self.group_fd() {
             let result = group_signal(fd, libc::SIGKILL);
             // An unreaped leader may have moved out of its original group.
-            if self.child.id().is_some() {
+            if !self.reaped {
                 let _ = self.signal(Signal::KILL);
             }
             return match result {
@@ -176,7 +223,7 @@ impl Root {
         self.signal(Signal::KILL)
     }
     pub(crate) fn grace_signal(&self, stage: &str) -> io::Result<()> {
-        if let Some(fd) = &self.group {
+        if let Some(fd) = self.group_fd() {
             return group_signal(
                 fd,
                 match stage {
@@ -193,10 +240,19 @@ impl Root {
         })
     }
     fn signal(&self, signal: Signal) -> io::Result<()> {
-        // Tokio retains the unreaped child identity. Never signal after wait.
+        // The owner retains the unreaped child identity. Never signal after wait.
         let root = pid(self.pid()?)?;
         process::kill_process(root, signal)?;
         Ok(())
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.terminate();
+            let _ = self.child.try_wait();
+        }
     }
 }
 

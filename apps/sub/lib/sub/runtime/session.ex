@@ -364,6 +364,11 @@ defmodule Sub.Runtime.Session do
     s
   end
 
+  defp interpret(:release_rejected, s) do
+    :ok = Namespace.release_rejected(self())
+    s
+  end
+
   defp interpret(:release_unstarted, s) do
     :ok = Namespace.release_unstarted(self())
     s

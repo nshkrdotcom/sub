@@ -114,7 +114,7 @@ fn launch(spec: &Spec, stdio: [File; 3]) -> io::Result<Root> {
     #[cfg(windows)]
     let mut command = windows_spawn::Command::new(&spec.executable);
     #[cfg(target_os = "linux")]
-    let mut command = tokio::process::Command::new(&spec.executable);
+    let mut command = std::process::Command::new(&spec.executable);
     command
         .args(&spec.args)
         .current_dir(&spec.cwd)
@@ -130,8 +130,25 @@ fn launch(spec: &Spec, stdio: [File; 3]) -> io::Result<Root> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Acquisition {
+    #[default]
+    Refused,
+    Uncertain,
+    NoExecution,
+    Acquired,
+}
+
+impl Acquisition {
+    fn negative(self) -> bool {
+        matches!(self, Self::Refused | Self::NoExecution)
+    }
+}
+
 #[derive(Default)]
 struct Owner {
+    acquisition: Acquisition,
     #[cfg(test)]
     fenced_flush: Option<Duration>,
     #[cfg(test)]
@@ -251,13 +268,13 @@ impl Owner {
     // After entering native launch, an absent handle is NOT proof of no effect.
     // Keep the sealed reservation on ambiguous failure. Reconcile any root
     // we actually acquired through the original owner cleanup machinery.
-    fn independent_acquisition_failed(&mut self, launch_attempted: bool) -> io::Result<()> {
+    fn independent_acquisition_failed(&mut self) -> io::Result<()> {
         self.admitted_spec = None;
         self.acquisition_at = None;
         if self.reservation.is_some() {
             self.failure = Some((
                 "spawn_failed",
-                if launch_attempted {
+                if !self.acquisition.negative() {
                     "acquisition"
                 } else {
                     "no_root_acquired"
@@ -268,7 +285,7 @@ impl Owner {
             } else {
                 self.stop("spawn_error");
             }
-            if !launch_attempted {
+            if self.acquisition.negative() {
                 self.begin_settlement(Settlement::NeverStarted)?;
             }
         }
@@ -367,7 +384,10 @@ impl Owner {
             .as_ref()
             .ok_or_else(invalid)?
             .acquisition_entered();
-        self.independent_acquisition_failed(entered)
+        if entered && self.acquisition == Acquisition::Refused {
+            self.acquisition = Acquisition::Uncertain;
+        }
+        self.independent_acquisition_failed()
     }
     fn abort(&mut self) -> io::Result<()> {
         self.admitted_spec = None;
@@ -431,10 +451,7 @@ impl Owner {
             }
             reservation.enter_acquisition()?;
         }
-        let mut launch_attempted = false;
-        let result = self
-            .acquire_inner(&spec, &mut launch_attempted, prepare)
-            .await;
+        let result = self.acquire_inner(&spec, prepare).await;
         self.acquisition_at = None;
         if let Err(err) = &result
             && self.launch_error.is_none()
@@ -451,14 +468,13 @@ impl Owner {
         if result.is_err() && self.reservation.is_some() {
             // A recorded acquisition failure is a normal START outcome; a
             // failed reservation transition is fatal, not a peer disconnect.
-            return self.independent_acquisition_failed(launch_attempted);
+            return self.independent_acquisition_failed();
         }
         result
     }
     async fn acquire_inner(
         &mut self,
         spec: &Spec,
-        launch_attempted: &mut bool,
         prepare: impl AsyncFnOnce(&Spec) -> io::Result<(Pipes, [File; 3])>,
     ) -> io::Result<()> {
         let (pipes, stdio) = if let Some(at) = self.acquisition_at {
@@ -496,13 +512,17 @@ impl Owner {
             return Err(io::ErrorKind::TimedOut.into());
         }
         // Store custody before any fallible query, response or await.
-        *launch_attempted = true;
-        self.root = Some(launch(spec, stdio).inspect_err(|e| self.record_failure("launch", e))?);
+        self.acquisition = Acquisition::Uncertain;
+        // Both platform adapters return errors only before exec/create
+        // succeeds. Windows spawn_with commits infallibly after CreateProcessW.
+        // Linux registration is separate and always runs under owned custody.
+        let root = launch(spec, stdio).inspect_err(|e| {
+            self.acquisition = Acquisition::NoExecution;
+            self.record_failure("launch", e);
+        })?;
+        self.root = Some(root);
+        self.acquisition = Acquisition::Acquired;
         self.containment_requested = Some(spec.containment.clone());
-        #[cfg(target_os = "linux")]
-        if spec.containment == "group" {
-            self.root.as_mut().unwrap().pin_group()?;
-        }
         self.deadline = deadline;
         self.idle_duration = idle_duration;
         self.idle_at = idle_at;
@@ -510,6 +530,11 @@ impl Owner {
         self.started = Some((Instant::now(), wall_ms()));
         self.retention_ms = spec.retention_ms;
         self.pipes = Some(pipes);
+        #[cfg(target_os = "linux")]
+        self.root
+            .as_mut()
+            .unwrap()
+            .register(spec.containment == "group")?;
         self.pid = Some(self.root.as_ref().unwrap().pid()?);
         self.sequence += 1;
         Ok(())
@@ -766,14 +791,14 @@ fn exit_value(status: ExitStatus) -> Value {
 }
 fn start_reply(owner: &Owner, f: &Frame) -> io::Result<Bytes> {
     match owner.failure {
-        Some((code, reason)) if owner.launch_error.is_some() => packet(
+        Some((code, reason)) => packet(
             REPLY,
             f.request,
             f.epoch,
             json!({"status":"error","error":{"code":code,"stage":"start","retry":"never",
-                "detail":{"reason":reason,"launch":owner.launch_error}}}),
+                "detail":{"reason":reason,"launch":owner.launch_error,"outcome":owner.acquisition,
+                "operation":owner.intent.as_ref().map(|(op,_)|op)}}}),
         ),
-        Some((code, detail)) => f.reply_error(code, "start", detail),
         None => reply(f, owner.snapshot()),
     }
 }
@@ -1283,7 +1308,7 @@ where
             }
             owner.failure = Some((
                 "spawn_failed",
-                if owner.root.is_none() {
+                if owner.acquisition.negative() {
                     "no_root_acquired"
                 } else {
                     "acquisition"

@@ -1,7 +1,7 @@
 use rustix::process::{self, Pid, Signal, WaitOptions, waitpid};
+use std::process::Command;
 use std::{fs::File, io};
 use sub_native::linux::Root;
-use tokio::process::Command;
 
 pub(super) fn launch(mode: &str, stdio: [File; 3]) -> io::Result<Root> {
     let mut cmd = Command::new(super::image(mode)?);

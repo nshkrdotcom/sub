@@ -643,7 +643,7 @@ fn independent_claim_deadline_and_negative_retention() -> io::Result<()> {
 }
 
 #[test]
-fn independent_seal_and_failed_start_accounting() -> io::Result<()> {
+fn acquisition_evidence_seal_and_failed_start_accounting() -> io::Result<()> {
     isolated_namespace!();
     run(async {
         let value = spec("hold", Some(3000))?;
@@ -661,7 +661,8 @@ fn independent_seal_and_failed_start_accounting() -> io::Result<()> {
         // Inject failure at the exact known pre-effect branch. This is
         // not a claim to have forced OS allocator or pipe failure.
         let guard = f.hold_admission()?;
-        owner.independent_acquisition_failed(false)?;
+        assert_eq!(owner.acquisition, Acquisition::Refused);
+        owner.independent_acquisition_failed()?;
         assert!(owner.settlement.is_some());
         assert!(owner.root.is_none());
         let expiry = owner.expires;
@@ -692,8 +693,7 @@ fn independent_seal_and_failed_start_accounting() -> io::Result<()> {
         drop(owner);
         f.assert_state("sealed", false)?;
 
-        // Actual launch failure: no handle is returned. Conservatively keep
-        // sealed debt even for this deliberately missing executable.
+        // A missing executable is a positive platform refusal.
         let mut missing = value;
         let temporary = independent_fixture(&missing, 30_000)?;
         missing["executable"] = json!(temporary.missing_executable());
@@ -705,20 +705,21 @@ fn independent_seal_and_failed_start_accounting() -> io::Result<()> {
         assert!(owner.failure.is_some());
         assert!(owner.root.is_none());
         assert!(!owner.register(intent)?);
-        owner.abort()?; // cannot turn unknown launch into a negative receipt
-        f.assert_state("sealed", true)?;
+        assert_eq!(owner.acquisition, Acquisition::NoExecution);
+        owner.abort()?;
+        f.assert_state("never_started", true)?;
         assert!(matches!(
             step::<Pending<io::Result<Bytes>>, TestSink>(&mut owner, None).await?,
             Step::Expired
         ));
         drop(owner);
-        f.assert_state("sealed", false)?;
+        f.assert_state("never_started", false)?;
         Ok(())
     })
 }
 
 #[test]
-fn independent_failure_after_acquisition_settles_real_root() -> io::Result<()> {
+fn acquisition_evidence_failure_after_acquisition_settles_real_root() -> io::Result<()> {
     isolated_namespace!();
     run(async {
         let mut value = spec("hold", Some(5000))?;
@@ -734,7 +735,8 @@ fn independent_failure_after_acquisition_settles_real_root() -> io::Result<()> {
         assert!(owner.acquire().await.is_err());
         // Inject a publication failure after a real native root was acquired.
         // The ordinary shared cleanup/progress path must settle that root.
-        owner.independent_acquisition_failed(true)?;
+        assert_eq!(owner.acquisition, Acquisition::Acquired);
+        owner.independent_acquisition_failed()?;
         while owner.final_result.is_none() {
             detached(&mut owner).await?;
         }
@@ -757,7 +759,7 @@ fn independent_failure_after_acquisition_settles_real_root() -> io::Result<()> {
 }
 
 #[test]
-fn independent_admission_binds_actual_start_and_post_seal_expiry() -> io::Result<()> {
+fn acquisition_evidence_admission_and_post_seal_expiry() -> io::Result<()> {
     isolated_namespace!();
     run(async {
         let value = spec("hold", Some(3000))?;

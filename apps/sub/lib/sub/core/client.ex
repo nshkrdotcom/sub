@@ -639,13 +639,30 @@ defmodule Sub.Core.Client do
            :stale_attachment
          ], do: start_unknown(s), else: {:error, %{e | session_id: s.handle.id}}
 
-    safe_rejection? =
-      e.stage == :start and
-        (code == :unsupported_capability or code == :invalid_spec or
-           (code == :spawn_failed and e.detail["reason"] == "no_root_acquired"))
+    verified? =
+      case e do
+        %Error{
+          stage: :start,
+          retry: :never,
+          detail: %{"operation" => op, "outcome" => outcome, "reason" => reason}
+        } ->
+          op == hex(s.active.op_id) and
+            {code, reason, outcome} in [
+              {:unsupported_capability, "startup_profile", "refused"},
+              {:spawn_failed, "no_root_acquired", "refused"},
+              {:spawn_failed, "no_root_acquired", "no_execution"}
+            ]
 
-    effects = if safe_rejection?, do: [:release_unstarted], else: []
-    prepend(finish(%{s | spec: nil}, result, f), effects)
+        _ ->
+          false
+      end
+
+    effects = if verified?, do: [:release_rejected], else: []
+
+    prepend(
+      finish(%{s | spec: nil}, if(verified?, do: result, else: start_unknown(s)), f),
+      effects
+    )
   end
 
   defp continue(s, {:status, purpose}, {:ok, v, _}, f) do

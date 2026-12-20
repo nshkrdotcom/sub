@@ -105,7 +105,8 @@ defmodule Sub.Runtime.Namespace do
     do: GenServer.call(__MODULE__, {:reserve_independent, pid, config})
 
   def engage(pid), do: GenServer.call(__MODULE__, {:engage, pid})
-  def release_unstarted(pid), do: GenServer.call(__MODULE__, {:release_unstarted, pid})
+  def release_unstarted(pid), do: GenServer.call(__MODULE__, {:release, pid, :reserved})
+  def release_rejected(pid), do: GenServer.call(__MODULE__, {:release, pid, :engaged})
   def shrink(pid, bytes), do: GenServer.call(__MODULE__, {:shrink, pid, bytes})
   def release_terminal(pid), do: GenServer.call(__MODULE__, {:release_terminal, pid})
   @impl true
@@ -203,9 +204,9 @@ defmodule Sub.Runtime.Namespace do
     end
   end
 
-  def handle_call({:release_unstarted, pid}, _from, s) do
+  def handle_call({:release, pid, state}, _from, s) when state in [:reserved, :engaged] do
     case s.slots do
-      %{^pid => {ref, _, state}} when state in [:reserved, :engaged] ->
+      %{^pid => {ref, _, ^state}} ->
         Process.demonitor(ref, [:flush])
         {:reply, :ok, retire(s, pid)}
 

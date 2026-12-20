@@ -103,6 +103,7 @@ defmodule Sub.DirectTest do
                   } = detail
               }} = Sub.spawn(program, [], cwd: cwd)
 
+      assert detail["outcome"] == if(phase == "cwd", do: "refused", else: "no_execution")
       refute inspect(detail) =~ dir
     end
   end
