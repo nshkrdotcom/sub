@@ -12,7 +12,8 @@ defmodule SubPortConsumer do
     true = caps.vm_death_watch
     :none = caps.terminal
     {sort, newline, containment} = sort_command()
-    [^containment] = caps.containment_available
+    true = containment in caps.containment_available
+    scope = if :group in caps.containment_available, do: :group, else: containment
     false = Code.ensure_loaded?(SubNif)
 
     {:error, %{code: :invalid_spec}} = Sub.spawn(sort, [], lifetime: :independent)
@@ -24,8 +25,8 @@ defmodule SubPortConsumer do
     File.write!(path, input, [:exclusive])
 
     try do
-      {:ok, handle} = Sub.spawn(sort, [path])
-      :ok = finish!(handle, containment)
+      {:ok, handle} = Sub.spawn(sort, [path], containment: scope)
+      :ok = finish!(handle, scope)
     after
       File.rm!(path)
     end
