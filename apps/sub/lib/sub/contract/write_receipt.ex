@@ -33,12 +33,32 @@ defmodule Sub.Contract.WriteReceipt do
     _ -> :error
   end
 
-  def advances?(nil, _), do: true
+  # One native writer. Seeing a later accepted interval proves every earlier
+  # interval completed. Only the highest receipt can still be pending.
+  def observe(nil, next), do: {:ok, next}
 
-  def advances?(prev, next),
-    do:
-      prev.input_offset == next.input_offset and prev.accepted_bytes == next.accepted_bytes and
-        prev.written_bytes <= next.written_bytes
+  def observe(%{op_id: id} = prev, %{op_id: id} = next) do
+    if prev == next or
+         (prev.state == :accepted and prev.input_offset == next.input_offset and
+            prev.accepted_bytes == next.accepted_bytes and
+            prev.written_bytes <= next.written_bytes),
+       do: {:ok, next},
+       else: :error
+  end
+
+  def observe(prev, next) do
+    cond do
+      next.input_offset + next.accepted_bytes <= prev.input_offset and next.state == :written ->
+        {:ok, prev}
+
+      prev.input_offset + prev.accepted_bytes <= next.input_offset and
+          prev.state in [:written, :accepted] ->
+        {:ok, next}
+
+      true ->
+        :error
+    end
+  end
 
   defp progress("accepted", false, false), do: :accepted
   defp progress("written", true, false), do: :written

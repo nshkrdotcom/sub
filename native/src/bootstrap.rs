@@ -544,7 +544,19 @@ impl Namespace {
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(test)]
+        tests::interrupt(if state.maintenance {
+            "stage fence"
+        } else {
+            "stage clear"
+        });
         fs::rename(next, self.root.join("generation"))?;
+        #[cfg(test)]
+        tests::interrupt(if state.maintenance {
+            "publish fence"
+        } else {
+            "publish clear"
+        });
         platform::sync_directory(&self.root)
     }
     fn generation(&self) -> io::Result<String> {
@@ -727,14 +739,20 @@ impl Namespace {
                     }
                     drop(file);
                     fs::remove_file(&life)?;
+                    #[cfg(test)]
+                    tests::interrupt("life");
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
             if has_record {
                 fs::remove_file(dir.join("record"))?;
+                #[cfg(test)]
+                tests::interrupt("record");
             }
             fs::remove_dir(&dir)?;
+            #[cfg(test)]
+            tests::interrupt("directory");
         }
         platform::sync_directory(&self.root)?;
         state.retiring = None;

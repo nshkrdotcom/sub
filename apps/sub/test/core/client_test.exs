@@ -424,7 +424,22 @@ defmodule Sub.ClientTest do
       assert id == @handle.id
     end
 
-    {_, [{:finish, :call, {:ok, %{state: :accepted}}}]} =
+    {pending, [{:finish, :call, {:ok, %{state: :accepted}}}]} =
       reply(connected(), {:op_status, @op_id}, r)
+
+    {terminal, _} = reply(pending, {:op_status, @op_id}, %{r | "state" => "partial"})
+
+    for {prior, bad} <- [
+          {terminal, r},
+          {pending, %{r | "written_bytes" => 0}},
+          {pending, %{r | "accepted_bytes" => 3}}
+        ] do
+      {_,
+       [
+         {:close, 1},
+         {:finish, :call, {:error, %Error{code: :protocol_mismatch, operation_id: @op_id}}}
+       ]} =
+        reply(prior, {:op_status, @op_id}, bad)
+    end
   end
 end

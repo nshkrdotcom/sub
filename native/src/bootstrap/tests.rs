@@ -9,7 +9,6 @@ use std::sync::{
 // Linux flock rights survive fork until exec even for CLOEXEC descriptors.
 // Give each namespace test its own process, just like a real owner. Other
 // tests can fork concurrently without ever inheriting this test's locks.
-#[cfg(target_os = "linux")]
 #[path = "../../examples/support/child.rs"]
 mod child;
 
@@ -997,5 +996,73 @@ fn foundation_turnover_rejects_missing_or_changed_survivor() -> io::Result<()> {
     assert!(f.namespace.generation().is_err());
     fs::remove_file(dir.join("record"))?;
     assert!(f.namespace.generation().is_err());
+    Ok(())
+}
+
+// Armed only in the one libtest subprocess doing maintenance. Exit the
+// process while it owns the structural guard, bypassing all Rust drops.
+static INTERRUPTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+pub(super) fn interrupt(point: &str) {
+    if INTERRUPTION.get().is_some_and(|p| p == point) {
+        std::process::exit(86);
+    }
+}
+
+#[test]
+fn foundation_turnover_process_interruption() -> io::Result<()> {
+    const POINT: &str = "SUB_TEST_TURNOVER_POINT";
+    const DIR: &str = "SUB_TEST_TURNOVER_DIR";
+    if let Ok(point) = std::env::var(POINT) {
+        let path = PathBuf::from(std::env::var_os(DIR).unwrap());
+        let ns = Namespace::open(&path, &"aa".repeat(16), &"dd".repeat(32))?;
+        INTERRUPTION.set(point).unwrap();
+        ns.generation()?;
+        panic!("maintenance returned before interruption");
+    }
+    isolated_namespace!();
+    let f = fixture()?;
+    let mut owner = f.reserve_and_claim()?;
+    assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Sealed);
+    for i in 0..MAX_RECORDS - 1 {
+        terminal_record(&f, i)?;
+    }
+    let thread = std::thread::current();
+    let name = thread.name().unwrap();
+    for point in [
+        "stage fence",
+        "publish fence",
+        "life",
+        "record",
+        "directory",
+        "stage clear",
+        "publish clear",
+    ] {
+        let output = child::run(
+            std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", name])
+                .env(POINT, point)
+                .env(DIR, &f.namespace.root)
+                .stdin(std::process::Stdio::null()),
+            Duration::from_secs(30),
+        )?;
+        assert_eq!(
+            output.status.code(),
+            Some(86),
+            "{point}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        f.assert_state("sealed", true)?;
+        assert!(f.namespace.reserve(&f.anchor, &[0; 32], &[1; 32]).is_err());
+    }
+    assert_eq!(
+        f.namespace.generation()?,
+        next_generation(&f.anchor.ids[2])?
+    );
+    let c = f.namespace.capacity()?;
+    assert_eq!(
+        (c.records, c.resident, c.locked, c.bytes),
+        (1, 1, 1, f.anchor.bytes)
+    );
+    assert!(owner.settled()?);
     Ok(())
 }

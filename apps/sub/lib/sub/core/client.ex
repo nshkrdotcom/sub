@@ -31,6 +31,7 @@ defmodule Sub.Core.Client do
       owner_action: nil,
       connection: nil,
       snapshot: nil,
+      latest_write: nil,
       queue: [],
       waiting: %{},
       active: nil,
@@ -698,22 +699,27 @@ defmodule Sub.Core.Client do
         )
 
       _ ->
-        finish(s, error(:protocol_mismatch, :write), f)
+        invalid_write(s, op, f)
     end
   end
 
   defp continue(s, {:write_result, op, offset, length}, {:ok, value, _}, f) do
-    case WriteReceipt.decode(value, op) do
-      {:ok, %{input_offset: ^offset, accepted_bytes: ^length}} = result -> finish(s, result, f)
+    with {:ok, %{input_offset: ^offset, accepted_bytes: ^length} = receipt} <-
+           WriteReceipt.decode(value, op),
+         {:ok, latest} <- WriteReceipt.observe(s.latest_write, receipt) do
+      finish(%{s | latest_write: latest}, {:ok, receipt}, f)
+    else
       _ -> invalid_write(s, op, f)
     end
   end
 
   defp continue(s, {:write_status, op, mode}, {:ok, value, _}, f) do
     with {:ok, receipt} <- WriteReceipt.decode(value, op),
-         true <- WriteReceipt.advances?(s.active[:progress], receipt) do
+         {:ok, latest} <- WriteReceipt.observe(s.latest_write, receipt) do
+      s = %{s | latest_write: latest}
+
       if mode == :wait and receipt.state == :accepted do
-        park(%{s | active: Map.put(s.active, :progress, receipt)}, f)
+        park(s, f)
       else
         finish(s, {:ok, struct!(WriteStatus, Map.from_struct(receipt))}, f)
       end
@@ -722,6 +728,7 @@ defmodule Sub.Core.Client do
     end
   end
 
+  defp continue(s, {:write_offset, op, _, _}, {:error, e}, f), do: write_error(s, e, op, f)
   defp continue(s, {:write_result, op, _, _}, {:error, e}, f), do: write_error(s, e, op, f)
   defp continue(s, {:write_status, op, _}, {:error, e}, f), do: write_error(s, e, op, f)
 
