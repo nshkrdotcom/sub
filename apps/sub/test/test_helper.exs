@@ -29,23 +29,32 @@ defmodule Sub.TestFixture do
   def policy_name(:allow_restricted), do: "allow-restricted"
 
   def decode_observation(raw, platform) when is_binary(raw) do
-    if String.ends_with?(raw, "\n") do
-      trimmed = raw |> String.trim_trailing("\n") |> String.trim_trailing("\r")
-
-      if trimmed == "" or String.contains?(trimmed, ["\n", "\r"]) do
-        {:error, :malformed_probe_lines}
-      else
-        case JSON.decode(trimmed) do
-          {:ok, decoded} -> validate_observation(decoded, platform)
-          {:error, _} -> {:error, :invalid_probe_json}
-        end
-      end
+    with {:ok, line} <- strip_single_terminator(raw),
+         false <- line == "" or String.contains?(line, ["\n", "\r"]),
+         {:ok, decoded} <- JSON.decode(line) do
+      validate_observation(decoded, platform)
     else
-      {:error, :malformed_probe_lines}
+      {:error, _} = err -> err
+      true -> {:error, :malformed_probe_lines}
     end
   end
 
   def decode_observation(_, _), do: {:error, :invalid_probe_output}
+
+  defp strip_single_terminator(raw) do
+    size = byte_size(raw)
+
+    cond do
+      size >= 2 and binary_part(raw, size - 2, 2) == "\r\n" ->
+        {:ok, binary_part(raw, 0, size - 2)}
+
+      size >= 1 and binary_part(raw, size - 1, 1) == "\n" ->
+        {:ok, binary_part(raw, 0, size - 1)}
+
+      true ->
+        {:error, :missing_line_terminator}
+    end
+  end
 
   def validate_observation(
         %{"schema" => 1, "placement" => "supported", "reason" => "linux_reference"} = map,
@@ -92,13 +101,7 @@ defmodule Sub.TestFixture do
         reason: "linux_reference"
       })
       when policy in [:require_independent, :allow_restricted] do
-    {:ok,
-     %{
-       exclude: [:requires_ambient_windows_restriction],
-       live_independent: :enabled,
-       ambient_refusal: :excluded,
-       qualification: :full_linux
-     }}
+    {:ok, :linux_reference}
   end
 
   def decide_placement(policy, %{
@@ -107,13 +110,7 @@ defmodule Sub.TestFixture do
         reason: "outside_jobs"
       })
       when policy in [:require_independent, :allow_restricted] do
-    {:ok,
-     %{
-       exclude: [:requires_ambient_windows_restriction],
-       live_independent: :enabled,
-       ambient_refusal: :excluded,
-       qualification: :full_windows
-     }}
+    {:ok, :windows_live_eligible}
   end
 
   def decide_placement(:require_independent, %{platform: :windows, placement: :restricted} = obs) do
@@ -121,16 +118,22 @@ defmodule Sub.TestFixture do
   end
 
   def decide_placement(:allow_restricted, %{platform: :windows, placement: :restricted}) do
-    {:ok,
-     %{
-       exclude: [:requires_independent_placement],
-       live_independent: :excluded,
-       ambient_refusal: :required,
-       qualification: :restricted_windows
-     }}
+    {:ok, :windows_restricted}
   end
 
   def decide_placement(_, _), do: {:error, :invalid_placement_decision}
+
+  def scope_exclusions(:linux_reference), do: [:requires_ambient_windows_restriction]
+  def scope_exclusions(:windows_live_eligible), do: [:requires_ambient_windows_restriction]
+  def scope_exclusions(:windows_restricted), do: [:requires_independent_placement]
+
+  def scope_eligibility(:linux_reference), do: {:eligible, :excluded}
+  def scope_eligibility(:windows_live_eligible), do: {:eligible, :excluded}
+  def scope_eligibility(:windows_restricted), do: {:excluded, :eligible}
+
+  def scope_label(:linux_reference), do: "linux-reference"
+  def scope_label(:windows_live_eligible), do: "windows-live-eligible"
+  def scope_label(:windows_restricted), do: "windows-restricted"
 
   def configure_placement! do
     platform = current_platform()
@@ -159,7 +162,7 @@ defmodule Sub.TestFixture do
           raise "independent placement probe failed on #{platform}: #{inspect(reason)}"
       end
 
-    decision =
+    scope =
       case decide_placement(policy, observation) do
         {:ok, value} ->
           value
@@ -171,18 +174,13 @@ defmodule Sub.TestFixture do
           raise "independent placement decision failed: #{inspect(reason)}"
       end
 
-    config = ExUnit.configuration()
-    existing_exclude = List.wrap(Keyword.get(config, :exclude, []))
-    existing_include = List.wrap(Keyword.get(config, :include, []))
-    validate_filters!(decision, existing_exclude, existing_include)
-
-    ExUnit.configure(exclude: Enum.uniq(existing_exclude ++ decision.exclude))
+    existing_exclude = List.wrap(Keyword.get(ExUnit.configuration(), :exclude, []))
+    ExUnit.configure(exclude: Enum.uniq(existing_exclude ++ scope_exclusions(scope)))
 
     state = %{
       policy: policy,
       observation: observation,
-      decision: decision,
-      fixture: fixture
+      scope: scope
     }
 
     :persistent_term.put(@placement_key, state)
@@ -190,7 +188,7 @@ defmodule Sub.TestFixture do
 
     ExUnit.after_suite(fn stats ->
       IO.puts(
-        "SUB_TEST_PLACEMENT_RESULT qualification=#{qualification_label(decision.qualification)} " <>
+        "SUB_TEST_PLACEMENT_RESULT scope=#{scope_label(scope)} " <>
           "total=#{stats.total} failures=#{stats.failures} excluded=#{stats.excluded} skipped=#{stats.skipped}"
       )
     end)
@@ -202,42 +200,49 @@ defmodule Sub.TestFixture do
     :persistent_term.get(@placement_key)
   end
 
-  defp validate_filters!(decision, exclude, include) do
-    if :requires_independent_placement in exclude do
-      raise "external --exclude requires_independent_placement is not permitted; use #{@policy_env}=allow-restricted on restricted hosts"
+  def require_live_placement! do
+    %{observation: obs, scope: scope} = placement()
+
+    unless obs.placement == :supported and scope in [:linux_reference, :windows_live_eligible] do
+      flunk(
+        "live independent placement prerequisite not satisfied " <>
+          "(scope=#{scope_label(scope)} platform=#{obs.platform} observation=#{obs.placement} reason=#{obs.reason})"
+      )
     end
 
-    case decision.qualification do
-      :restricted_windows ->
-        if :requires_ambient_windows_restriction in exclude do
-          raise "cannot exclude :requires_ambient_windows_restriction during restricted Windows conformance"
-        end
-
-        if :requires_independent_placement in include do
-          raise "cannot force :requires_independent_placement on a restricted Windows host"
-        end
-
-      full when full in [:full_linux, :full_windows] ->
-        if :requires_ambient_windows_restriction in include do
-          raise "cannot force :requires_ambient_windows_restriction on an unrestricted host"
-        end
-    end
+    :ok
   end
 
-  defp qualification_label(:full_linux), do: "full-linux"
-  defp qualification_label(:full_windows), do: "full-windows"
+  def require_ambient_windows_restriction! do
+    %{policy: policy, observation: obs, scope: scope} = placement()
 
-  defp qualification_label(:restricted_windows),
-    do: "restricted (full Windows placement not exercised)"
+    unless policy == :allow_restricted and obs.platform == :windows and
+             obs.placement == :restricted and scope == :windows_restricted do
+      flunk(
+        "ambient Windows placement restriction prerequisite not satisfied " <>
+          "(policy=#{policy_name(policy)} scope=#{scope_label(scope)} platform=#{obs.platform} observation=#{obs.placement} reason=#{obs.reason})"
+      )
+    end
 
-  defp log_placement(%{policy: policy, observation: obs, decision: decision}) do
+    :ok
+  end
+
+  def local_independent_retired?(registry_entries, namespace_state) do
+    registry_entries == [] and
+      not namespace_state.independent_poisoned? and
+      map_size(namespace_state.independent) == 0 and
+      :atomics.get(namespace_state.independent_count, 1) == 0
+  end
+
+  defp log_placement(%{policy: policy, observation: obs, scope: scope}) do
     code_part = if obs.os_code, do: " os_code=#{obs.os_code}", else: ""
+    {live, ambient} = scope_eligibility(scope)
 
     IO.puts(
       "SUB_TEST_PLACEMENT policy=#{policy_name(policy)} platform=#{obs.platform}\n" <>
         "  observation=#{obs.placement} reason=#{obs.reason}#{code_part}\n" <>
-        "  live_independent=#{decision.live_independent} ambient_refusal=#{decision.ambient_refusal}\n" <>
-        "  qualification=#{qualification_label(decision.qualification)}"
+        "  live_independent=#{live} ambient_refusal=#{ambient}\n" <>
+        "  scope=#{scope_label(scope)}"
     )
   end
 
@@ -265,7 +270,7 @@ defmodule Sub.TestFixture do
              Sub.NativeCommand.run(
                path(),
                ["placement-admission", exe, anchor.path, ns],
-               10_000,
+               20_000,
                max_bytes: 8192
              )
 

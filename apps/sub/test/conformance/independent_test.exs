@@ -228,6 +228,10 @@ defmodule Sub.IndependentMutationTest do
   use ExUnit.Case, async: false
   @moduletag :requires_independent_placement
 
+  setup do
+    Sub.TestFixture.require_live_placement!()
+  end
+
   @app Path.expand("../..", __DIR__)
   @fixture Path.join(@app, "test_fixtures/mutation_recovery.exs")
 

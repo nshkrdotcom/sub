@@ -54,25 +54,62 @@ impl Policy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Observation {
-    placement: &'static str,
-    reason: &'static str,
-    os_code: Option<i32>,
+enum Observation {
+    #[cfg(target_os = "linux")]
+    LinuxReference,
+    #[cfg(windows)]
+    OutsideJobs,
+    #[cfg(windows)]
+    BreakawayDenied,
+    #[cfg(windows)]
+    ResidualJob,
 }
 
 impl Observation {
+    fn placement(self) -> &'static str {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::LinuxReference => "supported",
+            #[cfg(windows)]
+            Self::OutsideJobs => "supported",
+            #[cfg(windows)]
+            Self::BreakawayDenied | Self::ResidualJob => "restricted",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::LinuxReference => "linux_reference",
+            #[cfg(windows)]
+            Self::OutsideJobs => "outside_jobs",
+            #[cfg(windows)]
+            Self::BreakawayDenied => "breakaway_denied",
+            #[cfg(windows)]
+            Self::ResidualJob => "residual_job",
+        }
+    }
+
+    fn os_code(self) -> Option<i32> {
+        match self {
+            #[cfg(windows)]
+            Self::BreakawayDenied => Some(5),
+            _ => None,
+        }
+    }
+
     fn json(self) -> Value {
-        match self.os_code {
+        match self.os_code() {
             Some(code) => json!({
                 "schema": 1,
-                "placement": self.placement,
-                "reason": self.reason,
+                "placement": self.placement(),
+                "reason": self.reason(),
                 "os_code": code,
             }),
             None => json!({
                 "schema": 1,
-                "placement": self.placement,
-                "reason": self.reason,
+                "placement": self.placement(),
+                "reason": self.reason(),
             }),
         }
     }
@@ -113,11 +150,7 @@ fn receipt_line(value: &Value, await_receipt: bool) -> io::Result<()> {
 fn classify() -> io::Result<Observation> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Observation {
-            placement: "supported",
-            reason: "linux_reference",
-            os_code: None,
-        })
+        Ok(Observation::LinuxReference)
     }
     #[cfg(windows)]
     {
@@ -128,6 +161,96 @@ fn classify() -> io::Result<Observation> {
 pub(super) fn probe(await_receipt: bool) -> io::Result<()> {
     let obs = classify()?;
     receipt_line(&obs.json(), await_receipt)
+}
+
+const RELAY_CHILD_TIMEOUT: Duration = Duration::from_secs(3);
+const RELAY_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_MAX_BYTES: usize = 8192;
+
+fn spawn_pipe_reader(
+    pipe: impl Read + Send + 'static,
+    max_bytes: usize,
+) -> io::Result<std::sync::mpsc::Receiver<io::Result<Vec<u8>>>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        let mut buf = Vec::new();
+        let res = pipe
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut buf)
+            .map(|_| buf);
+        let _ = tx.send(res);
+    })?;
+    Ok(rx)
+}
+
+fn terminate_owned_child(child: &mut Child) -> io::Result<()> {
+    let _ = child.kill();
+    let until = Instant::now() + RELAY_ROLLBACK_TIMEOUT;
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            return Err(io::Error::other(
+                "admission child termination rollback unconfirmed",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn invoke_bounded_json(
+    exe: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+) -> io::Result<Value> {
+    let mut child = command(exe)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let out_rx = spawn_pipe_reader(child.stdout.take().expect("piped stdout"), max_bytes)?;
+    let err_rx = spawn_pipe_reader(child.stderr.take().expect("piped stderr"), max_bytes)?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            terminate_owned_child(&mut child)?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "bounded admission child timed out",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = out_rx.recv_timeout(Duration::from_secs(2)).map_err(|_| {
+        io::Error::new(io::ErrorKind::TimedOut, "admission stdout drain timed out")
+    })??;
+    let stderr = err_rx.recv_timeout(Duration::from_secs(2)).map_err(|_| {
+        io::Error::new(io::ErrorKind::TimedOut, "admission stderr drain timed out")
+    })??;
+    if stdout.len() > max_bytes || stderr.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "admission child output exceeded bound",
+        ));
+    }
+    if !status.success() {
+        let diag = String::from_utf8_lossy(&stderr);
+        let snippet: String = diag.chars().take(256).collect();
+        return Err(io::Error::other(format!(
+            "admission helper exited {status}: {snippet}"
+        )));
+    }
+    serde_json::from_slice(&stdout).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid admission helper JSON output",
+        )
+    })
 }
 
 pub(super) fn admission_relay(
@@ -147,7 +270,12 @@ pub(super) fn admission_relay(
             "invalid placement-admission arguments",
         ));
     }
-    let report = checked(invoke(helper, &["independent-admission", ns_path, ns])?)?;
+    let report = invoke_bounded_json(
+        helper,
+        &["independent-admission", ns_path, ns],
+        RELAY_CHILD_TIMEOUT,
+        RELAY_MAX_BYTES,
+    )?;
     if report["schema"] != 1 || !report["limits"].is_object() || !report["capacity"].is_object() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -251,6 +379,7 @@ pub(super) fn controller(helper: &str, root: &str) -> io::Result<()> {
     let mut go = [0];
     io::stdin().read_exact(&mut go)?;
     assert_eq!(go, [1]);
+    let controller_probe = classify()?.json();
     let root = Path::new(root);
     let ns = namespace(root);
     let ns = text(&ns)?;
@@ -299,8 +428,13 @@ pub(super) fn controller(helper: &str, root: &str) -> io::Result<()> {
         json!({"error": String::from_utf8_lossy(&prepared.stderr), "exit": prepared.status.code()})
     };
     let observation = checked(invoke(helper, &["independent-inspect", ns, NS, SID])?)?;
-    let report = json!({"generation": generation, "success": success, "receipt": receipt,
-        "observation": observation});
+    let report = json!({
+        "probe": controller_probe,
+        "generation": generation,
+        "success": success,
+        "receipt": receipt,
+        "observation": observation
+    });
     // Publish only after the helper has exited and the real record is read.
     fs::write(
         root.join("report.tmp"),
@@ -322,41 +456,36 @@ pub(super) fn run(helper: &str, root: &str) -> io::Result<()> {
     println!(
         "PLACEMENT policy={} observation={} reason={} os_code={:?}",
         policy.as_str(),
-        obs.placement,
-        obs.reason,
-        obs.os_code
+        obs.placement(),
+        obs.reason(),
+        obs.os_code()
     );
-    let root = Path::new(root);
-    super::private_root::create_test_root(root, true)?;
-    let root = root.canonicalize()?;
-    println!("PLACEMENT fixture root {}", root.display());
-    let digest = format!("{:x}", Sha256::digest(fs::read(helper)?));
     #[cfg(windows)]
-    let modes = match (obs.placement, policy) {
-        ("supported", _) => ["allowed", "restrictive", "mixed"],
-        ("restricted", Policy::AllowRestricted) => {
+    let modes = match (obs, policy) {
+        (Observation::OutsideJobs, _) => ["allowed", "restrictive", "mixed"],
+        (Observation::BreakawayDenied | Observation::ResidualJob, Policy::AllowRestricted) => {
             println!(
                 "PLACEMENT allow-restricted: replacing allowed survival trial with ambient residual_job refusal"
             );
             ["ambient", "restrictive", "mixed"]
         }
-        ("restricted", Policy::RequireIndependent) => {
+        (Observation::BreakawayDenied | Observation::ResidualJob, Policy::RequireIndependent) => {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "Windows independent placement is restricted ({}) under {POLICY_ENV}=require-independent",
-                    obs.reason
+                    obs.reason()
                 ),
             ));
-        }
-        (other, _) => {
-            return Err(io::Error::other(format!(
-                "unexpected placement observation: {other}"
-            )));
         }
     };
     #[cfg(target_os = "linux")]
     let modes = ["detached"];
+    let root = Path::new(root);
+    super::private_root::create_test_root(root, true)?;
+    let root = root.canonicalize()?;
+    println!("PLACEMENT fixture root {}", root.display());
+    let digest = format!("{:x}", Sha256::digest(fs::read(helper)?));
     for wave in 0..2 {
         for mode in modes {
             let case = root.join(format!("{wave}-{}", &mode[..1]));
@@ -409,6 +538,19 @@ fn trial(helper: &str, root: &Path, mode: &str, digest: &str) -> io::Result<()> 
         thread::sleep(Duration::from_millis(20));
     }
     let report: Value = serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)?;
+    #[cfg(target_os = "linux")]
+    let expected_probe = Observation::LinuxReference.json();
+    #[cfg(windows)]
+    let expected_probe = match mode {
+        "allowed" => Observation::OutsideJobs.json(),
+        "restrictive" => Observation::BreakawayDenied.json(),
+        "mixed" | "ambient" => Observation::ResidualJob.json(),
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    assert_eq!(
+        report["probe"], expected_probe,
+        "{mode} controller classifier mismatch"
+    );
     assert_eq!(report["generation"]["artifact"], digest);
     let obs = &report["observation"];
     let record = &obs["record"];
@@ -437,7 +579,9 @@ fn trial(helper: &str, root: &Path, mode: &str, digest: &str) -> io::Result<()> 
             );
         }
         assert_eq!(record["phase"], "reserved");
-        assert!(record["owner"].is_null() && record["endpoint"].is_null());
+        let fields = record.as_object().expect("record object");
+        assert_eq!(fields.get("owner"), Some(&Value::Null));
+        assert_eq!(fields.get("endpoint"), Some(&Value::Null));
         assert_eq!(obs["lifetime_locked"], false);
         let ns = namespace(root);
         let census = checked(invoke(helper, &["independent-admission", text(&ns)?, NS])?)?;
@@ -626,17 +770,9 @@ mod win {
             Ok(suspended) => {
                 let child_in_job = stop_suspended(suspended)?;
                 if !child_in_job {
-                    Ok(Observation {
-                        placement: "supported",
-                        reason: "outside_jobs",
-                        os_code: None,
-                    })
+                    Ok(Observation::OutsideJobs)
                 } else if parent_in_job {
-                    Ok(Observation {
-                        placement: "restricted",
-                        reason: "residual_job",
-                        os_code: None,
-                    })
+                    Ok(Observation::ResidualJob)
                 } else {
                     Err(io::Error::other(
                         "probe child retained Job membership despite outside-Job parent",
@@ -655,11 +791,7 @@ mod win {
                         "control launch outside Jobs contradicts breakaway access denial",
                     ));
                 }
-                Ok(Observation {
-                    placement: "restricted",
-                    reason: "breakaway_denied",
-                    os_code: Some(ERROR_ACCESS_DENIED as i32),
-                })
+                Ok(Observation::BreakawayDenied)
             }
             Err(e) => Err(e),
         }

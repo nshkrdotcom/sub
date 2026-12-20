@@ -13,30 +13,40 @@ use std::{
     time::Duration,
 };
 fn main() -> io::Result<()> {
-    let raw_args: Vec<_> = env::args().skip(1).collect();
-    if raw_args.as_slice() == ["noop"] {
-        return Ok(());
-    }
-    let await_receipt = raw_args.last().is_some_and(|arg| arg == "--await-receipt");
-    let stripped = if await_receipt {
-        &raw_args[..raw_args.len() - 1]
-    } else {
-        raw_args.as_slice()
-    };
-    match stripped {
-        [mode] if mode == "independent-placement" => return placement::probe(await_receipt),
-        [mode, helper, ns_path, ns] if mode == "placement-admission" => {
-            return placement::admission_relay(helper, ns_path, ns, await_receipt);
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.as_slice() {
+        [mode] if mode == "noop" => return Ok(()),
+        [mode] if mode == "independent-placement" => return placement::probe(false),
+        [mode, flag] if mode == "independent-placement" && flag == "--await-receipt" => {
+            return placement::probe(true);
         }
-        _ if await_receipt => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported fixture receipt command",
-            ));
+        [mode, helper, ns_path, ns] if mode == "placement-admission" => {
+            return placement::admission_relay(helper, ns_path, ns, false);
+        }
+        [mode, helper, ns_path, ns, flag]
+            if mode == "placement-admission" && flag == "--await-receipt" =>
+        {
+            return placement::admission_relay(helper, ns_path, ns, true);
+        }
+        [mode, path, _ns] if mode == "independent-admission" => {
+            return match std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+            {
+                Some("fault-oversize") => {
+                    io::stdout().write_all(&vec![b'x'; 16_384])?;
+                    io::stdout().flush()
+                }
+                Some("fault-stall") => {
+                    std::thread::sleep(Duration::from_secs(10));
+                    Ok(())
+                }
+                Some("fault-malformed") => writeln!(io::stdout(), "{{\"schema\":2}}"),
+                _ => Err(io::ErrorKind::InvalidInput.into()),
+            };
         }
         _ => (),
     }
-    let args = raw_args;
     if let [mode, path] = args.as_slice()
         && mode == "private-dir"
     {

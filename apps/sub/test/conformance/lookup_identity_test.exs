@@ -6,6 +6,11 @@ defmodule Sub.LookupIdentityTest do
 
   @registry Sub.Runtime.Registry
 
+  setup context do
+    if context[:requires_independent_placement], do: Sub.TestFixture.require_live_placement!()
+    :ok
+  end
+
   test "private-only registration is never publicly discoverable" do
     id = fresh()
     h = handle(fresh(), id)

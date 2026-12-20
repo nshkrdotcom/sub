@@ -8,6 +8,11 @@ defmodule Sub.ArtifactBoundaryTest do
   @windows match?({:win32, _}, :os.type())
   @suffix if(@windows, do: ".exe", else: "")
 
+  setup context do
+    if context[:requires_independent_placement], do: Sub.TestFixture.require_live_placement!()
+    :ok
+  end
+
   test "current manifest identity and bounded regular-file reads" do
     {manifest, original, current} = installed()
     assert {:ok, %{path: path, sha256: digest}} = Artifacts.verified()

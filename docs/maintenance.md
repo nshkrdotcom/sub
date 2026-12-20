@@ -91,13 +91,19 @@ The independent profile remains private.
 
 Native placement and ExUnit conformance enforce `SUB_TEST_PLACEMENT_POLICY`.
 The default `require-independent` requires an execution host that allows
-independent-owner placement outside enclosing Windows Jobs and runs the full
-live-independent suite. Hosted Windows CI sets `allow-restricted`, which
-permits only a positively probed ambient Windows Job restriction: it runs all
-direct, pure, pre-reservation and restricted-placement refusal assertions while
-excluding live-independent survival cases. Probe, setup or cleanup errors fail
-under both policies. Hosted restricted Windows conformance is not a substitute
-for full signed native Windows qualification on an unrestricted reference host.
+independent-owner placement outside enclosing Windows Jobs and makes the live
+independent suite eligible (`scope=windows-live-eligible` or
+`scope=linux-reference`). Hosted Windows CI sets `allow-restricted`, which
+permits only a positively probed ambient Windows Job restriction
+(`scope=windows-restricted`): it runs direct, pure, pre-reservation and
+restricted-placement refusal assertions while excluding live-independent
+survival cases. Probe, setup or cleanup errors fail under both policies, and
+forcing a live-tagged case onto a restricted host fails its setup prerequisite
+before creating a reservation. Placement scope lines report host eligibility,
+not completed qualification: targeted or filtered runs never establish full
+coverage. Full Windows qualification requires the unfiltered native trials,
+unfiltered `mix test --warnings-as-errors`, and signed consumer/release checks
+under `require-independent` on an unrestricted Windows reference host.
 Diagnostic logs report placement scope without exposing credentials or private
 namespace contents.
 
