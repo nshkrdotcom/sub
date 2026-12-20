@@ -32,7 +32,7 @@ defmodule Sub.Transport.Artifacts do
   # Return the selected path and its digest from the same bounded verification.
   def verified do
     started = System.monotonic_time()
-    result = verified_executable()
+    result = verified_executable(:code.priv_dir(:sub))
 
     outcome =
       case result do
@@ -55,10 +55,36 @@ defmodule Sub.Transport.Artifacts do
     result
   end
 
-  defp verified_executable do
+  # Only installation configuration can select a second build. The anchor
+  # supplies no executable path. Both builds use this exact contract.
+  def for_namespace(<<_::128>> = namespace) do
+    case Application.get_env(:sub, :independent_build) do
+      nil ->
+        verified()
+
+      %{namespaces: ids, priv: dir, sha256: hash, protocol: {1, 0}, generation: 2, record: 3}
+      when is_list(ids) and is_binary(dir) and is_binary(hash) ->
+        if namespace in ids do
+          with :absolute <- Path.type(dir),
+               {:ok, %{sha256: ^hash}} = result <- verified_executable(dir) do
+            result
+          else
+            {:error, _} = error -> error
+            _ -> integrity(:namespace_binding)
+          end
+        else
+          verified()
+        end
+
+      _ ->
+        integrity(:namespace_binding)
+    end
+  end
+
+  defp verified_executable(priv) when is_list(priv), do: verified_executable(List.to_string(priv))
+
+  defp verified_executable(dir) when is_binary(dir) do
     with {:ok, target} <- target(),
-         priv when is_list(priv) <- :code.priv_dir(:sub),
-         dir = List.to_string(priv),
          {:ok, raw, _} <-
            read_regular(Path.join(dir, "installed-native.json"), @max_manifest, :manifest),
          {:ok, manifest} <- decode_manifest(raw),
@@ -72,6 +98,8 @@ defmodule Sub.Transport.Artifacts do
       _ -> integrity(:helper_identity)
     end
   end
+
+  defp verified_executable(_), do: integrity(:installation)
 
   defp decode_manifest(raw) do
     case JSON.decode(raw) do

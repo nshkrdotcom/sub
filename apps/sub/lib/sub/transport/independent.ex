@@ -9,7 +9,7 @@ defmodule Sub.Transport.Independent do
   def generation(path, <<_::128>> = namespace) do
     ns = hex(namespace)
 
-    with {:ok, %{path: exe, sha256: digest}} <- Artifacts.verified(),
+    with {:ok, %{path: exe, sha256: digest}} <- Artifacts.for_namespace(namespace),
          {:ok, raw} <-
            NativeCommand.run(exe, ["independent-generation", path, ns], 30_000, max_bytes: 1024),
          {:ok, receipt} <- JSON.decode(raw) do
@@ -49,8 +49,8 @@ defmodule Sub.Transport.Independent do
 
     with true <- Path.type(path) == :absolute,
          ns = Path.basename(path),
-         {:ok, <<_::128>>} <- Base.decode16(ns, case: :lower),
-         {:ok, %{path: exe, sha256: digest}} <- Artifacts.verified(),
+         {:ok, <<_::128>> = namespace} <- Base.decode16(ns, case: :lower),
+         {:ok, %{path: exe, sha256: digest}} <- Artifacts.for_namespace(namespace),
          {:ok, raw} <-
            NativeCommand.run(exe, ["independent-retire", path, ns, inc], 30_000, max_bytes: 1024),
          {:ok, receipt} <- JSON.decode(raw) do
@@ -104,8 +104,8 @@ defmodule Sub.Transport.Independent do
 
   def retire(_, _), do: {:error, Error.new(:invalid_spec, :validation)}
 
-  defp current_artifact(anchor) do
-    with {:ok, %{path: path, sha256: digest}} <- Artifacts.verified() do
+  defp bound_artifact(anchor) do
+    with {:ok, %{path: path, sha256: digest}} <- Artifacts.for_namespace(anchor.handle.namespace) do
       if digest == anchor.artifact do
         {:ok, path}
       else
@@ -124,7 +124,7 @@ defmodule Sub.Transport.Independent do
     deadline = now() + timeout
 
     with true <- RecoveryAnchor.valid?(anchor),
-         {:ok, path} <- current_artifact(anchor),
+         {:ok, path} <- bound_artifact(anchor),
          [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"],
          {:ok, record} <-
            command(
@@ -162,7 +162,7 @@ defmodule Sub.Transport.Independent do
     deadline = now() + timeout
 
     with true <- RecoveryAnchor.valid?(anchor),
-         {:ok, path} <- current_artifact(anchor),
+         {:ok, path} <- bound_artifact(anchor),
          [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"],
          {:ok, record} <-
            command(

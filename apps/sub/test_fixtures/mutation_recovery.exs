@@ -790,7 +790,7 @@ defmodule Sub.TestMutationRecovery do
     end
   end
 
-  def run("lose_ledger", ns, dir, fixture) do
+  def run("lose_" <> class, ns, dir, fixture) when class in ~w(ledger registry supervisor) do
     assert {:ok, vm} = Transport.vm_identity(self())
 
     assert %{independent: clients, independent_poisoned?: false, independent_count: count} =
@@ -894,7 +894,16 @@ defmodule Sub.TestMutationRecovery do
     # Destroy the actual namespace process while its nonempty local ledger
     # exists. The one-for-all restart must not reinterpret the lost map as
     # proof of retirement. Do not edit its state or persistent counter.
-    Sub.TestSignals.restart_namespace!(old_namespace)
+    failed =
+      case class do
+        "ledger" -> old_namespace
+        "registry" -> old_registry
+        "supervisor" -> old_supervisor
+      end
+
+    Sub.TestSignals.restart_child!(failed)
+    refute Process.whereis(Namespace) == old_namespace
+    IO.puts("SUB_FAILURE_DOMAIN " <> class)
 
     for {pid, ref} <- monitors do
       assert_receive {:DOWN, ^ref, :process, ^pid, _}, 10_000
@@ -1081,7 +1090,11 @@ defmodule Sub.TestMutationRecovery do
     # Reuse one VM and one logical namespace across both waves. Each root
     # stays gated while its local client disappears; recovery must attach
     # to that exact root, not re-START it or substitute native capacity.
-    for wave <- 1..2, mode <- [:owner_and_subscriber, :disconnected_monitor] do
+    for {mode, wave} <-
+          Enum.with_index(
+            [:owner_and_subscriber, :disconnected_monitor, :actor_loss, :worker_loss],
+            1
+          ) do
       id = fresh()
       marker = Path.join(dir, "#{wave}-#{mode}")
       op = fresh()
@@ -1136,6 +1149,11 @@ defmodule Sub.TestMutationRecovery do
       end)
 
       case mode do
+        failure when failure in [:actor_loss, :worker_loss] ->
+          assert Process.exit(if(failure == :actor_loss, do: actor, else: worker), :kill)
+          assert_receive {:parked_reader, ^reader, {:error, %Error{}}}, 5000
+          assert_receive {:DOWN, ^reader_down, :process, ^reader, :normal}, 5000
+
         :owner_and_subscriber ->
           release_client(owner, owner_down)
 
@@ -1196,7 +1214,7 @@ defmodule Sub.TestMutationRecovery do
       assert Registry.lookup(@registry, {h.namespace, id}) == []
       assert identity(pid) == root
 
-      if mode == :disconnected_monitor do
+      if mode != :owner_and_subscriber do
         assert Process.alive?(owner) and Process.alive?(subscriber)
         release_client(owner, owner_down)
         release_client(subscriber, subscriber_down)
@@ -1245,7 +1263,7 @@ defmodule Sub.TestMutationRecovery do
           wave: wave,
           mode: mode,
           actor_worker_and_table_retired: true,
-          parked_reader_outcome: if(close_requested, do: :unreachable, else: :caller_down),
+          parked_reader_outcome: mode,
           credits_after_retirement: 0,
           recovered_epoch: 2,
           close_requested_before_retry: close_requested,

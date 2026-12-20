@@ -410,7 +410,7 @@ defmodule Sub.IsolatedNamespace do
     try do
       assert_receive :old_registered, 5000
       assert {:ok, ^old} = Sub.lookup(id)
-      Sub.TestSignals.restart_namespace!(old_pid)
+      Sub.TestSignals.restart_child!(old_pid)
     after
       send(registrant, :stop)
     end

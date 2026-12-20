@@ -266,12 +266,14 @@ defmodule Sub.IndependentMutationTest do
     run_vm("stall_write", ns, dir)
   end
 
-  @tag timeout: 90_000
-  test "lost local ledger refuses new clients but fresh VM recovers all original roots" do
-    ns = Sub.TestFixture.private_dir!()
-    dir = Sub.TestFixture.private_dir!()
-    run_vm("lose_ledger", ns, dir)
-    run_vm("recover_ledger", ns, dir)
+  for class <- ~w(ledger registry supervisor) do
+    @tag timeout: 90_000
+    test "#{class} loss fences local clients and a fresh VM recovers original roots" do
+      ns = Sub.TestFixture.private_dir!()
+      dir = Sub.TestFixture.private_dir!()
+      run_vm("lose_" <> unquote(class), ns, dir)
+      run_vm("recover_ledger", ns, dir)
+    end
   end
 
   @tag timeout: 120_000
@@ -286,7 +288,8 @@ defmodule Sub.IndependentMutationTest do
     for wave <- 1..2 do
       ns = Sub.TestFixture.private_dir!()
       dir = Sub.TestFixture.private_dir!()
-      task = Task.async(fn -> run_vm("lose_pressure", ns, dir, :terminated) end)
+      peer = wave == 2 and System.get_env("SUB_TEST_PEER_BUILD") == "1"
+      task = Task.async(fn -> run_vm("lose_pressure", ns, dir, :terminated, peer) end)
       cut = await_pressure_cut!(dir, System.monotonic_time(:millisecond) + 25_000)
 
       # Compare OS identity before and after pinning, rather than killing a
@@ -328,12 +331,12 @@ defmodule Sub.IndependentMutationTest do
         label: "external VM and direct-root death witnesses"
       )
 
-      if wave == 2 do
+      if wave == 2 and not peer do
         for _ <- 1..2, do: :ok = Sub.TestRecords.rotate!(ns)
         assert os_identity!(cut.pid) == cut.root
       end
 
-      recovery = Task.async(fn -> run_vm("recover_pressure", ns, dir) end)
+      recovery = Task.async(fn -> run_vm("recover_pressure", ns, dir, :normal, peer) end)
       await_barrier!(Path.join(dir, "cancel-ready"), System.monotonic_time(:millisecond) + 25_000)
       assert os_identity!(cut.pid) == cut.root
       independent = open_death_witness!("watch", cut.pid)
@@ -431,7 +434,7 @@ defmodule Sub.IndependentMutationTest do
     ArgumentError -> :ok
   end
 
-  defp run_vm(phase, ns, dir, outcome \\ :normal) do
+  defp run_vm(phase, ns, dir, outcome \\ :normal, peer \\ false) do
     erl = System.find_executable("erl") || raise "erl missing"
     # Bootstrap only the installed Elixir distribution. Let the normal Mix
     # loader select this project's already compiled, signed test application.
@@ -441,7 +444,7 @@ defmodule Sub.IndependentMutationTest do
     assert {:ok, %{path: helper, sha256: digest}} = Sub.Transport.Artifacts.verified()
 
     script = """
-    [file, phase, ns, dir, fixture, priv, helper, digest] = System.argv()
+    [file, phase, ns, dir, fixture, priv, helper, digest, peer] = System.argv()
     Mix.start()
     Mix.env(:test)
 
@@ -459,6 +462,25 @@ defmodule Sub.IndependentMutationTest do
       {:ok, %{path: selected, sha256: ^digest}} = artifact
       ^helper = Path.expand(selected)
       true = Application.get_env(:sub, :transport_reply_loss_test_hook)
+      if peer == "true" do
+        root = Path.expand(Path.join(Mix.Project.build_path(),"sub-peer"))
+        %{"sha256"=>sha}=JSON.decode!(File.read!(Path.join(root,"installed-native.json")))
+        true = sha != digest
+        namespace=Base.decode16!(Path.basename(ns),case: :lower)
+        binding=%{priv: root, namespaces: [namespace], sha256: sha,protocol: {1,0},generation: 2,record: 3}
+        Application.put_env(:sub,:independent_build,%{binding | sha256: String.duplicate("0",64)})
+        {:error,%{code: :artifact_integrity}}=Sub.Transport.Artifacts.for_namespace(namespace)
+        Application.put_env(:sub,:independent_build,binding)
+        {:ok,%{sha256: ^sha}}=Sub.Transport.Artifacts.for_namespace(namespace)
+        {:ok,%{sha256: ^digest}}=Sub.Transport.Artifacts.verified()
+        IO.puts("SUB_PEER_BUILD " <> phase <> " owner=" <> sha <> " direct=" <> digest)
+        if phase == "recover_pressure" do
+          Code.require_file("test_fixtures/marker.exs")
+          Code.require_file("test_fixtures/fixture.exs")
+          Code.require_file("test_fixtures/records.exs")
+          for _ <- 1..2, do: :ok = Sub.TestRecords.rotate!(ns)
+        end
+      end
       Code.require_file(file)
       Sub.TestMutationRecovery.run(phase, ns, dir, fixture)
     end)
@@ -486,7 +508,8 @@ defmodule Sub.IndependentMutationTest do
             Path.expand(Sub.TestFixture.path()),
             priv,
             Path.expand(helper),
-            digest
+            digest,
+            to_string(peer)
           ],
         cd: @app,
         stderr_to_stdout: true

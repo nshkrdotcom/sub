@@ -42,6 +42,8 @@ jobs:
         working-directory: apps/sub
       - run: mix test --warnings-as-errors
         working-directory: apps/sub
+        env:
+          SUB_TEST_PEER_BUILD: "1"
       - name: Check standalone release qualification formatting
         run: mix format --check-formatted qualify.exs lib/sub_port_consumer.ex lib/sub_port_consumer/witness.ex
         working-directory: integration/port_only

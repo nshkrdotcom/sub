@@ -85,6 +85,20 @@ defmodule Sub.Mix.Native do
 
           verify_development_artifact!(signing, fixture)
           executable!(fixture)
+
+          if System.get_env("SUB_TEST_PEER_BUILD") == "1" do
+            cargo.(["build", "--locked", "--target-dir", target_dir, "--bin", "subd"])
+            peer = Path.join([target_dir, "debug", "subd" <> suffix])
+            verify_development_artifact!(signing, peer)
+
+            install!(
+              File.read!(peer),
+              target,
+              provenance,
+              signing,
+              Path.join(Mix.Project.build_path(), "sub-peer")
+            )
+          end
         end
 
       {:error, reason} ->
@@ -131,12 +145,12 @@ defmodule Sub.Mix.Native do
     end
   end
 
-  def install!(binary, target, provenance, signing \\ nil)
+  def install!(binary, target, provenance, signing \\ nil, destination \\ priv())
       when byte_size(binary) in 1..@max_bytes do
     hash = digest(binary)
     suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
     name = "subd-#{version()}-#{target}-#{hash}#{suffix}"
-    dir = Path.join(priv(), "native")
+    dir = Path.join(destination, "native")
     File.mkdir_p!(dir)
     path = Path.join(dir, name)
     asset = %{"sha256" => hash, "size" => byte_size(binary)}
@@ -164,7 +178,7 @@ defmodule Sub.Mix.Native do
         "package_version" => version()
       })
 
-    atomic!(Path.join(priv(), "installed-native.json"), JSON.encode!(manifest))
+    atomic!(Path.join(destination, "installed-native.json"), JSON.encode!(manifest))
   end
 
   def digest(binary), do: Base.encode16(:crypto.hash(:sha256, binary), case: :lower)

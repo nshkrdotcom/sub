@@ -34,7 +34,7 @@ defmodule Sub.TestSignals do
     end
   end
 
-  def restart_namespace!(old) do
+  def restart_child!(old) do
     supervisor = Process.whereis(Sub.Runtime.Supervisor)
     trace = :trace.session_create(:restart, self(), [])
 
