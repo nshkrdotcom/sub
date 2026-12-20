@@ -122,7 +122,7 @@ impl Root {
             .map_err(io::Error::from)
             .and_then(|fd| {
                 // SAFETY: this registration owns the pidfd until deregistration.
-                unsafe { AsyncFd::register(fd) }
+                unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)
             });
         match registration {
             Ok(fd) => {
