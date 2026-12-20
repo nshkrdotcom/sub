@@ -467,11 +467,9 @@ pub(crate) async fn bridge(endpoint: &str) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::{
-        io::{Read, Write},
-        thread,
-        time::Instant,
-    };
+    use std::io::{Read, Write};
+    #[cfg(windows)]
+    use std::time::Instant;
 
     // Use the OS client directly, without a framed reader or an asynchronous
     // read-ahead buffer. A successful peek must be actual unread kernel data.
@@ -482,18 +480,10 @@ pub(crate) mod tests {
 
     pub(crate) struct RawPeer {
         client: RawClient,
-        event_seen: bool,
+        pending_event: Option<u64>,
     }
 
     const PEER_WAIT: Duration = Duration::from_secs(5);
-
-    fn wait_peer(until: Instant) -> io::Result<()> {
-        if Instant::now() >= until {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        thread::sleep(Duration::from_millis(2));
-        Ok(())
-    }
 
     fn closed(error: &io::Error) -> bool {
         matches!(
@@ -521,20 +511,36 @@ pub(crate) mod tests {
                 .open(endpoint)?;
             Ok(Self {
                 client,
-                event_seen: false,
+                pending_event: None,
             })
         }
 
         pub(crate) fn open(endpoint: &str) -> io::Result<Self> {
-            let until = Instant::now() + PEER_WAIT;
-            loop {
-                match Self::try_open(endpoint) {
-                    Err(error) if cfg!(windows) && error.raw_os_error() == Some(231) => {
-                        // Allow the owner to replenish a retired instance.
-                        // Deliberate exhaustion uses try_open, without retries.
-                        wait_peer(until)?;
+            #[cfg(target_os = "linux")]
+            return Self::try_open(endpoint);
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::{
+                    Foundation::ERROR_PIPE_BUSY, System::Pipes::WaitNamedPipeW,
+                };
+                let until = Instant::now() + PEER_WAIT;
+                let name: Vec<_> = endpoint.encode_utf16().chain([0]).collect();
+                loop {
+                    match Self::try_open(endpoint) {
+                        Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                            let left = until
+                                .checked_duration_since(Instant::now())
+                                .ok_or(io::ErrorKind::TimedOut)?;
+                            // SAFETY: terminated pipe name remains valid for this bounded wait.
+                            if unsafe {
+                                WaitNamedPipeW(name.as_ptr(), left.as_millis().max(1) as u32)
+                            } == 0
+                            {
+                                return Err(io::Error::last_os_error());
+                            }
+                        }
+                        result => return result,
                     }
-                    result => return result,
                 }
             }
         }
@@ -588,40 +594,32 @@ pub(crate) mod tests {
             Ok(copied as usize)
         }
 
-        fn read_some(&mut self, buf: &mut [u8], until: Instant) -> io::Result<usize> {
-            loop {
-                let available = self.peek(buf)?;
-                if available > 0 {
-                    let n = self.client.read(&mut buf[..available])?;
-                    return if n == 0 {
-                        Err(io::ErrorKind::UnexpectedEof.into())
-                    } else {
-                        Ok(n)
-                    };
+        // A single blocking operation at a time. No buffered reader can
+        // pull the deliberately unread PONG out of the kernel.
+        fn exchange<T: Send + 'static>(
+            &self,
+            operation: impl FnOnce(RawClient) -> io::Result<T> + Send + 'static,
+        ) -> io::Result<T> {
+            let client = self.client.try_clone()?;
+            crate::bootstrap::bounded(
+                PEER_WAIT,
+                || io::ErrorKind::TimedOut.into(),
+                move || operation(client),
+            )
+        }
+
+        fn receive(&self) -> io::Result<Frame> {
+            self.exchange(|mut client| {
+                let mut prefix = [0; 4];
+                client.read_exact(&mut prefix)?;
+                let size = u32::from_be_bytes(prefix) as usize;
+                if !(24..=crate::MAX_PACKET).contains(&size) {
+                    return Err(invalid());
                 }
-                wait_peer(until)?;
-            }
-        }
-
-        fn fill(&mut self, mut buf: &mut [u8], until: Instant) -> io::Result<()> {
-            while !buf.is_empty() {
-                let n = self.read_some(buf, until)?;
-                buf = &mut buf[n..];
-            }
-            Ok(())
-        }
-
-        fn receive(&mut self) -> io::Result<Frame> {
-            let until = Instant::now() + PEER_WAIT;
-            let mut prefix = [0; 4];
-            self.fill(&mut prefix, until)?;
-            let size = u32::from_be_bytes(prefix) as usize;
-            if !(24..=crate::MAX_PACKET).contains(&size) {
-                return Err(invalid());
-            }
-            let mut body = vec![0; size];
-            self.fill(&mut body, until)?;
-            Frame::decode(Bytes::from(body))
+                let mut body = vec![0; size];
+                client.read_exact(&mut body)?;
+                Frame::decode(Bytes::from(body))
+            })
         }
 
         pub(crate) fn send(&mut self, frame: Frame) -> io::Result<()> {
@@ -629,7 +627,7 @@ pub(crate) mod tests {
             let mut packet = Vec::with_capacity(4 + body.len());
             packet.extend_from_slice(&(body.len() as u32).to_be_bytes());
             packet.extend_from_slice(&body);
-            self.client.write_all(&packet)
+            self.exchange(move |mut client| client.write_all(&packet))
         }
 
         pub(crate) fn send_partial(&mut self, frame: Frame) -> io::Result<()> {
@@ -640,7 +638,7 @@ pub(crate) mod tests {
             let mut packet = Vec::with_capacity(28);
             packet.extend_from_slice(&(body.len() as u32).to_be_bytes());
             packet.extend_from_slice(&body[..24]);
-            self.client.write_all(&packet)
+            self.exchange(move |mut client| client.write_all(&packet))
         }
 
         fn hello(&mut self, anchor: &Anchor, takeover: bool) -> io::Result<LocalHello> {
@@ -728,9 +726,13 @@ pub(crate) mod tests {
                 let response = self.receive()?;
                 assert_eq!(response.epoch, epoch);
                 if response.kind == EVENT {
-                    assert!(!self.event_seen, "second unacknowledged event");
+                    assert!(self.pending_event.is_none(), "second unacknowledged event");
                     assert_eq!(response.request, 0);
-                    self.event_seen = true;
+                    self.pending_event = Some(
+                        response.value()?["event_seq"]
+                            .as_u64()
+                            .ok_or_else(invalid)?,
+                    );
                     continue;
                 }
                 assert_eq!((response.kind, response.request), (expected, request));
@@ -741,60 +743,57 @@ pub(crate) mod tests {
         pub(crate) fn consume_event(&mut self, epoch: u64) -> io::Result<()> {
             // Leave the one event unacknowledged. No unrelated event may be
             // queued ahead of the deliberately unread correlated PONG.
-            if !self.event_seen {
+            if self.pending_event.is_none() {
                 let frame = self.receive()?;
                 assert_eq!((frame.kind, frame.request, frame.epoch), (EVENT, 0, epoch));
-                self.event_seen = true;
+                self.pending_event =
+                    Some(frame.value()?["event_seq"].as_u64().ok_or_else(invalid)?);
             }
             Ok(())
         }
 
-        pub(crate) fn unread_pong(&self, expected: Frame) -> io::Result<(u128, usize, usize)> {
-            let body = expected.into_packet();
-            let mut header = Vec::with_capacity(28);
-            header.extend_from_slice(&(body.len() as u32).to_be_bytes());
-            header.extend_from_slice(&body[..24]);
-            let mut buf = vec![0; crate::MAX_PACKET + 4];
-            let until = Instant::now() + PEER_WAIT;
-            let mut first = None;
-            loop {
-                let n = self.peek(&mut buf)?;
-                if n >= header.len() {
-                    assert_eq!(
-                        &buf[..header.len()],
-                        header.as_slice(),
-                        "wrong unread response"
-                    );
-                    let (started, initial) = *first.get_or_insert((Instant::now(), n));
-                    let elapsed = started.elapsed();
-                    if elapsed >= Duration::from_millis(150) {
-                        return Ok((elapsed.as_millis(), initial, n));
-                    }
-                } else {
-                    assert!(first.is_none(), "unread response disappeared: {n}");
-                }
-                wait_peer(until)?;
-            }
+        pub(crate) fn change(&mut self, request: u64, epoch: u64) -> io::Result<()> {
+            self.consume_event(epoch)?;
+            let seq = self.pending_event.take().unwrap();
+            let ack = Frame::decode(crate::streaming::packet(
+                EVENT_ACK,
+                request,
+                epoch,
+                json!({"event_seq":seq}),
+            )?)?;
+            assert_eq!(self.call(ack, REPLY)?.value()?["result"]["event_seq"], seq);
+            Ok(())
         }
 
-        pub(crate) fn expect_closed(&mut self, drain: bool) -> io::Result<()> {
-            let until = Instant::now() + PEER_WAIT;
-            let mut buf = [0; 4096];
-            let mut total = 0;
-            loop {
-                match self.read_some(&mut buf, until) {
-                    Ok(n) => {
-                        assert!(drain, "refused peer received {n} unexpected bytes");
-                        total += n;
-                        assert!(
-                            total <= 2 * (crate::MAX_PACKET + 4),
-                            "unexpected retired-peer backlog"
-                        );
+        pub(crate) fn unread_pong(&self, body: &[u8]) -> io::Result<usize> {
+            let mut buf = vec![0; crate::MAX_PACKET + 4];
+            let n = self.peek(&mut buf)?;
+            assert!(n >= 28, "missing unread header: {n}");
+            assert_eq!(&buf[..4], &(body.len() as u32).to_be_bytes());
+            assert_eq!(&buf[4..28], &body[..24], "wrong unread response");
+            Ok(n)
+        }
+
+        pub(crate) fn expect_closed(&self, drain: bool) -> io::Result<()> {
+            self.exchange(move |mut client| {
+                let mut buf = [0; 4096];
+                let mut total = 0;
+                loop {
+                    match client.read(&mut buf) {
+                        Ok(0) => return Ok(()),
+                        Ok(n) => {
+                            assert!(drain, "refused peer received {n} unexpected bytes");
+                            total += n;
+                            assert!(
+                                total <= 2 * (crate::MAX_PACKET + 4),
+                                "unexpected retired-peer backlog"
+                            );
+                        }
+                        Err(error) if closed(&error) => return Ok(()),
+                        Err(error) => return Err(error),
                     }
-                    Err(error) if closed(&error) => return Ok(()),
-                    Err(error) => return Err(error),
                 }
-            }
+            })
         }
     }
 
@@ -842,9 +841,7 @@ pub(crate) mod tests {
                 }
                 let mut accept = pin!(listener.accept());
                 assert!(
-                    timeout(Duration::from_millis(60), accept.as_mut())
-                        .await
-                        .is_err(),
+                    futures_util::FutureExt::now_or_never(accept.as_mut()).is_none(),
                     "instance exhaustion must wait rather than end the owner"
                 );
                 // Existing connections are still usable during replenishment.
@@ -852,6 +849,7 @@ pub(crate) mod tests {
                 let mut byte = [0];
                 timeout(AUTH_LIMIT, client.read_exact(&mut byte)).await??;
                 assert_eq!(&byte, b"a");
+                assert!(futures_util::FutureExt::now_or_never(accept.as_mut()).is_none());
                 drop(occupied);
                 let mut next = timeout(AUTH_LIMIT, accept).await??;
                 timeout(AUTH_LIMIT, next.write_all(b"b")).await??;

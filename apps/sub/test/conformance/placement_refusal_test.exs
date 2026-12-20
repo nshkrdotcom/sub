@@ -155,7 +155,7 @@ defmodule Sub.PlacementPolicyTest do
 end
 
 defmodule Sub.PlacementRefusalTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias Sub.Contract.{Error, RecoveryAnchor}
   alias Sub.Runtime
   alias Sub.Runtime.Namespace
@@ -290,35 +290,23 @@ defmodule Sub.PlacementRefusalTest do
     await_local_retired!(anchor.handle)
   end
 
-  defp await_healthy_empty_ledger! do
-    deadline = System.monotonic_time(:millisecond) + 10_000
-    poll_retired!(nil, deadline)
-  end
+  defp await_healthy_empty_ledger!, do: await_retired!(nil)
 
-  defp await_local_retired!(handle) do
-    key = {handle.namespace, handle.id}
-    deadline = System.monotonic_time(:millisecond) + 10_000
-    poll_retired!(key, deadline)
-  end
+  defp await_local_retired!(handle), do: await_retired!({handle.namespace, handle.id})
 
-  defp poll_retired!(key, deadline) do
-    entries = if is_nil(key), do: [], else: Registry.lookup(@registry, key)
-    state = :sys.get_state(Namespace)
+  defp await_retired!(key) do
+    Sub.TestSignals.await(
+      Process.whereis(Namespace),
+      fn ->
+        entries = if is_nil(key), do: [], else: Registry.lookup(@registry, key)
+        state = :sys.get_state(Namespace)
 
-    unless Sub.TestFixture.local_independent_retired?(entries, state) do
-      if System.monotonic_time(:millisecond) >= deadline do
-        flunk(
-          "local independent ledger did not retire: " <>
-            "registry_entries=#{length(entries)} " <>
-            "independent_map_size=#{map_size(state.independent)} " <>
-            "independent_count=#{:atomics.get(state.independent_count, 1)} " <>
-            "independent_poisoned=#{state.independent_poisoned?}"
-        )
-      end
-
-      Process.sleep(10)
-      poll_retired!(key, deadline)
-    end
+        if Sub.TestFixture.local_independent_retired?(entries, state),
+          do: {:ok, :retired},
+          else: false
+      end,
+      System.monotonic_time(:millisecond) + 10_000
+    )
   end
 
   defp fresh, do: :crypto.strong_rand_bytes(16)

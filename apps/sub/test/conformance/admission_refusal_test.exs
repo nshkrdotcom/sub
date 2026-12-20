@@ -1,5 +1,5 @@
 defmodule Sub.AdmissionRefusalTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias Sub.Contract.{Error, Handle, RecoveryAnchor}
   alias Sub.Runtime
   alias Sub.Transport.Artifacts

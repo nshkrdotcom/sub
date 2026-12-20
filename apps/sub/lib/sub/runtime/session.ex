@@ -93,14 +93,10 @@ defmodule Sub.Runtime.Session do
 
   defp initialize(config) do
     handle = config.handle
+    key = {handle.namespace, handle.id}
     admission = :ets.new(:sub_admission, [:set, :public, write_concurrency: true])
 
-    with {:ok, _} <-
-           Registry.register(
-             @registry,
-             {handle.namespace, handle.id},
-             registry_value(config, admission)
-           ),
+    with {:ok, _} <- Registry.register(@registry, key, registry_value(config, admission)),
          {:ok, worker} <- start_worker(config) do
       startup_timer =
         Process.send_after(
@@ -126,8 +122,14 @@ defmodule Sub.Runtime.Session do
          stop?: false
        }}
     else
-      {:error, %Error{} = error} -> {:stop, error}
-      _ -> {:stop, Error.new(:session_exists, :spawn, :safe)}
+      {:error, %Error{} = error} ->
+        # Admission refused after registration. Roll back before init returns
+        # so a retry cannot find this actor during asynchronous exit cleanup.
+        Registry.unregister(@registry, key)
+        {:stop, error}
+
+      {:error, {:already_registered, _}} ->
+        {:stop, Error.new(:session_exists, :spawn, :safe)}
     end
   end
 

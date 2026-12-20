@@ -60,9 +60,9 @@ fn spec(mode: &str, deadline: Option<u64>) -> io::Result<Value> {
     }
     Ok(json!({
         "executable":std::env::current_exe()?,
-        "args":["--exact","startup::tests::attachment_workload_fixture","--nocapture","--test-threads=1"],
+        "args":["--exact","startup::tests::attachment_workload_fixture","--nocapture"],
         "cwd":std::env::current_dir()?, "env":env,
-        "containment":actual(),"stdin":"pipe","stdout":"capture","stderr":"capture",
+        "containment":DEFAULT_SCOPE,"stdin":"pipe","stdout":"capture","stderr":"capture",
         "deadline_ms":deadline,"idle_timeout_ms":null,"drain_timeout_ms":3000,
         "required_capabilities":[],"overflow":"block","output_bytes":65536,
         "retention_ms":60000,"cancel_plan":[["kill",0]]
@@ -318,11 +318,8 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
                     assert_eq!(owner.pipes.as_ref().unwrap().retained(), bytes + 1);
                     facts = owner.pipes.as_ref().unwrap().streams();
                     bytes += 1;
-                    assert!(
-                        timeout(Duration::from_millis(20), step(&mut owner, Some(&mut old)))
-                            .await
-                            .is_err()
-                    );
+                    let mut blocked = std::pin::pin!(step(&mut owner, Some(&mut old)));
+                    assert!(futures_util::FutureExt::now_or_never(blocked.as_mut()).is_none());
                 }
                 4 => {
                     // in flight; flush fails
@@ -602,7 +599,7 @@ fn attachment_fragmented_input_survives_pipe_progress_but_not_retirement() -> io
 
 // These fixtures are native tests of the production reservation and owner
 // transitions. There is no test authentication bypass in the executable.
-use crate::bootstrap::tests::Fixture as BootstrapFixture;
+use crate::bootstrap::tests::{Fixture as BootstrapFixture, isolated_namespace};
 
 fn independent_fixture(value: &Value, claim_ms: u64) -> io::Result<BootstrapFixture> {
     BootstrapFixture::new(
@@ -614,6 +611,7 @@ fn independent_fixture(value: &Value, claim_ms: u64) -> io::Result<BootstrapFixt
 
 #[test]
 fn independent_claim_deadline_and_negative_retention() -> io::Result<()> {
+    isolated_namespace!();
     run(async {
         let value = spec("hold", Some(3000))?;
         let f = independent_fixture(&value, 100)?;
@@ -646,6 +644,7 @@ fn independent_claim_deadline_and_negative_retention() -> io::Result<()> {
 
 #[test]
 fn independent_seal_and_failed_start_accounting() -> io::Result<()> {
+    isolated_namespace!();
     run(async {
         let value = spec("hold", Some(3000))?;
         let f = independent_fixture(&value, 30_000)?;
@@ -720,6 +719,7 @@ fn independent_seal_and_failed_start_accounting() -> io::Result<()> {
 
 #[test]
 fn independent_failure_after_acquisition_settles_real_root() -> io::Result<()> {
+    isolated_namespace!();
     run(async {
         let mut value = spec("hold", Some(5000))?;
         value["retention_ms"] = json!(1000);
@@ -758,6 +758,7 @@ fn independent_failure_after_acquisition_settles_real_root() -> io::Result<()> {
 
 #[test]
 fn independent_admission_binds_actual_start_and_post_seal_expiry() -> io::Result<()> {
+    isolated_namespace!();
     run(async {
         let value = spec("hold", Some(3000))?;
         let f = independent_fixture(&value, 30_000)?;
@@ -876,6 +877,7 @@ fn independent_late_retirement_and_error_origin() -> io::Result<()> {
 
 #[test]
 fn independent_busy_start_and_negative_settlement() -> io::Result<()> {
+    isolated_namespace!();
     run(async {
         let value = spec("hold", Some(3000))?;
         let f = independent_fixture(&value, 3000)?;
@@ -929,6 +931,7 @@ fn independent_busy_start_and_negative_settlement() -> io::Result<()> {
 
 #[test]
 fn independent_final_retained_while_settlement_pending() -> io::Result<()> {
+    isolated_namespace!();
     run(async {
         let mut value = spec("hold", Some(5000))?;
         value["retention_ms"] = json!(3000);
@@ -971,6 +974,7 @@ fn independent_final_retained_while_settlement_pending() -> io::Result<()> {
 
 #[test]
 fn independent_authenticated_adverse_peers() -> io::Result<()> {
+    isolated_namespace!();
     for wave in 0..2 {
         run(async {
             let mut value = spec("hold", Some(10_000))?;
@@ -982,8 +986,10 @@ fn independent_authenticated_adverse_peers() -> io::Result<()> {
             let endpoint = f.endpoint()?;
             let anchor = f.anchor.clone();
             let mut owner = Owner::independent(reservation);
+            let (probe, pending) = std::sync::mpsc::channel();
+            owner.flush_probe = Some((6, probe));
             let client = tokio::task::spawn_blocking(move || {
-                adverse_peer_trial(&endpoint, &anchor, &value, wave)
+                adverse_peer_trial(&endpoint, &anchor, &value, wave, pending)
             });
             let (served, client) = futures_util::future::join(
                 independent(&mut owner, &mut listener, &authority),
@@ -1020,6 +1026,7 @@ fn adverse_peer_trial(
     anchor: &crate::bootstrap::Anchor,
     value: &Value,
     wave: usize,
+    pending: std::sync::mpsc::Receiver<()>,
 ) -> io::Result<(u32, Value)> {
     use crate::local::tests::RawPeer;
     let key = [2; 32];
@@ -1091,7 +1098,21 @@ fn adverse_peer_trial(
     let payload = json!({"data":"x".repeat(230_000)});
     active.send(control(PING, 6, 1, payload.clone())?)?;
     active.send(control(PING, 7, 1, payload.clone())?)?;
-    let (unread_ms, initial, last) = active.unread_pong(control(PONG, 6, 1, payload)?)?;
+    // Demand a real challenge on a competing connection while the writer
+    // is stalled. Withhold proof and observe the authority's auth deadline.
+    pending
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(io::Error::other)?;
+    let mut silent = RawPeer::open(endpoint)?;
+    silent.challenge(anchor, &key, true)?;
+    let expected = control(PONG, 6, 1, payload)?.into_packet();
+    let initial = active.unread_pong(&expected)?;
+    let unread = std::time::Instant::now();
+    silent.expect_closed(false)?;
+    drop(silent);
+    let last = active.unread_pong(&expected)?;
+    let unread_ms = unread.elapsed().as_millis();
+    assert!(unread_ms >= 150);
     active.send_partial(cancel(CANCEL, 8, 1)?)?;
 
     eprintln!("adverse peer wave {wave}: taking over with unread old reply");
@@ -1124,7 +1145,7 @@ fn adverse_peer_trial(
         let snap = state.value()?;
         assert_eq!(snap["pid"], pid);
         if !snap["final"].is_null() {
-            assert_eq!(snap["cleanup"], json!(["confirmed", actual()]));
+            assert_eq!(snap["cleanup"], json!(["confirmed", DEFAULT_SCOPE]));
             assert_eq!(snap["final"]["termination_reason"], "cancelled");
             break snap["final"].clone();
         }
@@ -1132,7 +1153,8 @@ fn adverse_peer_trial(
             std::time::Instant::now() < until,
             "cleanup observation timed out"
         );
-        std::thread::sleep(Duration::from_millis(5));
+        recovered.change(req, 3)?;
+        req += 1;
     };
     let repeated = recovered.call(cancel(CANCEL, req, 3)?, REPLY)?;
     assert_eq!(repeated.value()?["status"], "ok");
@@ -1145,6 +1167,7 @@ fn adverse_peer_trial(
 
 #[test]
 fn independent_final_expiry_preserves_unsettled_debt() -> io::Result<()> {
+    isolated_namespace!();
     for wave in 0..2 {
         run(async {
             let mut value = spec("hold", Some(5000))?;

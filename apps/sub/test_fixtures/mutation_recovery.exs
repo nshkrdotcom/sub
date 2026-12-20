@@ -1,9 +1,13 @@
+Code.require_file("marker.exs", __DIR__)
+Code.require_file("signals.exs", __DIR__)
+
 defmodule Sub.TestMutationRecovery do
   @moduledoc false
   import ExUnit.Assertions
   alias Sub.Contract.{Error, ReadResult, Result, Status, WriteReceipt, WriteStatus}
   alias Sub.{Runtime, Transport, Wire}
   alias Sub.Runtime.Namespace
+  import Sub.TestSignals, only: [await: 3]
 
   @chunk 65_536
   @max_chunks 4
@@ -608,6 +612,7 @@ defmodule Sub.TestMutationRecovery do
       cancel = Task.async(fn -> timed(fn -> Sub.cancel(h, timeout: 10_000) end) end)
 
       await(
+        actor,
         fn ->
           state = :sys.get_state(actor).client
 
@@ -889,25 +894,16 @@ defmodule Sub.TestMutationRecovery do
     # Destroy the actual namespace process while its nonempty local ledger
     # exists. The one-for-all restart must not reinterpret the lost map as
     # proof of retirement. Do not edit its state or persistent counter.
-    Process.exit(old_namespace, :kill)
+    Sub.TestSignals.restart_namespace!(old_namespace)
 
     for {pid, ref} <- monitors do
       assert_receive {:DOWN, ^ref, :process, ^pid, _}, 10_000
     end
 
-    await(
-      fn ->
-        current = Process.whereis(Namespace)
-        registry = Process.whereis(@registry)
-        supervisor = Process.whereis(Sub.Runtime.SessionSupervisor)
-
-        if is_pid(current) and current != old_namespace and is_pid(registry) and
-             registry != old_registry and is_pid(supervisor) and supervisor != old_supervisor,
-           do: {:ok, :restarted},
-           else: false
-      end,
-      System.monotonic_time(:millisecond) + 10_000
-    )
+    registry = Process.whereis(@registry)
+    supervisor = Process.whereis(Sub.Runtime.SessionSupervisor)
+    assert is_pid(registry) and registry != old_registry
+    assert is_pid(supervisor) and supervisor != old_supervisor
 
     assert %{
              independent: remaining,
@@ -1063,6 +1059,7 @@ defmodule Sub.TestMutationRecovery do
     end
 
     await(
+      Process.whereis(Namespace),
       fn ->
         s = :sys.get_state(Namespace)
 
@@ -1289,15 +1286,8 @@ defmodule Sub.TestMutationRecovery do
     await_marker(marker, "#{pid} #{hex(id)}\n")
     await_marker(marker <> ".seeded", "#{pid} 32768\n")
 
-    await(
-      fn ->
-        case status(h) do
-          %Status{retained_bytes: @chunk} = value -> {:ok, value}
-          _ -> false
-        end
-      end,
-      System.monotonic_time(:millisecond) + 5000
-    )
+    [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, {h.namespace, id})
+    await_local(actor, &match?(%Status{retained_bytes: @chunk}, &1.client.snapshot))
 
     seeded = status(h)
     full_pressure!(seeded)
@@ -1316,11 +1306,8 @@ defmodule Sub.TestMutationRecovery do
               state: :accepted
             } = pending} = Sub.write_status(h, op)
 
-    # The positive attempt markers and a stable pending receipt distinguish
-    # output/input pressure from an idle workload or a mere caller timeout.
-    Process.sleep(150)
-    assert {:ok, ^pending} = Sub.write_status(h, op)
-
+    # Recheck the pending receipt after a separate direct launch and its
+    # positive workload marker below, while neither stream has read credit.
     assert %Status{accepted_input: ^accepted, written_input: written, pid: ^pid} =
              pressure = status(h)
 
@@ -1562,6 +1549,7 @@ defmodule Sub.TestMutationRecovery do
 
   defp await_local(actor, predicate) do
     await(
+      actor,
       fn ->
         state = :sys.get_state(actor)
         if predicate.(state), do: {:ok, :observed}, else: false
@@ -1572,6 +1560,7 @@ defmodule Sub.TestMutationRecovery do
 
   defp await_local_empty do
     await(
+      Process.whereis(Namespace),
       fn ->
         state = :sys.get_state(Namespace)
 
@@ -1692,15 +1681,21 @@ defmodule Sub.TestMutationRecovery do
   defp queued_reply(conn) do
     deadline = System.monotonic_time(:millisecond) + 2500
 
-    await(
-      fn ->
-        case matching_reply(self(), conn.request, conn.epoch, conn.port) do
-          nil -> false
-          reply -> {:ok, reply}
-        end
-      end,
-      deadline
-    )
+    worker = self()
+    # Trace from a separate process so the data stays in the worker mailbox.
+    Task.async(fn ->
+      await(
+        worker,
+        fn ->
+          case matching_reply(worker, conn.request, conn.epoch, conn.port) do
+            nil -> false
+            reply -> {:ok, reply}
+          end
+        end,
+        deadline
+      )
+    end)
+    |> Task.await()
   end
 
   defp matching_reply(worker, request, epoch, port) do
@@ -1726,27 +1721,14 @@ defmodule Sub.TestMutationRecovery do
   end
 
   defp await_marker(path, expected) do
-    await(
-      fn ->
-        case File.read(path) do
-          {:ok, ^expected} -> {:ok, :ok}
-          _ -> false
-        end
-      end,
-      System.monotonic_time(:millisecond) + 5000
-    )
-  end
+    fixture =
+      Path.join([
+        to_string(:code.priv_dir(:sub)),
+        "test-fixtures",
+        if(windows?(), do: "startup_fixture.exe", else: "startup_fixture")
+      ])
 
-  defp await(fun, deadline) do
-    case fun.() do
-      {:ok, value} ->
-        value
-
-      false ->
-        assert System.monotonic_time(:millisecond) < deadline, "native witness timed out"
-        Process.sleep(10)
-        await(fun, deadline)
-    end
+    Sub.TestMarker.expect!(fixture, path, expected)
   end
 
   defp read_all(h, channel, cursor, acc, limit) when is_integer(cursor) and is_integer(limit) do

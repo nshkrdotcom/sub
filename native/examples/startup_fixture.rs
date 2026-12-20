@@ -1,7 +1,11 @@
 //! Independent bounded startup witness, never installed as the Sub helper.
+#[path = "support/child.rs"]
+mod child;
 #[cfg(windows)]
 #[path = "../src/bootstrap/windows_create.rs"]
 mod creation;
+#[path = "support/marker.rs"]
+mod marker;
 #[path = "support/placement.rs"]
 mod placement;
 #[path = "support/private_root.rs"]
@@ -15,6 +19,17 @@ use std::{
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [mode, path, bytes, ms] if mode == "wait-marker" => {
+            let timeout = ms.parse::<u64>().map_err(io::Error::other)?;
+            if timeout > 35_000 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            return marker::wait(
+                std::path::Path::new(path),
+                bytes.parse().map_err(io::Error::other)?,
+                Duration::from_millis(timeout),
+            );
+        }
         [mode] if mode == "noop" => return Ok(()),
         [mode, left, right, flag] if mode == "same-object" && flag == "--await-receipt" => {
             let same = same_object(left, right)?;
@@ -22,22 +37,18 @@ fn main() -> io::Result<()> {
             writeln!(out, "{}", if same { "same" } else { "different" })?;
             out.flush()?;
             drop(out);
-            return io::stdin().read_exact(&mut [0]);
+            return witness_receipt(Duration::from_secs(5));
         }
-        [mode] if mode == "independent-placement" => return placement::probe(false),
         [mode, flag] if mode == "independent-placement" && flag == "--await-receipt" => {
-            return placement::probe(true);
-        }
-        [mode, helper, ns_path, ns] if mode == "placement-admission" => {
-            return placement::admission_relay(helper, ns_path, ns, false);
+            return placement::probe();
         }
         [mode, helper, ns_path, ns, flag]
             if mode == "placement-admission" && flag == "--await-receipt" =>
         {
-            return placement::admission_relay(helper, ns_path, ns, true);
+            return placement::admission_relay(helper, ns_path, ns);
         }
         [mode, flag] if mode == "placement-relay-regression" && flag == "--await-receipt" => {
-            return placement::relay_regression(true);
+            return placement::relay_regression();
         }
         [mode, path, _ns] if mode == "independent-admission" => {
             return match std::path::Path::new(path)
@@ -102,27 +113,27 @@ fn main() -> io::Result<()> {
     if let [mode, path] = args.as_slice()
         && mode == "wait-retired"
     {
-        let until = std::time::Instant::now() + Duration::from_secs(12);
-        for dir in std::fs::read_dir(path)? {
-            let dir = dir?;
-            if !dir.file_type()?.is_dir() {
-                continue;
-            }
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(dir.path().join("life"))?;
-            loop {
-                match file.try_lock() {
-                    Ok(()) => break,
-                    Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
-                        std::thread::sleep(Duration::from_millis(20))
+        let path = std::path::PathBuf::from(path);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let result = (|| {
+                for dir in std::fs::read_dir(path)? {
+                    let dir = dir?;
+                    if dir.file_type()?.is_dir() {
+                        OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(dir.path().join("life"))?
+                            .lock()?;
                     }
-                    Err(e) => return Err(e.into()),
                 }
-            }
-        }
-        return Ok(());
+                Ok(())
+            })();
+            let _ = tx.send(result);
+        });
+        return rx
+            .recv_timeout(Duration::from_secs(12))
+            .map_err(io::Error::other)?;
     }
     if let [mode, pid] = args.as_slice()
         && matches!(mode.as_str(), "watch" | "kill")
@@ -152,15 +163,19 @@ fn main() -> io::Result<()> {
             return Err(io::Error::other("pipe workload has an attached console"));
         }
     }
-    let mut out = OpenOptions::new().create(true).append(true).open(marker)?;
-    writeln!(
-        out,
-        "{} {}",
-        std::process::id(),
-        env::var("SUB_STARTUP_TOKEN").map_err(io::Error::other)?
-    )?;
-    out.flush()?;
-    drop(out);
+    if mode == "release-hold" {
+        // Only the original workload knows the token. Publish it after the
+        // external runner has pinned both processes, even on coarse PID clocks.
+        let gate = std::path::PathBuf::from(format!("{marker}.pinned"));
+        marker::wait(&gate, 0, Duration::from_secs(35))?;
+    }
+    let token = env::var("SUB_STARTUP_TOKEN").map_err(io::Error::other)?;
+    let line = |pid| format!("{pid} {token}\n");
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(marker)?
+        .write_all(line(std::process::id()).as_bytes())?;
     #[cfg(target_os = "linux")]
     if matches!(mode.as_str(), "group-leader" | "group-child") {
         return signal_witness(mode, marker);
@@ -181,22 +196,30 @@ fn main() -> io::Result<()> {
             command.creation_flags(DETACHED_PROCESS);
         }
         let mut child = command.args(["linger", &ready]).spawn()?;
-        for _ in 0..200 {
-            if std::path::Path::new(&ready).is_file() {
-                // Intentionally exit before the child, as the drain witness.
-                std::process::exit(42);
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        let expected = line(child.id());
+        if marker::wait(
+            ready.as_ref(),
+            expected.len() as u64,
+            Duration::from_secs(2),
+        )
+        .is_ok()
+            && std::fs::read_to_string(&ready).is_ok_and(|actual| actual == expected)
+        {
+            // Intentionally exit before the child, as the drain witness.
+            std::process::exit(42);
         }
-        child.kill()?;
-        child.wait()?;
+        child::terminate_owned_child(&mut child)?;
         return Err(io::Error::other("descendant did not become ready"));
     }
     if mode == "pulse" {
-        for _ in 0..5 {
+        // Timed workload for the idle-deadline contract. The gaps are the
+        // stimulus measured by the test, never a readiness check.
+        for pulse in 0..5 {
+            if pulse != 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
             io::stdout().write_all(b"p")?;
             io::stdout().flush()?;
-            std::thread::sleep(Duration::from_millis(100));
         }
         std::thread::sleep(Duration::from_secs(20));
         return Ok(());
@@ -232,13 +255,7 @@ fn main() -> io::Result<()> {
             eof.flush()?;
             drop(eof);
             let release = format!("{marker}.release");
-            for _ in 0..3000 {
-                if std::path::Path::new(&release).is_file() {
-                    std::process::exit(42);
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            return Err(io::Error::other("EOF witness release timed out"));
+            marker::wait(release.as_ref(), 0, Duration::from_secs(30))?;
         }
         std::process::exit(42);
     }
@@ -253,23 +270,18 @@ fn main() -> io::Result<()> {
             std::process::exit(97);
         });
         let release = format!("{marker}.read-go");
-        for _ in 0..3000 {
-            if std::path::Path::new(&release).is_file() {
-                let mut data = Vec::new();
-                io::stdin().take(4 * 65_536 + 1).read_to_end(&mut data)?;
-                if data.is_empty() || data.len() > 4 * 65_536 {
-                    return Err(io::Error::other("gated input exceeded fixture bound"));
-                }
-                // An actual EOF is required before either output is emitted.
-                io::stdout().write_all(&data)?;
-                io::stdout().flush()?;
-                io::stderr().write_all(&data)?;
-                io::stderr().flush()?;
-                std::process::exit(42);
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        marker::wait(release.as_ref(), 0, Duration::from_secs(30))?;
+        let mut data = Vec::new();
+        io::stdin().take(4 * 65_536 + 1).read_to_end(&mut data)?;
+        if data.is_empty() || data.len() > 4 * 65_536 {
+            return Err(io::Error::other("gated input exceeded fixture bound"));
         }
-        return Err(io::Error::other("gated input release timed out"));
+        // An actual EOF is required before either output is emitted.
+        io::stdout().write_all(&data)?;
+        io::stdout().flush()?;
+        io::stderr().write_all(&data)?;
+        io::stderr().flush()?;
+        std::process::exit(42);
     }
     if mode == "echo" {
         let mut data = Vec::new();
@@ -320,21 +332,16 @@ fn both_stream_pressure(marker: &str) -> io::Result<()> {
     io::stderr().flush()?;
     pressure_marker(marker, "seeded", 32 * 1024)?;
     let release = format!("{marker}.output-go");
-    for _ in 0..1500 {
-        if std::path::Path::new(&release).is_file() {
-            let stdout_marker = marker.to_owned();
-            let stdout = std::thread::spawn(move || {
-                pressure_write(&stdout_marker, "stdout", io::stdout().lock(), 0xa5)
-            });
-            let stderr = pressure_write(marker, "stderr", io::stderr().lock(), 0x5a);
-            stdout
-                .join()
-                .map_err(|_| io::Error::other("stdout writer panicked"))??;
-            return stderr;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    Err(io::Error::other("pressure release timed out"))
+    marker::wait(release.as_ref(), 0, Duration::from_secs(15))?;
+    let stdout_marker = marker.to_owned();
+    let stdout = std::thread::spawn(move || {
+        pressure_write(&stdout_marker, "stdout", io::stdout().lock(), 0xa5)
+    });
+    let stderr = pressure_write(marker, "stderr", io::stderr().lock(), 0x5a);
+    stdout
+        .join()
+        .map_err(|_| io::Error::other("stdout writer panicked"))??;
+    stderr
 }
 
 fn pressure_marker(marker: &str, stage: &str, bytes: usize) -> io::Result<()> {
@@ -425,7 +432,10 @@ fn watch(pid: u32, kill: bool) -> io::Result<()> {
     }
     witness_ready()?;
     if kill {
-        io::stdin().read_exact(&mut [0])?;
+        witness_receipt(Duration::from_secs(35))?;
+        if poll(&mut [PollFd::new(&fd, PollFlags::IN)], Some(&zero))? != 0 {
+            return Err(io::Error::other("VM exited before kill authorization"));
+        }
         rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::KILL)?;
     }
     let mut fds = [PollFd::new(&fd, PollFlags::IN)];
@@ -441,13 +451,18 @@ fn watch(pid: u32, kill: bool) -> io::Result<()> {
     use windows_sys::Win32::{
         Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Threading::{
-            OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
-            WaitForSingleObject,
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
         },
     };
     // SAFETY: retain a non-inheritable handle; never signal by PID.
     let handle = unsafe {
-        let access = PROCESS_SYNCHRONIZE | if kill { PROCESS_TERMINATE } else { 0 };
+        let access = PROCESS_SYNCHRONIZE
+            | if kill {
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+            } else {
+                0
+            };
         let raw = OpenProcess(access, 0, pid);
         if raw.is_null() {
             return Err(io::Error::last_os_error());
@@ -460,7 +475,7 @@ fn watch(pid: u32, kill: bool) -> io::Result<()> {
     }
     witness_ready()?;
     if kill {
-        io::stdin().read_exact(&mut [0])?;
+        witness_receipt(Duration::from_secs(35))?;
         // SAFETY: the caller has acknowledged the pinned, live handle.
         if unsafe { TerminateProcess(handle.as_raw_handle(), 99) } == 0 {
             return Err(io::Error::last_os_error());
@@ -469,7 +484,37 @@ fn watch(pid: u32, kill: bool) -> io::Result<()> {
     if unsafe { WaitForSingleObject(handle.as_raw_handle(), 8000) } != WAIT_OBJECT_0 {
         return Err(io::Error::other("root exit was not observed"));
     }
+    if kill {
+        let mut code = 0;
+        // SAFETY: the original process handle has query access and is signaled.
+        if unsafe { GetExitCodeProcess(handle.as_raw_handle(), &mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if code != 99 {
+            return Err(io::Error::other("unexpected VM exit code"));
+        }
+    }
     witness_exited()
+}
+
+fn witness_receipt(timeout: Duration) -> io::Result<()> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _reader = std::thread::Builder::new().spawn(move || {
+        let mut byte = [0];
+        let result = io::stdin().read_exact(&mut byte).and_then(|()| {
+            if byte == [1] {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid fixture command receipt",
+                ))
+            }
+        });
+        let _ = tx.send(result);
+    })?;
+    rx.recv_timeout(timeout)
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
 fn witness_ready() -> io::Result<()> {
@@ -481,7 +526,7 @@ fn witness_exited() -> io::Result<()> {
     io::stdout().write_all(b"exited\n")?;
     io::stdout().flush()?;
     // Keep the witness alive until the controller receives its stdout on Windows.
-    io::stdin().read_exact(&mut [0])
+    witness_receipt(Duration::from_secs(10))
 }
 
 // Test-only peer: real packet framing, deliberately invalid responses. No
@@ -555,15 +600,14 @@ fn transport(fault: &str) -> io::Result<()> {
 // the test early. Each witness publishes its own observations independently.
 #[cfg(target_os = "linux")]
 fn signal_witness(mode: &str, marker: &str) -> io::Result<()> {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static SEEN: AtomicU8 = AtomicU8::new(0);
-    extern "C" fn record(sig: libc::c_int) {
-        SEEN.fetch_or(if sig == libc::SIGINT { 1 } else { 2 }, Ordering::Relaxed);
-    }
-    for sig in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: process-lifetime handler performs only a lock-free atomic op.
-        if unsafe { libc::signal(sig, record as *const () as libc::sighandler_t) } == libc::SIG_ERR
-        {
+    // SAFETY: initialize the complete set before blocking both signals in
+    // this single-threaded witness. The child inherits the mask across exec.
+    let mut signals = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    unsafe {
+        libc::sigemptyset(&mut signals);
+        libc::sigaddset(&mut signals, libc::SIGINT);
+        libc::sigaddset(&mut signals, libc::SIGTERM);
+        if libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) != 0 {
             return Err(io::Error::last_os_error());
         }
     }
@@ -577,18 +621,29 @@ fn signal_witness(mode: &str, marker: &str) -> io::Result<()> {
         None
     };
     std::fs::write(format!("{marker}.ready"), b"")?;
-    for _ in 0..1500 {
-        let seen = SEEN.swap(0, Ordering::Relaxed);
-        for (bit, name) in [(1, "int"), (2, "term")] {
-            if seen & bit != 0 {
-                std::fs::write(format!("{marker}.{name}"), b"")?;
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+        let timeout = libc::timespec {
+            tv_sec: left.as_secs() as _,
+            tv_nsec: left.subsec_nanos().into(),
+        };
+        // SAFETY: both signals are blocked and the set and timeout stay live.
+        let name = match unsafe { libc::sigtimedwait(&signals, std::ptr::null_mut(), &timeout) } {
+            libc::SIGINT => "int",
+            libc::SIGTERM => "term",
+            _ => {
+                let error = io::Error::last_os_error();
+                match error.kind() {
+                    io::ErrorKind::WouldBlock => break,
+                    io::ErrorKind::Interrupted => continue,
+                    _ => return Err(error),
+                }
             }
-        }
-        std::thread::sleep(Duration::from_millis(10));
+        };
+        std::fs::write(format!("{marker}.{name}"), b"")?;
     }
     if let Some(child) = &mut child {
-        child.kill()?;
-        child.wait()?;
+        child::terminate_owned_child(child)?;
     }
     Ok(())
 }

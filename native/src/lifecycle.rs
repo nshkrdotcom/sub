@@ -1,7 +1,7 @@
-//! Absolute grace and cleanup decisions used by the single direct owner.
+//! Absolute grace and cleanup decisions shared by direct and independent owners.
 use std::{io, time::Duration};
 
-/// Native observation of the exact owned root or Job.
+/// Native observation of the exact owned root, process group or Job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Population {
     Empty,

@@ -6,6 +6,48 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
+// Linux flock rights survive fork until exec even for CLOEXEC descriptors.
+// Give each namespace test its own process, just like a real owner. Other
+// tests can fork concurrently without ever inheriting this test's locks.
+#[cfg(target_os = "linux")]
+#[path = "../../examples/support/child.rs"]
+mod child;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn namespace_worker() -> io::Result<bool> {
+    let thread = std::thread::current();
+    let name = thread.name().expect("named libtest case");
+    const WORKER: &str = "SUB_NAMESPACE_TEST";
+    if std::env::var(WORKER).as_deref() == Ok(name) {
+        return Ok(true);
+    }
+    let output = child::run(
+        std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", name])
+            .env(WORKER, name)
+            .stdin(std::process::Stdio::null()),
+        Duration::from_secs(60),
+    )?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "{name}: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(false)
+}
+
+macro_rules! isolated_namespace {
+    () => {
+        #[cfg(target_os = "linux")]
+        if !crate::bootstrap::tests::namespace_worker()? {
+            return Ok(());
+        }
+    };
+}
+pub(crate) use isolated_namespace;
+
 static SERIAL: AtomicU32 = AtomicU32::new(0);
 pub(crate) struct Fixture {
     root: PathBuf,
@@ -118,6 +160,7 @@ fn alternate(f: &Fixture, i: usize) -> Anchor {
 
 #[test]
 fn bootstrap_anchor_and_exclusion() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
     f.assert_state("reserved", false)?;
@@ -135,8 +178,8 @@ fn bootstrap_anchor_and_exclusion() -> io::Result<()> {
     f.assert_state("prepared", true)?;
     assert!(f.namespace.claim(&f.anchor, &[1; 32]).is_err());
     assert!(f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32]).is_err());
-    assert_eq!(owner.seal()?, SealOutcome::Sealed);
-    assert!(owner.seal().is_err());
+    assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Sealed);
+    assert!(owner.seal(DEFAULT_SCOPE).is_err());
     f.assert_state("sealed", true)?;
     drop(owner);
     f.assert_state("sealed", false)?;
@@ -145,8 +188,30 @@ fn bootstrap_anchor_and_exclusion() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn group_scope_binds_only_at_seal_and_survives_settlement() -> io::Result<()> {
+    isolated_namespace!();
+    let f = fixture()?;
+    let mut owner = f.reserve_and_claim()?;
+    let mut premature = owner.record.clone();
+    premature.containment = "group".into();
+    assert!(
+        premature
+            .validate(&f.anchor.ids[0], &f.anchor.ids[1])
+            .is_err()
+    );
+    assert_eq!(owner.seal("group")?, SealOutcome::Sealed);
+    assert!(owner.settled()?);
+    let observation = f.namespace.inspect(&f.anchor.ids[1])?;
+    assert_eq!(observation.record.containment, "group");
+    assert_eq!(observation.record.phase, Phase::Settled);
+    Ok(())
+}
+
 #[test]
 fn bootstrap_contested_claim() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
     let barrier = Arc::new(Barrier::new(2));
@@ -173,13 +238,14 @@ fn bootstrap_contested_claim() -> io::Result<()> {
 
 #[test]
 fn bootstrap_capacity_and_debt() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     let owner = f.reserve_and_claim()?;
     drop(owner); // witnessed pre-effect state; no future claim of this ID
     let sealed = alternate(&f, 0);
     f.namespace.reserve(&sealed, &[1; 32], &[2; 32])?;
     let mut owner = f.namespace.claim(&sealed, &[1; 32])?;
-    assert_eq!(owner.seal()?, SealOutcome::Sealed);
+    assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Sealed);
     drop(owner); // unknown acquisition, must remain charged
     for i in 1..MAX_RESIDENT {
         f.namespace.reserve(&alternate(&f, i), &[1; 32], &[2; 32])?;
@@ -207,6 +273,7 @@ fn bootstrap_capacity_and_debt() -> io::Result<()> {
 
 #[test]
 fn bootstrap_bounded_records_and_metadata() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     // Construct bounded, valid tombstones without quadratic fixture setup.
     for i in 0..MAX_RECORDS {
@@ -219,7 +286,7 @@ fn bootstrap_bounded_records_and_metadata() -> io::Result<()> {
             &Record {
                 schema: 3,
                 profile: "local_vm_independent".into(),
-                containment: containment().into(),
+                containment: DEFAULT_SCOPE.into(),
                 anchor: a,
                 phase: Phase::NeverStarted,
                 owner: None,
@@ -256,6 +323,7 @@ fn bootstrap_bounded_records_and_metadata() -> io::Result<()> {
 
 #[test]
 fn bootstrap_rejects_incomplete_swapped_and_oversized_records() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
     let other = alternate(&f, 1);
@@ -293,6 +361,7 @@ fn bootstrap_rejects_incomplete_swapped_and_oversized_records() -> io::Result<()
 
 #[test]
 fn bootstrap_rejects_insecure_namespace() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     let id = "ee".repeat(16);
     let path = f.root.join(&id);
@@ -315,6 +384,7 @@ fn bootstrap_rejects_insecure_namespace() -> io::Result<()> {
 
 #[test]
 fn bootstrap_claim_requires_inherited_launch_proof() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
     assert!(f.namespace.claim(&f.anchor, &[2; 32]).is_err());
@@ -328,6 +398,7 @@ fn bootstrap_claim_requires_inherited_launch_proof() -> io::Result<()> {
 
 #[test]
 fn bootstrap_byte_limit_below_resident_limit() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     f.namespace
         .reserve_with_byte_limit(&f.anchor, &[1; 32], &[2; 32], 98_304)?;
@@ -343,11 +414,12 @@ fn bootstrap_byte_limit_below_resident_limit() -> io::Result<()> {
 
 #[test]
 fn bootstrap_seal_guard_contention_and_clock() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     let mut owner = f.reserve_and_claim()?;
     let at = owner.claim_at().unwrap();
     let guard = f.hold_admission()?;
-    assert_eq!(owner.seal()?, SealOutcome::Busy);
+    assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Busy);
     assert!(!owner.never_started()?);
     assert!(!owner.retire_credentials()?);
     drop(guard);
@@ -356,7 +428,7 @@ fn bootstrap_seal_guard_contention_and_clock() -> io::Result<()> {
     // second occurs with the guard held, after metadata validation.
     let mut calls = 0;
     assert_eq!(
-        owner.seal_with_clock(|| {
+        owner.seal_with_clock(DEFAULT_SCOPE, || {
             calls += 1;
             if calls == 1 {
                 at - Duration::from_millis(1)
@@ -376,6 +448,7 @@ fn bootstrap_seal_guard_contention_and_clock() -> io::Result<()> {
 
 #[test]
 fn bootstrap_transition_validation_is_not_contention() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     let mut owner = f.reserve_and_claim()?;
     let guard = f.hold_admission()?;
@@ -383,7 +456,10 @@ fn bootstrap_transition_validation_is_not_contention() -> io::Result<()> {
     changed.anchor.digest = "44".repeat(32);
     publish(&owner.dir, &changed)?;
     drop(guard);
-    assert_eq!(owner.seal().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        owner.seal(DEFAULT_SCOPE).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
     assert_eq!(
         owner.never_started().unwrap_err().kind(),
         io::ErrorKind::InvalidData
@@ -402,6 +478,7 @@ fn bootstrap_transition_validation_is_not_contention() -> io::Result<()> {
 
 #[test]
 fn bootstrap_capacity_census_preserves_debt() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     let owner = f.reserve_and_claim()?;
     let capacity = f.namespace.capacity()?;
@@ -437,7 +514,7 @@ fn bootstrap_capacity_census_preserves_debt() -> io::Result<()> {
     f.namespace.reserve(&a, &[1; 32], &[2; 32])?;
     f.assert_state("never_started", false)?;
     let mut owner = f.namespace.claim(&a, &[1; 32])?;
-    assert_eq!(owner.seal()?, SealOutcome::Sealed);
+    assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Sealed);
     // This fixture never enters acquisition. Exercise the retained terminal
     // accounting rule while keeping lifetime exclusion, not custody claims.
     assert!(owner.settled()?);
@@ -464,6 +541,7 @@ fn bootstrap_capacity_census_preserves_debt() -> io::Result<()> {
 
 #[test]
 fn bootstrap_contested_byte_budget() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     let barrier = Arc::new(Barrier::new(2));
     let handles: Vec<_> = (0..2)
@@ -505,6 +583,7 @@ fn bootstrap_contested_byte_budget() -> io::Result<()> {
 
 #[test]
 fn bootstrap_failed_publication_retains_charge() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
     let dir = f.namespace.dir(&f.anchor.ids[1])?;
@@ -531,6 +610,7 @@ fn bootstrap_failed_publication_retains_charge() -> io::Result<()> {
 
 #[test]
 fn artifact_size_matches_installer_bound() -> io::Result<()> {
+    isolated_namespace!();
     let fixture = Fixture::new(&"ab".repeat(16), &"cd".repeat(32), 1000)?;
     let path = fixture.root.join("artifact-test");
     fs::write(&path, b"abc")?;
@@ -546,6 +626,7 @@ fn artifact_size_matches_installer_bound() -> io::Result<()> {
 
 #[test]
 fn bootstrap_typed_refusal_is_pre_reservation_only() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     let guard = f.hold_admission()?;
     let e = f
@@ -621,7 +702,7 @@ fn terminal_record(f: &Fixture, i: usize) -> io::Result<Anchor> {
         &Record {
             schema: 3,
             profile: "local_vm_independent".into(),
-            containment: containment().into(),
+            containment: DEFAULT_SCOPE.into(),
             anchor: anchor.clone(),
             phase: Phase::NeverStarted,
             owner: None,
@@ -635,6 +716,7 @@ fn terminal_record(f: &Fixture, i: usize) -> io::Result<Anchor> {
 
 #[test]
 fn bootstrap_retirement_fences_full_generation() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     let old = terminal_record(&f, 0)?;
     for i in 1..MAX_RECORDS {
@@ -700,6 +782,7 @@ fn bootstrap_retirement_fences_full_generation() -> io::Result<()> {
 
 #[test]
 fn bootstrap_retirement_preserves_debt_and_build_boundary() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     let epoch = &f.anchor.ids[2];
     f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
@@ -710,7 +793,7 @@ fn bootstrap_retirement_preserves_debt_and_build_boundary() -> io::Result<()> {
     );
     let mut owner = f.namespace.claim(&f.anchor, &[1; 32])?;
     assert!(f.namespace.retire(epoch).is_err());
-    assert_eq!(owner.seal()?, SealOutcome::Sealed);
+    assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Sealed);
     drop(owner);
     assert!(f.namespace.retire(epoch).is_err());
     assert_eq!(f.namespace.capacity()?.unlocked_debt, 1);
@@ -739,6 +822,7 @@ fn bootstrap_retirement_preserves_debt_and_build_boundary() -> io::Result<()> {
 
 #[test]
 fn bootstrap_retirement_resumes_exact_inventory() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     let old = terminal_record(&f, 0)?;
     let a = terminal_record(&f, 1)?;
@@ -798,6 +882,7 @@ fn bootstrap_retirement_resumes_exact_inventory() -> io::Result<()> {
 
 #[test]
 fn bootstrap_retirement_serializes_last_slot() -> io::Result<()> {
+    isolated_namespace!();
     let f = fixture()?;
     for i in 0..(MAX_RECORDS - 1) {
         terminal_record(&f, i)?;

@@ -1,7 +1,7 @@
 # Standalone port-only consumer
 
 This project depends on `apps/sub` and uses only Sub's public direct-session API.
-It uses the native source build, without a NIF companion or a library test fixture.
+The consumer uses the native source build without a NIF companion.
 On Windows use the repository's signed development session (`scripts/dev.ps1`).
 
 The repository-owned qualification uses the existing native startup fixture as
@@ -35,13 +35,14 @@ local detach/attach, immutable final result and forgetting. It refuses public
 independent lifetime selection and unsupported containment.
 
 The release-hold witness starts the actual assembled release and launches a
-finite sleeping native fixture as a default direct workload. That workload
-ignores stdin, including EOF; it cannot pass merely because a pipe closed.
-The release publishes its own and the workload's OS identities after verifying
-liveness and the exact workload readiness marker. The external runner pins
-both original processes using the existing pidfd or Windows handle witnesses,
-rechecks identity, terminates only the VM, and requires both exact exit waits
-before either fallback deadline. No missing-PID check substitutes for a wait.
+finite native fixture as a default direct workload. It ignores stdin and EOF.
+Closing a pipe cannot satisfy the custody check.
+The release reports the VM and workload identities. The external runner pins
+both processes with pidfds or Windows handles and rechecks both identities.
+Only then does it open the gate for the workload to publish its PID and fresh
+token. The VM verifies that marker and running status before authorizing the
+runner to terminate only the VM. Both exact exit waits must complete before
+either fallback deadline. No missing-PID check substitutes for a wait.
 The fixture is never copied into the release. This test is unconditional on both
 Windows and Linux; it does not require independent placement or Job breakaway.
 
@@ -54,10 +55,7 @@ same qualification command.
 
 `release_smoke/0` remains usable separately for the in-release checks; only the
 qualification command independently binds the observed paths to its assembly.
-`release_hold/0` is an internal
-qualification entrypoint, now requiring the external fixture and marker paths
-provided by `qualify.exs`. External bridge callers should switch to the
-repository command rather than independently implementing the witness.
+`release_hold/0` requires the external fixture and runner handshake in `qualify.exs`.
 
 The release configuration uses the current-only build-time assembly steps in
 `apps/sub/scripts/release.exs`. Before ordinary Mix assembly, those steps stage
@@ -74,4 +72,6 @@ compiled release code.
 
 The assembled source-built release includes its native executable and ERTS.
 It does not require Mix or Rust at runtime. This local exercise is not public
-distribution qualification. Linux owns the root only; Windows owns a private Job.
+distribution qualification. The smoke test exercises Linux group cleanup when
+advertised and checks the default root scope separately. The VM-death trial uses the default Linux root or
+Windows private Job.

@@ -2,6 +2,8 @@
 # overlapped executable ports. No Mix dependencies or test-only helper mode.
 root = Path.expand("../..", __DIR__)
 
+Code.require_file(Path.join(root, "apps/sub/test_fixtures/marker.exs"))
+
 for name <- [
       "contract/channel",
       "contract/cursor",
@@ -79,11 +81,35 @@ defmodule NativeStartupTest do
         "p" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
       )
 
-    {output, status} =
-      System.cmd(fixture, ["placement", helper, placement_root], stderr_to_stdout: true)
+    port = open(fixture, ["placement", helper, placement_root], [:exit_status, :stderr_to_stdout])
 
-    IO.write(output)
-    0 = status
+    try do
+      placement_output(port, System.monotonic_time(:millisecond) + 120_000, 65_536)
+    after
+      close(port)
+    end
+  end
+
+  defp placement_output(port, deadline, budget) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+    if remaining <= 0, do: raise("placement trials timed out")
+
+    receive do
+      {^port, {:data, bytes}} when byte_size(bytes) <= budget ->
+        IO.binwrite(bytes)
+        placement_output(port, deadline, budget - byte_size(bytes))
+
+      {^port, {:data, _}} ->
+        raise "placement diagnostics exceeded bound"
+
+      {^port, {:exit_status, 0}} ->
+        :ok
+
+      {^port, {:exit_status, code}} ->
+        raise "placement trials exited #{code}"
+    after
+      remaining -> raise "placement trials timed out"
+    end
   end
 
   defp invalid_attach(helper, owner, identity) do
@@ -165,7 +191,7 @@ defmodule NativeStartupTest do
       data = start(spec(fixture, dir, marker))
       send_frame(p, :start, 2, 1, data)
       %{"phase" => "running", "pid" => pid} = ok(p, 2)
-      ^pid = marker_pid(marker)
+      expect_marker!(fixture, marker, pid)
       original = line(helper, ["vm-identity", Integer.to_string(pid)])
       send_frame(p, :start, 3, 1, data)
       %{"pid" => ^pid} = ok(p, 3)
@@ -184,7 +210,7 @@ defmodule NativeStartupTest do
       true = is_list(root_exit)
       expected_cleanup(cleanup)
       gone(helper, pid, original)
-      ^pid = marker_pid(marker)
+      expect_marker!(fixture, marker, pid)
       send_frame(p, :cancel, req, 1, @cancel)
       %{"root_exit" => ^root_exit} = ok(p, req)
     end)
@@ -256,7 +282,7 @@ defmodule NativeStartupTest do
       attached(helper, owner, identity, fn p ->
         send_frame(p, :start, 2, 1, start(spec(fixture, dir, marker)))
         %{"pid" => root} = ok(p, 2)
-        ^root = marker_pid(marker)
+        expect_marker!(fixture, marker, root)
         original = line(helper, ["vm-identity", Integer.to_string(root)])
         true = Port.command(witness, <<1>>)
         {:exit_status, 0} = event(witness)
@@ -276,10 +302,21 @@ defmodule NativeStartupTest do
     attached(helper, owner, identity, fn p ->
       send_frame(p, :start, 2, 1, start(spec(fixture, dir, marker)))
       %{"pid" => root} = ok(p, 2)
-      ^root = marker_pid(marker)
+      expect_marker!(fixture, marker, root)
       original = line(helper, ["vm-identity", Integer.to_string(root)])
-      close(p)
-      gone(helper, root, original)
+      watcher = open(fixture, ["watch", Integer.to_string(root)], [:exit_status, {:line, 64}])
+
+      try do
+        {:data, {:eol, "ready"}} = event(watcher)
+        ^original = line(helper, ["vm-identity", Integer.to_string(root)])
+        close(p)
+        {:data, {:eol, "exited"}} = event(watcher)
+        true = Port.command(watcher, <<1>>)
+        {:exit_status, 0} = event(watcher)
+        gone(helper, root, original)
+      after
+        close(watcher)
+      end
     end)
 
     IO.puts("STARTUP controller EOF or owner loss stops the witnessed root")
@@ -291,7 +328,7 @@ defmodule NativeStartupTest do
     attached(helper, owner, identity, fn p ->
       send_frame(p, :start, 2, 1, start(spec(fixture, dir, marker, "exit")))
       %{"pid" => pid} = ok(p, 2)
-      ^pid = marker_pid(marker)
+      expect_marker!(fixture, marker, pid)
       snapshot = wait_snapshot(p, 3, System.monotonic_time(:millisecond) + 5000)
       exit_kind = if @windows, do: "windows_code", else: "code"
 
@@ -387,8 +424,7 @@ defmodule NativeStartupTest do
 
     case result do
       :busy ->
-        Process.sleep(5)
-        read_all(p, req, channel, cursor, acc, deadline)
+        read_all(p, acknowledge_change(p, req, deadline), channel, cursor, acc, deadline)
 
       %Sub.Contract.ReadResult{eof?: true, next_cursor: ^cursor} ->
         {acc, req}
@@ -579,8 +615,7 @@ defmodule NativeStartupTest do
     if predicate.(snap) do
       {snap, req + 1}
     else
-      Process.sleep(5)
-      snapshots_until(p, req + 1, predicate, deadline)
+      snapshots_until(p, acknowledge_change(p, req + 1, deadline), predicate, deadline)
     end
   end
 
@@ -591,7 +626,7 @@ defmodule NativeStartupTest do
       profile = %{spec(fixture, dir, marker) | deadline_ms: 400}
       send_frame(p, :start, 2, 1, start(profile))
       %{"pid" => pid} = ok(p, 2)
-      ^pid = marker_pid(marker)
+      expect_marker!(fixture, marker, pid)
       {snap, req} = snapshots_until(p, 3, fn s -> s["phase"] == "finalized" end)
       %{"final" => %{"termination_reason" => "deadline"} = final, "cleanup" => cleanup} = snap
       expected_cleanup(cleanup)
@@ -616,7 +651,7 @@ defmodule NativeStartupTest do
 
       send_frame(p, :start, 2, 1, start(profile))
       %{"pid" => pid} = ok(p, 2)
-      ^pid = marker_pid(marker)
+      expect_marker!(fixture, marker, pid)
       snap = wait_snapshot(p, 3, System.monotonic_time(:millisecond) + 10_000)
 
       %{
@@ -656,7 +691,7 @@ defmodule NativeStartupTest do
     attached(helper, owner, identity, fn p ->
       send_frame(p, :start, 2, 1, start(profile))
       %{"pid" => pid} = ok(p, 2)
-      ^pid = marker_pid(marker)
+      expect_marker!(fixture, marker, pid)
       send_frame(p, :cancel, 3, 1, @cancel)
       _ = ok(p, 3)
       snap = wait_snapshot(p, 4, System.monotonic_time(:millisecond) + 10_000)
@@ -689,7 +724,7 @@ defmodule NativeStartupTest do
       attached(helper, owner, identity, fn p ->
         send_frame(p, :start, 2, 1, start(profile))
         %{"pid" => pid} = ok(p, 2)
-        ^pid = marker_pid(marker)
+        expect_marker!(fixture, marker, pid)
         started = System.monotonic_time(:millisecond)
 
         for req <- [3, 4] do
@@ -740,16 +775,26 @@ defmodule NativeStartupTest do
   end
 
   defp wait_snapshot(p, req, deadline) do
-    send_frame(p, :snapshot, req, 1, %{})
-    %{kind: :snapshot_reply, request: ^req, payload: snapshot} = frame(p)
+    {snapshot, _} = snapshots_until(p, req, &(&1["phase"] == "finalized"), deadline)
+    snapshot
+  end
 
-    if snapshot["phase"] == "finalized" do
-      snapshot
-    else
-      true = System.monotonic_time(:millisecond) < deadline
-      Process.sleep(20)
-      wait_snapshot(p, req + 1, deadline)
-    end
+  # SP1 permits one unacknowledged event. A change can precede the reply
+  # we're reading, so retain its sequence and acknowledge before retrying.
+  defp acknowledge_change(p, req, deadline) do
+    seq =
+      Process.delete({:event, p}) ||
+        receive do
+          {^p, {:data, bytes}} ->
+            {:ok, %{kind: :event, epoch: 1, payload: %{"event_seq" => seq}}} = Frame.decode(bytes)
+            seq
+        after
+          max(0, deadline - System.monotonic_time(:millisecond)) -> raise "missing change event"
+        end
+
+    send_frame(p, :event_ack, req, 1, %{event_seq: seq})
+    %{"event_seq" => ^seq} = ok(p, req)
+    req + 1
   end
 
   defp spec(fixture, dir, marker, mode \\ "hold") do
@@ -823,60 +868,20 @@ defmodule NativeStartupTest do
     end
   end
 
-  defp marker_pid(path) do
-    wait(fn ->
-      case File.read(path) do
-        {:ok, data} ->
-          case String.split(data, "\n", trim: true) do
-            [line] ->
-              case String.split(line, " ") do
-                [pid, "test=value"] -> {:ok, String.to_integer(pid)}
-                _ -> :again
-              end
-
-            [] ->
-              :again
-
-            _ ->
-              raise "more than one launch"
-          end
-
-        {:error, :enoent} ->
-          :again
-      end
-    end)
+  defp expect_marker!(fixture, path, pid) do
+    Sub.TestMarker.expect!(fixture, path, "#{pid} test=value\n", 7000)
   end
 
-  defp gone(helper, pid, original),
-    do:
-      wait(fn ->
-        case try_line(helper, ["vm-identity", Integer.to_string(pid)]) do
-          {:ok, ^original} -> :again
-          _ -> {:ok, :gone}
-        end
-      end)
-
-  defp absent(helper, pid),
-    do:
-      wait(fn ->
-        case try_line(helper, ["vm-identity", Integer.to_string(pid)]) do
-          {:ok, _} -> :again
-          {:error, _} -> {:ok, :gone}
-        end
-      end)
-
-  defp wait(fun, deadline \\ nil) do
-    deadline = deadline || System.monotonic_time(:millisecond) + 7000
-
-    case fun.() do
-      {:ok, value} ->
-        value
-
-      :again ->
-        true = System.monotonic_time(:millisecond) < deadline
-        Process.sleep(20)
-        wait(fun, deadline)
+  defp gone(helper, pid, original) do
+    case try_line(helper, ["vm-identity", Integer.to_string(pid)]) do
+      {:ok, current} -> true = current != original
+      {:error, code} -> true = code != 0
     end
+  end
+
+  defp absent(helper, pid) do
+    {:error, code} = try_line(helper, ["vm-identity", Integer.to_string(pid)])
+    true = code != 0
   end
 
   defp line(exe, args) do
@@ -921,7 +926,15 @@ defmodule NativeStartupTest do
   defp frame(p) do
     {:data, bytes} = event(p)
     {:ok, f} = Frame.decode(bytes)
-    if f.kind == :event, do: frame(p), else: f
+
+    case f do
+      %{kind: :event, epoch: 1, payload: %{"event_seq" => seq}} ->
+        nil = Process.put({:event, p}, seq)
+        frame(p)
+
+      _ ->
+        f
+    end
   end
 
   defp ok(p, req) do
@@ -972,6 +985,7 @@ defmodule NativeStartupTest do
       ])
 
   defp close(p) do
+    Process.delete({:event, p})
     if Port.info(p), do: Port.close(p)
   rescue
     ArgumentError -> :ok

@@ -37,6 +37,8 @@ jobs:
         working-directory: apps/sub
         env:
           MIX_ENV: test
+      - run: mix format --check-formatted
+        working-directory: apps/sub
       - run: mix test --warnings-as-errors
         working-directory: apps/sub
       - name: Check standalone release qualification formatting

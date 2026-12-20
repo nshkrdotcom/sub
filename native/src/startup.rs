@@ -4,7 +4,7 @@ use crate::linux::{Root, VmWatch, vm_watch_available};
 #[cfg(windows)]
 use crate::windows::{Root, VmWatch, vm_watch_available};
 use crate::{
-    bootstrap::{NEGATIVE_TTL, Reservation, SealOutcome},
+    bootstrap::{DEFAULT_SCOPE, NEGATIVE_TTL, Reservation, SealOutcome},
     lifecycle::{Cleanup, CleanupState, Grace, Population},
     spec::{Spec, Start},
     streaming::{Outbox, OutboxFull, Pipes, Progress, packet, reply},
@@ -73,9 +73,6 @@ pub fn capabilities() -> Value {
         "limitations":if cfg!(windows) { vec!["direct_pipes_only"] } else { vec!["direct_pipes_only","root_only_descendants_unowned","process_group_escape"] }})
 }
 
-fn actual() -> &'static str {
-    if cfg!(windows) { "strong" } else { "root" }
-}
 fn supported(spec: &Spec) -> bool {
     let mut cap = capabilities();
     cap["containment_actual"] = json!(spec.containment);
@@ -137,6 +134,8 @@ fn launch(spec: &Spec, stdio: [File; 3]) -> io::Result<Root> {
 struct Owner {
     #[cfg(test)]
     fenced_flush: Option<Duration>,
+    #[cfg(test)]
+    flush_probe: Option<(u64, std::sync::mpsc::Sender<()>)>,
     // Identity is chosen once by the bootstrap, never by an attachment.
     ids: [String; 3],
     // Only the owner issues epochs. Retirement revokes the current epoch
@@ -346,7 +345,7 @@ impl Owner {
         if let Some(reservation) = &mut self.reservation {
             // Seal before acquisition. If a future is abandoned after seal,
             // the same reactor has an absolute reconciliation wake source.
-            match reservation.seal()? {
+            match reservation.seal(&start.spec.containment)? {
                 SealOutcome::Sealed => {}
                 SealOutcome::Busy => return Ok(false),
                 SealOutcome::ClaimExpired => {
@@ -393,7 +392,9 @@ impl Owner {
         Ok(())
     }
     fn scope(&self) -> &str {
-        self.containment_requested.as_deref().unwrap_or(actual())
+        self.containment_requested
+            .as_deref()
+            .unwrap_or(DEFAULT_SCOPE)
     }
     fn record_failure(&mut self, phase: &str, err: &io::Error) {
         let cause = match err.kind() {
@@ -468,9 +469,6 @@ impl Owner {
         } else {
             prepare(spec).await?
         };
-        if self.acquisition_at.is_some_and(|at| Instant::now() >= at) {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
         let now = Instant::now();
         let deadline = spec
             .deadline_ms
@@ -491,6 +489,11 @@ impl Owner {
         #[cfg(target_os = "linux")]
         if spec.containment == "group" {
             crate::linux::prepare_group()?;
+        }
+        // Filesystem validation may have consumed the rest of the
+        // acquisition budget. Check again before crossing the launch boundary.
+        if self.acquisition_at.is_some_and(|at| Instant::now() >= at) {
+            return Err(io::ErrorKind::TimedOut.into());
         }
         // Store custody before any fallible query, response or await.
         *launch_attempted = true;
@@ -904,6 +907,15 @@ where
         if let Some(a) = &mut attachment {
             if let Poll::Ready(result) = a.tx.poll(cx, &mut a.out) {
                 return Poll::Ready(Next::Sent(result));
+            }
+            #[cfg(test)]
+            if a.tx.stalled_since.is_some()
+                && owner
+                    .flush_probe
+                    .as_ref()
+                    .is_some_and(|(request, _)| a.last >= *request)
+            {
+                let _ = owner.flush_probe.take().unwrap().1.send(());
             }
             if !favor_pipe && let Poll::Ready(result) = a.input.poll_next_unpin(cx) {
                 return Poll::Ready(Next::Input(result.transpose()));
@@ -1387,6 +1399,8 @@ async fn finish_owner(owner: &mut Owner, reason: &'static str) {
 // or an owner-wide await. Acquisition is intentionally outside that race.
 pub(crate) async fn prepared(mut reservation: Reservation) -> io::Result<()> {
     let (mut listener, authority) = reservation.listen()?;
+    // The launcher may have died. Losing it cannot revoke independent custody.
+    let _ = std::io::Write::write_all(&mut io::stdout(), b"1\n");
     let mut owner = Owner::independent(reservation);
     let result = independent(&mut owner, &mut listener, &authority).await;
     // Drop rendezvous before releasing lifetime exclusion. Unknown custody

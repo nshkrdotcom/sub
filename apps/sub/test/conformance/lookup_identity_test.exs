@@ -1,5 +1,5 @@
 defmodule Sub.LookupIdentityTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias Sub.Contract.{Error, Handle, ReadResult, Result, Status, WriteStatus}
   alias Sub.Runtime
   alias Sub.Runtime.Namespace
@@ -77,8 +77,7 @@ defmodule Sub.LookupIdentityTest do
       assert exit ==
                if(match?({:win32, _}, :os.type()), do: {:windows_code, 42}, else: {:code, 42})
 
-      assert :ok = Runtime.disconnect_independent(h)
-      await(fn -> Registry.lookup(@registry, {h.namespace, id}) == [] end)
+      disconnect!(h)
       assert {:ok, ^h} = Runtime.reconnect_independent(anchor)
       assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
 
@@ -151,7 +150,12 @@ defmodule Sub.LookupIdentityTest do
     id = fresh()
     marker = Path.join(dir, "root")
     op = fresh()
-    opts = options(id, dir)
+    assert {:ok, caps} = Sub.capabilities()
+
+    scope =
+      if :group in caps.containment_available, do: :group, else: hd(caps.containment_available)
+
+    opts = Keyword.put(options(id, dir), :containment, scope)
 
     assert {:ok, anchor, raw} =
              Runtime.plan_independent(
@@ -189,8 +193,7 @@ defmodule Sub.LookupIdentityTest do
                Runtime.start_independent(h, raw, timeout: 10_000)
 
       Sub.TestFixture.witness(marker, pid, id)
-      assert :ok = Runtime.disconnect_independent(h)
-      await(fn -> Registry.lookup(@registry, key) == [] end)
+      disconnect!(h)
 
       for bad <- invalid do
         assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
@@ -199,7 +202,13 @@ defmodule Sub.LookupIdentityTest do
 
       assert Registry.lookup(@registry, key) == []
       assert {:ok, ^h} = Runtime.reconnect_independent(anchor, timeout: 10_000)
-      assert %Status{phase: :running, pid: ^pid, attachment_epoch: 2} = status(h)
+
+      assert %Status{phase: :running, pid: ^pid, attachment_epoch: 2, containment_actual: ^scope} =
+               status(h)
+
+      record = Sub.TestFixture.inspect_independent!(anchor)["record"]
+      assert record["phase"] == "sealed"
+      assert record["containment"] == Atom.to_string(scope)
       Sub.TestFixture.witness(marker, pid, id)
       assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
     after
@@ -271,53 +280,7 @@ defmodule Sub.LookupIdentityTest do
   end
 
   test "namespace restart invalidates bare IDs from the old direct generation" do
-    await(fn ->
-      s = :sys.get_state(Namespace)
-
-      map_size(s.slots) == 0 and map_size(s.independent) == 0 and
-        :atomics.get(s.count, 1) == 0 and :atomics.get(s.independent_count, 1) == 0
-    end)
-
-    old_pid = Process.whereis(Namespace)
-    old_ns = Namespace.id()
-    old = handle(old_ns, fresh())
-    id = old.id
-    parent = self()
-
-    registrant =
-      spawn(fn ->
-        register(old, {old, make_ref()})
-        send(parent, :old_registered)
-
-        receive do
-          :stop -> :ok
-        end
-      end)
-
-    try do
-      assert_receive :old_registered, 5000
-      assert {:ok, ^old} = Sub.lookup(id)
-      Process.exit(old_pid, :kill)
-
-      await(fn ->
-        pid = Process.whereis(Namespace)
-
-        is_pid(pid) and pid != old_pid and
-          is_pid(Process.whereis(Sub.Runtime.SessionSupervisor))
-      end)
-    after
-      send(registrant, :stop)
-    end
-
-    new_ns = Namespace.id()
-    assert new_ns != old_ns
-    assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
-    # A deliberately injected old-generation registration is not a current direct handle.
-    register(old, {old, make_ref()})
-    assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
-    h = handle(new_ns, id)
-    register(h, {h, make_ref()})
-    assert {:ok, ^h} = Sub.lookup(id)
+    Sub.Isolated.run(Sub.IsolatedNamespace, :restart, [])
   end
 
   defp fresh, do: :crypto.strong_rand_bytes(16)
@@ -416,13 +379,12 @@ defmodule Sub.LookupIdentityTest do
     read_exact(h, next, acc <> data)
   end
 
-  defp await(fun, deadline \\ nil) do
-    deadline = deadline || System.monotonic_time(:millisecond) + 10_000
-
-    unless fun.() do
-      assert System.monotonic_time(:millisecond) < deadline
-      Process.sleep(10)
-      await(fun, deadline)
-    end
+  defp disconnect!(h) do
+    key = {h.namespace, h.id}
+    [{actor, _}] = Registry.lookup(@registry, key)
+    ref = Process.monitor(actor)
+    assert :ok = Runtime.disconnect_independent(h)
+    assert_receive {:DOWN, ^ref, :process, ^actor, _}, 10_000
+    assert Registry.lookup(@registry, key) == []
   end
 end

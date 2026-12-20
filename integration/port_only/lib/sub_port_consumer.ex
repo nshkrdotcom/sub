@@ -70,19 +70,8 @@ defmodule SubPortConsumer do
     ["alpha", "zeta"] = String.split(stdout, ["\r\n", "\n"], trim: true)
     :ok = Sub.ack(handle, :stdout, cursor)
     :ok = Sub.forget(handle)
-    forgotten!(handle.id, System.monotonic_time(:millisecond) + 5_000)
-  end
-
-  defp forgotten!(id, deadline) do
-    case Sub.lookup(id) do
-      {:error, %{code: :not_found}} ->
-        :ok
-
-      {:ok, _} ->
-        if System.monotonic_time(:millisecond) >= deadline, do: raise("session not reclaimed")
-        Process.sleep(10)
-        forgotten!(id, deadline)
-    end
+    {:error, %{code: :not_found}} = Sub.lookup(handle.id)
+    :ok
   end
 
   defp unique_name, do: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
@@ -103,6 +92,7 @@ defmodule SubPortConsumer do
   @doc "Hold a default direct workload for an external VM-death witness."
   def release_hold do
     %{path: helper} = installed!()
+    fallback = System.monotonic_time(:millisecond) + 45_000
     {:ok, _} = Application.ensure_all_started(:sub_port_consumer)
     {_sort, _newline, containment} = sort_command()
     fixture = System.fetch_env!("SUB_CONSUMER_HOLD_FIXTURE")
@@ -110,9 +100,9 @@ defmodule SubPortConsumer do
     token = unique_name()
     true = Path.type(fixture) == :absolute and Path.type(marker) == :absolute
     false = File.exists?(marker)
+    false = File.exists?(marker <> ".pinned")
 
-    # A sleeping native fixture cannot accidentally pass because the launcher's
-    # stdin closed. It is external to the release and has its own finite deadline.
+    # The external workload ignores stdin, including EOF, and has a finite lifetime.
     {:ok, handle} =
       Sub.spawn(fixture, ["release-hold", marker],
         env: %{"SUB_STARTUP_TOKEN" => token},
@@ -124,35 +114,37 @@ defmodule SubPortConsumer do
       Sub.status(handle)
 
     true = is_integer(pid) and pid > 0
-    await_marker!(marker, "#{pid} #{token}\n", System.monotonic_time(:millisecond) + 5_000)
     vm = System.pid()
     vm_identity = Witness.identity!(helper, vm)
     root_identity = Witness.identity!(helper, pid)
 
-    {:ok, %{phase: :running, freshness: :authoritative, pid: ^pid, stdin_closed?: false}} =
-      Sub.status(handle)
-
     IO.puts(
-      "SUB_CONSUMER_LIVE " <>
+      "SUB_CONSUMER_PIN " <>
         JSON.encode!(%{vm: vm, root: pid, vm_identity: vm_identity, root_identity: root_identity})
     )
 
+    # The external runner opens the gate only after both witnesses are armed.
+    expected = "#{pid} #{token}\n"
+
+    watcher =
+      Witness.open(fixture, ["wait-marker", marker, to_string(byte_size(expected)), "35000"], 64)
+
+    try do
+      Witness.exit!(watcher, 35_000)
+      ^expected = File.read!(marker)
+    after
+      Witness.close(watcher)
+    end
+
+    {:ok, %{phase: :running, freshness: :authoritative, pid: ^pid, stdin_closed?: false}} =
+      Sub.status(handle)
+
+    IO.puts("SUB_CONSUMER_LIVE")
+
     receive do
     after
-      45_000 -> raise("external VM-death witness did not arrive")
-    end
-  end
-
-  defp await_marker!(path, expected, deadline) do
-    if System.monotonic_time(:millisecond) >= deadline, do: raise("held workload was not ready")
-
-    case File.read(path) do
-      {:ok, ^expected} ->
-        :ok
-
-      _ ->
-        Process.sleep(10)
-        await_marker!(path, expected, deadline)
+      max(0, fallback - System.monotonic_time(:millisecond)) ->
+        raise("external VM-death witness did not arrive")
     end
   end
 

@@ -5,7 +5,7 @@ defmodule SubPortConsumer.Qualification do
   alias SubPortConsumer.Witness
 
   @consumer __DIR__
-  @live_prefix "SUB_CONSUMER_LIVE "
+  @pin_prefix "SUB_CONSUMER_PIN "
   @artifact_prefix "SUB_CONSUMER_ARTIFACT "
   @build_ms 240_000
   @hold_ms 35_000
@@ -52,6 +52,12 @@ defmodule SubPortConsumer.Qualification do
         {"RELEASE_MODE", false},
         {"RELEASE_DISTRIBUTION", "none"},
         {"ERL_LIBS", false},
+        {"ERL_FLAGS", false},
+        {"ERL_AFLAGS", false},
+        {"ERL_ZFLAGS", false},
+        {"ERL_COMPILER_OPTIONS", false},
+        {"RELEASE_PROG", false},
+        {"BINDIR", false},
         {"MIX_ENV", false},
         {"PATH", runtime_path()}
       ]
@@ -65,12 +71,15 @@ defmodule SubPortConsumer.Qualification do
       )
 
       # Positive/negative control for the native object-identity witness.
+      alias_path = Path.join(scratch, "alias")
+      File.ln!(receipt, alias_path)
+      true = Witness.same_object?(fixture, receipt, alias_path)
       true = Witness.same_object?(fixture, release, release)
       false = Witness.same_object?(fixture, scratch, release)
       artifact = receipt |> File.read!() |> JSON.decode!()
       verify_artifact!(fixture, release, artifact)
       hold!(launcher, fixture, scratch, runtime_env)
-      remove_scratch!(scratch, now() + 5_000)
+      File.rm_rf!(scratch)
       IO.puts("SUB_CONSUMER_QUALIFICATION_PASS")
     rescue
       error ->
@@ -91,7 +100,9 @@ defmodule SubPortConsumer.Qualification do
     # Derive the expected installation independently from the fresh assembly.
     # Exact root, directory and helper object identity handles short paths,
     # casing and aliases without weakening the assembly boundary.
-    [expected_priv] = Path.wildcard(Path.join([release, "lib", "sub-*", "priv"]))
+    lib = Path.join(release, "lib")
+    [app] = Enum.filter(File.ls!(lib), &String.starts_with?(&1, "sub-"))
+    expected_priv = Path.join([lib, app, "priv"])
 
     manifest =
       expected_priv |> Path.join("installed-native.json") |> File.read!() |> JSON.decode!()
@@ -119,18 +130,23 @@ defmodule SubPortConsumer.Qualification do
   end
 
   defp hold!(launcher, fixture, scratch, env) do
+    marker = Path.join(scratch, "workload-ready")
+
     env = [
       {"SUB_CONSUMER_HOLD_FIXTURE", fixture},
-      {"SUB_CONSUMER_HOLD_MARKER", Path.join(scratch, "workload-ready")} | env
+      {"SUB_CONSUMER_HOLD_MARKER", marker} | env
     ]
 
     started = now()
     port = start(launcher, ["eval", "SubPortConsumer.release_hold"], scratch, env)
 
     try do
-      {artifact, live} = await_live!(port, started + 20_000, nil)
+      {artifact, identities} = await_pin!(port, started + 20_000, nil)
       %{"path" => helper, "vm" => vm} = artifact
-      %{"vm" => ^vm, "root" => root, "vm_identity" => vm_id, "root_identity" => root_id} = live
+
+      %{"vm" => ^vm, "root" => root, "vm_identity" => vm_id, "root_identity" => root_id} =
+        identities
+
       true = is_integer(root) and root > 0 and to_string(root) != vm
       true = is_binary(vm_id) and is_binary(root_id)
       # Refuse an identity report from any helper outside this assembled release.
@@ -148,6 +164,8 @@ defmodule SubPortConsumer.Qualification do
         try do
           ^vm_id = Witness.identity!(helper, vm)
           ^root_id = Witness.identity!(helper, root)
+          File.write!(marker <> ".pinned", "", [:exclusive])
+          "SUB_CONSUMER_LIVE" = Witness.line!(port, remaining!(started + @hold_ms - 8_000))
           refute_early_exit!(watcher)
           refute_early_exit!(port)
           true = now() < started + @hold_ms - 8_000
@@ -155,10 +173,15 @@ defmodule SubPortConsumer.Qualification do
           :ok = Witness.acknowledge!(killer)
           "exited" = Witness.line!(killer, remaining!(started + @hold_ms))
           "exited" = Witness.line!(watcher, remaining!(started + @hold_ms))
+          elapsed = now() - injected
+          true = now() < started + @hold_ms
           :ok = Witness.acknowledge!(killer)
           :ok = Witness.acknowledge!(watcher)
           :ok = Witness.exit!(killer, 5_000)
           :ok = Witness.exit!(watcher, 5_000)
+
+          status = await_exit!(port, now() + 10_000)
+          IO.puts("Release hold launcher exited: #{status}")
 
           IO.puts(
             "SUB_CONSUMER_RELEASE_HOLD_PASS " <>
@@ -167,7 +190,7 @@ defmodule SubPortConsumer.Qualification do
                 root: root,
                 vm_exited: true,
                 root_exited: true,
-                elapsed_ms: now() - injected
+                elapsed_ms: elapsed
               })
           )
         after
@@ -176,11 +199,6 @@ defmodule SubPortConsumer.Qualification do
       after
         Witness.close(killer)
       end
-
-      # The batch launcher need not propagate the exact VM exit code. The two
-      # successful native waits, not a launcher status or a missing PID, prove death.
-      status = await_exit!(port, now() + 10_000)
-      IO.puts("Release hold launcher exited: #{status}")
     rescue
       error ->
         # Never kill a root to make the assertion pass. Let the held release's
@@ -217,7 +235,9 @@ defmodule SubPortConsumer.Qualification do
     end
   end
 
-  defp await_live!(port, deadline, artifact) do
+  defp await_pin!(port, deadline, artifact, budget \\ 65_536) do
+    if budget < 0, do: raise("release readiness output exceeded bound")
+
     receive do
       {^port, {:data, {:eol, line}}} ->
         line = String.trim_trailing(line, "\r")
@@ -225,13 +245,13 @@ defmodule SubPortConsumer.Qualification do
 
         case line do
           @artifact_prefix <> json when is_nil(artifact) ->
-            await_live!(port, deadline, JSON.decode!(json))
+            await_pin!(port, deadline, JSON.decode!(json), budget - byte_size(line) - 1)
 
-          @live_prefix <> json when not is_nil(artifact) ->
+          @pin_prefix <> json when not is_nil(artifact) ->
             {artifact, JSON.decode!(json)}
 
           _ ->
-            await_live!(port, deadline, artifact)
+            await_pin!(port, deadline, artifact, budget - byte_size(line) - 1)
         end
 
       {^port, {:data, {:noeol, _}}} ->
@@ -283,15 +303,17 @@ defmodule SubPortConsumer.Qualification do
   defp env_value(false), do: false
   defp env_value(value), do: String.to_charlist(value)
 
-  defp await_exit!(port, deadline) do
+  defp await_exit!(port, deadline, budget \\ 4_194_304) do
+    if budget < 0, do: raise("command diagnostic output exceeded bound")
+
     receive do
       {^port, {:data, {:eol, line}}} ->
         IO.puts(String.trim_trailing(line, "\r"))
-        await_exit!(port, deadline)
+        await_exit!(port, deadline, budget - byte_size(line) - 1)
 
       {^port, {:data, {:noeol, chunk}}} ->
-        IO.write(chunk)
-        await_exit!(port, deadline)
+        IO.binwrite(chunk)
+        await_exit!(port, deadline, budget - byte_size(chunk))
 
       {^port, {:exit_status, status}} ->
         status
@@ -305,18 +327,6 @@ defmodule SubPortConsumer.Qualification do
   rescue
     error ->
       IO.puts(:stderr, "Release launcher cleanup not confirmed: #{Exception.message(error)}")
-  end
-
-  defp remove_scratch!(scratch, deadline) do
-    case File.rm_rf(scratch) do
-      {:ok, _} ->
-        :ok
-
-      {:error, reason, path} ->
-        if now() >= deadline, do: raise("release cleanup failed: #{inspect({reason, path})}")
-        Process.sleep(50)
-        remove_scratch!(scratch, deadline)
-    end
   end
 
   defp runtime_path do

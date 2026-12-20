@@ -195,6 +195,7 @@ pub(super) fn spawn(
     dir: &Path,
     args: &[String],
     reader: io::PipeReader,
+    notify: io::PipeWriter,
 ) -> io::Result<Child> {
     let mut command = Command::new(exe);
     command
@@ -202,7 +203,7 @@ pub(super) fn spawn(
         .current_dir(dir)
         .env_clear()
         .stdin(File::from(OwnedHandle::from(reader)))
-        .stdout(OpenOptions::new().write(true).open("NUL")?)
+        .stdout(File::from(OwnedHandle::from(notify)))
         .stderr(OpenOptions::new().write(true).open("NUL")?);
     if let Some(root) = std::env::var_os("SystemRoot") {
         command.env("SystemRoot", root);
@@ -212,7 +213,7 @@ pub(super) fn spawn(
             | CreationFlags::DETACHED_PROCESS
             | CreationFlags::NEW_PROCESS_GROUP,
     ))?;
-    // windows-spawn transfers only bootstrap stdin and the two NUL handles. A failed residual
+    // windows-spawn transfers only the bootstrap pipes and NUL stderr. A failed residual
     // membership query or positive membership drops the suspended child;
     // the library terminates it, and it never gets to claim a reservation.
     if let Err(error) = outside_jobs(suspended.as_handle().as_raw_handle()) {

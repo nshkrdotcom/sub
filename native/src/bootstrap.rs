@@ -7,7 +7,7 @@ use std::{
     fs::{self, File, TryLockError},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::time::Instant as Deadline;
 
@@ -190,7 +190,14 @@ impl Record {
             || !fixed_hex(&self.launch_commitment, 32)
             || !fixed_hex(&self.credential_digest, 32)
             || self.profile != "local_vm_independent"
-            || self.containment != containment()
+            || !(self.containment == DEFAULT_SCOPE
+                || (cfg!(target_os = "linux")
+                    && self.containment == "group"
+                    && self.owner.is_some()
+                    && matches!(
+                        self.phase,
+                        Phase::Sealed | Phase::Settled | Phase::NeverStarted
+                    )))
             || self.anchor.ids[0] != namespace
             || self.anchor.ids[1] != session
             || (self.phase == Phase::Reserved && (self.owner.is_some() || self.endpoint.is_some()))
@@ -213,9 +220,7 @@ struct Observation {
     lifetime_locked: bool,
 }
 
-fn containment() -> &'static str {
-    if cfg!(windows) { "strong" } else { "root" }
-}
+pub(crate) const DEFAULT_SCOPE: &str = if cfg!(windows) { "strong" } else { "root" };
 
 fn lock(file: &File) -> io::Result<bool> {
     match file.try_lock() {
@@ -405,16 +410,19 @@ impl Namespace {
     }
     fn guard(&self) -> io::Result<File> {
         let file = self.guard_file()?;
-        // Cold-path contention only. No lock held while sleeping or waiting
-        // for a child. This does not run on the direct path.
-        let end = Instant::now() + LOCK_WAIT;
-        while !lock(&file)? {
-            if Instant::now() >= end {
-                return Err(ReserveRefusal::GuardBusy.error());
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        if lock(&file)? {
+            return Ok(file);
         }
-        Ok(file)
+        // Only contend on the cold path. The worker owns the file so even a
+        // lock acquired after the caller timed out is immediately released.
+        bounded(
+            LOCK_WAIT,
+            || ReserveRefusal::GuardBusy.error(),
+            move || {
+                file.lock()?;
+                Ok(file)
+            },
+        )
     }
     // All fence reads and publications below hold the admission guard.
     // Unlike a session's pending publication, an unpublished fence update
@@ -760,7 +768,7 @@ impl Namespace {
             &Record {
                 schema: 3,
                 profile: "local_vm_independent".into(),
-                containment: containment().into(),
+                containment: DEFAULT_SCOPE.into(),
                 anchor: anchor.clone(),
                 phase: Phase::Reserved,
                 owner: None,
@@ -916,9 +924,12 @@ impl Reservation {
         }
         Ok(())
     }
-    fn publish_phase(&mut self, next: Phase) -> io::Result<()> {
+    fn publish_phase(&mut self, next: Phase, scope: Option<&str>) -> io::Result<()> {
         let mut record = self.record.clone();
         record.phase = next;
+        if let Some(scope) = scope {
+            scope.clone_into(&mut record.containment);
+        }
         publish(&self.dir, &record)?;
         self.record = record;
         Ok(())
@@ -926,12 +937,16 @@ impl Reservation {
     pub(crate) fn is_sealed(&self) -> bool {
         self.record.phase == Phase::Sealed
     }
-    pub(crate) fn seal(&mut self) -> io::Result<SealOutcome> {
-        self.seal_with_clock(Deadline::now)
+    pub(crate) fn seal(&mut self, scope: &str) -> io::Result<SealOutcome> {
+        self.seal_with_clock(scope, Deadline::now)
     }
     // The injected clock is used by native tests to exercise the exact
     // under-guard comparison without relying on a narrow scheduling race.
-    fn seal_with_clock(&mut self, mut now: impl FnMut() -> Deadline) -> io::Result<SealOutcome> {
+    fn seal_with_clock(
+        &mut self,
+        scope: &str,
+        mut now: impl FnMut() -> Deadline,
+    ) -> io::Result<SealOutcome> {
         if self.record.phase != Phase::Prepared {
             return Err(invalid("reservation already sealed or terminal"));
         }
@@ -945,7 +960,9 @@ impl Reservation {
         if now() >= self.claim_at {
             return Ok(SealOutcome::ClaimExpired);
         }
-        self.publish_phase(Phase::Sealed)?;
+        // PREPARED knows only the platform default. Bind the verified
+        // START scope atomically with the seal, before any workload effect.
+        self.publish_phase(Phase::Sealed, Some(scope))?;
         Ok(SealOutcome::Sealed)
     }
     // False is exclusively a pre-publication guard conflict, not a failed
@@ -955,7 +972,7 @@ impl Reservation {
             return Ok(false);
         };
         self.validate_current()?;
-        self.publish_phase(next)?;
+        self.publish_phase(next, None)?;
         Ok(true)
     }
     pub(crate) fn enter_acquisition(&mut self) -> io::Result<()> {
@@ -1061,47 +1078,69 @@ fn prepare(
     // A failed native spawn is not an observed child exit. Retain RESERVED
     // debt on errors, including uncertain rollback. The identity cannot be
     // silently recycled or retried. A witnessed exit below can release it.
-    let mut child = platform::spawn(exe, &ns.root, args, reader)?;
+    let (mut ready, notify) = io::pipe()?;
+    let mut child = platform::spawn(exe, &ns.root, args, reader, notify)?;
     writer.write_all(&launch)?;
     drop(writer);
     let pid = platform::child_pid(&child)?;
-    let end = Instant::now() + LAUNCH_WAIT;
-    loop {
-        match ns.inspect(&anchor.ids[1]) {
-            Ok(obs)
-                if obs.record.anchor == *anchor
-                    && obs.record.phase == Phase::Prepared
-                    && obs.record.endpoint.is_some()
-                    && obs.lifetime_locked
-                    && obs.record.owner.as_ref().is_some_and(|w| {
-                        w.pid == pid && vm_identity(pid).is_ok_and(|id| id == w.identity)
-                    }) =>
-            {
-                if child.try_wait()?.is_none() {
-                    return receipt(&obs, await_receipt);
-                }
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e),
+    // The private pipe wakes us after publication or on owner exit. It
+    // conveys no authority. Validate the record and the original child.
+    let unknown = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "prepared receipt unknown; inspect original anchor",
+        )
+    };
+    let mut child = bounded(LAUNCH_WAIT, unknown, move || {
+        if ready.read(&mut [0])? == 0 {
+            child.wait()?;
         }
-        if let Some(status) = child.try_wait()? {
-            // A real exit is witnessed. No retry; seal a still-unclaimed record.
-            if ns.inspect(&anchor.ids[1])?.record.phase == Phase::Reserved {
-                ns.reject_unclaimed(anchor)?;
-            }
-            return Err(io::Error::other(format!(
-                "independent owner exited before receipt: {status}"
-            )));
+        Ok(child)
+    })?;
+    let obs = ns.inspect(&anchor.ids[1])?;
+    if let Some(status) = child.try_wait()? {
+        // Only a witnessed exit can release a still-unclaimed reservation.
+        if obs.record.phase == Phase::Reserved {
+            ns.reject_unclaimed(anchor)?;
         }
-        if Instant::now() >= end {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "prepared receipt unknown; inspect original anchor",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(10));
+        return Err(io::Error::other(format!(
+            "independent owner exited before receipt: {status}"
+        )));
     }
+    if obs.record.anchor != *anchor
+        || obs.record.phase != Phase::Prepared
+        || obs.record.endpoint.is_none()
+        || !obs.lifetime_locked
+        || !obs
+            .record
+            .owner
+            .as_ref()
+            .is_some_and(|w| w.pid == pid && vm_identity(pid).is_ok_and(|id| id == w.identity))
+        || child.try_wait()?.is_some()
+    {
+        return Err(invalid(
+            "prepared owner not confirmed; inspect original anchor",
+        ));
+    }
+    receipt(&obs, await_receipt)
+}
+
+// Blocking operations here are confined to single-use bootstrap commands.
+// A timeout never authorizes a mutation in the worker.
+pub(crate) fn bounded<T: Send + 'static>(
+    limit: Duration,
+    timeout: impl FnOnce() -> io::Error,
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    let (tx, rx) = sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(work());
+    })?;
+    rx.recv_timeout(limit).map_err(|error| match error {
+        RecvTimeoutError::Timeout => timeout(),
+        RecvTimeoutError::Disconnected => io::Error::other(error),
+    })?
 }
 
 fn receipt(observation: &impl Serialize, await_receipt: bool) -> io::Result<()> {
@@ -1117,20 +1156,18 @@ fn receipt(observation: &impl Serialize, await_receipt: bool) -> io::Result<()> 
     if await_receipt {
         // The Windows port driver may observe exit before pending stdout.
         // Match the bounded one-line native command receipt protocol.
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let _reader = std::thread::Builder::new().spawn(move || {
-            let mut byte = [0];
-            let result = io::stdin().read_exact(&mut byte).and_then(|()| {
-                if byte == [1] {
-                    Ok(())
-                } else {
-                    Err(invalid("invalid command receipt"))
+        bounded(
+            LAUNCH_WAIT,
+            || io::ErrorKind::TimedOut.into(),
+            || {
+                let mut byte = [0];
+                io::stdin().read_exact(&mut byte)?;
+                if byte != [1] {
+                    return Err(invalid("invalid command receipt"));
                 }
-            });
-            let _ = tx.send(result);
-        })?;
-        rx.recv_timeout(LAUNCH_WAIT)
-            .map_err(|_| io::ErrorKind::TimedOut)??;
+                Ok(())
+            },
+        )?;
     }
     Ok(())
 }
@@ -1138,9 +1175,10 @@ fn receipt(observation: &impl Serialize, await_receipt: bool) -> io::Result<()> 
 // The launch proof is never persisted or passed in argv. Bound the read even
 // for a manually invoked internal command with an open but silent stdin.
 fn launch_proof() -> io::Result<[u8; 32]> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let _reader = std::thread::Builder::new().spawn(move || {
-        let result = (|| {
+    bounded(
+        LAUNCH_WAIT,
+        || io::ErrorKind::TimedOut.into(),
+        || {
             let mut input = platform::bootstrap_reader()?;
             let mut proof = [0; 32];
             input.read_exact(&mut proof)?;
@@ -1149,11 +1187,8 @@ fn launch_proof() -> io::Result<[u8; 32]> {
                 return Err(invalid("invalid launch proof"));
             }
             Ok(proof)
-        })();
-        let _ = tx.send(result);
-    })?;
-    rx.recv_timeout(LAUNCH_WAIT)
-        .map_err(|_| io::ErrorKind::TimedOut)?
+        },
+    )
 }
 
 /// Private engineering CLI, not an Elixir capability or public interface.

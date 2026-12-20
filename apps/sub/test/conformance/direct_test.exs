@@ -1,5 +1,5 @@
 defmodule Sub.DirectTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   @moduletag :conformance
   alias Sub.Contract.{Error, Event, ReadResult, Result, Status, WriteReceipt, WriteStatus}
   @windows match?({:win32, _}, :os.type())
@@ -32,7 +32,9 @@ defmodule Sub.DirectTest do
   end
 
   @tag :tmp_dir
-  test("artifact integrity", %{dir: dir}, do: artifact_rejection(dir))
+  test "artifact integrity", %{dir: dir} do
+    Sub.Isolated.run(Sub.IsolatedArtifacts, :artifact_rejection, [dir])
+  end
 
   @tag :tmp_dir
   test "concurrent direct sessions and retirement", %{fixture: fixture, dir: dir} do
@@ -206,10 +208,8 @@ defmodule Sub.DirectTest do
   end
 
   defp await_markers(paths, suffix, deadline) do
-    unless Enum.all?(paths, &File.exists?(&1 <> "." <> suffix)) do
-      assert now() < deadline, "missing #{suffix} witness"
-      Process.sleep(10)
-      await_markers(paths, suffix, deadline)
+    for path <- paths do
+      Sub.TestMarker.wait!(Sub.TestFixture.path(), path <> "." <> suffix, 0, deadline - now())
     end
   end
 
@@ -311,11 +311,15 @@ defmodule Sub.DirectTest do
 
     # Fill the three progress slots without delivering notifications. Even
     # under that pressure the stop-only slot remains available.
+    parent = self()
+
     {blocked, ref} =
       spawn_monitor(fn ->
         for slot <- 61..63 do
           true = :ets.insert_new(table, {slot, make_ref(), self(), now() + 15_000, :forget})
         end
+
+        send(parent, :progress_slots_full)
 
         receive do
           :never -> :ok
@@ -325,7 +329,8 @@ defmodule Sub.DirectTest do
       end)
 
     try do
-      await_size(table, 63, now() + 5000)
+      assert_receive :progress_slots_full, 5000
+      assert :ets.info(table, :size) == 63
       assert {:error, %Error{code: :busy}} = Sub.forget(h)
       assert {:ok, _} = Sub.cancel(h, timeout: 5000)
 
@@ -356,19 +361,13 @@ defmodule Sub.DirectTest do
   end
 
   defp parked(pid, count, deadline) do
-    if map_size(:sys.get_state(pid).client.waiting) != count do
-      assert now() < deadline
-      Process.sleep(10)
-      parked(pid, count, deadline)
-    end
-  end
-
-  defp await_size(table, size, deadline) do
-    if :ets.info(table, :size) != size do
-      assert now() < deadline
-      Process.sleep(10)
-      await_size(table, size, deadline)
-    end
+    Sub.TestSignals.await(
+      pid,
+      fn ->
+        if map_size(:sys.get_state(pid).client.waiting) == count, do: {:ok, :parked}, else: false
+      end,
+      deadline
+    )
   end
 
   defp spawn!(fixture, dir, mode, marker, opts \\ []) do
@@ -526,8 +525,20 @@ defmodule Sub.DirectTest do
         drain_timeout_ms: 500
       )
 
-    {:ok, %Status{retained_bytes: 1024}} =
-      until_full(h, System.monotonic_time(:millisecond) + 10_000)
+    {pid, _table} = admission(h)
+
+    Sub.TestSignals.await(
+      pid,
+      fn ->
+        case :sys.get_state(pid).client.snapshot do
+          %Status{retained_bytes: 1024} -> {:ok, :full}
+          _ -> false
+        end
+      end,
+      now() + 10_000
+    )
+
+    {:ok, %Status{retained_bytes: 1024}} = Sub.status(h)
 
     {:ok, _} = Sub.cancel(h, timeout: 10_000)
 
@@ -578,43 +589,11 @@ defmodule Sub.DirectTest do
     forget(h)
   end
 
-  defp artifact_rejection(dir) do
-    # Use the installed manifest (not a replacement transport or fake module).
-    priv = :code.priv_dir(:sub) |> List.to_string()
-    manifest = Path.join(priv, "installed-native.json")
-    raw = File.read!(manifest)
-    path = Path.join([priv, "native", JSON.decode!(raw)["name"]])
-    true = File.regular?(path)
-
-    try do
-      bad = Map.put(JSON.decode!(raw), "sha256", String.duplicate("0", 64))
-      File.write!(manifest, JSON.encode!(bad))
-      {:error, %Error{code: :artifact_integrity}} = Sub.capabilities()
-    after
-      File.write!(manifest, raw)
-    end
-
-    {:ok, _} = Sub.capabilities()
-    true = File.dir?(dir)
-  end
-
   defp read_all(h, ch, at, acc) do
     {:ok, %ReadResult{gap: nil, next_cursor: next, data: data, eof?: eof}} =
       Sub.read(h, ch, at, timeout: 10_000, max_bytes: 4096)
 
     if eof, do: IO.iodata_to_binary(Enum.reverse(acc)), else: read_all(h, ch, next, [data | acc])
-  end
-
-  defp until_full(h, deadline) do
-    true = System.monotonic_time(:millisecond) < deadline
-    {:ok, s} = Sub.status(h)
-
-    if s.retained_bytes == 1024 do
-      {:ok, s}
-    else
-      Process.sleep(10)
-      until_full(h, deadline)
-    end
   end
 
   defp receive_final(ref, id, result, deadline) do

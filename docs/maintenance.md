@@ -18,7 +18,10 @@ roots launch detached from the console, with the same explicit standard handles
 and private Job. This prevents implicit allocation of a console at launch; it
 does not prohibit an application from creating its own windows or consoles.
 
-Private independent execution is an engineering profile, not a public option.
+Private independent execution is an engineering profile. The launcher waits
+on a private pipe for endpoint publication, then verifies the original child,
+record, lifetime lock and OS identity. Loss of the launcher leaves the owner
+independent. Sealing START records the selected containment before acquisition.
 The public attach and detach operations change local owner monitoring, not the
 native attachment epoch or VM lifetime. No public independent selection, durable
 storage, remote transport, terminal, privileged launch or strong Linux descendant
@@ -44,21 +47,26 @@ engineering qualification and a separate exposure decision.
 
 Use the repository's pinned toolchains (`.tool-versions`,
 `native/rust-toolchain.toml`). From `apps/sub`, run `mix sub.prereqs`,
-`mix deps.get`, and `mix test --warnings-as-errors`. `mix sub.doctor` reports
+`mix deps.get`, `mix format --check-formatted` and
+`mix test --warnings-as-errors`. `mix sub.doctor` reports
 installed direct capabilities. From `native`, run `cargo fmt --all --check`,
 `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked`.
+The [CI workflow](../.github/workflows/native-port.yml) lists the release
+build and BEAM, wire, startup and placement commands. In signed Windows
+sessions use the release binaries under `$env:CARGO_TARGET_DIR`.
 Keep one writer per private persistent native build cache, and separate Mix
 build outputs by project and environment.
 
-The `integration/port_only` consumer is a path dependency of the current source
-and exercises the public direct API. Its repository-owned `qualify.exs` command
+The `integration/port_only` consumer depends on `apps/sub` by path and exercises
+the public direct API. Its repository-owned `qualify.exs` command
 runs the consumer tests, fresh production OTP release assembly, release smoke,
 and exact external VM-death/direct-root exit witnesses. See its README for the
 native fixture prerequisite and signed Windows invocation. Both CI hosts run
 this command, including restricted Windows: direct custody does not require
 independent placement. The release-hold workload ignores stdin and cannot pass
-from EOF or its finite fallback deadline. No private bridge is required. The reference release configuration stages only
-the current verified helper and manifest, replaces the fresh assembled copy of
+from EOF or its finite fallback deadline. The reference release
+configuration stages only the current verified helper and manifest, replaces
+the fresh assembled copy of
 Sub's priv directory with those files, and verifies the result. It never cleans
 historical build files or overwrites a previous release. Use a new private
 release output for each assembly, including repeated builds with warm caches.
@@ -85,7 +93,14 @@ signatures. Public publication and
 trusted distribution signing require separate approval and evidence; no public
 package or precompiled installation is qualified by the local source build.
 
-Run the complete suite with `mix test --warnings-as-errors` in `apps/sub`.
+All ExUnit cases run asynchronously. Cases that suspend supervision, restart
+the namespace or alter installed artifacts use a private peer VM and a copy of
+the verified installation. Linux Rust namespace tests run concurrently in
+separate processes so an unrelated fork cannot inherit a live file lock.
+Use protocol events, process monitors and native file notifications to wait
+for changes. Check the resulting state or exact process identity after wakeup.
+A timeout bounds the observation and cannot stand in for positive evidence.
+
 The test-only startup fixture creates fresh private directories for live lookup,
 admission and artifact tests. Rust tests use the same directory creation code.
 Linux uses mode 0700 under /tmp to bound socket paths. Windows uses an
@@ -189,6 +204,9 @@ once in it. Public direct handles and selection are unchanged.
 Private planning accepts only the workload specification, not a local owner,
 owner-death policy, transport selection or request timeout. Local ownership is
 adopted from the connection or reconnection caller; private owner death detaches.
+The reservation records the platform default until START seals the verified
+specification. Sealing publishes the requested containment in the same record
+transition. The record alone cannot establish that launch succeeded.
 A plan and its recovery anchor do not carry a BEAM PID. Private prepare,
 connect, reconnect, START and START reconciliation accept only an optional
 `timeout` keyword (1 through 60,000 ms). Unknown or duplicate keywords are

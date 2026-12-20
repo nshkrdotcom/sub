@@ -1,5 +1,6 @@
 //! Real bootstrap placement through the installed helper, not a simulated Job
 //! decision. The controller is a mode of the existing finite test fixture.
+use super::child::{self, terminate_owned_child};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -7,8 +8,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const NS: &str = "abababababababababababababababab";
@@ -115,7 +115,7 @@ impl Observation {
     }
 }
 
-fn receipt_line(value: &Value, await_receipt: bool) -> io::Result<()> {
+fn receipt_line(value: &Value) -> io::Result<()> {
     {
         let mut out = io::stdout().lock();
         writeln!(
@@ -125,26 +125,7 @@ fn receipt_line(value: &Value, await_receipt: bool) -> io::Result<()> {
         )?;
         out.flush()?;
     }
-    if await_receipt {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let _reader = thread::Builder::new().spawn(move || {
-            let mut byte = [0];
-            let result = io::stdin().read_exact(&mut byte).and_then(|()| {
-                if byte == [1] {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid fixture command receipt",
-                    ))
-                }
-            });
-            let _ = tx.send(result);
-        })?;
-        rx.recv_timeout(Duration::from_secs(5))
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-    }
-    Ok(())
+    super::witness_receipt(Duration::from_secs(5))
 }
 
 fn classify() -> io::Result<Observation> {
@@ -158,170 +139,32 @@ fn classify() -> io::Result<Observation> {
     }
 }
 
-pub(super) fn probe(await_receipt: bool) -> io::Result<()> {
+pub(super) fn probe() -> io::Result<()> {
     let obs = classify()?;
-    receipt_line(&obs.json(), await_receipt)
+    receipt_line(&obs.json())
 }
 
 // The BEAM caller allows 20 seconds: 5 for the child and its pipes, 5
 // for exact-handle rollback, 5 for the receipt, plus scheduling margin.
-const RELAY_CHILD_TIMEOUT: Duration = Duration::from_secs(5);
-const RELAY_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
-const RELAY_MAX_BYTES: usize = 8192;
+const CHILD_TIMEOUT: Duration = Duration::from_secs(5);
 
-type PipeResult = io::Result<Vec<u8>>;
-
-fn spawn_pipe_reader(
-    pipe: impl Read + Send + 'static,
-    max_bytes: usize,
-) -> io::Result<std::sync::mpsc::Receiver<PipeResult>> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    thread::Builder::new().spawn(move || {
-        let mut buf = Vec::new();
-        let res = pipe
-            .take((max_bytes + 1) as u64)
-            .read_to_end(&mut buf)
-            .map(|_| buf);
-        let _ = tx.send(res);
-    })?;
-    Ok(rx)
+fn invoke(exe: &str, args: &[&str]) -> io::Result<Output> {
+    child::run(command(exe).args(args), CHILD_TIMEOUT)
 }
 
-fn poll_pipe(
-    rx: &std::sync::mpsc::Receiver<PipeResult>,
-    result: &mut Option<Vec<u8>>,
-    max_bytes: usize,
-) -> io::Result<()> {
-    if result.is_some() {
-        return Ok(());
-    }
-    match rx.try_recv() {
-        Ok(bytes) => {
-            let bytes = bytes?;
-            if bytes.len() > max_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "admission child output exceeded bound",
-                ));
-            }
-            *result = Some(bytes);
-            Ok(())
-        }
-        Err(std::sync::mpsc::TryRecvError::Empty) => Ok(()),
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-            Err(io::Error::other("admission pipe reader disconnected"))
-        }
-    }
-}
-
-fn terminate_owned_child(child: &mut Child) -> io::Result<()> {
-    // A failed kill can race with natural exit. Only a successful wait
-    // observation (on this owned Child, never a recycled PID) settles it.
-    let _ = child.kill();
-    let until = Instant::now() + RELAY_ROLLBACK_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) => (),
-            Err(e) => {
-                return Err(io::Error::other(format!(
-                    "admission child termination rollback unconfirmed: {e}"
-                )));
-            }
-        }
-        if Instant::now() >= until {
-            return Err(io::Error::other(
-                "admission child termination rollback unconfirmed",
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn collect_bounded_output(
-    child: &mut Child,
-    deadline: Instant,
-    max_bytes: usize,
-) -> io::Result<Output> {
-    let out = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("missing admission stdout pipe"))?;
-    let err = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("missing admission stderr pipe"))?;
-    let out_rx = spawn_pipe_reader(out, max_bytes)?;
-    let err_rx = spawn_pipe_reader(err, max_bytes)?;
-    let (mut stdout, mut stderr, mut status) = (None, None, None);
-    loop {
-        // Detect overflow before waiting for exit: a flooding child may be
-        // blocked in a pipe write. Both readers are capped independently.
-        poll_pipe(&out_rx, &mut stdout, max_bytes)?;
-        poll_pipe(&err_rx, &mut stderr, max_bytes)?;
-        if status.is_none() {
-            status = child.try_wait()?;
-        }
-        match (status, stdout.take(), stderr.take()) {
-            (Some(status), Some(stdout), Some(stderr)) => {
-                return Ok(Output {
-                    status,
-                    stdout,
-                    stderr,
-                });
-            }
-            (observed, out, err) => {
-                status = observed;
-                stdout = out;
-                stderr = err;
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "bounded admission child timed out",
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn invoke_bounded_json(
-    exe: &str,
-    args: &[&str],
-    timeout: Duration,
-    max_bytes: usize,
-) -> io::Result<Value> {
-    let deadline = Instant::now() + timeout;
-    let mut child = command(exe)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // Every error after spawn, including reader startup, I/O or wait
-    // failure, must settle the exact child before returning. JSON decoding
-    // occurs only after successful exit observation and bounded pipe drains.
-    let output = match collect_bounded_output(&mut child, deadline, max_bytes) {
-        Ok(output) => output,
-        Err(error) => {
-            if let Err(cleanup) = terminate_owned_child(&mut child) {
-                return Err(io::Error::other(format!("{error}; {cleanup}")));
-            }
-            return Err(error);
-        }
-    };
+fn checked(output: Output) -> io::Result<Value> {
     if !output.status.success() {
         let diag = String::from_utf8_lossy(&output.stderr);
         let snippet: String = diag.chars().take(256).collect();
         return Err(io::Error::other(format!(
-            "admission helper exited {}: {snippet}",
+            "placement helper exited {}: {snippet}",
             output.status
         )));
     }
     serde_json::from_slice(&output.stdout).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid admission helper JSON output",
+            "invalid placement helper JSON output",
         )
     })
 }
@@ -338,12 +181,7 @@ fn admission_report(helper: &str, ns_path: &str, ns: &str) -> io::Result<Value> 
             "invalid placement-admission arguments",
         ));
     }
-    let report = invoke_bounded_json(
-        helper,
-        &["independent-admission", ns_path, ns],
-        RELAY_CHILD_TIMEOUT,
-        RELAY_MAX_BYTES,
-    )?;
+    let report = checked(invoke(helper, &["independent-admission", ns_path, ns])?)?;
     if report["schema"] != 1 || !report["limits"].is_object() || !report["capacity"].is_object() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -353,20 +191,15 @@ fn admission_report(helper: &str, ns_path: &str, ns: &str) -> io::Result<Value> 
     Ok(report)
 }
 
-pub(super) fn admission_relay(
-    helper: &str,
-    ns_path: &str,
-    ns: &str,
-    await_receipt: bool,
-) -> io::Result<()> {
-    receipt_line(&admission_report(helper, ns_path, ns)?, await_receipt)
+pub(super) fn admission_relay(helper: &str, ns_path: &str, ns: &str) -> io::Result<()> {
+    receipt_line(&admission_report(helper, ns_path, ns)?)
 }
 
 // The fault modes are inert invocations of this fixture itself. Check the
 // actual relay failure, not merely a nonzero exit at the outer BEAM port.
 // The success control also prevents a broken fixture or launch from making
 // every negative case pass for the same unrelated reason.
-pub(super) fn relay_regression(await_receipt: bool) -> io::Result<()> {
+pub(super) fn relay_regression() -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let base = std::env::temp_dir();
     let invoke = |mode: &str| admission_report(text(&exe)?, text(&base.join(mode))?, NS);
@@ -378,7 +211,7 @@ pub(super) fn relay_regression(await_receipt: bool) -> io::Result<()> {
         (
             "fault-malformed",
             io::ErrorKind::InvalidData,
-            "invalid admission helper JSON output",
+            "invalid placement helper JSON output",
         ),
         (
             "fault-schema",
@@ -388,36 +221,39 @@ pub(super) fn relay_regression(await_receipt: bool) -> io::Result<()> {
         (
             "fault-oversize",
             io::ErrorKind::InvalidData,
-            "admission child output exceeded bound",
+            "fixture child output exceeded bound",
         ),
         (
             "fault-stderr-oversize",
             io::ErrorKind::InvalidData,
-            "admission child output exceeded bound",
+            "fixture child output exceeded bound",
         ),
         (
             "fault-stall",
             io::ErrorKind::TimedOut,
-            "bounded admission child timed out",
+            "bounded fixture child timed out",
         ),
         (
             "fault-exit",
             io::ErrorKind::Other,
-            "admission helper exited ",
+            "placement helper exited ",
         ),
     ] {
         let error = invoke(mode).expect_err("fault unexpectedly accepted");
         assert_eq!(error.kind(), kind, "{mode}: {error}");
+        if mode == "fault-exit" {
+            assert!(
+                error.to_string().contains("injected admission failure"),
+                "{error}"
+            );
+        }
         assert!(error.to_string().starts_with(message), "{mode}: {error}");
         assert!(
             !error.to_string().contains("rollback unconfirmed"),
             "{mode}: {error}"
         );
     }
-    receipt_line(
-        &json!({"schema": 1, "relay_regression": "passed"}),
-        await_receipt,
-    )
+    receipt_line(&json!({"schema": 1, "relay_regression": "passed"}))
 }
 
 // Child handles belong to the fixture, including failure paths before Job
@@ -434,40 +270,33 @@ impl Controller {
     }
 
     fn observe_death(&mut self) -> io::Result<()> {
-        let until = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(exit) = self.0.try_wait()? {
-                // Closing a Job handle supplies no fixture-selected exit code.
-                // Require the result of our explicit, fixture-owned stop.
-                #[cfg(windows)]
-                assert_eq!(
-                    exit.code(),
-                    Some(win::CONTROLLER_EXIT),
-                    "controller: {exit}"
-                );
-                #[cfg(target_os = "linux")]
-                {
-                    use std::os::unix::process::ExitStatusExt;
-                    assert_eq!(exit.signal(), Some(libc::SIGKILL), "controller: {exit}");
-                }
-                println!(
-                    "PLACEMENT controller={} forced exit observed: {exit}",
-                    self.0.id()
-                );
-                return Ok(());
-            }
-            if Instant::now() >= until {
-                return Err(io::Error::other("controller death was not observed"));
-            }
-            thread::sleep(Duration::from_millis(20));
+        let exit = child::wait(&mut self.0, Duration::from_secs(5))?;
+        // Closing a Job handle supplies no fixture-selected exit code.
+        // Require the result of our explicit, fixture-owned stop.
+        #[cfg(windows)]
+        assert_eq!(
+            exit.code(),
+            Some(win::CONTROLLER_EXIT),
+            "controller: {exit}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(exit.signal(), Some(libc::SIGKILL), "controller: {exit}");
         }
+        println!(
+            "PLACEMENT controller={} forced exit observed: {exit}",
+            self.0.id()
+        );
+        Ok(())
     }
 }
 impl Drop for Controller {
     fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        if self.0.try_wait().ok().flatten().is_none()
+            && let Err(error) = terminate_owned_child(&mut self.0)
+        {
+            eprintln!("controller rollback failed: {error}");
         }
     }
 }
@@ -484,21 +313,6 @@ fn command(exe: impl AsRef<Path>) -> Command {
     }
     cmd.stdin(Stdio::null());
     cmd
-}
-
-fn invoke(helper: &str, args: &[&str]) -> io::Result<Output> {
-    command(helper).args(args).output()
-}
-
-fn checked(output: Output) -> io::Result<Value> {
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "helper exited {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    serde_json::from_slice(&output.stdout).map_err(io::Error::other)
 }
 
 fn namespace(root: &Path) -> PathBuf {
@@ -659,19 +473,9 @@ fn trial(helper: &str, root: &Path, mode: &str, digest: &str) -> io::Result<()> 
         .as_mut()
         .expect("controller gate")
         .write_all(&[1])?;
-    let until = Instant::now() + Duration::from_secs(15);
     let path = root.join("report.json");
-    while !path.is_file() {
-        if let Some(exit) = child.0.try_wait()? {
-            return Err(io::Error::other(format!("{mode} controller exited {exit}")));
-        }
-        if Instant::now() >= until {
-            return Err(io::Error::other(format!(
-                "{mode} controller report timeout"
-            )));
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+    super::marker::wait(&path, 1, Duration::from_secs(15))?;
+    child.require_live()?;
     let report: Value = serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)?;
     #[cfg(target_os = "linux")]
     let expected_probe = Observation::LinuxReference.json();
@@ -719,7 +523,7 @@ fn trial(helper: &str, root: &Path, mode: &str, digest: &str) -> io::Result<()> 
         assert_eq!(fields.get("endpoint"), Some(&Value::Null));
         assert_eq!(obs["lifetime_locked"], false);
         let ns = namespace(root);
-        let census = checked(invoke(helper, &["independent-admission", text(&ns)?, NS])?)?;
+        let census = admission_report(helper, text(&ns)?, NS)?;
         assert_eq!(census["capacity"]["resident"], 1);
         assert_eq!(census["capacity"]["unlocked_debt"], 1);
         assert_eq!(census["capacity"]["bytes"], 65536);
@@ -746,7 +550,7 @@ fn trial(helper: &str, root: &Path, mode: &str, digest: &str) -> io::Result<()> 
         .expect("owner identity");
     let witness = OwnerWitness::pin(owner_pid, identity)?;
     let ns = namespace(root);
-    let census = checked(invoke(helper, &["independent-admission", text(&ns)?, NS])?)?;
+    let census = admission_report(helper, text(&ns)?, NS)?;
     assert_eq!(census["capacity"]["resident"], 1);
     assert_eq!(census["capacity"]["locked"], 1);
     assert_eq!(census["capacity"]["bytes"], 65536);
@@ -787,7 +591,7 @@ fn trial(helper: &str, root: &Path, mode: &str, digest: &str) -> io::Result<()> 
     assert_eq!(final_obs["record"]["phase"], "never_started");
     assert_eq!(final_obs["lifetime_locked"], false);
     assert!(!ns.join(SID).join("credential").exists());
-    let census = checked(invoke(helper, &["independent-admission", text(&ns)?, NS])?)?;
+    let census = admission_report(helper, text(&ns)?, NS)?;
     assert_eq!(census["capacity"]["resident"], 0);
     assert_eq!(census["capacity"]["bytes"], 0);
     println!(
@@ -1035,52 +839,46 @@ mod win {
             }
             let expected = u32::from(pid.is_some());
             for (index, job) in self.0.iter().enumerate() {
-                let until = Instant::now() + Duration::from_secs(2);
-                loop {
-                    let mut ids = Ids {
-                        assigned: 0,
-                        listed: 0,
-                        pids: [0; 32],
-                    };
-                    let mut counts = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-                    // SAFETY: both output structures are sized and aligned for these classes.
-                    check(unsafe {
-                        QueryInformationJobObject(
-                            job.as_handle().as_raw_handle(),
-                            JobObjectBasicProcessIdList,
-                            (&raw mut ids).cast(),
-                            std::mem::size_of_val(&ids) as u32,
-                            null_mut(),
-                        )
-                    })?;
-                    check(unsafe {
-                        QueryInformationJobObject(
-                            job.as_handle().as_raw_handle(),
-                            JobObjectBasicAccountingInformation,
-                            (&raw mut counts).cast(),
-                            std::mem::size_of_val(&counts) as u32,
-                            null_mut(),
-                        )
-                    })?;
-                    if ids.assigned == expected
-                        && ids.listed == expected
-                        && pid.is_none_or(|pid| ids.pids[0] == pid as usize)
-                        && counts.ActiveProcesses == expected
-                    {
-                        println!(
-                            "PLACEMENT Job {index} {phase}: controller={pid:?}, active={expected}"
-                        );
-                        break;
-                    }
-                    if Instant::now() >= until {
-                        return Err(io::Error::other(format!(
-                            "Job {index} {phase}: assigned={} active={} pids={:?}, expected {pid:?}",
-                            ids.assigned,
-                            counts.ActiveProcesses,
-                            &ids.pids[..(ids.listed as usize).min(ids.pids.len())]
-                        )));
-                    }
-                    thread::sleep(Duration::from_millis(20));
+                let mut ids = Ids {
+                    assigned: 0,
+                    listed: 0,
+                    pids: [0; 32],
+                };
+                let mut counts = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+                // SAFETY: both output structures are sized and aligned for these classes.
+                check(unsafe {
+                    QueryInformationJobObject(
+                        job.as_handle().as_raw_handle(),
+                        JobObjectBasicProcessIdList,
+                        (&raw mut ids).cast(),
+                        std::mem::size_of_val(&ids) as u32,
+                        null_mut(),
+                    )
+                })?;
+                check(unsafe {
+                    QueryInformationJobObject(
+                        job.as_handle().as_raw_handle(),
+                        JobObjectBasicAccountingInformation,
+                        (&raw mut counts).cast(),
+                        std::mem::size_of_val(&counts) as u32,
+                        null_mut(),
+                    )
+                })?;
+                if ids.assigned == expected
+                    && ids.listed == expected
+                    && pid.is_none_or(|pid| ids.pids[0] == pid as usize)
+                    && counts.ActiveProcesses == expected
+                {
+                    println!(
+                        "PLACEMENT Job {index} {phase}: controller={pid:?}, active={expected}"
+                    );
+                } else {
+                    return Err(io::Error::other(format!(
+                        "Job {index} {phase}: assigned={} active={} pids={:?}, expected {pid:?}",
+                        ids.assigned,
+                        counts.ActiveProcesses,
+                        &ids.pids[..(ids.listed as usize).min(ids.pids.len())]
+                    )));
                 }
             }
             Ok(())

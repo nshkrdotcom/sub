@@ -91,6 +91,7 @@ pub(super) fn spawn(
     dir: &Path,
     args: &[String],
     reader: io::PipeReader,
+    notify: io::PipeWriter,
 ) -> io::Result<Child> {
     let mut command = Command::new(exe);
     command
@@ -98,7 +99,7 @@ pub(super) fn spawn(
         .current_dir(dir)
         .env_clear()
         .stdin(Stdio::from(reader))
-        .stdout(Stdio::null())
+        .stdout(Stdio::from(notify))
         .stderr(Stdio::null());
     // SAFETY: no allocation/locks between fork and exec. Mark all unrelated
     // FDs close-on-exec, including inherited non-CLOEXEC descriptors. Leave

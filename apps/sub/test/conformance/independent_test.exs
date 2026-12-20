@@ -225,7 +225,7 @@ end
 
 # A separate real-process predicate, not another pure-client model test.
 defmodule Sub.IndependentMutationTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   @moduletag :requires_independent_placement
 
   setup do
@@ -355,15 +355,12 @@ defmodule Sub.IndependentMutationTest do
   end
 
   defp await_barrier!(path, deadline) do
-    case File.read(path) do
-      {:ok, "ready\n"} ->
-        :ok
-
-      _ ->
-        assert System.monotonic_time(:millisecond) < deadline, "pressure child not ready: #{path}"
-        Process.sleep(10)
-        await_barrier!(path, deadline)
-    end
+    Sub.TestMarker.expect!(
+      Sub.TestFixture.path(),
+      path,
+      "ready\n",
+      deadline - System.monotonic_time(:millisecond)
+    )
   end
 
   defp os_identity!(pid) do
