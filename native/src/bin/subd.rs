@@ -45,7 +45,7 @@ fn wire_check(count: u16) -> io::Result<()> {
                     .await??
                     .ok_or(io::ErrorKind::UnexpectedEof)?;
                 let frame = Frame::decode(packet)?;
-                let response = match frame.kind {
+                let response = match frame.kind() {
                     HELLO if Hello::parse(&frame).is_err() => {
                         frame.reply_error("protocol_mismatch", "attach", "hello")?
                     }
