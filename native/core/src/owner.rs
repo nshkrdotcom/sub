@@ -131,3 +131,51 @@ fn one_launch_and_monotone_control_across_takeovers() {
     assert_eq!(p.attach(), None);
     assert!(!p.attached());
 }
+
+#[test]
+fn generated_orders_never_repeat_launch_or_revive_stale_attachment() {
+    for seed in 1..=128_u64 {
+        let mut random = seed;
+        let mut owner = OwnerPolicy::default();
+        let mut launches = 0;
+        let mut trace = Vec::new();
+        for _ in 0..64 {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let event = random >> 61;
+            trace.push(event);
+            let before = (owner.control(), owner.sequence(), owner.epoch());
+            match event {
+                0 => owner.seal(),
+                1 => launches += u32::from(owner.enter_launch()),
+                2 => {
+                    owner.complete_launch(random & 1 == 0);
+                }
+                3 => {
+                    owner.attach();
+                }
+                4 => {
+                    owner.retire(owner.epoch());
+                }
+                5 => {
+                    assert!(
+                        !owner.retire(owner.epoch().wrapping_sub(1)),
+                        "{seed} {trace:?}"
+                    );
+                }
+                6 => {
+                    owner.request(Control::Cancel);
+                }
+                _ => {
+                    owner.request(Control::Kill);
+                }
+            }
+            assert!(
+                launches <= 1
+                    && owner.control() >= before.0
+                    && owner.sequence() >= before.1
+                    && owner.epoch() >= before.2,
+                "{seed} {trace:?}"
+            );
+        }
+    }
+}

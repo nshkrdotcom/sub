@@ -1,0 +1,284 @@
+{
+  "schema": 1,
+  "protocol": [
+    1,
+    0
+  ],
+  "generation": 2,
+  "record": 3,
+  "header_bytes": 24,
+  "frames": [
+    {
+      "id": "ping",
+      "direction": "client_to_owner",
+      "hex": "0130000000000000000000010000000000000001000000007b7d",
+      "zero_bytes": 0,
+      "accept": true,
+      "effect": "decode"
+    },
+    {
+      "id": "flags",
+      "direction": "client_to_owner",
+      "hex": "0130000100000000000000010000000000000001000000007b7d",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "reserved",
+      "direction": "client_to_owner",
+      "hex": "0130000000000000000000010000000000000001000000017b7d",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "version",
+      "direction": "client_to_owner",
+      "hex": "0230000000000000000000010000000000000001000000007b7d",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "req",
+      "direction": "client_to_owner",
+      "hex": "0130000000000000000000000000000000000001000000007b7d",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "unknown_kind",
+      "direction": "client_to_owner",
+      "hex": "01ff000000000000000000010000000000000001000000007b7d",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "duplicate",
+      "direction": "owner_to_client",
+      "hex": "0132000000000000000000010000000000000001000000007b226b223a312c226b223a327d",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "float",
+      "direction": "owner_to_client",
+      "hex": "0132000000000000000000010000000000000001000000007b226e223a312e307d",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "large_integer",
+      "direction": "owner_to_client",
+      "hex": "0132000000000000000000010000000000000001000000007b226e223a31383434363734343037333730393535313631367d",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "event",
+      "direction": "owner_to_client",
+      "hex": "0125000000000000000000000000000000000001000000007b226576656e745f736571223a317d",
+      "zero_bytes": 0,
+      "accept": true,
+      "effect": "decode"
+    },
+    {
+      "id": "event_request",
+      "direction": "owner_to_client",
+      "hex": "0125000000000000000000010000000000000001000000007b7d",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "ack",
+      "direction": "client_to_owner",
+      "hex": "01220000000000000000000100000000000000010000000002ffffffffffffffff",
+      "zero_bytes": 0,
+      "accept": true,
+      "effect": "decode"
+    },
+    {
+      "id": "ack_absent",
+      "direction": "client_to_owner",
+      "hex": "012200000000000000000001000000000000000100000000030000000000000000",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "credit_0",
+      "direction": "client_to_owner",
+      "hex": "01200000000000000000000100000000000000010000000001000000000000000000000000",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "credit_131072",
+      "direction": "client_to_owner",
+      "hex": "01200000000000000000000100000000000000010000000001000000000000000000020000",
+      "zero_bytes": 0,
+      "accept": true,
+      "effect": "decode"
+    },
+    {
+      "id": "credit_131073",
+      "direction": "client_to_owner",
+      "hex": "01200000000000000000000100000000000000010000000001000000000000000000020001",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "write_0",
+      "direction": "client_to_owner",
+      "hex": "011100000000000000000001000000000000000100000000000000000000000000000000000000000000000000000000",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "output_0",
+      "direction": "owner_to_client",
+      "hex": "012100000000000000000000000000000000000100000000010000000000000000",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "write_65536",
+      "direction": "client_to_owner",
+      "hex": "011100000000000000000001000000000000000100000000000000000000000000000000000000000000000000000000",
+      "zero_bytes": 65536,
+      "accept": true,
+      "effect": "decode"
+    },
+    {
+      "id": "output_65536",
+      "direction": "owner_to_client",
+      "hex": "012100000000000000000000000000000000000100000000010000000000000000",
+      "zero_bytes": 65536,
+      "accept": true,
+      "effect": "decode"
+    },
+    {
+      "id": "write_65537",
+      "direction": "client_to_owner",
+      "hex": "011100000000000000000001000000000000000100000000000000000000000000000000000000000000000000000000",
+      "zero_bytes": 65537,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "output_65537",
+      "direction": "owner_to_client",
+      "hex": "012100000000000000000000000000000000000100000000010000000000000000",
+      "zero_bytes": 65537,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "overflow",
+      "direction": "client_to_owner",
+      "hex": "01110000000000000000000100000000000000010000000000000000000000000000000000000000ffffffffffffffff78",
+      "zero_bytes": 0,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "oversize",
+      "direction": "owner_to_client",
+      "hex": "0132000000000000000000010000000000000001000000007b7d",
+      "zero_bytes": 262121,
+      "accept": false,
+      "effect": "reject"
+    },
+    {
+      "id": "control_limit",
+      "direction": "owner_to_client",
+      "hex": "0132000000000000000000010000000000000001000000007b7d",
+      "zero_bytes": 245759,
+      "accept": false,
+      "effect": "reject"
+    }
+  ],
+  "starts": [
+    {
+      "id": "original",
+      "raw": "{\"stdout\":\"capture\",\"stderr\":\"merge\"}",
+      "digest": "59b73dd5c6ee50cce49441f647ef83e2b84e884d90611b656a6ff2ab244a2bc5",
+      "accept": true
+    },
+    {
+      "id": "reordered",
+      "raw": "{\"stderr\":\"merge\",\"stdout\":\"capture\"}",
+      "digest": "59b73dd5c6ee50cce49441f647ef83e2b84e884d90611b656a6ff2ab244a2bc5",
+      "accept": false
+    }
+  ],
+  "receipts": [
+    {
+      "id": "accepted0",
+      "state": "accepted",
+      "written": 1,
+      "uncertain": false,
+      "accept": true
+    },
+    {
+      "id": "partial1",
+      "state": "partial",
+      "written": 0,
+      "uncertain": false,
+      "accept": true
+    },
+    {
+      "id": "unknown2",
+      "state": "unknown",
+      "written": 1,
+      "uncertain": true,
+      "accept": true
+    },
+    {
+      "id": "written3",
+      "state": "written",
+      "written": 2,
+      "uncertain": false,
+      "accept": true
+    },
+    {
+      "id": "accepted4",
+      "state": "accepted",
+      "written": 2,
+      "uncertain": false,
+      "accept": false
+    },
+    {
+      "id": "written5",
+      "state": "written",
+      "written": 1,
+      "uncertain": false,
+      "accept": false
+    },
+    {
+      "id": "unknown6",
+      "state": "unknown",
+      "written": 0,
+      "uncertain": false,
+      "accept": false
+    },
+    {
+      "id": "partial7",
+      "state": "partial",
+      "written": 2,
+      "uncertain": false,
+      "accept": false
+    }
+  ]
+}

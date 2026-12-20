@@ -4,6 +4,35 @@ defmodule Sub.ProtocolTest do
   alias Sub.Wire.Frame
   alias Sub.Wire.Codec
 
+  test "SP1 vectors agree across native and BEAM decoders" do
+    path = Path.expand("../../../../native/tests/contracts/sp1.json", __DIR__)
+    %{"schema" => 1, "header_bytes" => 24} = cases = JSON.decode!(File.read!(path))
+
+    for c <- cases["frames"] do
+      packet = Base.decode16!(c["hex"], case: :lower) <> :binary.copy(<<0>>, c["zero_bytes"])
+      assert match?({:ok, _}, Frame.decode(packet)) == c["accept"], c["id"]
+    end
+
+    for c <- cases["starts"] do
+      digest = Base.encode16(:crypto.hash(:sha256, c["raw"]), case: :lower)
+      assert digest == c["digest"] == c["accept"], c["id"]
+    end
+
+    for c <- cases["receipts"] do
+      r = %{
+        "op_id" => String.duplicate("0", 32),
+        "input_offset" => "0",
+        "accepted_bytes" => 2,
+        "written_bytes" => c["written"],
+        "state" => c["state"],
+        "completion_unconfirmed" => c["uncertain"]
+      }
+
+      assert match?({:ok, _}, Sub.Contract.WriteReceipt.decode(r, <<0::128>>)) == c["accept"],
+             c["id"]
+    end
+  end
+
   property "binary write frames roundtrip without text conversion" do
     check all(
             payload <- binary(min_length: 1, max_length: 4096),

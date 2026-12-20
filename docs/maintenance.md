@@ -140,13 +140,28 @@ uncertain custody. The state-request reconciliation contract below is distinct.
 Native independent execution retains stream data in bounded local RAM; local
 bootstrap metadata is not durable session storage. It has finite preparation,
 workload and final retention limits; an exact anchor identifies the original
-owner and operation. Only the verified current installed helper may prepare or attach. A different
-anchor digest is a terminal `build_mismatch` at `recover` with retry `never` and
-the original session, operation, namespace and incarnation identities. No native
-helper or endpoint is invoked on that mismatch. The original owner enforces
-its existing deadlines. There is no historical executable registration or
-fallback; leftover build files are inert. Do not substitute a different binary,
-extend retention on attachment, or infer cleanup from a connection failure. Native admission and BEAM-local admission are
+owner and operation. The default writer is the installed helper. A trusted
+deployment can bind one other build of the same package and protocol to a
+list of 16-byte namespace IDs before application startup.
+
+```elixir
+config :sub, :independent_build,
+  %{namespaces: [namespace_id], priv: absolute_private_installation,
+    sha256: verified_digest, protocol: {1, 0}, generation: 2, record: 3}
+```
+
+Pin the digest of the verified bytes at installation. Verify signing there
+on signed Windows builds. At selection the controller checks the digest,
+bounded regular files, target, package, protocol, provenance and manifest.
+The anchor never supplies an executable path. Selection covers planning,
+preparation, bridge, recovery and retirement. Direct execution uses the
+application installation. A different anchor digest returns `build_mismatch`
+at `recover` before invocation. No fallback, import or downgrade is supported.
+Keep the writer while owners, retention or debt exist. Drain, explicitly retire
+and provision a separate empty namespace for a different writer. A deployment
+rollback requires the same contract and exact writer. Never replay START.
+
+Native admission and BEAM-local admission are
 separate. A VM has at most 64 independent local actor/worker records, not 64
 native reservations. A local credit returns only after both actor and worker
 DOWN have been observed. If the namespace loses its local map with a nonzero
@@ -179,8 +194,7 @@ that an earlier attempt had no effect. `identity_exists` and
 `namespace_unverifiable` respectively). Incomplete or mismatched receipts,
 unknown reasons, generic exit errors and uncertain post-reservation publication
 or launch remain `outcome_unknown`. No stderr interpretation or implicit
-retry is used. A terminal artifact mismatch remains distinct. This receipt
-change does not retire completed identities or remove the current record cap.
+retry is used. A terminal artifact mismatch remains distinct.
 
 The repository tests and numbered C5 evidence describe the actual exercised
 failure boundaries, repeated pressure trials, native peer and process witnesses,
@@ -214,43 +228,29 @@ rejected as `invalid_spec` at validation before native or local session effects.
 Direct spawn keeps its owner, owner-death, transport and timeout options, but
 duplicate spawn keywords are invalid rather than silently selecting one value.
 
-At most 256 records, 32 resident reservations and 2 GiB of retained-byte
-reservation are admitted in a generation. To continue beyond the record
-ceiling, the private controller explicitly calls
-`Sub.Runtime.retire_independent_namespace(path, incarnation)`. There is no
-automatic rotation, time-based retirement or fresh pathname workaround. Under
-the native admission guard, the operation reclaims only positively pre-effect
-vacant PREPARED records, verifies the complete bounded census, and requires
-all records to be terminal and all lifetime locks vacant. RESERVED and SEALED
-debt, ambiguous publication, locked terminal records and unverifiable metadata
-block retirement. A final snapshot is not itself a settlement receipt.
+### Record turnover and retirement
 
-A successful retirement first atomically publishes the successor incarnation
-and exact terminal directory inventory in a private, bounded generation file
-(maximum 16 KiB), then removes only those verified records. New reservations
-are blocked until cleanup is complete. A process interruption before fence
-publication cannot authorize deletion; an interrupted cleanup can be resumed
-by repeating retirement with the original incarnation. It cannot admit an old
-anchor even when the detailed record is gone. After completed retirement, a
-repeat of the old request returns `generation_retired`; query the generation
-through a new plan to observe the current identity. If retirement remains
-pending, planning returns `generation_retiring` and the original retirement
-request must be reconciled. An exact stale anchor is rejected terminally before
-reserve, claim or private resolve. The next plan has a distinct full handle
-even if a session ID is reused. Existing VM-local actor/worker credits and
-handle conflict rules still apply independently of native retirement.
+All incarnations together share 256 records, 32 resident reservations and
+2 GiB of retained-byte reservations. Only planning checks for turnover.
+At the ceiling the native admission guard protects a full census. Vacant
+PREPARED entries can settle as never started. Only vacant terminal records
+are removable. RESERVED and SEALED debt and locked records stay charged.
+A failed prepare or START never rotates the namespace.
 
-The fence is initialized with a random 128-bit incarnation and advances with
-checked, non-wrapping increments. It binds the current helper digest; schema-2
-records, missing fences in nonempty namespaces and other-build fences are not
-imported or cleared. A fresh build is not permission to retire previous-build
-state. Same-principal tampering, filesystem loss/rollback, host reboot recovery
-and power-loss durability remain outside the supported process-loss contract.
-An incomplete or corrupt state fails closed and can require operator custody
-reconciliation. The bounded lifecycle does not promise indefinite progress
-while debt remains or automatic retirement with live owners. The private
-controller must schedule positive quiescence before a full generation can
-retire, and must not use a new generation to retry an uncertain old intent.
+Publish the checked successor incarnation and two sorted inventories before
+deletion. Each slot stores a 32-character session ID and the 64-character digest
+of the complete immutable anchor. Two arrays share 256 slots at 104 bytes each
+including separators. With 256 bytes for the envelope the generation limit is
+26,880 bytes. Records remain limited to 4096 bytes. New reservations require the
+current incarnation. Survivors retain their original anchor and lifetime lock.
+
+After interruption the next planner resumes only the published deletion list.
+Admissions wait while deletion is pending. Exact survivors can attach and
+settle. Unknown entries, changed identities and missing survivors fail closed.
+Explicit `Sub.Runtime.retire_independent_namespace(path, incarnation)` requires
+positive quiescence. Resume interrupted full retirement with its original
+incarnation. Keep the guard and fence in place. Same-principal tampering, disk
+rollback, owner loss, host reboot and power-loss durability are outside scope.
 
 ### Mutation identity and reconciliation
 
@@ -297,3 +297,14 @@ adapter (`port` or `socket`), wire operation, lifetime, error stage and outcome;
 it contains no payload, credential, endpoint or raw native error details.
 Stale snapshots do not establish acceptance. Obsolete token-bearing state requests are explicitly
 rejected; there is no dual wire contract. Final results remain immutable.
+
+## Foundation qualification
+
+Run `python check_core.py`, workspace Clippy with warnings denied and
+`cargo test --workspace --locked` in native. Rust and ExUnit consume
+`native/tests/contracts/sp1.json`. Enable `SUB_TEST_PEER_BUILD=1` for the full
+Mix run. The installer verifies a second local build outside release priv.
+The second pressure wave binds the namespace to it, kills the original VM,
+rotates the full record inventory twice and verifies the pinned root from a
+fresh VM. Only the normal helper enters a standalone release. See the
+[effects and custody inventory](foundation.md).

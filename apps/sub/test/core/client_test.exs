@@ -1,5 +1,6 @@
 defmodule Sub.ClientTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
   alias Sub.Contract.{Error, Handle, Status}
   alias Sub.Core
 
@@ -303,6 +304,29 @@ defmodule Sub.ClientTest do
   defp reply(s, op, value) do
     {s, [{:io, token, _, _}]} = step(s, {:command, :call, self(), op, 100})
     step(s, {:completed, token, {:ok, value, []}, :connected})
+  end
+
+  property "reordered observations cannot change a frozen result or spend credit twice" do
+    check all(cursors <- list_of(integer(0..4), min_length: 1, max_length: 20)) do
+      {initial, _} = reply(connected(), :status, final())
+
+      Enum.reduce(cursors, initial, fn n, s ->
+        remaining = min(s.snapshot.retained_bytes, 4 - n)
+
+        ack = %{
+          "ack" => to_string(4 - remaining),
+          "channel" => "stdout",
+          "terminal_retained_bytes" => remaining
+        }
+
+        {next, effects} = reply(s, {:ack, :stdout, 4 - remaining}, ack)
+        assert next.snapshot.final == initial.snapshot.final
+        assert next.snapshot.retained_bytes == remaining
+        assert {:shrink, remaining} in effects == s.snapshot.retained_bytes > remaining
+        assert {^next, []} = event(next, 1)
+        next
+      end)
+    end
   end
 
   test "only a current coherent terminal observation can retire a session" do

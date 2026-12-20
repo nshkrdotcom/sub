@@ -28,6 +28,13 @@ defmodule Sub.Wire.Codec do
         {d, n + 1, [v | list]}
       end,
       array_finish: fn {_d, _n, list}, old -> {Enum.reverse(list), old} end,
+      integer: fn raw ->
+        n = String.to_integer(raw)
+
+        if n in -9_223_372_036_854_775_808..18_446_744_073_709_551_615,
+          do: n,
+          else: throw(:invalid_json)
+      end,
       float: fn _ -> throw(:invalid_json) end
     ]
 

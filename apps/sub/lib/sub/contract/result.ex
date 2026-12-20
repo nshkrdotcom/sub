@@ -22,7 +22,7 @@ defmodule Sub.Contract.Result do
           | {:windows_code, 0..4_294_967_295}
           | {:unknown, atom()}
   @type t :: %__MODULE__{}
-  @tags ~w(natural cancelled deadline owner_down vm_down output_quota spawn_error guardian_lost unknown persistence_failure spool_failure root group strong confirmed unconfirmed not_requested observation_failed cleanup_timeout spawn_failed custodian_lost exit_status)a
+  @tags ~w(natural cancelled deadline owner_down vm_down output_quota spawn_error guardian_lost unknown persistence_failure spool_failure root group strong confirmed unconfirmed observation_failed cleanup_timeout spawn_failed custodian_lost exit_status)a
   def atom(v), do: Enum.find(@tags, :unknown, &(Atom.to_string(&1) == v))
   def decode_exit(nil), do: nil
   def decode_exit(["code", n]), do: {:code, n}

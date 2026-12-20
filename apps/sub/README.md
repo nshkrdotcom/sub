@@ -144,8 +144,10 @@ launcher or namespace setup. For an external compilation cache, set
 `CARGO_TARGET_DIR` on Linux or `SUB_DEV_CACHE_ROOT` on Windows. Use a private
 cache with a single writer.
 
-Run `cargo test --locked` in the repository's `native` directory to test
-ownership, retention and the native protocol. The [maintenance guide](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md)
+Run `cargo test --workspace --locked` in the repository's `native` directory to test
+ownership, retention and the native protocol. The dependency-free Rust core
+makes lifecycle and I/O decisions. The external helper owns OS resources.
+Independent recovery remains private. The [maintenance guide](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md)
 describes which guarantees have been verified.
 
 To build the API reference locally, run `mix deps.get` and

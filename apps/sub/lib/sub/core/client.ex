@@ -13,6 +13,7 @@ defmodule Sub.Core.Client do
 
   alias Sub.Core.{Delivery, Monitors, Observation}
   @max_cursor 18_446_744_073_709_551_615
+  @control_fields ~w(namespace_id session_id incarnation phase pid containment_actual root_exit final startup_operation startup_failure cleanup accepted_input written_input stdin_closed event_seq stdin_close_requested control_request stop_reason attachment_epoch attached freshness streams retained_bytes capabilities)
   @event_tags ~w(snapshot finalized monitor_overrun)a
 
   # Only client coordination is kept here. Process phase, final result, stream
@@ -588,13 +589,18 @@ defmodule Sub.Core.Client do
       end
 
     if valid,
-      do: finish(s, {:ok, value}, f),
+      do:
+        finish(
+          s,
+          {:ok, Map.take(value, ~w(stdin_close_requested stdin_closed accepted_input))},
+          f
+        ),
       else: finish(s, error(:protocol_mismatch, :close_stdin, :reconcile), f)
   end
 
   defp continue(s, {:state_request, kind}, {:ok, value, _}, f) when kind in [:cancel, :kill] do
     with {:ok, s, effects} <- accept_snapshot(s, value, kind) do
-      prepend(finish(s, {:ok, value}, f), effects)
+      prepend(finish(s, {:ok, Map.take(value, @control_fields)}, f), effects)
     else
       _ -> finish(s, error(:protocol_mismatch, :control, :reconcile), f)
     end
@@ -630,15 +636,6 @@ defmodule Sub.Core.Client do
   end
 
   defp continue(s, :started, {:error, %Error{code: code} = e}, f) do
-    result =
-      if code in [
-           :guardian_lost,
-           :timeout,
-           :protocol_mismatch,
-           :transport_down,
-           :stale_attachment
-         ], do: start_unknown(s), else: {:error, %{e | session_id: s.handle.id}}
-
     verified? =
       case e do
         %Error{
@@ -660,7 +657,14 @@ defmodule Sub.Core.Client do
     effects = if verified?, do: [:release_rejected], else: []
 
     prepend(
-      finish(%{s | spec: nil}, if(verified?, do: result, else: start_unknown(s)), f),
+      finish(
+        %{s | spec: nil},
+        if(verified?,
+          do: {:error, %{e | session_id: s.handle.id, operation_id: s.active.op_id}},
+          else: start_unknown(s)
+        ),
+        f
+      ),
       effects
     )
   end
@@ -873,12 +877,9 @@ defmodule Sub.Core.Client do
       case result.cleanup do
         {:confirmed, strength} -> {:confirmed, strength}
         {:unconfirmed, reason, _} -> {:unconfirmed, reason}
-        :not_requested -> {:not_requested, :not_requested}
-        _ -> {:unknown, :unknown}
       end
 
-    measurements =
-      if is_integer(result.elapsed_ms), do: %{elapsed_ms: result.elapsed_ms}, else: %{}
+    measurements = %{elapsed_ms: result.elapsed_ms}
 
     {%{s | cleanup_reported?: true},
      [
