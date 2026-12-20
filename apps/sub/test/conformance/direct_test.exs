@@ -620,6 +620,7 @@ defmodule Sub.DirectTest do
 
     check_cleanup(final.cleanup)
     true = File.regular?(Path.join(dir, "descendant.descendant"))
+    File.write!(Path.join(dir, "descendant.descendant.release"), "")
 
     if match?({:unix, :linux}, :os.type()) do
       false = final.output_complete?

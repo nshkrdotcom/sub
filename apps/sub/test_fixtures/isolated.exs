@@ -7,7 +7,7 @@ defmodule Sub.IsolatedAdmission do
   def run_failures(fixture, dir) do
     observer = self()
 
-    for fault <- [:worker, :caller, :ack] do
+    for fault <- [:worker, :caller, :ack, :lost] do
       ready = Path.join(dir, Atom.to_string(fault))
       gate = ready <> ".go"
       timeout = if fault == :ack, do: 3000, else: 15_000
@@ -44,7 +44,7 @@ defmodule Sub.IsolatedAdmission do
         :caller ->
           Process.exit(caller, :kill)
 
-        :ack ->
+        mode when mode in [:ack, :lost] ->
           key = {Sub.Transport, executor}
 
           :persistent_term.put(key, fn _, kind, _ ->
@@ -63,23 +63,38 @@ defmodule Sub.IsolatedAdmission do
             File.write!(gate, "1")
             assert_receive {:ack, ^executor}, 5000
 
-            Sub.TestSignals.await(
-              session,
-              fn ->
-                case :sys.get_state(session).client.active do
-                  %{op: {:ack, :stdout, 1}, deadline: expires, abandoned?: true} ->
-                    assert expires == reader.deadline and expires == state.start_deadline
-                    {:ok, :expired}
+            if mode == :lost do
+              Process.exit(session, :kill)
+              id = state.client.handle.id
 
-                  _ ->
-                    false
-                end
-              end,
-              deadline
-            )
+              assert_receive {:outcome, :lost,
+                              {:error,
+                               %Error{
+                                 session_id: ^id,
+                                 retry: :reconcile,
+                                 detail: %{handle: %{id: ^id}}
+                               }}},
+                             10_000
+            else
+              Sub.TestSignals.await(
+                session,
+                fn ->
+                  case :sys.get_state(session).client.active do
+                    %{op: {:ack, :stdout, 1}, deadline: expires, abandoned?: true} ->
+                      assert expires == reader.deadline and expires == state.start_deadline
+                      {:ok, :expired}
 
-            send(executor, :release)
-            assert_receive {:outcome, :ack, {:error, %Error{code: :timeout}}}, 10_000
+                    _ ->
+                      false
+                  end
+                end,
+                deadline
+              )
+
+              send(executor, :release)
+              assert_receive {:outcome, :ack, {:error, %Error{code: :timeout}}}, 10_000
+            end
+
             refute_received {:ack, ^executor}
           after
             :persistent_term.erase(key)

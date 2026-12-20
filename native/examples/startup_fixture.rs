@@ -10,6 +10,8 @@ mod marker;
 mod placement;
 #[path = "support/private_root.rs"]
 mod private_root;
+#[path = "support/workload.rs"]
+mod workload;
 use std::{
     env,
     fs::OpenOptions,
@@ -50,9 +52,7 @@ fn main() -> io::Result<()> {
                 Duration::from_secs(35),
             );
         }
-        [mode] if mode == "run-wait" => loop {
-            std::thread::park();
-        },
+        [mode] if mode == "run-wait" => workload::await_termination(90),
         [mode] if mode == "run-eof" => {
             let mut byte = [0];
             if io::stdin().read(&mut byte)? != 0 {
@@ -111,10 +111,7 @@ fn main() -> io::Result<()> {
                     io::stderr().write_all(&[b'x'; 16_384])?;
                     io::stderr().flush()
                 }
-                Some("fault-stall") => {
-                    std::thread::sleep(Duration::from_secs(20));
-                    Ok(())
-                }
+                Some("fault-stall") => workload::await_termination(20),
                 Some("fault-malformed") => writeln!(io::stdout(), "not JSON"),
                 Some("fault-schema") => writeln!(io::stdout(), "{{\"schema\":0}}"),
                 Some("fault-exit") => Err(io::Error::other("injected admission failure")),
@@ -226,8 +223,8 @@ fn main() -> io::Result<()> {
     }
     if mode == "linger" {
         // Finite independent witness: inherited output held after root exit.
-        std::thread::sleep(Duration::from_secs(3));
-        return Ok(());
+        let release = format!("{marker}.release");
+        return marker::wait(release.as_ref(), 0, Duration::from_secs(20));
     }
     if mode == "descendant" {
         let ready = format!("{marker}.descendant");
@@ -256,17 +253,22 @@ fn main() -> io::Result<()> {
         return Err(io::Error::other("descendant did not become ready"));
     }
     if mode == "pulse" {
-        // Timed workload for the idle-deadline contract. The gaps are the
-        // stimulus measured by the test, never a readiness check.
-        for pulse in 0..5 {
-            if pulse != 0 {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            io::stdout().write_all(b"p")?;
-            io::stdout().flush()?;
-        }
-        std::thread::sleep(Duration::from_secs(20));
-        return Ok(());
+        // Periodic output is the stimulus for the idle deadline. A missed
+        // tick never shortens the requested interval between two outputs.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(async {
+                let mut pulses = tokio::time::interval(Duration::from_millis(100));
+                pulses.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                for _ in 0..5 {
+                    pulses.tick().await;
+                    io::stdout().write_all(b"p")?;
+                    io::stdout().flush()?;
+                }
+                Ok::<_, io::Error>(())
+            })?;
+        workload::await_termination(20);
     }
     if matches!(mode.as_str(), "dialogue" | "dialogue_hold_after_eof") {
         // Two exact binary exchanges with a positive half-close witness.
@@ -309,10 +311,7 @@ fn main() -> io::Result<()> {
     if mode == "gated_echo" {
         // Withhold reads until the replacement VM has reconciled the close
         // barrier. Bound input and runtime even if either controller fails.
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(40));
-            std::process::exit(97);
-        });
+        let _guard = workload::watchdog(40);
         let release = format!("{marker}.read-go");
         marker::wait(release.as_ref(), 0, Duration::from_secs(30))?;
         let mut data = Vec::new();
@@ -345,8 +344,7 @@ fn main() -> io::Result<()> {
         if mode != "flood" {
             std::process::exit(42);
         }
-        std::thread::sleep(Duration::from_secs(20));
-        return Ok(());
+        workload::await_termination(20);
     }
     if mode == "exit" {
         std::process::exit(42);
@@ -357,8 +355,7 @@ fn main() -> io::Result<()> {
     // Ignore stdin (including EOF) and bound even an orphaned test workload.
     // The release witness must observe VM-death cleanup well before 60 seconds.
     let seconds = if mode == "release-hold" { 60 } else { 20 };
-    std::thread::sleep(Duration::from_secs(seconds));
-    Ok(())
+    workload::await_termination(seconds)
 }
 
 // The controller must first witness exactly half of its bounded retention
@@ -366,10 +363,7 @@ fn main() -> io::Result<()> {
 // pipe can retain, without the controller issuing read credit or ACK.
 fn both_stream_pressure(marker: &str) -> io::Result<()> {
     // Even if the test driver disappears, this fixture cannot live forever.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(35));
-        std::process::exit(97);
-    });
+    let _guard = workload::watchdog(35);
     io::stdout().write_all(&[0x61; 32 * 1024])?;
     io::stdout().flush()?;
     io::stderr().write_all(&[0x62; 32 * 1024])?;
@@ -641,8 +635,11 @@ fn transport(fault: &str) -> io::Result<()> {
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     }
     // All fault peers are finite even if their test controller dies.
-    std::thread::sleep(Duration::from_secs(3));
-    Ok(())
+    let _guard = workload::watchdog(3);
+    match input.read(&mut [0])? {
+        0 => Ok(()),
+        _ => Err(io::Error::other("unexpected second request")),
+    }
 }
 
 // Both members deliberately survive interrupt and terminate. Only force ends

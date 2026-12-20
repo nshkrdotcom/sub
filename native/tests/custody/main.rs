@@ -1,3 +1,5 @@
+#[path = "../../examples/support/workload.rs"]
+mod workload;
 use futures_util::future::{try_join, try_join3};
 use std::{
     env,
@@ -127,7 +129,7 @@ fn child(mode: &str) -> E {
             let status = fixture_command()?.arg("leaf").status()?;
             assert!(status.success(), "leaf: {status}");
         } else {
-            std::thread::sleep(Duration::from_secs(8));
+            workload::await_termination(8);
         }
     } else if matches!(mode, "flood" | "force") {
         #[cfg(windows)]
@@ -150,7 +152,7 @@ fn child(mode: &str) -> E {
     } else {
         io::stdout().write_all(b"!")?;
         io::stdout().flush()?;
-        std::thread::sleep(Duration::from_secs(8));
+        workload::await_termination(8);
     }
     Ok(())
 }

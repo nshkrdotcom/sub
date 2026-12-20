@@ -84,7 +84,7 @@ defmodule Sub.Runtime.Run do
 
   defp write(h, input, offset, deadline) do
     size = min(byte_size(input), @block)
-    <<chunk::binary-size(size), rest::binary>> = input
+    <<chunk::binary-size(^size), rest::binary>> = input
     op = :crypto.strong_rand_bytes(16)
 
     with {:ok, receipt} <-

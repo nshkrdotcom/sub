@@ -29,6 +29,10 @@ defmodule Sub.ResidentTest do
       [:sync]
     )
 
+    IO.puts(
+      "SUB_CURRENT namespace=#{Base.encode16(id, case: :lower)} artifact=#{anchor.artifact} version=#{Application.spec(:sub, :vsn)}"
+    )
+
     assert {:ok, ^anchor} = Independent.prepare(anchor)
     assert {:ok, h} = Independent.connect(anchor)
     assert {:ok, _} = Independent.start(h, raw)
@@ -80,8 +84,8 @@ defmodule Sub.ResidentTest do
         if root do
           binding = TestFixture.bind!(ns, priv: root, mode: :retained)
 
-          IO.inspect({current, binding.sha256, binding.package_version, binding.id},
-            label: "Sub retained helper"
+          IO.puts(
+            "SUB_RETAINED namespace=#{Base.encode16(binding.id, case: :lower)} artifact=#{binding.sha256} version=#{binding.package_version}"
           )
 
           assert binding.sha256 == a.artifact

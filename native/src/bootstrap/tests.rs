@@ -47,6 +47,13 @@ macro_rules! isolated_namespace {
 }
 pub(crate) use isolated_namespace;
 
+impl Reservation {
+    pub(crate) fn expire_claim_for_test(&mut self) -> Deadline {
+        self.claim_at = Deadline::now();
+        self.claim_at
+    }
+}
+
 static SERIAL: AtomicU32 = AtomicU32::new(0);
 pub(crate) struct Fixture {
     root: PathBuf,
@@ -790,7 +797,8 @@ fn bootstrap_retirement_fences_full_generation() -> io::Result<()> {
 #[test]
 fn bootstrap_retirement_preserves_debt_and_build_boundary() -> io::Result<()> {
     isolated_namespace!();
-    let f = fixture()?;
+    let mut f = fixture()?;
+    f.anchor.bytes = 0;
     let epoch = &f.anchor.ids[2];
     f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
     let debt = f.namespace.retire(epoch).unwrap_err();
@@ -803,7 +811,8 @@ fn bootstrap_retirement_preserves_debt_and_build_boundary() -> io::Result<()> {
     assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Sealed);
     drop(owner);
     assert!(f.namespace.retire(epoch).is_err());
-    assert_eq!(f.namespace.capacity()?.unlocked_debt, 1);
+    let debt = f.namespace.capacity()?;
+    assert_eq!((debt.unlocked_debt, debt.bytes, debt.resident), (1, 0, 1));
     let old = Namespace::open(&f.namespace.root, &f.namespace.id, &"ee".repeat(32))?;
     assert_eq!(
         ReserveRefusal::from_error(&old.generation().unwrap_err()),
@@ -926,6 +935,7 @@ fn bootstrap_retirement_serializes_last_slot() -> io::Result<()> {
 fn foundation_turnover_two_rotations_with_live_reservation() -> io::Result<()> {
     isolated_namespace!();
     let mut f = fixture()?;
+    f.anchor.bytes = 0;
     let original = f.anchor.clone();
     let mut owner = f.reserve_and_claim()?;
     for wave in 0..2 {
@@ -1086,6 +1096,20 @@ fn foundation_turnover_process_interruption() -> io::Result<()> {
 
 #[test]
 fn operator_recovery_fences_claim_and_resumes_only_published_maintenance() -> io::Result<()> {
+    if let Some(path) = std::env::var_os("SUB_TEST_INTERRUPTED_AUDIT") {
+        let root = PathBuf::from(path);
+        let ns = Namespace::open(
+            &root.join("aa".repeat(16)),
+            &"aa".repeat(16),
+            &"dd".repeat(32),
+        )?;
+        let args = stop_args(&root, &std::env::var("SUB_TEST_AUDIT_INC").unwrap());
+        INTERRUPTION.set("audit receipt".into()).unwrap();
+        panic!(
+            "operator returned before interruption: {:?}",
+            management::execute(&ns, &args)
+        );
+    }
     isolated_namespace!();
     let mut f = fixture()?;
     f.anchor.bytes = 0;
@@ -1103,6 +1127,20 @@ fn operator_recovery_fences_claim_and_resumes_only_published_maintenance() -> io
     ];
     let before = ns.capacity()?;
     assert_eq!((before.bytes, before.resident), (0, 1));
+    // Unavailable, locked and corrupt stores all fail before a reservation
+    // can be fenced. Use the same private-file and lock primitives as the CLI.
+    let mut missing = args.clone();
+    missing[3] = f.missing_executable().to_string_lossy().into_owned();
+    assert!(management::execute(ns, &missing)?["body"]["ok"].is_null());
+    let guard = open_file(&audit.join("audit.lock"), true, false, true)?;
+    assert!(lock(&guard)?);
+    assert_eq!(management::execute(ns, &args)?["body"]["error"], "busy");
+    drop(guard);
+    let corrupt = audit.join("ee".repeat(16));
+    open_file(&corrupt, false, true, true)?.write_all(b"{")?;
+    assert!(management::execute(ns, &args)?["body"]["ok"].is_null());
+    fs::remove_file(corrupt)?;
+    assert_eq!(ns.capacity()?, before);
     let receipt = management::execute(ns, &args)?;
     assert_eq!(receipt["body"]["ok"]["disposition"], "never_started");
     assert!(ns.claim(&f.anchor, &[1; 32]).is_err());
@@ -1122,4 +1160,54 @@ fn operator_recovery_fences_claim_and_resumes_only_published_maintenance() -> io
     assert_eq!(report["body"]["ok"]["generation"], generation.incarnation);
     assert_eq!(ns.capacity()?, Capacity::default());
     Ok(())
+}
+
+fn stop_args(root: &Path, inc: &str) -> [String; 6] {
+    [
+        "reclaim".into(),
+        "bb".repeat(16),
+        inc.into(),
+        root.join("audit").to_str().unwrap().into(),
+        "ec".repeat(16),
+        "lost owner record".into(),
+    ]
+}
+impl Fixture {
+    pub(crate) fn interrupt_live_stop(&self) -> io::Result<()> {
+        let audit = self.root.join("audit");
+        platform::create_directory(&audit)?;
+        let args = stop_args(&self.root, &self.anchor.ids[2]);
+        let output = child::run(
+            std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "bootstrap::tests::operator_recovery_fences_claim_and_resumes_only_published_maintenance"])
+                .env("SUB_TEST_INTERRUPTED_AUDIT", &self.root)
+                .env("SUB_TEST_AUDIT_INC", &self.anchor.ids[2])
+                .stdin(std::process::Stdio::null()),
+            Duration::from_secs(12),
+        )?;
+        assert_eq!(output.status.code(), Some(86), "{output:?}");
+        let file = audit.join(&args[4]);
+        let intent: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+        assert_eq!(intent["observed"], "sealed");
+        assert!(intent["outcome"].is_null());
+        let before = self.namespace.capacity()?;
+        assert_eq!((before.resident, before.records, before.settled), (1, 1, 1));
+        let mut changed = args.clone();
+        changed[5] = "different request".into();
+        assert_eq!(
+            management::execute(&self.namespace, &changed)?["body"]["error"],
+            "conflict"
+        );
+        let receipt = management::execute(&self.namespace, &args)?;
+        assert_eq!(receipt["body"]["ok"]["resident_held"], true);
+        assert_eq!(receipt["body"]["ok"]["disposition"], "settled");
+        assert_eq!(self.namespace.capacity()?, before);
+        Ok(())
+    }
+
+    pub(crate) fn assert_vacant_record(&self) -> io::Result<()> {
+        let c = self.namespace.capacity()?;
+        assert_eq!((c.resident, c.records, c.tombstones), (0, 1, 1));
+        Ok(())
+    }
 }

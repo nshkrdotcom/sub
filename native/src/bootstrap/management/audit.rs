@@ -220,6 +220,10 @@ pub(super) fn reclaim(
         return Ok(value);
     }
     let result = observed(ns, &mut entry, &store);
+    #[cfg(test)]
+    if result.is_ok() {
+        crate::bootstrap::tests::interrupt("audit receipt");
+    }
     entry.time = now()?;
     match result {
         Ok(value) => entry.outcome = Some(value),

@@ -1,5 +1,7 @@
 //! Shared owner and reactor tests, including authenticated local takeover
 //! through the native listener. Workload entry points exist only in test builds.
+#[path = "../../examples/support/workload.rs"]
+mod workload;
 use super::*;
 use futures_util::stream::{self, Pending};
 use std::{
@@ -46,7 +48,7 @@ fn attachment_workload_fixture() -> io::Result<()> {
             assert_eq!(io::stdin().read(&mut [0])?, 0);
             std::process::exit(42);
         }
-        Ok("hold") => std::thread::sleep(Duration::from_secs(12)),
+        Ok("hold") => workload::await_termination(12),
         _ => {}
     }
     Ok(())
@@ -618,15 +620,15 @@ fn independent_claim_deadline_and_negative_retention() -> io::Result<()> {
         let value = spec("hold", Some(3000))?;
         let f = independent_fixture(&value, 100)?;
         let mut owner = Owner::independent(f.reserve_and_claim()?)?;
-        let original = owner.claim_at().unwrap();
+        let original = owner.reservation.as_mut().unwrap().expire_claim_for_test();
         // Simulated authenticated command admission after the absolute claim
         // deadline, before the timer is selected, cannot acquire a workload.
-        sleep_until(original).await;
         let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
         assert!(!owner.register(intent.clone())?);
         assert!(owner.root.is_none());
         assert_eq!(owner.failure, Some(("spawn_failed", "claim_expired")));
         let expiry = owner.expires;
+        assert_eq!(expiry, Some(original + NEGATIVE_TTL));
         while owner.settlement.is_some() {
             detached(&mut owner).await?;
         }
@@ -905,7 +907,6 @@ fn independent_busy_start_and_negative_settlement() -> io::Result<()> {
         drop(a);
         // The guard is held before admission and across the original claim
         // deadline. No timing race with its release is needed.
-        sleep_until(at).await;
         detached(&mut owner).await?;
         assert_eq!(owner.failure, Some(("spawn_failed", "claim_expired")));
         assert!(owner.settlement.is_some());
@@ -1354,4 +1355,44 @@ fn independent_layout_and_deadline_are_bound_before_acquisition() -> io::Result<
     v.as_object_mut().unwrap().remove("deadline_ms");
     assert!(policy(&v).is_err());
     Ok(())
+}
+
+#[test]
+fn operator_interrupted_after_live_stop_preserves_intent_and_retention() -> io::Result<()> {
+    isolated_namespace!();
+    run(async {
+        let mut value = spec("hold", None)?;
+        value["stdout"] = json!("discard");
+        value["stderr"] = json!("discard");
+        value["output_bytes"] = json!(0);
+        let mut f = independent_fixture(&value, 30_000)?;
+        f.anchor.bytes = 0;
+        let mut reservation = f.reserve_and_claim()?;
+        let (mut listener, authority) = reservation.listen()?;
+        let mut owner = Owner::independent(reservation)?;
+        let mut first = attach(&mut owner)?;
+        acquire(&mut owner, &mut first, &value).await?;
+        assert!(owner.deadline.is_none());
+        owner.retire_attachment(first.epoch);
+        drop(first);
+        let operator = tokio::task::spawn_blocking(move || {
+            f.interrupt_live_stop()?;
+            Ok::<_, io::Error>(f)
+        });
+        let f = match select(
+            pin!(independent(&mut owner, &mut listener, &authority)),
+            operator,
+        )
+        .await
+        {
+            Either::Left((result, _)) => panic!("retention ended before audit: {result:?}"),
+            Either::Right((result, _)) => result.map_err(io::Error::other)??,
+        };
+        assert_eq!(owner.policy.reason(), Some(Termination::Cancelled));
+        assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
+        assert!(owner.expires.is_some_and(|at| at > Instant::now()));
+        drop(listener);
+        drop(owner);
+        f.assert_vacant_record()
+    })
 }
