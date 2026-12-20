@@ -22,7 +22,6 @@ use std::{
     future::{pending, poll_fn},
     io,
     ops::AsyncFnOnce,
-    path::Path,
     pin::pin,
     process::ExitStatus,
     task::Poll,
@@ -69,14 +68,6 @@ fn supported(spec: &Spec) -> bool {
     cap["containment_actual"] = json!(actual());
     let containment = spec.containment == actual();
     containment
-        && Path::new(&spec.executable).is_absolute()
-        && spec
-            .cancel_plan
-            .last()
-            .is_some_and(|(stage, ms)| stage == "kill" && *ms == 0)
-        && spec.cancel_plan[..spec.cancel_plan.len() - 1]
-            .iter()
-            .all(|(stage, _)| stage != "kill")
         && spec.required_capabilities.iter().all(|(key, want)| {
             cap.get(key).is_some_and(|got| {
                 got == want || got.as_array().is_some_and(|items| items.contains(want))

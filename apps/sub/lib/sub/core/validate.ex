@@ -26,7 +26,7 @@ defmodule Sub.Core.Validate do
            ),
          {:ok, executable, args} <-
            launcher(Keyword.get(opts, :launcher, :direct), executable, args, ctx),
-         {:ok, cwd} <- absolute(Keyword.get(opts, :cwd, ctx.cwd) || ctx.cwd, ctx),
+         {:ok, cwd} <- absolute(Keyword.get(opts, :cwd, ctx.cwd), ctx),
          {:ok, containment} <-
            choice(
              Keyword.get(opts, :containment, if(ctx.windows, do: :strong, else: :root)),
@@ -223,13 +223,24 @@ defmodule Sub.Core.Validate do
 
   defp transport(:port), do: {:ok, :port}
   defp transport(_), do: {:error, Error.new(:invalid_spec, :transport_selection)}
-  defp absolute_path?(s), do: String.starts_with?(s, "/") or Regex.match?(~r/^[A-Za-z]:[\\\/]/, s)
-  defp absolute(s, _ctx), do: if(text?(s) and absolute_path?(s), do: {:ok, s}, else: :error)
+
+  defp absolute(path, ctx) do
+    if text?(path) and absolute_path?(path, ctx.windows), do: {:ok, path}, else: :error
+  end
+
+  defp absolute_path?(path, false), do: String.starts_with?(path, "/")
+
+  defp absolute_path?(path, true) do
+    # Fully qualified drive or ordinary UNC share. Exclude device namespaces.
+    Regex.match?(~r"\A(?:[A-Za-z]:[\\/]|[\\/]{2}(?![.?][\\/])[^\\/]+[\\/][^\\/]+)", path)
+  end
 
   defp launcher(:direct, exe, args, ctx) do
-    if ctx.windows and String.downcase(Path.extname(exe)) in [".cmd", ".bat", ".ps1"],
-      do: {:error, Error.new(:unsupported_launcher, :validation)},
-      else: {:ok, exe, args}
+    with {:ok, path} <- absolute(exe, ctx) do
+      if ctx.windows and Regex.match?(~r/\.(?:cmd|bat|ps1)[. ]*\z/i, path),
+        do: {:error, Error.new(:unsupported_launcher, :validation)},
+        else: {:ok, path, args}
+    end
   end
 
   defp launcher({:interpreter, path, template}, exe, args, ctx)
@@ -240,7 +251,7 @@ defmodule Sub.Core.Validate do
       Enum.reduce(template, 0, fn item, n -> n + if(item == :args, do: arg_count, else: 1) end)
 
     with true <- expanded <= 4096,
-         {:ok, path} <- absolute(path, ctx),
+         {:ok, path, _} <- launcher(:direct, path, [], ctx),
          true <- Enum.all?(template, &(text?(&1) or &1 in [:executable, :args])) do
       {:ok, path,
        Enum.flat_map(template, fn
@@ -313,7 +324,12 @@ defmodule Sub.Core.Validate do
          {s, n} -> s in [:interrupt, :terminate, :kill] and is_integer(n) and n in 0..60_000
          _ -> false
        end) and List.last(plan) == {:kill, 0} and
-         Enum.all?(Enum.drop(plan, -1), fn {stage, _} -> stage != :kill end) do
+         Keyword.keys(plan) in [
+           [:kill],
+           [:interrupt, :kill],
+           [:terminate, :kill],
+           [:interrupt, :terminate, :kill]
+         ] do
       {:ok, Enum.map(plan, fn {s, n} -> [s, n] end)}
     else
       :error

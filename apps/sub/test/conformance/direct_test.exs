@@ -240,7 +240,9 @@ defmodule Sub.DirectTest do
   end
 
   defp duplex(fixture, dir) do
-    h = spawn!(fixture, dir, "echo", "duplex")
+    h =
+      spawn!(fixture, dir, "echo", "duplex $&; space", launcher: {:interpreter, fixture, [:args]})
+
     data = :binary.copy(<<0, 255, 13, 10, 128, 65>>, 4096)
     op = :crypto.strong_rand_bytes(16)
     {:ok, monitor} = Sub.monitor(h)
@@ -301,6 +303,7 @@ defmodule Sub.DirectTest do
        control_request: :none
      }} = Sub.status(h)
 
+    assert File.exists?(Path.join(dir, "duplex $&; space"))
     true = retained == n + 7
     assert {:ok, ^written} = Sub.write_status(h, op)
     :ok = Sub.ack(h, :stdout, 17)

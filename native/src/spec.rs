@@ -58,6 +58,21 @@ pub struct Spec {
     pub retention_ms: u64,
     pub cancel_plan: Vec<(String, u64)>,
 }
+fn valid_plan(plan: &[(String, u64)]) -> bool {
+    let Some(((last, 0), stages)) = plan.split_last() else {
+        return false;
+    };
+    last == "kill"
+        && match stages {
+            [] => true,
+            [(s, ms)] => matches!(s.as_str(), "interrupt" | "terminate") && *ms <= 60_000,
+            [(a, t), (b, u)] => {
+                a == "interrupt" && b == "terminate" && *t <= 60_000 && *u <= 60_000
+            }
+            _ => false,
+        }
+}
+
 impl Spec {
     pub fn validate(&self) -> io::Result<()> {
         let text = |s: &str| !s.contains('\0');
@@ -75,7 +90,16 @@ impl Spec {
                 "invalid environment",
             ));
         }
-        if self.executable.is_empty()
+        if !Path::new(&self.executable).is_absolute()
+            || (cfg!(windows)
+                && Path::new(self.executable.trim_end_matches(['.', ' ']))
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| {
+                        ["cmd", "bat", "ps1"]
+                            .iter()
+                            .any(|x| ext.eq_ignore_ascii_case(x))
+                    }))
             || !text(&self.executable)
             || self.args.len() > 4096
             || self.args.iter().any(|s| !text(s))
@@ -99,11 +123,7 @@ impl Spec {
             || self
                 .idle_timeout_ms
                 .is_some_and(|n| !(1..=9_007_199_254_740_991).contains(&n))
-            || self.cancel_plan.len() > 3
-            || self.cancel_plan.last().is_none_or(|(s, _)| s != "kill")
-            || self.cancel_plan.iter().any(|(s, n)| {
-                !matches!(s.as_str(), "interrupt" | "terminate" | "kill") || *n > 60_000
-            })
+            || !valid_plan(&self.cancel_plan)
         {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid_spec"));
         }

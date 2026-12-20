@@ -66,6 +66,27 @@ defmodule Sub.IndependentTest do
 
     assert owner == self()
 
+    for {exe, opts} <- [
+          {"relative", []},
+          {"/bin/echo", [cwd: false]},
+          {"/bin/echo", [cwd: "C:/tmp"]},
+          {"/bin/echo", [cancel_plan: [terminate: 1, interrupt: 1, kill: 0]]},
+          {"/bin/echo", [cancel_plan: [interrupt: 1, interrupt: 1, kill: 0]]}
+        ] do
+      assert {:error, %Error{stage: :validation}} = Core.validate(exe, [], opts, ctx)
+    end
+
+    win = %{ctx | cwd: "C:/tmp", windows: true}
+
+    for path <- ["C:relative", "/tmp/x", "\\rooted", "\\\\server", "C:/run.cmd"] do
+      assert {:error, _} = Core.validate(path, [], [], win)
+
+      assert {:error, _} =
+               Core.validate("script", [], [launcher: {:interpreter, path, [:executable]}], win)
+    end
+
+    assert {:ok, _, _} = Core.validate("\\\\server\\share\\run.exe", [], [], win)
+
     assert {:ok, %{owner: nil, owner_death: :detach}, _} =
              Core.validate("/bin/echo", [], [owner: nil, owner_death: :detach], ctx)
 

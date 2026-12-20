@@ -24,7 +24,7 @@ defmodule NativeWireTest do
     }
 
     spec = %{
-      executable: "never-launch.exe",
+      executable: Path.expand("never-launch.exe"),
       args: ["argument"],
       cwd: File.cwd!(),
       env: for(n <- 1..300, do: ["K#{n}", "v"]),

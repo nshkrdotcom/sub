@@ -101,6 +101,11 @@ defmodule Sub.LookupIdentityTest do
 
     initial = Enum.sort(File.ls!(ns))
 
+    assert {:error, %Error{stage: :validation}} =
+             Runtime.plan_independent(ns, "relative", [], opts, op, 15_000)
+
+    assert {:error, %Error{stage: :validation}} = plan.(Keyword.put(opts, :cwd, false))
+
     for extra <- [
           [owner: self()],
           [owner_death: :detach],

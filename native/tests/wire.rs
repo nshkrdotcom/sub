@@ -137,7 +137,7 @@ fn strict_direct_hello() {
 
 fn start() -> Value {
     json!({"op_id":"06".repeat(16),"spec_digest":"07".repeat(32),"spec":{
-        "executable":"test.exe", "args":["argument"], "cwd":std::env::current_dir().unwrap().to_str().unwrap(),
+        "executable":std::env::current_exe().unwrap(), "args":["argument"], "cwd":std::env::current_dir().unwrap().to_str().unwrap(),
         "env":[["PATH","example"]], "containment":"root", "stdin":"pipe", "stdout":"capture", "stderr":"capture",
         "deadline_ms":null, "idle_timeout_ms":null, "drain_timeout_ms":100,
         "required_capabilities":[],
@@ -158,6 +158,16 @@ fn start_pairs_and_constraints() {
         ("env", json!([["K", "\0"]])),
         ("metadata", json!({"x":"a".repeat(4089)})),
         ("cwd", json!("relative")),
+        ("executable", json!("relative")),
+        ("cancel_plan", json!([["kill", 1]])),
+        (
+            "cancel_plan",
+            json!([["interrupt", 1], ["interrupt", 2], ["kill", 0]]),
+        ),
+        (
+            "cancel_plan",
+            json!([["terminate", 2], ["interrupt", 1], ["kill", 0]]),
+        ),
         ("output_bytes", json!(0)),
         ("output_bytes", json!(67_108_865)),
         ("cancel_plan", json!([["terminate", 1]])),
