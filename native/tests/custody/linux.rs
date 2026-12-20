@@ -6,7 +6,7 @@ use sub_native::linux::Root;
 pub(super) fn launch(mode: &str, stdio: [File; 3]) -> io::Result<Root> {
     let mut cmd = Command::new(super::image(mode)?);
     cmd.arg(mode);
-    Root::spawn(cmd, stdio)
+    Root::spawn(cmd, stdio, false)
 }
 
 pub(super) fn prepare() -> io::Result<()> {

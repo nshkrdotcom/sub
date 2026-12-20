@@ -101,7 +101,7 @@ impl Fixture {
     pub(crate) fn assert_state(&self, phase: &str, locked: bool) -> io::Result<()> {
         let observation = self.namespace.inspect(&self.anchor.ids[1])?;
         assert_eq!(
-            serde_json::to_value(observation.record.phase).map_err(io::Error::other)?,
+            serde_json::to_value(&observation.record).map_err(io::Error::other)?["phase"],
             phase
         );
         assert_eq!(observation.lifetime_locked, locked);

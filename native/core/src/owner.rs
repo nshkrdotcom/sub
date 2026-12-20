@@ -26,6 +26,43 @@ struct Epoch(u64);
 #[derive(Clone, Copy, Default)]
 struct Sequence(u64);
 
+use crate::lifecycle::CleanupState;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Termination {
+    Cancelled,
+    OwnerDown,
+    VmDown,
+    Deadline,
+    SpawnError,
+    OutputQuota,
+    SpoolFailure,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Ignore,
+    StartGrace,
+    Force,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Prepared,
+    Starting,
+    Running,
+    Finalizing,
+    Finalized,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Final {
+    pub sequence: u64,
+    pub reason: Option<Termination>,
+    pub cleanup: CleanupState,
+}
+
 #[derive(Default)]
 pub struct OwnerPolicy {
     epoch: Epoch,
@@ -34,9 +71,62 @@ pub struct OwnerPolicy {
     sequence: Sequence,
     control: Control,
     acquisition: Acquisition,
+    reason: Option<Termination>,
+    exited: bool,
+    frozen: Option<Final>,
 }
 
 impl OwnerPolicy {
+    pub fn reason(&self) -> Option<Termination> {
+        self.reason
+    }
+    pub fn phase(&self, failed: bool) -> Phase {
+        if self.frozen.is_some() {
+            Phase::Finalized
+        } else if self.exited || self.reason.is_some() || failed {
+            Phase::Finalizing
+        } else if self.acquisition == Acquisition::Acquired {
+            Phase::Running
+        } else if self.sealed {
+            Phase::Starting
+        } else {
+            Phase::Prepared
+        }
+    }
+    pub fn observe_exit(&mut self) -> bool {
+        if self.exited || self.acquisition != Acquisition::Acquired {
+            return false;
+        }
+        self.exited = true;
+        self.changed();
+        true
+    }
+    // The adapter samples root exit immediately before requesting a stop.
+    pub fn stop(&mut self, reason: Termination, grace: bool) -> Stop {
+        if self.acquisition != Acquisition::Acquired || self.frozen.is_some() {
+            return Stop::Ignore;
+        }
+        if self.exited {
+            return Stop::Force;
+        }
+        if self.reason.is_some() {
+            return if grace { Stop::Ignore } else { Stop::Force };
+        }
+        self.reason = Some(reason);
+        if grace { Stop::StartGrace } else { Stop::Force }
+    }
+    pub fn freeze(&mut self, drained: bool, cleanup: CleanupState) -> Option<Final> {
+        if self.frozen.is_some() || !self.exited || !drained || cleanup == CleanupState::Pending {
+            return None;
+        }
+        self.changed();
+        self.frozen = Some(Final {
+            sequence: self.sequence(),
+            reason: self.reason,
+            cleanup,
+        });
+        self.frozen
+    }
     pub fn epoch(&self) -> u64 {
         self.epoch.0
     }
@@ -177,5 +267,37 @@ fn generated_orders_never_repeat_launch_or_revive_stale_attachment() {
                 "{seed} {trace:?}"
             );
         }
+    }
+}
+
+#[test]
+fn exit_order_and_late_confirmation_do_not_rewrite_a_frozen_result() {
+    for exited_first in [true, false] {
+        let mut p = OwnerPolicy::default();
+        p.seal();
+        assert!(p.enter_launch() && p.complete_launch(true));
+        assert_eq!(p.phase(false), Phase::Running);
+        if exited_first {
+            assert!(p.observe_exit());
+            assert_eq!(p.stop(Termination::Cancelled, true), Stop::Force);
+        } else {
+            assert_eq!(p.stop(Termination::Cancelled, true), Stop::StartGrace);
+            assert_eq!(p.stop(Termination::Deadline, true), Stop::Ignore);
+            assert_eq!(p.stop(Termination::OwnerDown, false), Stop::Force);
+            assert_eq!(p.freeze(true, CleanupState::TimedOut), None);
+            assert!(p.observe_exit());
+        }
+        assert!(!p.observe_exit());
+        assert_eq!(p.phase(false), Phase::Finalizing);
+        assert_eq!(p.freeze(true, CleanupState::Pending), None);
+        assert_eq!(p.freeze(false, CleanupState::Confirmed), None);
+        let frozen = p.freeze(true, CleanupState::TimedOut).unwrap();
+        assert_eq!(
+            frozen.reason,
+            (!exited_first).then_some(Termination::Cancelled)
+        );
+        assert_eq!(p.phase(false), Phase::Finalized);
+        assert_eq!(p.freeze(true, CleanupState::Confirmed), None);
+        assert_eq!(p.frozen, Some(frozen));
     }
 }

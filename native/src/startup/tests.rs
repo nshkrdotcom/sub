@@ -517,14 +517,14 @@ fn attachment_unattached_deadline_cleans_real_root() -> io::Result<()> {
         let mut owner = Owner::direct(ids());
         let mut a = attach(&mut owner)?;
         acquire(&mut owner, &mut a, &spec("hold", Some(3000))?).await?;
-        assert!(owner.stop_reason.is_none() && owner.status.is_none());
+        assert!(owner.policy.reason().is_none() && owner.status.is_none());
         assert!(owner.deadline.is_some_and(|at| at > Instant::now()));
         owner.retire_attachment(owner.policy.epoch());
         drop(a);
         while owner.final_result.is_none() {
             detached(&mut owner).await?;
         }
-        assert_eq!(owner.stop_reason, Some("deadline"));
+        assert_eq!(owner.policy.reason(), Some(Termination::Deadline));
         assert!(owner.status.is_some());
         assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
         assert_eq!(
@@ -945,7 +945,7 @@ fn independent_final_retained_while_settlement_pending() -> io::Result<()> {
         assert!(owner.register(intent)?);
         owner.acquire().await?;
         let guard = f.hold_admission()?;
-        owner.stop("cancelled");
+        owner.stop(Termination::Cancelled);
         while owner.final_result.is_none() {
             detached(&mut owner).await?;
         }
@@ -1001,7 +1001,7 @@ fn independent_authenticated_adverse_peers() -> io::Result<()> {
             )
             .await;
             drop(listener);
-            finish_owner(&mut owner, "spawn_error").await;
+            finish_owner(&mut owner, Termination::SpawnError).await;
             if let Err(error) = &served {
                 eprintln!("adverse peer wave {wave}: owner error: {error:?}");
             }
@@ -1186,7 +1186,7 @@ fn independent_final_expiry_preserves_unsettled_debt() -> io::Result<()> {
             owner.acquire().await?;
             eprintln!("settlement expiry wave {wave}: holding admission across cleanup");
             let guard = f.hold_admission()?;
-            owner.stop("cancelled");
+            owner.stop(Termination::Cancelled);
             while owner.final_result.is_none() {
                 detached(&mut owner).await?;
             }
@@ -1207,7 +1207,7 @@ fn independent_final_expiry_preserves_unsettled_debt() -> io::Result<()> {
             assert_eq!(owner.final_result, frozen);
             assert!(owner.settlement.is_some());
             drop(listener);
-            finish_owner(&mut owner, "spawn_error").await;
+            finish_owner(&mut owner, Termination::SpawnError).await;
             assert!(!owner.reservation.as_ref().unwrap().retire_credentials()?);
             drop(owner);
             drop(guard);
@@ -1299,7 +1299,10 @@ fn state_request_cancel_lost_reply_force_is_monotonic() -> io::Result<()> {
         grace.defer(owner.origin.now(), 3000);
         let original_at = grace.at();
         owner.grace = Some(grace);
-        owner.stop_reason = Some("cancelled");
+        assert_eq!(
+            owner.policy.stop(Termination::Cancelled, true),
+            Stop::StartGrace
+        );
         assert!(dispatch(&mut owner, &mut a, &cancel(CANCEL, 4, 1)?)?.is_none());
         assert_eq!(owner.snapshot()["control_request"], "cancel");
         assert_eq!(owner.grace.as_ref().unwrap().at(), original_at);

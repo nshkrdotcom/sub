@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use sub_core::admission::{self, Charge};
+use sub_core::admission::{self, Charge, Phase};
 use tokio::time::Instant as Deadline;
 
 #[cfg(target_os = "linux")]
@@ -162,9 +162,9 @@ struct Witness {
     pid: u32,
     identity: String,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Phase {
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Phase", rename_all = "snake_case")]
+enum WirePhase {
     Reserved,
     Prepared,
     Sealed,
@@ -178,6 +178,7 @@ struct Record {
     profile: String,
     containment: String,
     anchor: Anchor,
+    #[serde(with = "WirePhase")]
     phase: Phase,
     owner: Option<Witness>,
     launch_commitment: String,
@@ -317,11 +318,7 @@ impl Capacity {
             Phase::Settled => self.settled += 1,
         }
         let slot = Slot::of(&record.anchor)?;
-        match admission::charge(
-            vacant,
-            matches!(record.phase, Phase::Settled | Phase::NeverStarted),
-            record.phase == Phase::Prepared,
-        ) {
+        match record.phase.charge(vacant) {
             Charge::Locked => self.locked += 1,
             Charge::Reclaim => {
                 self.vacant.push(slot);
@@ -560,15 +557,30 @@ impl Namespace {
             return Err(ReserveRefusal::GenerationRetiring.error());
         }
         // Only planning may advance the admission fence under record pressure.
-        if fs::read_dir(&self.root)?.take(MAX_RECORDS + 2).count() >= MAX_RECORDS + 2 {
-            let census = self.census(None, true, &state)?;
-            if census.records == MAX_RECORDS {
-                if census.vacant.is_empty() {
-                    return Err(ReserveRefusal::RecordLimit.error());
-                }
-                state = self.publish_inventory(&state, census, true)?;
-                return self.finish_retirement(state);
+        let mut occupied = 0;
+        for entry in fs::read_dir(&self.root)? {
+            let name = entry?.file_name();
+            if matches!(name.to_str(), Some("generation" | "admission.lock")) {
+                continue;
             }
+            if !name.to_str().is_some_and(|id| fixed_hex(id, 16)) {
+                return Err(invalid("unexpected namespace entry"));
+            }
+            occupied += 1;
+            if occupied > MAX_RECORDS {
+                return Err(ReserveRefusal::RecordLimit.error());
+            }
+        }
+        if occupied < state.survivors.len() {
+            return Err(invalid("missing survivor"));
+        }
+        if occupied == MAX_RECORDS {
+            let census = self.census(None, true, &state)?;
+            if census.vacant.is_empty() {
+                return Err(ReserveRefusal::RecordLimit.error());
+            }
+            state = self.publish_inventory(&state, census, true)?;
+            return self.finish_retirement(state);
         }
         Ok(state.incarnation)
     }
@@ -702,7 +714,7 @@ impl Namespace {
                 if Slot::of(&record.anchor)? != *slot
                     || record.anchor.ids[2] >= state.incarnation
                     || record.anchor.artifact != self.artifact
-                    || !matches!(record.phase, Phase::NeverStarted | Phase::Settled)
+                    || record.phase.charge(true) != Charge::Reclaim
                 {
                     return Err(invalid("retirement record changed"));
                 }
@@ -776,7 +788,7 @@ impl Namespace {
             // PREPARED cannot have acquired a root without SEALED. Preserve
             // the original negative publication rule; never forgive RESERVED
             // or SEALED just because the lifetime exclusion is vacant.
-            if reclaim && vacant && record.phase == Phase::Prepared {
+            if reclaim && record.phase.charge(vacant) == Charge::Prepared {
                 record.phase = Phase::NeverStarted;
                 publish(&dir, &record)?;
             }
@@ -1018,7 +1030,7 @@ impl Reservation {
         scope: &str,
         mut now: impl FnMut() -> Deadline,
     ) -> io::Result<SealOutcome> {
-        if self.record.phase != Phase::Prepared {
+        if !self.record.phase.permits(Phase::Sealed) {
             return Err(invalid("reservation already sealed or terminal"));
         }
         if now() >= self.claim_at {
@@ -1039,6 +1051,9 @@ impl Reservation {
     // False is exclusively a pre-publication guard conflict, not a failed
     // or ambiguous publication. No retry follows a real I/O error.
     fn try_transition(&mut self, next: Phase) -> io::Result<bool> {
+        if !self.record.phase.permits(next) {
+            return Err(invalid("invalid settlement transition"));
+        }
         let Some(_guard) = self.namespace.try_guard()? else {
             return Ok(false);
         };
@@ -1059,15 +1074,9 @@ impl Reservation {
     // Only the owner may use these after positive pre-effect or cleanup
     // evidence. No Drop implementation ever forgives an uncertain record.
     pub(crate) fn never_started(&mut self) -> io::Result<bool> {
-        if !matches!(self.record.phase, Phase::Prepared | Phase::Sealed) {
-            return Err(invalid("invalid negative transition"));
-        }
         self.try_transition(Phase::NeverStarted)
     }
     pub(crate) fn settled(&mut self) -> io::Result<bool> {
-        if self.record.phase != Phase::Sealed {
-            return Err(invalid("invalid settlement transition"));
-        }
         self.try_transition(Phase::Settled)
     }
 }

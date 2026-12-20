@@ -1,9 +1,18 @@
 //! Root or pidfd-bound process group. A process that leaves the group is outside it.
 use crate::lifecycle::Population;
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
 use rustix::process::{self, Pid, Signal};
 use std::process::{Child, Command};
 use std::{ffi::CString, os::fd::OwnedFd, os::unix::ffi::OsStrExt};
 use std::{fs::File, io, os::fd::AsRawFd, os::unix::process::CommandExt, process::ExitStatus};
+use std::{
+    io::{IoSlice, IoSliceMut},
+    mem::MaybeUninit,
+    os::{fd::AsFd, unix::net::UnixDatagram},
+};
 use tokio::io::unix::AsyncFd;
 
 // Linux PIDFD_SIGNAL_PROCESS_GROUP targets the pinned struct pid even after
@@ -48,18 +57,64 @@ pub(crate) fn prepare_group() -> io::Result<()> {
     Ok(())
 }
 
+// The private datagram queues a kernel reference to the exact group leader
+// before exec. Neither side waits for the other side of Command::spawn.
+// No heap, runtime registration or blocking send in the forked child.
+fn pin_group(socket: &UnixDatagram) -> io::Result<()> {
+    let fd = process::pidfd_open(process::getpid(), process::PidfdFlags::empty())?;
+    let rights = [fd.as_fd()];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut msg = SendAncillaryBuffer::new(&mut space);
+    if !msg.push(SendAncillaryMessage::ScmRights(&rights))
+        || sendmsg(
+            socket,
+            &[IoSlice::new(&[1])],
+            &mut msg,
+            SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+        )? != 1
+    {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    Ok(())
+}
+
+fn take_pin(socket: UnixDatagram) -> io::Result<OwnedFd> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut msg = RecvAncillaryBuffer::new(&mut space);
+    let mut data = [0];
+    let received = recvmsg(
+        socket,
+        &mut [IoSliceMut::new(&mut data)],
+        &mut msg,
+        RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
+    )?;
+    if received.bytes == 1
+        && data == [1]
+        && let Some(RecvAncillaryMessage::ScmRights(mut rights)) = msg.drain().next()
+        && let Some(fd) = rights.next()
+    {
+        return Ok(fd);
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
 pub struct Root {
     child: Child,
     wait: Option<AsyncFd<OwnedFd>>,
     group: bool,
     reaped: bool,
-    pin_failed: bool,
+    handoff: Option<UnixDatagram>,
+    unregistered: Option<OwnedFd>,
 }
 
 impl Root {
     /// Spawn on the long-lived guardian thread. PDEATHSIG protects this root
     /// only. A private process group avoids joining the controller's group.
-    pub fn spawn(mut command: Command, [input, output, error]: [File; 3]) -> io::Result<Self> {
+    pub fn spawn(
+        mut command: Command,
+        [input, output, error]: [File; 3],
+        group: bool,
+    ) -> io::Result<Self> {
         command
             .stdin(input)
             .stdout(output)
@@ -82,6 +137,12 @@ impl Root {
         if args.len() > 4097 || env.len() > 4096 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let (handoff, sender) = if group {
+            let (rx, tx) = UnixDatagram::pair()?;
+            (Some(rx), Some(tx))
+        } else {
+            (None, None)
+        };
         let owner = process::getpid();
         // SAFETY: only direct syscalls and stack values between fork and exec.
         unsafe {
@@ -89,6 +150,9 @@ impl Root {
                 process::set_parent_process_death_signal(Some(Signal::KILL))?;
                 if process::getppid() != Some(owner) {
                     return Err(rustix::io::Errno::SRCH.into());
+                }
+                if let Some(socket) = &sender {
+                    pin_group(socket)?;
                 }
                 let mut argv = [std::ptr::null(); 4098];
                 let mut envp = [std::ptr::null(); 4097];
@@ -108,34 +172,39 @@ impl Root {
         Ok(Self {
             child: command.spawn()?,
             wait: None,
-            group: false,
+            group,
             reaped: false,
-            pin_failed: false,
+            handoff,
+            unregistered: None,
         })
     }
 
-    pub(crate) fn register(&mut self, group: bool) -> io::Result<()> {
-        self.group = group;
+    pub(crate) fn register(&mut self) -> io::Result<()> {
         let leader = pid(self.pid()?)?;
-        self.pin_failed = group;
-        let registration = process::pidfd_open(leader, process::PidfdFlags::empty())
-            .map_err(io::Error::from)
-            .and_then(|fd| {
-                // SAFETY: this registration owns the pidfd until deregistration.
-                unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)
-            });
-        match registration {
+        let acquired = match (self.unregistered.take(), self.handoff.take()) {
+            (Some(fd), _) => Ok(fd),
+            (_, Some(socket)) => take_pin(socket),
+            _ => process::pidfd_open(leader, process::PidfdFlags::empty()).map_err(io::Error::from),
+        };
+        let result = acquired.and_then(|fd| {
+            // SAFETY: AsyncFd has exclusive ownership through deregistration.
+            unsafe { AsyncFd::register(fd) }.map_err(|error| {
+                let (fd, cause) = error.into_parts();
+                self.unregistered = Some(fd);
+                cause
+            })
+        });
+        match result {
             Ok(fd) => {
                 self.wait = Some(fd);
-                self.pin_failed = false;
                 Ok(())
             }
             Err(err) => {
-                // Only while unreaped, the leader pins this group number.
-                if group {
+                if self.group && self.group_fd().is_none() {
+                    // The exact unreaped leader still pins its numeric group.
                     let _ = process::kill_process_group(leader, Signal::KILL);
                 }
-                let _ = self.child.kill();
+                let _ = self.terminate();
                 Err(err)
             }
         }
@@ -158,10 +227,7 @@ impl Root {
             return Ok(status);
         }
         if self.wait.is_none() {
-            if self.pin_failed {
-                return Err(io::Error::other("unverified group"));
-            }
-            self.register(false)?;
+            self.register()?;
         }
         let wait = self.wait.as_ref().unwrap();
         loop {
@@ -174,13 +240,16 @@ impl Root {
         }
     }
     fn group_fd(&self) -> Option<&OwnedFd> {
+        if !self.group {
+            return None;
+        }
         self.wait
             .as_ref()
-            .filter(|_| self.group)
             .map(AsyncFd::get_ref)
+            .or(self.unregistered.as_ref())
     }
     pub(crate) fn population(&self) -> io::Result<Population> {
-        if self.pin_failed {
+        if self.group && self.group_fd().is_none() {
             return Err(io::ErrorKind::Other.into());
         }
         if let Some(fd) = self.group_fd() {

@@ -337,8 +337,13 @@ defmodule Sub.ClientTest do
         assert next.snapshot.final == initial.snapshot.final
         assert next.snapshot.retained_bytes == remaining
         assert {:shrink, remaining} in effects == s.snapshot.retained_bytes > remaining
-        assert {^next, []} = event(next, 1)
-        next
+        {pending, [{:io, token, {:request, 1, :event_ack, %{event_seq: 1}}, _}]} = event(next, 1)
+
+        {resumed, []} =
+          step(pending, {:completed, token, {:ok, %{"event_seq" => 1}, []}, :connected})
+
+        assert resumed.snapshot == next.snapshot
+        resumed
       end)
     end
   end
@@ -394,7 +399,6 @@ defmodule Sub.ClientTest do
     {s, [{:shrink, 2}, {:finish, :call, :ok}]} = reply(s, op, ack)
     assert s.snapshot.final.stream_summaries["stdout"]["ack"] == "0"
     {_, [{:finish, :call, :ok}]} = reply(s, op, ack)
-    {^s, []} = event(s, 1)
   end
 
   test "unrelated or inconsistent write progress fences the sender and preserves identity" do

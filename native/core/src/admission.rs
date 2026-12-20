@@ -7,15 +7,34 @@ pub enum Charge {
     Reclaim,
 }
 
-pub fn charge(vacant: bool, terminal: bool, prepared: bool) -> Charge {
-    if !vacant {
-        Charge::Locked
-    } else if terminal {
-        Charge::Reclaim
-    } else if prepared {
-        Charge::Prepared
-    } else {
-        Charge::Debt
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Reserved,
+    Prepared,
+    Sealed,
+    NeverStarted,
+    Settled,
+}
+
+impl Phase {
+    pub fn permits(self, next: Self) -> bool {
+        use Phase::*;
+        matches!(
+            (self, next),
+            (Reserved, Prepared | NeverStarted)
+                | (Prepared, Sealed | NeverStarted)
+                | (Sealed, NeverStarted | Settled)
+        )
+    }
+    pub fn charge(self, vacant: bool) -> Charge {
+        if !vacant {
+            return Charge::Locked;
+        }
+        match self {
+            Self::NeverStarted | Self::Settled => Charge::Reclaim,
+            Self::Prepared => Charge::Prepared,
+            Self::Sealed | Self::Reserved => Charge::Debt,
+        }
     }
 }
 
@@ -32,8 +51,15 @@ pub fn successor(current: u128) -> Option<u128> {
 
 #[test]
 fn no_forgiveness_or_wraparound() {
-    assert_eq!(charge(false, true, false), Charge::Locked);
-    assert_eq!(charge(true, false, false), Charge::Debt);
+    assert_eq!(Phase::Settled.charge(false), Charge::Locked);
+    for phase in [Phase::Settled, Phase::NeverStarted] {
+        assert_eq!(phase.charge(true), Charge::Reclaim);
+        assert!(!phase.permits(Phase::Prepared));
+        assert!(!phase.permits(Phase::Sealed));
+    }
+    assert!(!Phase::Prepared.permits(Phase::Settled));
+    assert!(!Phase::Sealed.permits(Phase::Prepared));
+    assert_eq!(Phase::Sealed.charge(true), Charge::Debt);
     assert!(!permits(0, 32, u64::MAX, 1, u64::MAX));
     assert_eq!(successor(u128::MAX), None);
 }

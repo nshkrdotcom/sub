@@ -126,11 +126,31 @@ fn launch(spec: &Spec, stdio: [File; 3]) -> io::Result<Root> {
     }
     #[cfg(target_os = "linux")]
     {
-        Root::spawn(command, stdio)
+        Root::spawn(command, stdio, spec.containment == "group")
     }
 }
 
-use sub_core::owner::{Acquisition, Control, OwnerPolicy};
+use sub_core::owner::{Acquisition, Control, OwnerPolicy, Phase, Stop, Termination};
+
+fn termination(reason: Termination) -> &'static str {
+    match reason {
+        Termination::Cancelled => "cancelled",
+        Termination::OwnerDown => "owner_down",
+        Termination::VmDown => "vm_down",
+        Termination::Deadline => "deadline",
+        Termination::SpawnError => "spawn_error",
+        Termination::OutputQuota => "output_quota",
+        Termination::SpoolFailure => "spool_failure",
+        Termination::Unknown => "unknown",
+    }
+}
+fn cancellation(value: &Value) -> Termination {
+    if value["reason"] == "owner_down" {
+        Termination::OwnerDown
+    } else {
+        Termination::Cancelled
+    }
+}
 
 fn outcome(a: Acquisition) -> &'static str {
     match a {
@@ -175,7 +195,6 @@ struct Owner {
     acquisition_at: Option<Instant>,
     root: Option<Root>,
     pipes: Option<Pipes>,
-    stop_reason: Option<&'static str>,
     pid: Option<u32>,
     status: Option<ExitStatus>,
     launch_error: Option<Value>,
@@ -287,7 +306,7 @@ impl Owner {
             if self.root.is_none() {
                 self.expires = Some(Instant::now() + NEGATIVE_TTL);
             } else {
-                self.stop("spawn_error");
+                self.stop(Termination::SpawnError);
             }
             if self.policy.acquisition().negative() {
                 self.begin_settlement(Settlement::NeverStarted)?;
@@ -535,15 +554,15 @@ impl Owner {
         self.retention_ms = spec.retention_ms;
         self.pipes = Some(pipes);
         #[cfg(target_os = "linux")]
-        self.root
-            .as_mut()
-            .unwrap()
-            .register(spec.containment == "group")?;
+        self.root.as_mut().unwrap().register()?;
         self.pid = Some(self.root.as_ref().unwrap().pid()?);
         self.policy.changed();
         Ok(())
     }
     fn observe(&mut self, status: ExitStatus) {
+        if !self.policy.observe_exit() {
+            return;
+        }
         self.status = Some(status);
         self.deadline = None;
         self.idle_at = None;
@@ -552,34 +571,26 @@ impl Owner {
         if let Some(pipes) = &mut self.pipes {
             pipes.begin_drain(false);
         }
-        self.policy.changed();
     }
     // A fresh stop samples native exit first; the first committed execution
     // decision and the original absolute cleanup budget cannot be replaced.
-    fn stop(&mut self, reason: &'static str) {
-        if self.root.is_none() || self.cleanup.is_some() {
-            return;
-        }
-        if self.status.is_none() {
-            self.sample_root();
-            if self.status.is_none() {
-                self.stop_reason.get_or_insert(reason);
-            }
-        }
-        self.begin_cleanup();
+    fn stop(&mut self, reason: Termination) {
+        self.request_stop(reason, false);
     }
-    // A CANCEL is accepted once. Later CANCELs return the current state;
-    // KILL, transport failure and owner loss can advance force immediately.
-    fn cancel(&mut self, reason: &'static str) {
-        if self.root.is_none() || self.cleanup.is_some() || self.grace.is_some() {
+    fn cancel(&mut self, reason: Termination) {
+        self.request_stop(reason, true);
+    }
+    fn request_stop(&mut self, reason: Termination, graceful: bool) {
+        if self.root.is_none() || self.cleanup.is_some() || (graceful && self.grace.is_some()) {
             return;
         }
         self.sample_root();
-        if self.status.is_some() || self.root_wait_failed || self.cancel_plan.len() <= 1 {
-            self.stop(reason);
-            return;
+        let grace = graceful && !self.root_wait_failed && self.cancel_plan.len() > 1;
+        match self.policy.stop(reason, grace) {
+            Stop::Ignore => return,
+            Stop::Force => return self.begin_cleanup(),
+            Stop::StartGrace => {}
         }
-        self.stop_reason.get_or_insert(reason);
         self.deadline = None;
         self.idle_at = None;
         if let Some(pipes) = &mut self.pipes {
@@ -639,7 +650,7 @@ impl Owner {
         self.deadline = None;
         self.idle_at = None;
         if let Some(pipes) = &mut self.pipes {
-            pipes.begin_drain(self.stop_reason.is_some());
+            pipes.begin_drain(self.policy.reason().is_some());
         }
         let now = self.origin.now();
         let budget = self
@@ -682,8 +693,8 @@ impl Owner {
             .as_ref()
             .map_or(CleanupState::Pending, Cleanup::state)
     }
-    fn cleanup_value(&self) -> Value {
-        match self.cleanup_state() {
+    fn cleanup_value(&self, state: CleanupState) -> Value {
+        match state {
             CleanupState::Pending => Value::Null,
             CleanupState::Confirmed => json!(["confirmed", self.scope()]),
             CleanupState::ObservationFailed => {
@@ -699,9 +710,6 @@ impl Owner {
     // change live retention, never the frozen result. Unconfirmed custody
     // cannot release namespace capacity.
     fn finalize(&mut self) {
-        if self.final_result.is_some() || self.cleanup_state() == CleanupState::Pending {
-            return;
-        }
         let (Some(status), Some((_, started)), Some((finished, elapsed)), Some(pipes)) = (
             self.status,
             self.started,
@@ -710,16 +718,15 @@ impl Owner {
         ) else {
             return;
         };
-        if !pipes.drained() {
+        let Some(frozen) = self.policy.freeze(pipes.drained(), self.cleanup_state()) else {
             return;
-        }
-        self.policy.changed();
+        };
         self.final_result = Some(json!({"id":self.ids[1],"incarnation":self.ids[2],
-            "root_exit":exit_value(status),"termination_reason":self.stop_reason.unwrap_or("natural"),
+            "root_exit":exit_value(status),"termination_reason":frozen.reason.map_or("natural",termination),
             "started_at_wall_ms":started,"finished_at_wall_ms":finished,"elapsed_ms":elapsed,
             "stream_summaries":pipes.streams(),"output_complete":pipes.output_complete(),
             "containment_requested":self.containment_requested,"containment_actual":self.scope(),
-            "cleanup":self.cleanup_value(),"final_event_seq":self.policy.sequence()}));
+            "cleanup":self.cleanup_value(frozen.cleanup),"final_event_seq":frozen.sequence}));
         if self.cleanup_state() == CleanupState::Confirmed {
             self.expires = Some(Instant::now() + Duration::from_millis(self.retention_ms));
         }
@@ -742,20 +749,12 @@ impl Owner {
         value
     }
     fn snapshot(&self) -> Value {
-        let phase = if self.final_result.is_some() {
-            "finalized"
-        } else if self.status.is_some()
-            || self.failure.is_some()
-            || self.cleanup.is_some()
-            || self.grace.is_some()
-        {
-            "finalizing"
-        } else if self.pid.is_some() {
-            "running"
-        } else if self.policy.sealed() {
-            "starting"
-        } else {
-            "prepared"
+        let phase = match self.policy.phase(self.failure.is_some()) {
+            Phase::Prepared => "prepared",
+            Phase::Starting => "starting",
+            Phase::Running => "running",
+            Phase::Finalizing => "finalizing",
+            Phase::Finalized => "finalized",
         };
         let (accepted, written, closed) = self
             .pipes
@@ -764,11 +763,11 @@ impl Owner {
         json!({"namespace_id":self.ids[0],"session_id":self.ids[1],"incarnation":self.ids[2],"phase":phase,
             "pid":self.pid,"containment_actual":self.pid.map(|_| self.scope()),"root_exit":self.status.map(exit_value),"final":self.final_result,
             "startup_operation":self.intent.as_ref().map(|(op,_)|op),"startup_failure":self.failure.map(|(code,_)|code),
-            "cleanup":self.cleanup_value(),
+            "cleanup":self.cleanup_value(self.cleanup_state()),
             "accepted_input":accepted.to_string(),"written_input":written.to_string(),"stdin_closed":closed,"event_seq":self.policy.sequence(),
             "stdin_close_requested":self.pipes.as_ref().is_some_and(Pipes::close_requested),
             "control_request":match self.policy.control() {Control::None=>"none",Control::Cancel=>"cancel",Control::Kill=>"kill"},
-            "stop_reason":self.stop_reason,
+            "stop_reason":self.policy.reason().map(termination),
             "attachment_epoch":self.policy.epoch().to_string(),"attached":self.policy.attached(),"freshness":"authoritative","streams":self.pipes.as_ref().map_or(json!({}),Pipes::streams),"retained_bytes":self.pipes.as_ref().map_or(0,Pipes::retained),
             "capabilities":self.profile_capabilities()})
     }
@@ -1098,12 +1097,12 @@ fn apply_next<I, O>(
             if owner.cleanup.is_some() {
                 owner.probe_cleanup();
             } else if owner.root_wait_failed {
-                owner.stop("unknown");
+                owner.stop(Termination::Unknown);
             } else {
                 owner.begin_cleanup();
             }
         }
-        Next::Deadline => owner.cancel("deadline"),
+        Next::Deadline => owner.cancel(Termination::Deadline),
         Next::Grace => owner.advance_grace(),
         Next::Cleanup => owner.probe_cleanup(),
         Next::Sent(result) => {
@@ -1123,9 +1122,9 @@ fn apply_next<I, O>(
                 Progress::Changed => {}
                 Progress::Quota | Progress::Failed if owner.status.is_some() => {}
                 progress => owner.stop(if matches!(progress, Progress::Quota) {
-                    "output_quota"
+                    Termination::OutputQuota
                 } else {
-                    "spool_failure"
+                    Termination::SpoolFailure
                 }),
             }
         }
@@ -1224,11 +1223,7 @@ fn dispatch<I, O>(
                     if owner.root.is_none() {
                         owner.abort()?;
                     } else {
-                        let reason = if f.value()?["reason"] == "owner_down" {
-                            "owner_down"
-                        } else {
-                            "cancelled"
-                        };
+                        let reason = cancellation(&f.value()?);
                         if f.kind == KILL {
                             owner.stop(reason);
                         } else {
@@ -1320,7 +1315,7 @@ where
         }
         if owner.acquire().await.is_err() {
             if owner.root.is_some() {
-                owner.stop("spawn_error");
+                owner.stop(Termination::SpawnError);
             }
             owner.failure = Some((
                 "spawn_failed",
@@ -1339,11 +1334,7 @@ where
     }
     if let Some(c) = cancel {
         owner.abort()?;
-        owner.stop(if c.value()?["reason"] == "owner_down" {
-            "owner_down"
-        } else {
-            "cancelled"
-        });
+        owner.stop(cancellation(&c.value()?));
         // START lookahead has already consumed the correlated control frame.
         // Preserve acquisition rollback, and publish the same acceptance fact
         // as ordinary dispatch before returning its receipt.
@@ -1404,8 +1395,8 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
     let vm_digest = digest(pid.to_string().as_bytes());
     let (result, reason) =
         match select(pin!(vm.wait()), pin!(serve(&mut owner, &vm, &vm_digest))).await {
-            Either::Left((r, _)) => (r, "vm_down"),
-            Either::Right((r, _)) => (r, "cancelled"),
+            Either::Left((r, _)) => (r, Termination::VmDown),
+            Either::Right((r, _)) => (r, Termination::Cancelled),
         };
     // The controller may disappear during force or drain. Keep original
     // custody and reconcile with timed observations, never reissue force.
@@ -1415,7 +1406,7 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
 
 // Both adapters retain custody outside connection futures and reconcile an
 // owner-fatal exit with the existing force/observation path. No retry of force.
-async fn finish_owner(owner: &mut Owner, reason: &'static str) {
+async fn finish_owner(owner: &mut Owner, reason: Termination) {
     owner.retire_attachment(owner.policy.epoch());
     owner.stop(reason);
     owner.pipes = None;
@@ -1455,7 +1446,7 @@ pub(crate) async fn prepared(mut reservation: Reservation) -> io::Result<()> {
     // Drop rendezvous before releasing lifetime exclusion. Unknown custody
     // or failed metadata publication remains charged in the reservation.
     drop(listener);
-    finish_owner(&mut owner, "spawn_error").await;
+    finish_owner(&mut owner, Termination::SpawnError).await;
     result?;
     if owner.settlement.is_some() {
         eprintln!("owner retention expired with metadata settlement pending; debt retained");
