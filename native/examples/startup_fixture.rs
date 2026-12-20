@@ -1,4 +1,7 @@
 //! Independent bounded startup witness, never installed as the Sub helper.
+#[cfg(windows)]
+#[path = "../src/bootstrap/windows_create.rs"]
+mod creation;
 #[path = "support/placement.rs"]
 mod placement;
 #[path = "support/private_root.rs"]
@@ -15,6 +18,23 @@ fn main() -> io::Result<()> {
         && mode == "private-dir"
     {
         return private_root::create_test_root(std::path::Path::new(path), true);
+    }
+    // Create a whole admission fixture in one invocation even at the record limit.
+    #[cfg(windows)]
+    if let [mode, root, phase, ids @ ..] = args.as_slice()
+        && mode == "owned-records"
+    {
+        for id in ids {
+            let dir = std::path::Path::new(root).join(id);
+            creation::create_directory(&dir)?;
+            for name in ["life", "record"] {
+                creation::create_file(&dir.join(name), true, true)?;
+            }
+            if phase == "reserved" {
+                creation::create_file(&dir.join("credential"), true, true)?;
+            }
+        }
+        return Ok(());
     }
     if let [mode, helper, path] = args.as_slice() {
         match mode.as_str() {

@@ -19,12 +19,27 @@ use windows_sys::Win32::{
     Storage::FileSystem::*,
     System::{
         JobObjects::IsProcessInJob,
-        Threading::{GetCurrentProcess, GetProcessId, OpenProcessToken, WaitForSingleObject},
+        Threading::{GetCurrentProcess, GetProcessId, WaitForSingleObject},
     },
 };
 
-pub(super) fn private_options(options: &mut OpenOptions) {
-    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+#[path = "windows_create.rs"]
+mod creation;
+
+pub(super) fn open_file(
+    path: &Path,
+    create: bool,
+    exclusive: bool,
+    write: bool,
+) -> io::Result<File> {
+    if exclusive || create {
+        return creation::create_file(path, exclusive, write);
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
 }
 struct Descriptor(PSECURITY_DESCRIPTOR);
 impl Drop for Descriptor {
@@ -39,24 +54,8 @@ fn private_acl(file: &File) -> io::Result<()> {
     // SAFETY: every output buffer is live/aligned and native handles are
     // transferred once. All SID pointers remain inside the live token or SD.
     unsafe {
-        let mut token = null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let token = OwnedHandle::from_raw_handle(token);
         let mut buffer = [0usize; 128];
-        let mut used = 0;
-        if GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            std::mem::size_of_val(&buffer) as u32,
-            &mut used,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let user = (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let user = creation::token_user(&mut buffer)?;
         let (mut owner, mut dacl, mut sd) = (null_mut(), null_mut(), null_mut());
         let status = GetSecurityInfo(
             file.as_raw_handle(),
@@ -160,7 +159,7 @@ pub(super) fn check_namespace(path: &Path) -> io::Result<()> {
 }
 pub(super) fn create_directory(path: &Path) -> io::Result<()> {
     // The verified private parent supplies inheritable user/SYSTEM ACEs.
-    fs::create_dir(path)?;
+    creation::create_directory(path)?;
     check_directory(path)
 }
 pub(super) fn sync_directory(_path: &Path) -> io::Result<()> {

@@ -4,7 +4,7 @@ use crate::{local, startup::vm_identity, wire::fixed_hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, TryLockError},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -225,15 +225,7 @@ fn lock(file: &File) -> io::Result<bool> {
     }
 }
 fn open_file(path: &Path, create: bool, exclusive: bool, write: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(write)
-        .create(create && !exclusive)
-        .create_new(exclusive)
-        .truncate(false);
-    platform::private_options(&mut options);
-    let file = options.open(path)?;
+    let file = platform::open_file(path, create, exclusive, write)?;
     platform::check_file(&file, false)?;
     Ok(file)
 }

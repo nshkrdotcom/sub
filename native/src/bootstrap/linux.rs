@@ -11,10 +11,21 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-pub(super) fn private_options(options: &mut OpenOptions) {
-    options
+pub(super) fn open_file(
+    path: &Path,
+    create: bool,
+    exclusive: bool,
+    write: bool,
+) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(write)
+        .create(create && !exclusive)
+        .create_new(exclusive)
+        .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
 }
 fn private_metadata(m: &fs::Metadata, directory: bool) -> io::Result<()> {
     let mode = if directory { 0o700 } else { 0o600 };

@@ -9,7 +9,7 @@ defmodule Sub.AdmissionRefusalTest do
 
   test "native resident refusal carries the requested identity and permits only same-intent retry" do
     context = namespace()
-    for _ <- 1..32, do: record(anchor(context), "reserved")
+    records(Enum.map(1..32, fn _ -> anchor(context) end), "reserved")
     requested = anchor(context)
     refused!(requested, :quota_exceeded, :safe, "resource_limit")
     refute File.exists?(directory(requested))
@@ -21,8 +21,7 @@ defmodule Sub.AdmissionRefusalTest do
   test "native record limit refusal is distinct from resident debt" do
     context = namespace()
     old = anchor(context)
-    record(old, "never_started")
-    for _ <- 1..255, do: record(anchor(context), "never_started")
+    records([old | Enum.map(1..255, fn _ -> anchor(context) end)], "never_started")
     requested = anchor(context)
     refused!(requested, :quota_exceeded, :safe, "record_limit")
     refute File.exists?(directory(requested))
@@ -52,14 +51,14 @@ defmodule Sub.AdmissionRefusalTest do
   test "duplicate and interrupted identities do not permit a fresh reservation" do
     context = namespace()
     existing = anchor(context)
-    record(existing, "reserved")
+    records([existing], "reserved")
     original = File.read!(Path.join(directory(existing), "record"))
     different = %{existing | handle: %{existing.handle | incarnation: fresh()}}
     refused!(different, :generation_retired, :never, "generation_retired")
     refused!(existing, :session_exists, :reconcile, "identity_exists")
     assert File.read!(Path.join(directory(existing), "record")) == original
 
-    private_file(Path.join(directory(existing), "next"), "")
+    File.write!(Path.join(directory(existing), "next"), "", [:exclusive])
     requested = anchor(context)
     refused!(requested, :namespace_unverifiable, :reconcile, "metadata_unverifiable")
     refute File.exists?(directory(requested))
@@ -106,10 +105,26 @@ defmodule Sub.AdmissionRefusalTest do
     }
   end
 
+  defp records(anchors, phase) do
+    if @windows do
+      ids = Enum.map(anchors, &hex(&1.handle.id))
+
+      {_, 0} =
+        System.cmd(Sub.TestFixture.path(), ["owned-records", hd(anchors).path, phase | ids])
+    end
+
+    Enum.each(anchors, &record(&1, phase))
+  end
+
   defp record(anchor, phase) do
     dir = directory(anchor)
-    private_directory(dir)
-    private_file(Path.join(dir, "life"), "")
+
+    unless @windows do
+      File.mkdir!(dir)
+      File.chmod!(dir, 0o700)
+      private_file(Path.join(dir, "life"), "")
+    end
+
     key = :crypto.strong_rand_bytes(32)
     if phase == "reserved", do: private_file(Path.join(dir, "credential"), key)
 
@@ -128,13 +143,8 @@ defmodule Sub.AdmissionRefusalTest do
     private_file(Path.join(dir, "record"), JSON.encode!(value))
   end
 
-  defp private_directory(path) do
-    File.mkdir!(path)
-    unless @windows, do: File.chmod!(path, 0o700)
-  end
-
   defp private_file(path, data) do
-    File.write!(path, data, [:binary, :exclusive])
+    File.write!(path, data, if(@windows, do: [:binary], else: [:binary, :exclusive]))
     unless @windows, do: File.chmod!(path, 0o600)
   end
 
