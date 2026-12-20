@@ -154,7 +154,7 @@ pub(crate) struct Pipes {
 impl Pipes {
     pub(crate) async fn prepare(spec: &Spec) -> io::Result<(Self, [File; 3])> {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        let layout = spec.layout().ok_or_else(invalid)?;
+        let layout = spec.layout();
         let capture = Capture::Pipes {
             stdout: layout.stdout,
             stderr: layout.stderr == Route::Capture,
@@ -614,10 +614,10 @@ mod tests {
                     args: Vec::new(),
                     cwd: String::new(),
                     env: Default::default(),
-                    containment: String::new(),
-                    stdin: "pipe".into(),
-                    stdout: "discard".into(),
-                    stderr: "discard".into(),
+                    containment: crate::spec::Containment::Root,
+                    stdin: crate::spec::Stdin::Pipe,
+                    stdout: crate::spec::Stdout::Discard,
+                    stderr: Route::Discard,
                     deadline_ms: None,
                     idle_timeout_ms: None,
                     drain_timeout_ms: 1000,

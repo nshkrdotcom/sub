@@ -6,7 +6,7 @@ use crate::windows::{Root, VmWatch, vm_watch_available};
 use crate::{
     bootstrap::{DEFAULT_SCOPE, NEGATIVE_TTL, Reservation, SealOutcome},
     lifecycle::{Cleanup, CleanupState, Grace, Population},
-    spec::{Spec, Start},
+    spec::{Containment, Spec, Start},
     streaming::{Outbox, OutboxFull, Pipes, Progress, packet, reply},
     wire::*,
 };
@@ -95,7 +95,7 @@ fn verified_start(frame: &Frame) -> io::Result<Start> {
     }
     let start = Start::parse(frame)?;
     let raw: Raw<'_> = serde_json::from_slice(frame.payload()).map_err(|_| invalid())?;
-    if digest(raw.spec.get().as_bytes()) != start.spec_digest {
+    if digest(raw.spec.get().as_bytes()) != start.spec_digest.as_str() {
         return Err(invalid());
     }
     Ok(start)
@@ -126,7 +126,7 @@ fn launch(spec: &Spec, stdio: [File; 3]) -> io::Result<Root> {
     }
     #[cfg(target_os = "linux")]
     {
-        Root::spawn(command, stdio, spec.containment == "group")
+        Root::spawn(command, stdio, spec.containment == Containment::Group)
     }
 }
 
@@ -178,7 +178,6 @@ impl Origin {
     }
 }
 
-#[derive(Default)]
 struct Owner {
     origin: Origin,
     policy: OwnerPolicy,
@@ -187,8 +186,10 @@ struct Owner {
     #[cfg(test)]
     flush_probe: Option<(u64, std::sync::mpsc::Sender<()>)>,
     // Identity is chosen once by the bootstrap, never by an attachment.
-    ids: [String; 3],
-    intent: Option<(String, String)>,
+    namespace: NamespaceId,
+    session: SessionId,
+    incarnation: Incarnation,
+    intent: Option<(StartOperation, SpecDigest)>,
     // Move the verified spec into the owner at admission; acquisition cannot
     // accept a second, freely supplied Spec. No extra spec clone on direct.
     admitted_spec: Option<Spec>,
@@ -208,7 +209,7 @@ struct Owner {
     root_wait_failed: bool,
     started: Option<(Instant, u64)>,
     finished: Option<(u64, u64)>,
-    containment_requested: Option<String>,
+    containment_requested: Option<Containment>,
     retention_ms: u64,
     final_result: Option<Value>,
     expires: Option<Instant>,
@@ -233,18 +234,49 @@ fn record_root_time(started: Option<(Instant, u64)>, finished: &mut Option<(u64,
 }
 
 impl Owner {
-    fn direct(ids: [String; 3]) -> Self {
-        Self {
-            ids,
-            ..Self::default()
-        }
+    fn direct([namespace, session, incarnation]: [String; 3]) -> io::Result<Self> {
+        Ok(Self {
+            namespace: namespace.try_into()?,
+            session: session.try_into()?,
+            incarnation: incarnation.try_into()?,
+            policy: OwnerPolicy::default(),
+            origin: Origin::default(),
+            #[cfg(test)]
+            fenced_flush: None,
+            #[cfg(test)]
+            flush_probe: None,
+            intent: None,
+            admitted_spec: None,
+            acquisition_at: None,
+            root: None,
+            pipes: None,
+            pid: None,
+            status: None,
+            launch_error: None,
+            failure: None,
+            cleanup: None,
+            deadline: None,
+            idle_duration: None,
+            idle_at: None,
+            cancel_plan: Vec::new(),
+            grace: None,
+            root_wait_failed: false,
+            started: None,
+            finished: None,
+            containment_requested: None,
+            retention_ms: 0,
+            final_result: None,
+            expires: None,
+            settlement: None,
+            reservation: None,
+        })
     }
-    fn independent(reservation: Reservation) -> Self {
-        Self {
-            ids: reservation.anchor().ids.clone(),
+    fn independent(reservation: Reservation) -> io::Result<Self> {
+        let ids = reservation.anchor().ids.clone();
+        Ok(Self {
             reservation: Some(Box::new(reservation)),
-            ..Self::default()
-        }
+            ..Self::direct(ids)?
+        })
     }
     fn claim_at(&self) -> Option<Instant> {
         if self.policy.sealed() {
@@ -257,7 +289,10 @@ impl Owner {
     fn expire_claim(&mut self) -> io::Result<()> {
         let at = self.claim_at().ok_or_else(invalid)?;
         let anchor = self.reservation.as_ref().ok_or_else(invalid)?.anchor();
-        self.intent = Some((anchor.operation.clone(), anchor.digest.clone()));
+        self.intent = Some((
+            anchor.operation.clone().try_into()?,
+            anchor.digest.clone().try_into()?,
+        ));
         self.policy.seal();
         self.failure = Some(("spawn_failed", "claim_expired"));
         self.policy.changed();
@@ -360,8 +395,8 @@ impl Owner {
     fn admits(&self, start: &Start) -> bool {
         self.reservation.as_ref().is_none_or(|reservation| {
             let anchor = reservation.anchor();
-            anchor.operation == start.op_id
-                && anchor.digest == start.spec_digest
+            anchor.operation == start.op_id.as_str()
+                && anchor.digest == start.spec_digest.as_str()
                 && anchor.bytes == start.spec.output_bytes
                 && start.spec.overflow == "block"
                 && start.spec.deadline_ms.is_some_and(|ms| ms <= 86_400_000)
@@ -380,7 +415,7 @@ impl Owner {
         if let Some(reservation) = &mut self.reservation {
             // Seal before acquisition. If a future is abandoned after seal,
             // the same reactor has an absolute reconciliation wake source.
-            match reservation.seal(&start.spec.containment)? {
+            match reservation.seal(start.spec.containment.as_str())? {
                 SealOutcome::Sealed => {}
                 SealOutcome::Busy => return Ok(false),
                 SealOutcome::ClaimExpired => {
@@ -434,7 +469,7 @@ impl Owner {
     }
     fn scope(&self) -> &str {
         self.containment_requested
-            .as_deref()
+            .map(Containment::as_str)
             .unwrap_or(DEFAULT_SCOPE)
     }
     fn record_failure(&mut self, phase: &str, err: &io::Error) {
@@ -524,7 +559,7 @@ impl Owner {
             return Err(err);
         }
         #[cfg(target_os = "linux")]
-        if spec.containment == "group" {
+        if spec.containment == Containment::Group {
             crate::linux::prepare_group()?;
         }
         // Filesystem validation may have consumed the rest of the
@@ -545,7 +580,7 @@ impl Owner {
         })?;
         self.root = Some(root);
         self.policy.complete_launch(true);
-        self.containment_requested = Some(spec.containment.clone());
+        self.containment_requested = Some(spec.containment);
         self.deadline = deadline;
         self.idle_duration = idle_duration;
         self.idle_at = idle_at;
@@ -721,7 +756,7 @@ impl Owner {
         let Some(frozen) = self.policy.freeze(pipes.drained(), self.cleanup_state()) else {
             return;
         };
-        self.final_result = Some(json!({"id":self.ids[1],"incarnation":self.ids[2],
+        self.final_result = Some(json!({"id":self.session,"incarnation":self.incarnation,
             "root_exit":exit_value(status),"termination_reason":frozen.reason.map_or("natural",termination),
             "started_at_wall_ms":started,"finished_at_wall_ms":finished,"elapsed_ms":elapsed,
             "stream_summaries":pipes.streams(),"output_complete":pipes.output_complete(),
@@ -760,7 +795,7 @@ impl Owner {
             .pipes
             .as_ref()
             .map_or((0, 0, true), Pipes::input_status);
-        json!({"namespace_id":self.ids[0],"session_id":self.ids[1],"incarnation":self.ids[2],"phase":phase,
+        json!({"namespace_id":self.namespace,"session_id":self.session,"incarnation":self.incarnation,"phase":phase,
             "pid":self.pid,"containment_actual":self.pid.map(|_| self.scope()),"root_exit":self.status.map(exit_value),"final":self.final_result,
             "startup_operation":self.intent.as_ref().map(|(op,_)|op),"startup_failure":self.failure.map(|(code,_)|code),
             "cleanup":self.cleanup_value(self.cleanup_state()),
@@ -1359,8 +1394,9 @@ async fn serve(owner: &mut Owner, vm: &VmWatch, vm_digest: &str) -> io::Result<(
             .ok_or(io::ErrorKind::UnexpectedEof)?,
     )?;
     let h = Hello::parse(&hello)?;
-    if [&h.namespace_id, &h.session_id, &h.incarnation]
-        != [&owner.ids[0], &owner.ids[1], &owner.ids[2]]
+    if h.namespace_id != owner.namespace
+        || h.session_id != owner.session
+        || h.incarnation != owner.incarnation
         || h.vm_identity != vm_digest
         || vm.dead()?
     {
@@ -1387,11 +1423,11 @@ async fn serve(owner: &mut Owner, vm: &VmWatch, vm_digest: &str) -> io::Result<(
 /// Custody lives outside the raced future, so dropping a blocked reply does
 /// not drop the root before rollback is attempted.
 pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()> {
-    if !ids.iter().all(|s| fixed_hex(s, 16)) || pid == std::process::id() {
+    if pid == std::process::id() {
         return Err(invalid());
     }
     let vm = VmWatch::open(pid, identity)?;
-    let mut owner = Owner::direct(ids);
+    let mut owner = Owner::direct(ids)?;
     let vm_digest = digest(pid.to_string().as_bytes());
     let (result, reason) =
         match select(pin!(vm.wait()), pin!(serve(&mut owner, &vm, &vm_digest))).await {
@@ -1441,7 +1477,7 @@ pub(crate) async fn prepared(mut reservation: Reservation) -> io::Result<()> {
     let (mut listener, authority) = reservation.listen()?;
     // The launcher may have died. Losing it cannot revoke independent custody.
     let _ = std::io::Write::write_all(&mut io::stdout(), b"1\n");
-    let mut owner = Owner::independent(reservation);
+    let mut owner = Owner::independent(reservation)?;
     let result = independent(&mut owner, &mut listener, &authority).await;
     // Drop rendezvous before releasing lifetime exclusion. Unknown custody
     // or failed metadata publication remains charged in the reservation.

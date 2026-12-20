@@ -1,5 +1,5 @@
 //! Transient START validation. No process creation, persistence or capability claim.
-use crate::wire::{Frame, START, fixed_hex, invalid};
+use crate::wire::{Frame, START, SpecDigest, StartOperation, invalid};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, io, path::Path};
@@ -43,10 +43,10 @@ pub struct Spec {
     pub cwd: String,
     #[serde(deserialize_with = "deserialize_environment")]
     pub env: BTreeMap<String, String>,
-    pub containment: String,
-    pub stdin: String,
-    pub stdout: String,
-    pub stderr: String,
+    pub containment: Containment,
+    pub(crate) stdin: Stdin,
+    pub(crate) stdout: Stdout,
+    pub(crate) stderr: Route,
     pub deadline_ms: Option<u64>,
     pub idle_timeout_ms: Option<u64>,
     pub drain_timeout_ms: u64,
@@ -73,7 +73,39 @@ fn valid_plan(plan: &[(String, u64)]) -> bool {
         }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Containment {
+    Root,
+    Group,
+    Strong,
+}
+impl Containment {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Root => "root",
+            Self::Group => "group",
+            Self::Strong => "strong",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Stdin {
+    Pipe,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Stdout {
+    Capture,
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Route {
     Capture,
     Merge,
@@ -87,28 +119,12 @@ pub(crate) struct Layout {
 }
 
 impl Spec {
-    pub(crate) fn layout(&self) -> Option<Layout> {
-        let input = match self.stdin.as_str() {
-            "pipe" => true,
-            "closed" => false,
-            _ => return None,
-        };
-        let stdout = match self.stdout.as_str() {
-            "capture" => true,
-            "discard" => false,
-            _ => return None,
-        };
-        let stderr = match self.stderr.as_str() {
-            "capture" => Route::Capture,
-            "merge" if stdout => Route::Merge,
-            "discard" => Route::Discard,
-            _ => return None,
-        };
-        Some(Layout {
-            input,
-            stdout,
-            stderr,
-        })
+    pub(crate) fn layout(&self) -> Layout {
+        Layout {
+            input: self.stdin == Stdin::Pipe,
+            stdout: self.stdout == Stdout::Capture,
+            stderr: self.stderr,
+        }
     }
 
     pub fn validate(&self) -> io::Result<()> {
@@ -140,8 +156,7 @@ impl Spec {
             || !text(&self.executable)
             || self.args.len() > 4096
             || self.args.iter().any(|s| !text(s))
-            || !matches!(self.containment.as_str(), "root" | "group" | "strong")
-            || self.layout().is_none()
+            || (self.stderr == Route::Merge && self.stdout == Stdout::Discard)
             || !matches!(
                 self.overflow.as_str(),
                 "terminate" | "drop_oldest" | "block"
@@ -178,8 +193,8 @@ impl Spec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Start {
-    pub op_id: String,
-    pub spec_digest: String,
+    pub op_id: StartOperation,
+    pub spec_digest: SpecDigest,
     pub spec: Spec,
 }
 impl Start {
@@ -188,9 +203,6 @@ impl Start {
             return Err(invalid());
         }
         let start = Self::deserialize(frame.value()?).map_err(|_| invalid())?;
-        if !fixed_hex(&start.op_id, 16) || !fixed_hex(&start.spec_digest, 32) {
-            return Err(invalid());
-        }
         start.spec.validate()?;
         Ok(start)
     }

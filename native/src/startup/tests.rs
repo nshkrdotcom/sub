@@ -198,7 +198,7 @@ fn output(frames: &[Frame], channel: u8, from: u64) -> Vec<u8> {
 #[test]
 fn attachment_lookahead_and_owner_epoch_fence() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::direct(ids());
+        let mut owner = Owner::direct(ids())?;
         let ping = control(PING, 11, 1, json!({}))?;
         let stop = cancel(CANCEL, 12, 1)?;
         let mut old = owner.attach(
@@ -257,7 +257,7 @@ fn attachment_lookahead_and_owner_epoch_fence() -> io::Result<()> {
 #[test]
 fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::direct(ids());
+        let mut owner = Owner::direct(ids())?;
         let (pipes, [_input, mut stdout, mut stderr]) =
             Pipes::prepare(&serde_json::from_value(spec("echo", None)?).map_err(io::Error::other)?)
                 .await?;
@@ -370,7 +370,7 @@ async fn acquire(owner: &mut Owner, a: &mut TestAttachment, spec: &Value) -> io:
 #[test]
 fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::direct(ids());
+        let mut owner = Owner::direct(ids())?;
         let spec = spec("echo", None)?;
         let mut old = attach(&mut owner)?;
         acquire(&mut owner, &mut old, &spec).await?;
@@ -514,7 +514,7 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
 #[test]
 fn attachment_unattached_deadline_cleans_real_root() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::direct(ids());
+        let mut owner = Owner::direct(ids())?;
         let mut a = attach(&mut owner)?;
         acquire(&mut owner, &mut a, &spec("hold", Some(3000))?).await?;
         assert!(owner.policy.reason().is_none() && owner.status.is_none());
@@ -538,7 +538,7 @@ fn attachment_unattached_deadline_cleans_real_root() -> io::Result<()> {
 #[test]
 fn attachment_fragmented_input_survives_pipe_progress_but_not_retirement() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::direct(ids());
+        let mut owner = Owner::direct(ids())?;
         let (pipes, [_input, mut stdout, _stderr]) =
             Pipes::prepare(&serde_json::from_value(spec("echo", None)?).map_err(io::Error::other)?)
                 .await?;
@@ -617,7 +617,7 @@ fn independent_claim_deadline_and_negative_retention() -> io::Result<()> {
     run(async {
         let value = spec("hold", Some(3000))?;
         let f = independent_fixture(&value, 100)?;
-        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let mut owner = Owner::independent(f.reserve_and_claim()?)?;
         let original = owner.claim_at().unwrap();
         // Simulated authenticated command admission after the absolute claim
         // deadline, before the timer is selected, cannot acquire a workload.
@@ -650,7 +650,7 @@ fn acquisition_evidence_seal_and_failed_start_accounting() -> io::Result<()> {
     run(async {
         let value = spec("hold", Some(3000))?;
         let f = independent_fixture(&value, 30_000)?;
-        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let mut owner = Owner::independent(f.reserve_and_claim()?)?;
         let at = owner.claim_at();
         let wrong = verified_start(&start(2, 1, &value, WRITE_OP)?)?;
         assert!(owner.register(wrong).is_err());
@@ -685,7 +685,7 @@ fn acquisition_evidence_seal_and_failed_start_accounting() -> io::Result<()> {
         // the real acquisition guard then retiring without a returned result
         // must bar any second attempt and keep the sealed charge.
         let f = independent_fixture(&value, 30_000)?;
-        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let mut owner = Owner::independent(f.reserve_and_claim()?)?;
         let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
         assert!(owner.register(intent)?);
         owner.reservation.as_mut().unwrap().enter_acquisition()?;
@@ -700,7 +700,7 @@ fn acquisition_evidence_seal_and_failed_start_accounting() -> io::Result<()> {
         let temporary = independent_fixture(&missing, 30_000)?;
         missing["executable"] = json!(temporary.missing_executable());
         let f = independent_fixture(&missing, 30_000)?;
-        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let mut owner = Owner::independent(f.reserve_and_claim()?)?;
         let intent = verified_start(&start(2, 1, &missing, START_OP)?)?;
         assert!(owner.register(intent.clone())?);
         owner.acquire().await?;
@@ -727,7 +727,7 @@ fn acquisition_evidence_failure_after_acquisition_settles_real_root() -> io::Res
         let mut value = spec("hold", Some(5000))?;
         value["retention_ms"] = json!(1000);
         let f = independent_fixture(&value, 30_000)?;
-        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let mut owner = Owner::independent(f.reserve_and_claim()?)?;
         let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
         assert!(owner.register(intent.clone())?);
         f.assert_state("sealed", true)?;
@@ -766,7 +766,7 @@ fn acquisition_evidence_admission_and_post_seal_expiry() -> io::Result<()> {
     run(async {
         let value = spec("hold", Some(3000))?;
         let f = independent_fixture(&value, 30_000)?;
-        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let mut owner = Owner::independent(f.reserve_and_claim()?)?;
         let mut a = attach(&mut owner)?;
         let mut different = value.clone();
         different["env"][0][1] = json!("echo");
@@ -797,7 +797,7 @@ fn acquisition_evidence_admission_and_post_seal_expiry() -> io::Result<()> {
         f.assert_state("never_started", false)?;
 
         let f = independent_fixture(&value, 30_000)?;
-        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let mut owner = Owner::independent(f.reserve_and_claim()?)?;
         let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
         assert!(owner.register(intent)?);
         let prepared = std::cell::Cell::new(false);
@@ -832,7 +832,7 @@ fn acquisition_evidence_admission_and_post_seal_expiry() -> io::Result<()> {
 #[test]
 fn independent_late_retirement_and_error_origin() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::direct(ids());
+        let mut owner = Owner::direct(ids())?;
         let (pipes, [_input, mut stdout, _stderr]) =
             Pipes::prepare(&serde_json::from_value(spec("echo", None)?).map_err(io::Error::other)?)
                 .await?;
@@ -885,7 +885,7 @@ fn independent_busy_start_and_negative_settlement() -> io::Result<()> {
     run(async {
         let value = spec("hold", Some(3000))?;
         let f = independent_fixture(&value, 3000)?;
-        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let mut owner = Owner::independent(f.reserve_and_claim()?)?;
         let at = owner.claim_at().unwrap();
         let mut a = attach(&mut owner)?;
         let guard = f.hold_admission()?;
@@ -940,7 +940,7 @@ fn independent_final_retained_while_settlement_pending() -> io::Result<()> {
         let mut value = spec("hold", Some(5000))?;
         value["retention_ms"] = json!(3000);
         let f = independent_fixture(&value, 30_000)?;
-        let mut owner = Owner::independent(f.reserve_and_claim()?);
+        let mut owner = Owner::independent(f.reserve_and_claim()?)?;
         let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
         assert!(owner.register(intent)?);
         owner.acquire().await?;
@@ -989,7 +989,7 @@ fn independent_authenticated_adverse_peers() -> io::Result<()> {
             let (mut listener, authority) = reservation.listen()?;
             let endpoint = f.endpoint()?;
             let anchor = f.anchor.clone();
-            let mut owner = Owner::independent(reservation);
+            let mut owner = Owner::independent(reservation)?;
             let (probe, pending) = std::sync::mpsc::channel();
             owner.flush_probe = Some((6, probe));
             let client = tokio::task::spawn_blocking(move || {
@@ -1180,7 +1180,7 @@ fn independent_final_expiry_preserves_unsettled_debt() -> io::Result<()> {
             let mut reservation = f.reserve_and_claim()?;
             eprintln!("settlement expiry wave {wave}: binding private listener");
             let (listener, _) = reservation.listen()?;
-            let mut owner = Owner::independent(reservation);
+            let mut owner = Owner::independent(reservation)?;
             let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
             assert!(owner.register(intent)?);
             owner.acquire().await?;
@@ -1222,7 +1222,7 @@ fn independent_final_expiry_preserves_unsettled_debt() -> io::Result<()> {
 #[test]
 fn state_request_close_lost_reply_preserves_pending_write() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::direct(ids());
+        let mut owner = Owner::direct(ids())?;
         let mut a = attach(&mut owner)?;
         acquire(&mut owner, &mut a, &spec("echo", None)?).await?;
         let pid = owner.pid;
@@ -1274,7 +1274,7 @@ fn state_request_close_lost_reply_preserves_pending_write() -> io::Result<()> {
 #[test]
 fn state_request_cancel_lost_reply_force_is_monotonic() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::direct(ids());
+        let mut owner = Owner::direct(ids())?;
         let mut a = attach(&mut owner)?;
         acquire(&mut owner, &mut a, &spec("hold", None)?).await?;
         let pid = owner.pid;

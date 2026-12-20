@@ -149,14 +149,44 @@ impl Frame {
     }
 }
 
-/// Exactly the direct HELLO fields; authentication and epoch authority are
-/// intentionally not implemented by the diagnostic helper.
+// Canonical text is retained for direct wire projection. Distinct field
+// types prevent interchanging identities with the same encoded width.
+macro_rules! hex_value {
+    ($name:ident, $bytes:literal) => {
+        #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+        #[serde(try_from = "String")]
+        pub struct $name(String);
+
+        impl TryFrom<String> for $name {
+            type Error = io::Error;
+            fn try_from(text: String) -> io::Result<Self> {
+                if fixed_hex(&text, $bytes) {
+                    Ok(Self(text))
+                } else {
+                    Err(invalid())
+                }
+            }
+        }
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+    };
+}
+hex_value!(NamespaceId, 16);
+hex_value!(SessionId, 16);
+hex_value!(Incarnation, 16);
+hex_value!(StartOperation, 16);
+hex_value!(SpecDigest, 32);
+
+/// Direct HELLO. Local authenticated attachments have a separate handshake.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hello {
-    pub namespace_id: String,
-    pub session_id: String,
-    pub incarnation: String,
+    pub namespace_id: NamespaceId,
+    pub session_id: SessionId,
+    pub incarnation: Incarnation,
     pub vm_identity: String,
     pub client_nonce: String,
     pub minor: u8,
@@ -171,9 +201,6 @@ impl Hello {
             <Self as serde::Deserialize>::deserialize(frame.value()?).map_err(|_| invalid())?;
         if hello.minor != 0
             || hello.takeover
-            || ![&hello.namespace_id, &hello.session_id, &hello.incarnation]
-                .iter()
-                .all(|s| fixed_hex(s, 16))
             || ![&hello.vm_identity, &hello.client_nonce]
                 .iter()
                 .all(|s| fixed_hex(s, 32))

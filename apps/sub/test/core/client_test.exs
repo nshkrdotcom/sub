@@ -209,7 +209,7 @@ defmodule Sub.ClientTest do
     assert s.stopping?
   end
 
-  test "a successful START receipt after caller abandonment closes the session" do
+  defp dispatched_start do
     s = %{new() | spec: %{owner: nil, native: %{}}}
     {s, effects} = step(s, {:command, :starter, self(), :start, 100})
     {:io, token, {:connect, gen, false}, _} = List.last(effects)
@@ -229,6 +229,50 @@ defmodule Sub.ClientTest do
       )
 
     {:io, start_token, {:request, ^gen, :start, _}, _} = List.last(effects)
+    {s, start_token}
+  end
+
+  test "only an exact negative START witness returns engaged credit" do
+    {s, token} = dispatched_start()
+
+    detail = %{
+      "operation" => hex(@op_id),
+      "reason" => "no_root_acquired",
+      "outcome" => "no_execution"
+    }
+
+    rejected = Error.new(:spawn_failed, :start, :never, detail)
+    {_, effects} = step(s, {:completed, token, {:error, rejected}, :connected})
+    assert Enum.count(effects, &(&1 == :release_rejected)) == 1
+
+    for bad <- [
+          %{rejected | stage: :spawn},
+          %{rejected | retry: :safe},
+          %{rejected | detail: Map.delete(detail, "operation")},
+          %{rejected | detail: %{detail | "operation" => hex(@handle.id)}},
+          %{rejected | detail: %{detail | "outcome" => "uncertain"}}
+        ] do
+      {_, effects} = step(s, {:completed, token, {:error, bad}, :connected})
+      refute :release_rejected in effects
+      assert {:finish, :starter, {:error, %Error{code: :outcome_unknown}}} = List.last(effects)
+    end
+
+    failed =
+      snapshot(1, 1, %{
+        "phase" => "finalizing",
+        "startup_failure" => "spawn_failed",
+        "pid" => nil,
+        "containment_actual" => nil,
+        "streams" => %{}
+      })
+
+    {_, effects} = step(s, {:completed, token, {:ok, failed, []}, :connected})
+    assert {:finish, :starter, {:error, %Error{code: :outcome_unknown}}} = List.last(effects)
+    refute :release_rejected in effects
+  end
+
+  test "a successful START receipt after caller abandonment closes the session" do
+    {s, start_token} = dispatched_start()
     {s, []} = step(s, {:expire, :starter, :down}, 1)
 
     {s, effects} =
