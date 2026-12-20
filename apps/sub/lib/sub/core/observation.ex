@@ -111,7 +111,8 @@ defmodule Sub.Core.Observation do
            %{"scope" => s, "reason" => "native_observation_or_force_failed"}
          ],
          s
-       ), do: is_binary(s)
+       ),
+       do: is_binary(s)
 
   defp cleanup?(
          [
@@ -120,7 +121,8 @@ defmodule Sub.Core.Observation do
            %{"scope" => s, "reason" => "cleanup_budget_elapsed"}
          ],
          s
-       ), do: is_binary(s)
+       ),
+       do: is_binary(s)
 
   defp cleanup?(_, _), do: false
 

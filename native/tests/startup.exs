@@ -10,7 +10,6 @@ for name <- [
       "contract/error",
       "contract/read_result",
       "contract/write_receipt",
-      "contract/write_status",
       "contract/capabilities",
       "contract/result",
       "contract/status",
@@ -374,8 +373,8 @@ defmodule NativeStartupTest do
       request = <<op::binary, 0::64, data::binary>>
       send_frame(p, :write, 4, 1, request)
 
-      %Sub.Contract.WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: n} =
-        Sub.Contract.WriteReceipt.from_wire(ok(p, 4))
+      {:ok, %Sub.Contract.WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: n}} =
+        Sub.Contract.WriteReceipt.decode(ok(p, 4), op)
 
       true = n == byte_size(data)
       send_frame(p, :write, 5, 1, request)
@@ -395,8 +394,8 @@ defmodule NativeStartupTest do
 
       send_frame(p, :op_status, req, 1, %{op_id: Base.encode16(op, case: :lower)})
 
-      %Sub.Contract.WriteStatus{state: :written, written_bytes: ^n} =
-        Sub.Contract.WriteStatus.from_wire(ok(p, req))
+      {:ok, %Sub.Contract.WriteReceipt{state: :written, written_bytes: ^n}} =
+        Sub.Contract.WriteReceipt.decode(ok(p, req), op)
 
       snap = wait_snapshot(p, req + 1, System.monotonic_time(:millisecond) + 5000)
       exit_kind = if @windows, do: "windows_code", else: "code"

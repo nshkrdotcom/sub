@@ -93,9 +93,6 @@ defmodule Sub.Transport.Artifacts do
          {:ok, binary, stat} <- read_regular(path, @max_bytes, :helper),
          :ok <- verify_helper(binary, stat, size, hash) do
       {:ok, %{path: path, sha256: hash}}
-    else
-      {:error, %Error{} = error} -> {:error, error}
-      _ -> integrity(:helper_identity)
     end
   end
 

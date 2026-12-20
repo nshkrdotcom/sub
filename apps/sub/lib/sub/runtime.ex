@@ -10,7 +10,9 @@ defmodule Sub.Runtime do
   @timeout 5000
   def start_link(_) do
     children = [
-      {Registry, keys: :unique, name: @registry},
+      Supervisor.child_spec({Registry, keys: :unique, name: @registry},
+        start: {__MODULE__, :start_registry, []}
+      ),
       Namespace,
       {DynamicSupervisor, strategy: :one_for_one, name: @supervisor}
     ]
@@ -18,6 +20,30 @@ defmodule Sub.Runtime do
     # Registry, admission and sessions are one failure domain. A fresh
     # registry or admission ledger must never coexist with old session actors.
     Supervisor.start_link(children, strategy: :one_for_all, name: Sub.Runtime.Supervisor)
+  end
+
+  # On an abrupt Registry supervisor death its named partition can still be
+  # processing the parent EXIT. Wait for that exact owner to relinquish its
+  # name before restarting. Never kill, adopt or bypass a conflicting process.
+  def start_registry do
+    opts = [keys: :unique, name: @registry]
+
+    case Registry.start_link(opts) do
+      {:error, {:shutdown, {:failed_to_start_child, _, {:already_started, pid}}}} = conflict
+      when is_pid(pid) ->
+        ref = Process.monitor(pid)
+
+        receive do
+          {:DOWN, ^ref, :process, ^pid, _} -> Registry.start_link(opts)
+        after
+          @timeout ->
+            Process.demonitor(ref, [:flush])
+            conflict
+        end
+
+      result ->
+        result
+    end
   end
 
   def capabilities(opts) do
