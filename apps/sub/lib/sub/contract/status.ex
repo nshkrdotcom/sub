@@ -38,7 +38,7 @@ defmodule Sub.Contract.Status do
           :unknown,
           &(Atom.to_string(&1) == m["phase"])
         ),
-      root_exit: Result.exit(m["root_exit"]),
+      root_exit: Result.decode_exit(m["root_exit"]),
       final: Result.from_wire(m["final"]),
       event_seq: m["event_seq"],
       attachment_epoch: Sub.Contract.Cursor.parse(m["attachment_epoch"]),

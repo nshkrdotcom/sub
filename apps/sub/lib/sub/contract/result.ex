@@ -1,6 +1,4 @@
 defmodule Sub.Contract.Result do
-  import Kernel, except: [exit: 1]
-
   @moduledoc "Immutable root, cleanup and stream outcomes. A zero exit code alone does not imply complete output."
   defstruct [
     :id,
@@ -26,11 +24,11 @@ defmodule Sub.Contract.Result do
   @type t :: %__MODULE__{}
   @tags ~w(natural cancelled deadline owner_down vm_down output_quota spawn_error guardian_lost unknown persistence_failure spool_failure root group strong confirmed unconfirmed not_requested observation_failed cleanup_timeout spawn_failed custodian_lost exit_status)a
   def atom(v), do: Enum.find(@tags, :unknown, &(Atom.to_string(&1) == v))
-  def exit(nil), do: nil
-  def exit(["code", n]), do: {:code, n}
-  def exit(["windows_code", n]), do: {:windows_code, n}
-  def exit(["signal", n, _, core]), do: {:signal, n, nil, core}
-  def exit(["unknown", r]), do: {:unknown, atom(r)}
+  def decode_exit(nil), do: nil
+  def decode_exit(["code", n]), do: {:code, n}
+  def decode_exit(["windows_code", n]), do: {:windows_code, n}
+  def decode_exit(["signal", n, _, core]), do: {:signal, n, nil, core}
+  def decode_exit(["unknown", r]), do: {:unknown, atom(r)}
 
   def cleanup(["confirmed", s]), do: {:confirmed, atom(s)}
   def cleanup(["unconfirmed", s, d]), do: {:unconfirmed, atom(s), d}
@@ -41,7 +39,7 @@ defmodule Sub.Contract.Result do
     %__MODULE__{
       id: Base.decode16!(m["id"], case: :lower),
       incarnation: Base.decode16!(m["incarnation"], case: :lower),
-      root_exit: exit(m["root_exit"]),
+      root_exit: decode_exit(m["root_exit"]),
       termination_reason: atom(m["termination_reason"]),
       started_at_wall_ms: m["started_at_wall_ms"],
       finished_at_wall_ms: m["finished_at_wall_ms"],
