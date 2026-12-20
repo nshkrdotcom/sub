@@ -10,7 +10,7 @@ artifacts have no qualified assembly path yet.
 
 Sub is a greenfield, source-built Elixir process supervisor. The public execution
 profile is direct, tied to the controller VM. Supported targets are
-`x86_64-unknown-linux-gnu` (root-only custody) and `x86_64-pc-windows-msvc` (private
+`x86_64-unknown-linux-gnu` (default root or opt-in process group) and `x86_64-pc-windows-msvc` (private
 Job custody), with the pinned native and BEAM toolchains. Use a native local
 filesystem and a trusted local BEAM. Nested Windows Job restrictions may prevent
 launch; do not weaken containment to make a launch succeed. Windows pipe-mode
@@ -23,6 +23,15 @@ The public attach and detach operations change local owner monitoring, not the
 native attachment epoch or VM lifetime. No public independent selection, durable
 storage, remote transport, terminal, privileged launch or strong Linux descendant
 custody is offered. A root exit is not proof of descendant cleanup or output EOF.
+
+Linux group sessions use PIDFD_SIGNAL_PROCESS_GROUP and a per-session
+subreaper. The guardian holds the original leader pidfd across reaping.
+Group force and signal-zero probes use that identity. Root exit and group
+absence are both necessary for confirmed cleanup. A member leaving the
+group escapes this policy. Guardian death protects the root via PDEATHSIG
+but cannot guarantee group cleanup. Keep conflicting work fenced if the
+guardian is lost or cleanup is unconfirmed. Unsupported kernels must refuse
+group launch. A Job or process group is not an application readiness test.
 
 The C5 reference capacity runs used two VMs, 96 ordinary and 16 simultaneous
 saturated workloads per profile per host. They are descriptive measurements,

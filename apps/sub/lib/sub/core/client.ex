@@ -238,8 +238,13 @@ defmodule Sub.Core.Client do
   # Stop intent may pass queued observation and input work, but never interrupts
   # the one correlated native operation already in flight. Write/close order
   # is unchanged, and repeated controls remain in arrival order.
-  defp enqueue(queue, %{op: {:control, _, _}} = call) do
-    {controls, rest} = Enum.split_while(queue, &match?({:control, _, _}, &1.op))
+  defp enqueue(queue, %{op: {:control, kind, _}} = call) do
+    {controls, rest} =
+      Enum.split_while(queue, fn
+        %{op: {:control, other, _}} -> kind == :interrupt or other != :interrupt
+        _ -> false
+      end)
+
     controls ++ [call | rest]
   end
 
@@ -454,6 +459,10 @@ defmodule Sub.Core.Client do
     request(s, :ack, <<ch, cursor::64>>, {:ack, cursor}, :mutate, f)
   end
 
+  defp command(s, {:control, :interrupt, _opts}, f) do
+    request(s, :interrupt, %{scope: :containment}, :interrupted, :mutate, f)
+  end
+
   defp command(s, {:control, kind, _opts}, f) do
     request(s, kind, %{scope: :containment}, {:state_request, kind}, :mutate, f)
   end
@@ -562,6 +571,8 @@ defmodule Sub.Core.Client do
       finish(%{s | start_state: :resolved}, {:error, bind_start(s, e)}, f)
     end
   end
+
+  defp continue(s, :interrupted, {:ok, %{"sent" => true}, _}, f), do: finish(s, :ok, f)
 
   defp continue(s, {:state_request, :close_stdin}, {:ok, value, _}, f) do
     valid =

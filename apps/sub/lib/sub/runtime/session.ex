@@ -51,7 +51,8 @@ defmodule Sub.Runtime.Session do
 
   # Keep one stop-only slot even if both ordinary and progress calls fill up.
   # Progress calls can also use ordinary capacity, but never the stop slot.
-  defp slots_for({:control, _, _}), do: [@stop_slot | Enum.to_list(1..63)]
+  defp slots_for({:control, kind, _}) when kind in [:kill, :cancel],
+    do: [@stop_slot | Enum.to_list(1..63)]
 
   defp slots_for(op) do
     if progress?(op),
@@ -59,6 +60,7 @@ defmodule Sub.Runtime.Session do
       else: @ordinary_slots
   end
 
+  defp progress?({:control, :interrupt, _}), do: true
   defp progress?({:ack, _, _}), do: true
   defp progress?({:ack_monitor, _, _}), do: true
   defp progress?({:demonitor, _}), do: true

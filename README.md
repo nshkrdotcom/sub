@@ -57,8 +57,22 @@ reader's ACK concurrently unless you coordinate their cursors.
 
 | Platform | What Sub owns |
 | --- | --- |
-| Linux | The root process only. Sub uses a pidfd to watch the VM, a parent-death signal and the unreaped child's identity. Descendants can outlive the root. |
+| Linux (default) | The root only. Descendants can outlive the root. |
+| Linux with `containment: :group` | The new process group. Requires pidfd group signaling. On leader exit the guardian forces remaining members and checks for an empty group. Escaped processes are outside the guarantee. |
 | Windows | A private Windows Job for the session. |
+
+Use `Sub.capabilities/0` to check `containment_available`. A group request
+never downgrades to root. `Sub.interrupt/2` sends one Linux SIGINT without
+starting cancellation. Success means submission, and lost replies must
+not be retried automatically. Windows pipe sessions report
+`:unsupported_capability`. Write protocol interrupt bytes with `Sub.write/3`.
+
+For `:spawn_failed` at `:start`, inspect `error.detail["launch"]` when present.
+Its string keys `phase`, `cause` and `os_code` identify the failed operation
+without exposing arguments. For example, a missing cwd reports `cwd` and
+`not_found`. A missing executable or its interpreter reports `launch` and
+`not_found`. Permission failures use `permission_denied`. Cleanup evidence
+and retry policy remain separate from diagnostics.
 
 A descendant can keep an inherited pipe open after the root exits. If the
 drain deadline expires, output may be truncated even after a successful exit.

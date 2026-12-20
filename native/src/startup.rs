@@ -49,15 +49,28 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn scopes() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["strong"]
+    }
+    #[cfg(target_os = "linux")]
+    if crate::linux::group_available() {
+        &["root", "group"]
+    } else {
+        &["root"]
+    }
+}
+
 pub fn capabilities() -> Value {
     json!({"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
         "protocol":[1,0],"transport":"port","supported":true,
         "vm_death_watch":vm_watch_available(),
-        "containment_available":if cfg!(windows) { vec!["strong"] } else { vec!["root"] },
+        "containment_available":scopes(),
         "pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,
         "terminal":"none","terminal_resize":false,"recoverable":false,
         "interrupt_modes":if cfg!(windows) { vec![] } else { vec!["sigint"] },"terminate_modes":if cfg!(windows) { vec![] } else { vec!["sigterm"] },"resource_limits":[],"credentials":["current"],
-        "limitations":if cfg!(windows) { vec!["direct_pipes_only"] } else { vec!["direct_pipes_only","root_only_descendants_unowned"] }})
+        "limitations":if cfg!(windows) { vec!["direct_pipes_only"] } else { vec!["direct_pipes_only","root_only_descendants_unowned","process_group_escape"] }})
 }
 
 fn actual() -> &'static str {
@@ -65,8 +78,8 @@ fn actual() -> &'static str {
 }
 fn supported(spec: &Spec) -> bool {
     let mut cap = capabilities();
-    cap["containment_actual"] = json!(actual());
-    let containment = spec.containment == actual();
+    cap["containment_actual"] = json!(spec.containment);
+    let containment = scopes().contains(&spec.containment.as_str());
     containment
         && spec.required_capabilities.iter().all(|(key, want)| {
             cap.get(key).is_some_and(|got| {
@@ -89,6 +102,15 @@ fn verified_start(frame: &Frame) -> io::Result<Start> {
         return Err(invalid());
     }
     Ok(start)
+}
+
+fn check_cwd(cwd: &str) -> io::Result<()> {
+    if !std::fs::metadata(cwd)?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    #[cfg(target_os = "linux")]
+    rustix::fs::access(cwd, rustix::fs::Access::EXEC_OK)?;
+    Ok(())
 }
 
 fn launch(spec: &Spec, stdio: [File; 3]) -> io::Result<Root> {
@@ -135,6 +157,7 @@ struct Owner {
     control_request: Option<&'static str>,
     pid: Option<u32>,
     status: Option<ExitStatus>,
+    launch_error: Option<Value>,
     failure: Option<(&'static str, &'static str)>,
     cleanup: Option<Cleanup>,
     deadline: Option<Instant>,
@@ -369,6 +392,23 @@ impl Owner {
         self.sequence += 1;
         Ok(())
     }
+    fn scope(&self) -> &str {
+        self.containment_requested.as_deref().unwrap_or(actual())
+    }
+    fn record_failure(&mut self, phase: &str, err: &io::Error) {
+        let cause = match err.kind() {
+            io::ErrorKind::NotFound => "not_found",
+            io::ErrorKind::PermissionDenied => "permission_denied",
+            io::ErrorKind::NotADirectory => "not_directory",
+            io::ErrorKind::TimedOut => "timeout",
+            #[cfg(target_os = "linux")]
+            _ if err.raw_os_error() == Some(libc::ENOEXEC) => "invalid_executable",
+            #[cfg(windows)]
+            _ if err.raw_os_error() == Some(193) => "invalid_executable",
+            _ => "other",
+        };
+        self.launch_error = Some(json!({"phase":phase,"cause":cause,"os_code":err.raw_os_error()}));
+    }
     async fn acquire(&mut self) -> io::Result<()> {
         self.acquire_with(Pipes::prepare).await
     }
@@ -395,6 +435,18 @@ impl Owner {
             .acquire_inner(&spec, &mut launch_attempted, prepare)
             .await;
         self.acquisition_at = None;
+        if let Err(err) = &result
+            && self.launch_error.is_none()
+        {
+            self.record_failure(
+                if self.root.is_some() {
+                    "custody"
+                } else {
+                    "preparation"
+                },
+                err,
+            );
+        }
         if result.is_err() && self.reservation.is_some() {
             // A recorded acquisition failure is a normal START outcome; a
             // failed reservation transition is fatal, not a peer disconnect.
@@ -431,15 +483,28 @@ impl Owner {
         let idle_at = idle_duration
             .map(|duration| now.checked_add(duration).ok_or_else(invalid))
             .transpose()?;
+        // Validate cwd separately. Never return argv, paths or OS message text.
+        if let Err(err) = check_cwd(&spec.cwd) {
+            self.record_failure("cwd", &err);
+            return Err(err);
+        }
+        #[cfg(target_os = "linux")]
+        if spec.containment == "group" {
+            crate::linux::prepare_group()?;
+        }
         // Store custody before any fallible query, response or await.
         *launch_attempted = true;
-        self.root = Some(launch(spec, stdio)?);
+        self.root = Some(launch(spec, stdio).inspect_err(|e| self.record_failure("launch", e))?);
+        self.containment_requested = Some(spec.containment.clone());
+        #[cfg(target_os = "linux")]
+        if spec.containment == "group" {
+            self.root.as_mut().unwrap().pin_group()?;
+        }
         self.deadline = deadline;
         self.idle_duration = idle_duration;
         self.idle_at = idle_at;
         self.cancel_plan = spec.cancel_plan.clone();
         self.started = Some((Instant::now(), wall_ms()));
-        self.containment_requested = Some(spec.containment.clone());
         self.retention_ms = spec.retention_ms;
         self.pipes = Some(pipes);
         self.pid = Some(self.root.as_ref().unwrap().pid()?);
@@ -550,9 +615,8 @@ impl Owner {
             .map_or(CLEANUP_LIMIT, |g| g.remaining_force(now));
         let mut cleanup = Cleanup::new(now, budget);
         let root = self.root.as_ref().unwrap();
-        // Never use a numeric group after reaping its leader. A Job retains
-        // its native identity even after the root exits. One force attempt.
-        if (self.status.is_none() || cfg!(windows))
+        // Jobs and pidfd-bound groups retain identity across leader exit.
+        if (self.status.is_none() || self.scope() != "root")
             && !matches!(root.population(), Ok(Population::Empty))
             && root.terminate().is_err()
         {
@@ -588,12 +652,12 @@ impl Owner {
     fn cleanup_value(&self) -> Value {
         match self.cleanup_state() {
             CleanupState::Pending => Value::Null,
-            CleanupState::Confirmed => json!(["confirmed", actual()]),
+            CleanupState::Confirmed => json!(["confirmed", self.scope()]),
             CleanupState::ObservationFailed => {
-                json!(["unconfirmed", "observation_failed", {"scope":actual(), "reason":"native_observation_or_force_failed"}])
+                json!(["unconfirmed", "observation_failed", {"scope":self.scope(), "reason":"native_observation_or_force_failed"}])
             }
             CleanupState::TimedOut => {
-                json!(["unconfirmed", "cleanup_timeout", {"scope":actual(), "reason":"cleanup_budget_elapsed"}])
+                json!(["unconfirmed", "cleanup_timeout", {"scope":self.scope(), "reason":"cleanup_budget_elapsed"}])
             }
         }
     }
@@ -621,7 +685,7 @@ impl Owner {
             "root_exit":exit_value(status),"termination_reason":self.stop_reason.unwrap_or("natural"),
             "started_at_wall_ms":started,"finished_at_wall_ms":finished,"elapsed_ms":elapsed,
             "stream_summaries":pipes.streams(),"output_complete":pipes.output_complete(),
-            "containment_requested":self.containment_requested,"containment_actual":actual(),
+            "containment_requested":self.containment_requested,"containment_actual":self.scope(),
             "cleanup":self.cleanup_value(),"final_event_seq":self.sequence}));
         if self.cleanup_state() == CleanupState::Confirmed {
             self.expires = Some(Instant::now() + Duration::from_millis(self.retention_ms));
@@ -629,6 +693,7 @@ impl Owner {
     }
     fn profile_capabilities(&self) -> Value {
         let mut value = capabilities();
+        value["containment_actual"] = json!(self.containment_requested);
         if self.reservation.is_some() {
             // Private engineering profile; public probe remains direct-only.
             value["transport"] = json!(if cfg!(windows) {
@@ -664,7 +729,7 @@ impl Owner {
             .as_ref()
             .map_or((0, 0, true), Pipes::input_status);
         json!({"namespace_id":self.ids[0],"session_id":self.ids[1],"incarnation":self.ids[2],"phase":phase,
-            "pid":self.pid,"containment_actual":self.pid.map(|_| actual()),"root_exit":self.status.map(exit_value),"final":self.final_result,
+            "pid":self.pid,"containment_actual":self.pid.map(|_| self.scope()),"root_exit":self.status.map(exit_value),"final":self.final_result,
             "startup_operation":self.intent.as_ref().map(|(op,_)|op),"startup_failure":self.failure.map(|(code,_)|code),
             "cleanup":self.cleanup_value(),
             "accepted_input":accepted.to_string(),"written_input":written.to_string(),"stdin_closed":closed,"event_seq":self.sequence,
@@ -698,6 +763,13 @@ fn exit_value(status: ExitStatus) -> Value {
 }
 fn start_reply(owner: &Owner, f: &Frame) -> io::Result<Bytes> {
     match owner.failure {
+        Some((code, reason)) if owner.launch_error.is_some() => packet(
+            REPLY,
+            f.request,
+            f.epoch,
+            json!({"status":"error","error":{"code":code,"stage":"start","retry":"never",
+                "detail":{"reason":reason,"launch":owner.launch_error}}}),
+        ),
         Some((code, detail)) => f.reply_error(code, "start", detail),
         None => reply(f, owner.snapshot()),
     }
@@ -1070,6 +1142,22 @@ fn dispatch<I, O>(
         },
         SNAPSHOT => packet(SNAPSHOT_REPLY, f.request, owner.epoch, owner.snapshot())?,
         PING => packet(PONG, f.request, owner.epoch, f.value()?.clone())?,
+        INTERRUPT => {
+            if f.value()? != &json!({"scope":"containment"}) {
+                f.reply_error("invalid_spec", "interrupt", "scope")?
+            } else if cfg!(windows) {
+                f.reply_error("unsupported_capability", "interrupt", "no_console")?
+            } else if owner.cleanup.is_some() || owner.grace.is_some() || owner.status.is_some() {
+                f.reply_error("not_found", "interrupt", "not_running")?
+            } else if let Some(root) = &owner.root {
+                match root.grace_signal("interrupt") {
+                    Ok(()) => reply(f, json!({"sent":true}))?,
+                    Err(_) => f.reply_error("signal_failed", "interrupt", "signal_refused")?,
+                }
+            } else {
+                f.reply_error("not_found", "interrupt", "not_started")?
+            }
+        }
         CANCEL | KILL => {
             if !cancel_frame(f) {
                 f.reply_error("invalid_spec", "control", "state_request")?

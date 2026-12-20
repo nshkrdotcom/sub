@@ -112,7 +112,7 @@ impl Cleanup {
         };
         self.next = match self.state {
             CleanupState::Confirmed => None,
-            CleanupState::Pending if cfg!(windows) => {
+            CleanupState::Pending if cfg!(windows) || root_observed => {
                 Some((now + Duration::from_millis(25)).min(self.deadline))
             }
             CleanupState::Pending => Some(self.deadline),

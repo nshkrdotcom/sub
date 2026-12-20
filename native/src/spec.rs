@@ -103,7 +103,7 @@ impl Spec {
             || !text(&self.executable)
             || self.args.len() > 4096
             || self.args.iter().any(|s| !text(s))
-            || !matches!(self.containment.as_str(), "root" | "strong")
+            || !matches!(self.containment.as_str(), "root" | "group" | "strong")
             || !matches!(self.stdin.as_str(), "pipe" | "closed")
             || !matches!(self.stdout.as_str(), "capture" | "discard")
             || !matches!(self.stderr.as_str(), "capture" | "discard" | "merge")

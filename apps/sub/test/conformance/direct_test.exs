@@ -55,9 +55,161 @@ defmodule Sub.DirectTest do
       assert {:error, %Error{code: :invalid_spec}} = Sub.capabilities(opts)
     end
 
-    for opts <- [[io: :terminal], [lifetime: :recover], [containment: :group]] do
+    for opts <- [[io: :terminal], [lifetime: :recover], [containment: :unknown]] do
       {:error, %Error{code: :invalid_spec}} = Sub.spawn(fixture, ["hold", marker], opts)
       refute File.exists?(marker)
+    end
+  end
+
+  @tag :tmp_dir
+  test "launch failure identifies the failed step without exposing paths", %{
+    fixture: fixture,
+    dir: dir
+  } do
+    missing = Path.join(dir, "missing.exe")
+    bad = Path.join(dir, "file")
+    File.write!(bad, "not an executable")
+
+    cases = [
+      {missing, dir, "launch", "not_found"},
+      {fixture, missing, "cwd", "not_found"},
+      {fixture, bad, "cwd", "not_directory"}
+    ]
+
+    cases =
+      if @windows do
+        cases
+      else
+        # A directory always denies exec, even on Windows-mounted WSL paths.
+        File.chmod!(bad, 0o755)
+
+        [
+          {dir, dir, "launch", "permission_denied"},
+          {bad, dir, "launch", "invalid_executable"} | cases
+        ]
+      end
+
+    for {program, cwd, phase, cause} <- cases do
+      assert {:error,
+              %Error{
+                code: :spawn_failed,
+                stage: :start,
+                detail:
+                  %{
+                    "reason" => "no_root_acquired",
+                    "launch" => %{"phase" => ^phase, "cause" => ^cause}
+                  } = detail
+              }} = Sub.spawn(program, [], cwd: cwd)
+
+      refute inspect(detail) =~ dir
+    end
+  end
+
+  @tag :tmp_dir
+  test "owned group interrupt, forced cleanup and leader-first exit", %{
+    fixture: fixture,
+    dir: dir
+  } do
+    assert {:ok, caps} = Sub.capabilities()
+
+    if :group in caps.containment_available do
+      h =
+        spawn!(fixture, dir, "group-leader", "pair",
+          containment: :group,
+          cancel_plan: [terminate: 600, kill: 0]
+        )
+
+      try do
+        pair = [Path.join(dir, "pair"), Path.join(dir, "pair.child")]
+        await_markers(pair, "ready", now() + 5000)
+        assert :ok = Sub.interrupt(h)
+        await_markers(pair, "int", now() + 5000)
+
+        assert {:ok, %Status{phase: :running, control_request: :none, containment_actual: :group}} =
+                 Sub.status(h)
+
+        assert {:ok, _} = Sub.cancel(h)
+
+        assert {:ok,
+                %Result{
+                  cleanup: {:confirmed, :group},
+                  termination_reason: :cancelled,
+                  containment_requested: :group,
+                  containment_actual: :group
+                }} = Sub.wait(h)
+
+        for marker <- pair do
+          assert File.exists?(marker <> ".term")
+          refute_live(marker)
+        end
+      after
+        Sub.kill(h)
+      end
+
+      forget(h)
+
+      h = spawn!(fixture, dir, "descendant", "first", containment: :group)
+
+      assert {:ok,
+              %Result{
+                root_exit: @exit,
+                termination_reason: :natural,
+                cleanup: {:confirmed, :group},
+                output_complete?: true
+              }} = Sub.wait(h)
+
+      refute_live(Path.join(dir, "first.descendant"))
+      forget(h)
+
+      # Owner loss must stop the group without touching a sibling session.
+      survivor = spawn!(fixture, dir, "group-child", "sibling")
+
+      owner =
+        spawn_link(fn ->
+          receive do
+            :done -> :ok
+          end
+        end)
+
+      try do
+        owned = spawn!(fixture, dir, "group-leader", "owned", containment: :group, owner: owner)
+        paths = [Path.join(dir, "owned"), Path.join(dir, "owned.child")]
+        sibling = Path.join(dir, "sibling")
+        await_markers([sibling | paths], "ready", now() + 5000)
+        send(owner, :done)
+
+        assert {:ok, %Result{cleanup: {:confirmed, :group}, termination_reason: :owner_down}} =
+                 Sub.wait(owned)
+
+        Enum.each(paths, &refute_live/1)
+        forget(owned)
+        assert :ok = Sub.interrupt(survivor)
+        await_markers([sibling], "int", now() + 5000)
+      after
+        send(owner, :done)
+        Sub.kill(survivor)
+        assert {:ok, %Result{cleanup: {:confirmed, :root}}} = Sub.wait(survivor)
+        forget(survivor)
+      end
+    else
+      assert {:error, %Error{code: code}} =
+               Sub.spawn(fixture, ["exit", Path.join(dir, "unsupported")], containment: :group)
+
+      assert code == if(@windows, do: :invalid_spec, else: :unsupported_capability)
+      refute File.exists?(Path.join(dir, "unsupported"))
+    end
+  end
+
+  defp refute_live(marker) do
+    [pid, _] = File.read!(marker) |> String.split()
+    refute File.exists?("/proc/#{pid}")
+  end
+
+  defp await_markers(paths, suffix, deadline) do
+    unless Enum.all?(paths, &File.exists?(&1 <> "." <> suffix)) do
+      assert now() < deadline, "missing #{suffix} witness"
+      Process.sleep(10)
+      await_markers(paths, suffix, deadline)
     end
   end
 
@@ -249,6 +401,11 @@ defmodule Sub.DirectTest do
 
     data = :binary.copy(<<0, 255, 13, 10, 128, 65>>, 4096)
     op = :crypto.strong_rand_bytes(16)
+
+    if @windows do
+      assert {:error, %Error{code: :unsupported_capability, stage: :interrupt}} = Sub.interrupt(h)
+    end
+
     {:ok, monitor} = Sub.monitor(h)
 
     receive do

@@ -87,6 +87,10 @@ fn main() -> io::Result<()> {
     )?;
     out.flush()?;
     drop(out);
+    #[cfg(target_os = "linux")]
+    if matches!(mode.as_str(), "group-leader" | "group-child") {
+        return signal_witness(mode, marker);
+    }
     if mode == "linger" {
         // Finite independent witness: inherited output held after root exit.
         std::thread::sleep(Duration::from_secs(3));
@@ -423,5 +427,47 @@ fn transport(fault: &str) -> io::Result<()> {
     }
     // All fault peers are finite even if their test controller dies.
     std::thread::sleep(Duration::from_secs(3));
+    Ok(())
+}
+
+// Both members deliberately survive interrupt and terminate. Only force ends
+// the test early. Each witness publishes its own observations independently.
+#[cfg(target_os = "linux")]
+fn signal_witness(mode: &str, marker: &str) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static SEEN: AtomicU8 = AtomicU8::new(0);
+    extern "C" fn record(sig: libc::c_int) {
+        SEEN.fetch_or(if sig == libc::SIGINT { 1 } else { 2 }, Ordering::Relaxed);
+    }
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: process-lifetime handler performs only a lock-free atomic op.
+        if unsafe { libc::signal(sig, record as *const () as libc::sighandler_t) } == libc::SIG_ERR
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let mut child = if mode == "group-leader" {
+        Some(
+            std::process::Command::new(env::current_exe()?)
+                .args(["group-child", &format!("{marker}.child")])
+                .spawn()?,
+        )
+    } else {
+        None
+    };
+    std::fs::write(format!("{marker}.ready"), b"")?;
+    for _ in 0..1500 {
+        let seen = SEEN.swap(0, Ordering::Relaxed);
+        for (bit, name) in [(1, "int"), (2, "term")] {
+            if seen & bit != 0 {
+                std::fs::write(format!("{marker}.{name}"), b"")?;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(child) = &mut child {
+        child.kill()?;
+        child.wait()?;
+    }
     Ok(())
 }

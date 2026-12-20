@@ -2,7 +2,7 @@ defmodule Sub do
   @moduledoc """
   Binary-safe subprocess sessions with native process ownership.
 
-  Sessions are tied to the VM. Linux owns the root only; Windows owns a private Job.
+  Sessions are tied to the VM. Linux owns the root by default or an explicit process group. Windows owns a private Job.
   Handles identify sessions, not operating-system control
   capabilities. Read and acknowledge captured channels independently.
   """
@@ -43,7 +43,7 @@ defmodule Sub do
   @type session_id :: <<_::128>>
   @type op_id :: <<_::128>>
   @type lifetime :: :terminate_on_vm_exit
-  @type containment :: :root | :strong
+  @type containment :: :root | :group | :strong
   @type transport :: :port
   @type scope :: :containment
   @type cursor :: non_neg_integer()
@@ -179,6 +179,14 @@ defmodule Sub do
       )
     end
   end
+
+  @doc """
+  Send one SIGINT to the live Linux root or owned group without starting cancellation.
+  Success means signal submission only. Never automatically replay a lost reply.
+  Windows pipe sessions return :unsupported_capability.
+  """
+  @spec interrupt(handle(), keyword()) :: :ok | {:error, error()}
+  def interrupt(handle, opts \\ []), do: invoke(handle, {:control, :interrupt, opts}, opts)
 
   @doc "Request forceful termination of the owned scope. Observe control_request and cleanup via status; no operation ID."
   @spec kill(handle(), keyword()) :: outcome(map())

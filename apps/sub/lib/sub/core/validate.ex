@@ -30,7 +30,7 @@ defmodule Sub.Core.Validate do
          {:ok, containment} <-
            choice(
              Keyword.get(opts, :containment, if(ctx.windows, do: :strong, else: :root)),
-             [if(ctx.windows, do: :strong, else: :root)]
+             if(ctx.windows, do: [:strong], else: [:root, :group])
            ),
          {:ok, owner_death} <-
            choice(
@@ -181,7 +181,7 @@ defmodule Sub.Core.Validate do
     with {:ok, opts} <- request_options(opts, [:timeout]), do: {:ok, {:close_stdin, opts}}
   end
 
-  def operation({:control, kind, opts}) when kind in [:kill, :cancel] do
+  def operation({:control, kind, opts}) when kind in [:kill, :cancel, :interrupt] do
     with {:ok, opts} <- request_options(opts, [:scope, :timeout]),
          do: {:ok, {:control, kind, opts}}
   end
