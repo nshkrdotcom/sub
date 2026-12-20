@@ -398,10 +398,7 @@ impl Owner {
             anchor.operation == start.op_id.as_str()
                 && anchor.digest == start.spec_digest.as_str()
                 && anchor.bytes == start.spec.output_bytes
-                && start.spec.overflow == "block"
-                && start.spec.deadline_ms.is_some_and(|ms| ms <= 86_400_000)
-                && start.spec.retention_ms <= 60_000
-                && start.spec.required_capabilities.is_empty()
+                && start.spec.independent_policy()
                 && supported(&start.spec)
         })
     }

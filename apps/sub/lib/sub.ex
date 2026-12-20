@@ -2,7 +2,7 @@ defmodule Sub do
   @moduledoc """
   Binary-safe subprocess sessions with native process ownership.
 
-  Sessions are tied to the VM. Linux owns the root by default or an explicit process group. Windows owns a private Job.
+  Direct sessions are tied to the VM. See Sub.Independent for resident custody. Linux owns the root by default or an explicit process group. Windows owns a private Job.
   Handles identify sessions, not operating-system control
   capabilities. Read and acknowledge captured channels independently.
   """
@@ -12,6 +12,8 @@ defmodule Sub do
     type: :strict,
     deps: [Sub.NativeCommand],
     exports: [
+      Independent,
+      Contract.RecoveryAnchor,
       Contract.Handle,
       Contract.SpawnSpec,
       Contract.Capabilities,
@@ -51,11 +53,21 @@ defmodule Sub do
   @doc "Probe the installed native executable and its capabilities."
   @spec capabilities(keyword()) :: outcome(Capabilities.t())
   def capabilities(opts \\ []), do: Runtime.capabilities(opts)
+
+  @doc """
+  Run one Direct command. Supply :timeout, :max_input_bytes and :max_output_bytes.
+  Optional binary :input is followed by EOF. Both captured channels share the
+  return cap. Nonzero exit is a result. No partial bytes are returned on error.
+  """
+  @spec run(binary(), [binary()], keyword()) ::
+          outcome(%{result: Result.t(), stdout: binary(), stderr: binary()})
+  defdelegate run(executable, args, opts), to: Runtime
+
   @doc "Launch an executable with an argument vector, without an implicit shell."
   @spec spawn(binary(), [binary()], keyword()) :: outcome(handle())
   def spawn(executable, args, opts \\ []), do: Runtime.spawn(executable, args, opts)
 
-  @doc "Resolve a direct session identity in this VM. Private independent sessions are not discoverable by bare ID."
+  @doc "Resolve a direct session identity in this VM. Independent sessions are not discoverable by bare ID."
   @spec lookup(session_id()) :: outcome(handle())
   def lookup(id), do: Runtime.lookup(id)
   @doc "Observe native lifecycle, stream cursors and attachment."

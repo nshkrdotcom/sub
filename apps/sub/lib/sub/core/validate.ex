@@ -4,6 +4,23 @@ defmodule Sub.Core.Validate do
 
   @common_options ~w(session_id cwd env env_mode launcher stdin stdout stderr containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output required_capabilities)a
   @direct_options @common_options ++ ~w(owner owner_death transport timeout)a
+  @run_keys ~w(cwd env env_mode launcher containment)a
+  def run_options(opts) do
+    with true <- Keyword.keyword?(opts),
+         keys = Keyword.keys(opts),
+         true <- Enum.uniq(keys) == keys,
+         [] <- keys -- (@run_keys ++ [:input, :timeout, :max_input_bytes, :max_output_bytes]),
+         limit when limit in 0..67_108_864 <- opts[:max_input_bytes],
+         cap when cap in 0..67_108_864 <- opts[:max_output_bytes],
+         timeout when timeout in 1..60_000 <- opts[:timeout],
+         bytes when is_binary(bytes) and byte_size(bytes) <= limit <-
+           Keyword.get(opts, :input, <<>>) do
+      {:ok, Keyword.take(opts, @run_keys), compact(bytes), cap, timeout}
+    else
+      _ -> {:error, Error.new(:invalid_spec, :validation)}
+    end
+  end
+
   def validate(executable, args, opts, ctx) do
     lifetime = Map.get(ctx, :lifetime, :terminate_on_vm_exit)
     keys = if lifetime == :independent, do: @common_options, else: @direct_options
@@ -47,7 +64,7 @@ defmodule Sub.Core.Validate do
          {:ok, drain} <- duration(Keyword.get(opts, :drain_timeout_ms, 5000), 60_000),
          {:ok, plan} <-
            cancel_plan(Keyword.get(opts, :cancel_plan, interrupt: 2000, terminate: 5000, kill: 0)),
-         {:ok, output} <- output(Keyword.get(opts, :output, %{})),
+         {:ok, output} <- output(Keyword.get(opts, :output, %{}), io),
          true <-
            is_nil(Keyword.get(opts, :session_id)) or
              match?(<<_::128>>, Keyword.get(opts, :session_id)),
@@ -55,7 +72,7 @@ defmodule Sub.Core.Validate do
            is_pid(Keyword.get(opts, :owner, owner)) or
              is_nil(Keyword.get(opts, :owner, owner)),
          {:ok, required} <- required_capabilities(Keyword.get(opts, :required_capabilities, [])),
-         true <- independent_policy?(lifetime, opts, deadline, output, required) do
+         true <- independent_policy?(lifetime, opts, deadline, output, io, required) do
       native =
         Map.merge(io, %{
           executable: executable,
@@ -89,14 +106,23 @@ defmodule Sub.Core.Validate do
     end
   end
 
-  defp independent_policy?(:terminate_on_vm_exit, _, _, _, _), do: true
+  defp independent_policy?(:terminate_on_vm_exit, _, _, _, _, _), do: true
 
-  defp independent_policy?(:independent, opts, deadline, output, required) do
-    is_integer(deadline) and deadline <= 86_400_000 and required == [] and
+  defp independent_policy?(:independent, opts, deadline, output, io, required) do
+    layout =
+      case {io.stdout, io.stderr, output.overflow} do
+        {:discard, :discard, :block} -> true
+        {:discard, :capture, :drop_oldest} -> true
+        {_, _, :block} -> is_integer(deadline)
+        _ -> false
+      end
+
+    layout and Keyword.has_key?(opts, :deadline_ms) and
+      (is_nil(deadline) or deadline <= 86_400_000) and required == [] and
       match?(<<_::128>>, Keyword.get(opts, :session_id)) and
       Keyword.has_key?(opts, :drain_timeout_ms) and
-      match?(%{bytes: _, overflow: :block, retention_ms: _}, Keyword.get(opts, :output)) and
-      output.overflow == :block and output.retention_ms <= 60_000
+      match?(%{bytes: _, overflow: _, retention_ms: _}, Keyword.get(opts, :output)) and
+      output.retention_ms <= 60_000
   end
 
   # Leave space for the START envelope. Count raw strings before encoding,
@@ -374,20 +400,27 @@ defmodule Sub.Core.Validate do
   def capacity(_),
     do: {:error, Error.new(:invalid_spec, :validation, :never, %{field: :namespace_capacity})}
 
-  defp output(m) when is_map(m) do
+  defp output(m, io) when is_map(m) do
+    discard = io.stdout == :discard and io.stderr == :discard
     bytes = Map.get(m, :bytes, @reservation)
     overflow = Map.get(m, :overflow, :terminate)
     retention_ms = Map.get(m, :retention_ms, 86_400_000)
 
     if Enum.all?(Map.keys(m), &(&1 in [:bytes, :overflow, :retention_ms])) and
-         is_integer(bytes) and bytes in 1..@reservation and
+         is_integer(bytes) and bytes in 0..@reservation and (bytes > 0 or discard) and
          overflow in [:terminate, :block, :drop_oldest] and
          is_integer(retention_ms) and retention_ms in 1..2_592_000_000,
-       do: {:ok, %{bytes: bytes, overflow: overflow, retention_ms: retention_ms}},
+       do:
+         {:ok,
+          %{
+            bytes: if(discard, do: 0, else: bytes),
+            overflow: overflow,
+            retention_ms: retention_ms
+          }},
        else: :error
   end
 
-  defp output(_), do: :error
+  defp output(_, _), do: :error
 
   defp required_capabilities(entries) when is_list(entries) and length(entries) <= 32 do
     Enum.reduce_while(entries, {:ok, []}, fn

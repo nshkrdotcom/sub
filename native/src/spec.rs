@@ -47,6 +47,8 @@ pub struct Spec {
     pub(crate) stdin: Stdin,
     pub(crate) stdout: Stdout,
     pub(crate) stderr: Route,
+    // A missing deadline must never silently authorize indefinite custody.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub deadline_ms: Option<u64>,
     pub idle_timeout_ms: Option<u64>,
     pub drain_timeout_ms: u64,
@@ -127,6 +129,18 @@ impl Spec {
         }
     }
 
+    pub(crate) fn independent_policy(&self) -> bool {
+        self.deadline_ms.is_none_or(|ms| ms <= 86_400_000)
+            && self.retention_ms <= 60_000
+            && self.required_capabilities.is_empty()
+            && match (self.stdout, self.stderr, self.overflow.as_str()) {
+                (Stdout::Discard, Route::Discard, "block")
+                | (Stdout::Discard, Route::Capture, "drop_oldest") => true,
+                (_, _, "block") => self.deadline_ms.is_some(),
+                _ => false,
+            }
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         let text = |s: &str| !s.contains('\0');
         if !Path::new(&self.cwd).is_absolute() || !text(&self.cwd) {
@@ -161,7 +175,8 @@ impl Spec {
                 self.overflow.as_str(),
                 "terminate" | "drop_oldest" | "block"
             )
-            || self.output_bytes == 0
+            || (self.output_bytes == 0)
+                != (self.stdout == Stdout::Discard && self.stderr == Route::Discard)
             || self.output_bytes > 64 * 1024 * 1024
             || !(1..=MAX_RETENTION_MS).contains(&self.retention_ms)
             || self.drain_timeout_ms == 0

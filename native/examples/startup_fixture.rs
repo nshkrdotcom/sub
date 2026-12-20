@@ -30,6 +30,50 @@ fn main() -> io::Result<()> {
                 Duration::from_millis(timeout),
             );
         }
+        [mode] if mode == "run-duplex" => {
+            let mut data = vec![0; 65537];
+            io::stdin().read_exact(&mut data)?;
+            io::stderr().write_all(&vec![0xab; 300_000])?;
+            io::stdin().read_to_end(&mut data)?;
+            io::stdout().write_all(&data)?;
+            io::stdout().flush()?;
+            std::process::exit(7);
+        }
+        [mode, ready, gate] if mode == "run-gate" => {
+            std::fs::write(ready, b"ready")?;
+            marker::wait(std::path::Path::new(gate), 1, Duration::from_secs(35))?;
+            io::stdout().write_all(b"x")?;
+            io::stdout().flush()?;
+            return marker::wait(
+                std::path::Path::new(&format!("{gate}.finish")),
+                1,
+                Duration::from_secs(35),
+            );
+        }
+        [mode] if mode == "run-wait" => loop {
+            std::thread::park();
+        },
+        [mode] if mode == "run-eof" => {
+            let mut byte = [0];
+            if io::stdin().read(&mut byte)? != 0 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            return Ok(());
+        }
+        [mode, gate, ready] if mode == "detached-diagnostics" => {
+            marker::wait(std::path::Path::new(gate), 1, Duration::from_secs(35))?;
+            for i in 0..16 {
+                io::stderr().write_all(&[i; 65_536])?;
+            }
+            io::stderr().flush()?;
+            std::fs::write(ready, b"ready")?;
+            // Bound the fixture even if a test fails before reclaim.
+            return marker::wait(
+                std::path::Path::new(&format!("{gate}.finish")),
+                1,
+                Duration::from_secs(35),
+            );
+        }
         [mode] if mode == "noop" => return Ok(()),
         [mode, left, right, flag] if mode == "same-object" && flag == "--await-receipt" => {
             let same = same_object(left, right)?;

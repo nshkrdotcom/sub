@@ -739,6 +739,14 @@ fn bootstrap_retirement_fences_full_generation() -> io::Result<()> {
         ReserveRefusal::from_error(&denied),
         Some(ReserveRefusal::RecordLimit)
     );
+    let snapshot = management::execute(&f.namespace, &["list".into()])?;
+    let rows = snapshot["body"]["ok"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), MAX_RECORDS);
+    assert!(
+        rows.windows(2)
+            .all(|r| r[0]["session"].as_str() < r[1]["session"].as_str())
+    );
+    assert_eq!(capacity, f.namespace.capacity()?);
     let previous = f.anchor.ids[2].clone();
     let current = f.namespace.retire(&previous)?;
     assert_eq!(current, next_generation(&previous)?);
@@ -1051,6 +1059,15 @@ fn foundation_turnover_process_interruption() -> io::Result<()> {
             "{point}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let pending = f.namespace.root.join("generation.next");
+        let existed = pending.exists();
+        let inventory =
+            management::execute(&f.namespace, &["inspect".into(), f.anchor.ids[1].clone()])?;
+        assert_eq!(
+            inventory["body"]["ok"]["rows"][0]["incarnation"],
+            f.anchor.ids[2]
+        );
+        assert_eq!(pending.exists(), existed);
         f.assert_state("sealed", true)?;
         assert!(f.namespace.reserve(&f.anchor, &[0; 32], &[1; 32]).is_err());
     }
@@ -1064,5 +1081,45 @@ fn foundation_turnover_process_interruption() -> io::Result<()> {
         (1, 1, 1, f.anchor.bytes)
     );
     assert!(owner.settled()?);
+    Ok(())
+}
+
+#[test]
+fn operator_recovery_fences_claim_and_resumes_only_published_maintenance() -> io::Result<()> {
+    isolated_namespace!();
+    let mut f = fixture()?;
+    f.anchor.bytes = 0;
+    let ns = &f.namespace;
+    let audit = f.root.join("audit");
+    platform::create_directory(&audit)?;
+    ns.reserve(&f.anchor, &[1; 32], &[2; 32])?;
+    let args = [
+        "reclaim".into(),
+        f.anchor.ids[1].clone(),
+        f.anchor.ids[2].clone(),
+        audit.to_str().unwrap().into(),
+        "ef".repeat(16),
+        "lost database".into(),
+    ];
+    let before = ns.capacity()?;
+    assert_eq!((before.bytes, before.resident), (0, 1));
+    let receipt = management::execute(ns, &args)?;
+    assert_eq!(receipt["body"]["ok"]["disposition"], "never_started");
+    assert!(ns.claim(&f.anchor, &[1; 32]).is_err());
+    let pending = audit.join("pending");
+    open_file(&pending, false, true, true)?.write_all(b"{")?;
+    assert_eq!(management::execute(ns, &args)?, receipt);
+    assert!(!pending.exists());
+    let after = ns.capacity()?;
+    assert_eq!((after.resident, after.records), (0, 1));
+    let generation = {
+        let _guard = ns.guard()?;
+        let old = ns.generation_state(false)?;
+        ns.publish_inventory(&old, after, true)?
+    };
+    assert!(ns.retire(&generation.incarnation).is_err());
+    let report = management::execute(ns, &["resume".into(), generation.incarnation.clone()])?;
+    assert_eq!(report["body"]["ok"]["generation"], generation.incarnation);
+    assert_eq!(ns.capacity()?, Capacity::default());
     Ok(())
 }

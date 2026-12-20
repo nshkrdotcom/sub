@@ -9,7 +9,8 @@ defmodule Sub.Transport.Independent do
   def generation(path, <<_::128>> = namespace) do
     ns = hex(namespace)
 
-    with {:ok, %{path: exe, sha256: digest}} <- Artifacts.for_namespace(namespace),
+    with {:ok, %{path: exe, sha256: digest, binding: %{path: ^path}}} <-
+           Artifacts.for_namespace(namespace, :current),
          {:ok, raw} <-
            NativeCommand.run(exe, ["independent-generation", path, ns], 30_000, max_bytes: 1024),
          {:ok, receipt} <- JSON.decode(raw) do
@@ -50,7 +51,8 @@ defmodule Sub.Transport.Independent do
     with true <- Path.type(path) == :absolute,
          ns = Path.basename(path),
          {:ok, <<_::128>> = namespace} <- Base.decode16(ns, case: :lower),
-         {:ok, %{path: exe, sha256: digest}} <- Artifacts.for_namespace(namespace),
+         {:ok, %{path: exe, sha256: digest, binding: %{path: ^path}}} <-
+           Artifacts.for_namespace(namespace),
          {:ok, raw} <-
            NativeCommand.run(exe, ["independent-retire", path, ns, inc], 30_000, max_bytes: 1024),
          {:ok, receipt} <- JSON.decode(raw) do
@@ -104,9 +106,10 @@ defmodule Sub.Transport.Independent do
 
   def retire(_, _), do: {:error, Error.new(:invalid_spec, :validation)}
 
-  defp bound_artifact(anchor) do
-    with {:ok, %{path: path, sha256: digest}} <- Artifacts.for_namespace(anchor.handle.namespace) do
-      if digest == anchor.artifact do
+  defp bound_artifact(anchor, access) do
+    with {:ok, %{path: path, sha256: digest, binding: binding}} <-
+           Artifacts.for_namespace(anchor.handle.namespace, access) do
+      if digest == anchor.artifact and binding.path == anchor.path do
         {:ok, path}
       else
         {:error,
@@ -124,7 +127,7 @@ defmodule Sub.Transport.Independent do
     deadline = now() + timeout
 
     with true <- RecoveryAnchor.valid?(anchor),
-         {:ok, path} <- bound_artifact(anchor),
+         {:ok, path} <- bound_artifact(anchor, :current),
          [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"],
          {:ok, record} <-
            command(
@@ -162,7 +165,7 @@ defmodule Sub.Transport.Independent do
     deadline = now() + timeout
 
     with true <- RecoveryAnchor.valid?(anchor),
-         {:ok, path} <- bound_artifact(anchor),
+         {:ok, path} <- bound_artifact(anchor, if(takeover, do: :recover, else: :current)),
          [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"],
          {:ok, record} <-
            command(

@@ -1334,3 +1334,24 @@ fn state_request_cancel_lost_reply_force_is_monotonic() -> io::Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn independent_layout_and_deadline_are_bound_before_acquisition() -> io::Result<()> {
+    let mut v = spec("hold", None)?;
+    let policy = |v: &Value| -> io::Result<bool> {
+        let start = Start::parse(&start(1, 1, v, START_OP)?)?;
+        Ok(start.spec.independent_policy())
+    };
+    assert!(!policy(&v)?);
+    v["stdout"] = json!("discard");
+    v["overflow"] = json!("drop_oldest");
+    assert!(policy(&v)?);
+    v["output_bytes"] = json!(0);
+    assert!(policy(&v).is_err());
+    v["stderr"] = json!("discard");
+    v["overflow"] = json!("block");
+    assert!(policy(&v)?);
+    v.as_object_mut().unwrap().remove("deadline_ms");
+    assert!(policy(&v).is_err());
+    Ok(())
+}

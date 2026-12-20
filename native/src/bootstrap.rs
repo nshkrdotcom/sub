@@ -19,6 +19,8 @@ mod platform;
 #[path = "bootstrap/windows.rs"]
 mod platform;
 
+mod management;
+
 const GENERATION_SCHEMA: u32 = 1;
 const RECORD_SCHEMA: u32 = 1;
 const MAX_RECORDS: usize = 256;
@@ -129,7 +131,7 @@ impl Anchor {
             || !fixed_hex(&self.operation, 16)
             || !fixed_hex(&self.digest, 32)
             || !fixed_hex(&self.artifact, 32)
-            || !(1..=64 * 1024 * 1024).contains(&self.bytes)
+            || self.bytes > 64 * 1024 * 1024
             || !(100..=30_000).contains(&self.claim_ms)
         {
             return Err(invalid("invalid independent anchor"));
@@ -475,6 +477,11 @@ impl Namespace {
     // private pending file, after validating the authoritative fence (or an
     // otherwise empty, never-issued namespace).
     fn generation_state(&self, initialize: bool) -> io::Result<Generation> {
+        let state = self.read_generation(initialize)?;
+        self.remove_pending_generation(&self.root.join("generation.next"))?;
+        Ok(state)
+    }
+    fn read_generation(&self, initialize: bool) -> io::Result<Generation> {
         let path = self.root.join("generation");
         let pending = self.root.join("generation.next");
         let state = match open_file(&path, false, false, false) {
@@ -518,7 +525,6 @@ impl Namespace {
             }
             Err(e) => return Err(e),
         };
-        self.remove_pending_generation(&pending)?;
         Ok(state)
     }
     fn remove_pending_generation(&self, path: &Path) -> io::Result<()> {
@@ -1308,6 +1314,7 @@ pub fn command(args: &[String]) -> io::Result<()> {
                     | "independent-inspect"
                     | "independent-resolve"
                     | "independent-generation"
+                    | "independent-manage"
                     | "independent-retire"
             )
         })
@@ -1315,6 +1322,12 @@ pub fn command(args: &[String]) -> io::Result<()> {
         return Err(invalid("unsupported receipt mode"));
     }
     match args {
+        [mode, path, ns, action @ ..] if mode == "independent-manage" => {
+            let namespace =
+                Namespace::open(Path::new(path), ns, &artifact(&std::env::current_exe()?)?)?;
+            let report = management::execute(&namespace, action)?;
+            receipt(&report, await_receipt)
+        }
         [mode, path, ns] if mode == "independent-generation" => {
             let namespace =
                 Namespace::open(Path::new(path), ns, &artifact(&std::env::current_exe()?)?)?;

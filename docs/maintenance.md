@@ -18,12 +18,12 @@ roots launch detached from the console, with the same explicit standard handles
 and private Job. This prevents implicit allocation of a console at launch; it
 does not prohibit an application from creating its own windows or consoles.
 
-Private independent execution is an engineering profile. The launcher waits
+Independent execution requires a provisioned installation. The launcher waits
 on a private pipe for endpoint publication, then verifies the original child,
 record, lifetime lock and OS identity. Loss of the launcher leaves the owner
 independent. Sealing START records the selected containment before acquisition.
 The public attach and detach operations change local owner monitoring, not the
-native attachment epoch or VM lifetime. No public independent selection, durable
+native attachment epoch or VM lifetime. No durable
 storage, remote transport, terminal, privileged launch or strong Linux descendant
 custody is offered. A root exit is not proof of descendant cleanup or output EOF.
 
@@ -40,8 +40,7 @@ The C5 reference capacity runs used two VMs, 96 ordinary and 16 simultaneous
 saturated workloads per profile per host. They are descriptive measurements,
 not deployment sizing promises or a latency SLO. Retain direct as the default:
 it avoids the separate native authority and attachment overhead where the
-controller VM owns the workload. Private independent use requires explicit
-engineering qualification and a separate exposure decision.
+controller VM owns the workload. Use Independent only with a configured private namespace and verified helper.
 
 ## Build and qualification
 
@@ -107,7 +106,7 @@ Linux uses mode 0700 under /tmp to bound socket paths. Windows uses an
 inheritable user/SYSTEM DACL on a local drive. Setup failures fail the test.
 A failed suite preserves its private directories for custody investigation.
 Never upload those directories or point tests at operator session data.
-The independent profile remains private.
+Independent custody is local to one host.
 
 Native placement and ExUnit conformance enforce `SUB_TEST_PLACEMENT_POLICY`.
 The default `require-independent` requires an execution host that allows
@@ -130,36 +129,61 @@ namespace contents.
 
 ## Custody and failure boundaries
 
-Direct owners and private independent owners retain native process authority.
+Direct and Independent owners retain native process authority.
 A bridge or controller cannot launch a replacement workload during attachment.
 The BEAM actor handles correlation, local ownership and bounded request slots.
 An accepted request is not proof that its side effect completed. A missing
 receipt is not permission to resend START or invent a write offset, or release
 uncertain custody. The state-request reconciliation contract below is distinct.
 
-Native independent execution retains stream data in bounded local RAM; local
-bootstrap metadata is not durable session storage. It has finite preparation,
-workload and final retention limits; an exact anchor identifies the original
-owner and operation. The default writer is the installed helper. A trusted
-deployment can bind one other build of the same package and protocol to a
-list of 16-byte namespace IDs before application startup.
+Independent execution retains streams in bounded RAM. Use at most 256
+trusted namespace bindings with unique IDs and canonical private paths.
+Provision an empty private directory named by the lowercase hex ID and a
+separate private audit directory for operator recovery. Linux requires
+owner-only 0700 directories. Windows requires private ACLs on a local fixed
+drive. Never take these paths from a workload.
 
 ```elixir
-config :sub, :independent_build,
-  %{namespaces: [namespace_id], priv: absolute_private_installation,
-    sha256: verified_digest, protocol: {1, 0}, generation: 1, record: 1}
+config :sub, :independent_namespaces, [
+  %{id: namespace_id, path: namespace_path, priv: application_priv,
+    package_version: "0.1.0", sha256: verified_helper_digest,
+    mode: :current, audit_dir: private_audit_directory}
+]
 ```
 
-Pin the digest of the verified bytes at installation. Verify signing there
-on signed Windows builds. At selection the controller checks the digest,
-bounded regular files, target, package, protocol, provenance and manifest.
-The anchor never supplies an executable path. Selection covers planning,
-preparation, bridge, recovery and retirement. Direct execution uses the
-application installation. A different anchor digest returns `build_mismatch`
-at `recover` before invocation. No fallback, import or downgrade is supported.
-Keep the writer while owners, retention or debt exist. Drain, explicitly retire
-and provision a separate empty namespace for a different writer. A deployment
-rollback requires the same contract and exact writer. Never replay START.
+Current bindings use the bundled installation. Verify and pin the digest at
+deployment. A changed helper needs a fresh namespace for new work. Mark the
+original binding `:retained` and keep the original installation, manifest and
+package version available for inspection, takeover, control and retirement.
+Never mix writers or start new work through that binding. Account for each
+namespace separately. Direct always uses the bundled installation.
+
+Use `Sub.Independent.list/1`, `inspect/2` and `admission/1` for read-only
+observations. The generation is the current admission fence. Survivor rows
+keep their original incarnation. An observation cannot authorize control.
+`resume_maintenance/2` finishes only a published deletion list and works
+on retained installations. Full retirement requires positive quiescence.
+
+### Operator recovery after loss of application data
+
+Use `Sub.Independent.reclaim(namespace_id, session_id, incarnation, operation_id: id, reason: reason)`
+only as the trusted local principal. Use a fresh 16-byte ID per action and a
+non-sensitive reason of 1-256 UTF-8 bytes. The audit store serializes operators
+across processes. Flush and atomic publication of intent precede takeover.
+Retries must pass the same target, reason and ID. A missing receipt requires
+reconciliation. No PID-only cleanup or manual deletion of debt.
+
+A confirmed terminal receipt reports charges at observation time. Final
+retention may hold resident credit for 60 seconds, longer than a 30-second
+maintenance request. Read admission again for current capacity. Tombstones
+occupy record slots until turnover or retirement.
+
+Budget 1,024 entries of 4 KiB each plus a 4 KiB staging file and the lock.
+Completed receipts are eligible for pruning after 24 hours. After expiry
+reassess the target before acting. Pending intents never expire automatically.
+An unavailable or full audit store blocks new operator mutations. Recover the
+store before retrying. Never delete an intent to free a slot. Guarantees cover
+process interruption. Power loss and filesystem rollback are outside scope.
 
 Native admission and BEAM-local admission are
 separate. A VM has at most 64 independent local actor/worker records, not 64
@@ -207,22 +231,22 @@ as independently accepted without the independent review.
 The namespace generation file and each session record use schema 1.
 Readers reject any other schema. Provision one stable private namespace
 directory on the local filesystem. Keep the directory, generation fence and
-admission lock in place while any issued anchor can exist. The private `plan_independent/6`
-operation takes path, executable, arguments, options, operation ID and claim
-budget. It obtains the current verified helper's native generation and uses
+admission lock in place while any issued anchor can exist. The public Sub.Independent.plan/4
+operation takes namespace ID, executable, arguments and options.
+It obtains the current verified helper's native generation and uses
 that 128-bit value as the private handle's incarnation. It may initialize an
 empty never-issued namespace but does not reserve or START a workload. The
 caller must persist the complete returned anchor before preparing. A plan is
 admissible only during that generation; a session ID can be reserved at most
 once in it. Public direct handles and selection are unchanged.
 
-Private planning accepts only the workload specification, not a local owner,
+Independent planning accepts only the workload specification, not a local owner,
 owner-death policy, transport selection or request timeout. Local ownership is
 adopted from the connection or reconnection caller; private owner death detaches.
 The reservation records the platform default until START seals the verified
 specification. Sealing publishes the requested containment in the same record
 transition. The record alone cannot establish that launch succeeded.
-A plan and its recovery anchor do not carry a BEAM PID. Private prepare,
+A plan and its recovery anchor do not carry a BEAM PID. Independent prepare,
 connect, reconnect, START and START reconciliation accept only an optional
 `timeout` keyword (1 through 60,000 ms). Unknown or duplicate keywords are
 rejected as `invalid_spec` at validation before native or local session effects.
@@ -248,16 +272,16 @@ current incarnation. Survivors retain their original anchor and lifetime lock.
 After interruption the next planner resumes only the published deletion list.
 Admissions wait while deletion is pending. Exact survivors can attach and
 settle. Unknown entries, changed identities and missing survivors fail closed.
-Explicit `Sub.Runtime.retire_independent_namespace(path, incarnation)` requires
+Explicit `Sub.Independent.retire_namespace(namespace_id, incarnation)` requires
 positive quiescence. Resume interrupted full retirement with its original
 incarnation. Keep the guard and fence in place. Same-principal tampering, disk
 rollback, owner loss, host reboot and power-loss durability are outside scope.
 
 ### Mutation identity and reconciliation
 
-Only START and ordered WRITE carry 128-bit operation IDs. START binds its
-original admitted spec digest for the incarnation; reconcile private START with
-`reconcile_start`, never a replacement launch. A WRITE ID binds offset, length
+On the session protocol, START and ordered WRITE carry 128-bit operation IDs.
+START binds its original admitted spec digest for the incarnation. Use
+`Sub.Independent.reconcile_start/2` to resolve a lost receipt. A WRITE ID binds offset, length
 and payload digest within the retained 4096-record history. It cannot reuse the
 START ID. An exact retained repeat returns its current receipt; a conflicting
 retained ID is refused. A write at an old accepted offset is refused even after
@@ -304,8 +328,7 @@ rejected; there is no dual wire contract. Final results remain immutable.
 Run `python check_core.py`, workspace Clippy with warnings denied and
 `cargo test --workspace --locked` in native. Rust and ExUnit consume
 `native/tests/contracts/sp1.json`. Enable `SUB_TEST_PEER_BUILD=1` for the full
-Mix run. The installer verifies a second local build outside release priv.
-The second pressure wave binds the namespace to it, kills the original VM,
-rotates the full record inventory twice and verifies the pinned root from a
-fresh VM. Only the normal helper enters a standalone release. See the
+Mix run. The installer verifies two opt-in fixture builds outside release priv.
+The live tests recover through both retained digests across VM replacement.
+Only the normal helper enters a standalone release. See the
 [effects and custody inventory](foundation.md).

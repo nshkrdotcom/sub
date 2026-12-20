@@ -9,13 +9,53 @@
 # Sub
 
 Sub lets Elixir applications start a subprocess, send it binary input and
-read stdout and stderr independently. A native helper supervises the process
-for the lifetime of the BEAM VM.
+read stdout and stderr independently. Direct sessions follow the BEAM VM.
+Independent sessions can survive controller replacement with a live native owner
+on the same host. Source builds support x86-64 Linux and Windows.
 
-**In development.** The current source build supports direct sessions on
-x86-64 Linux and Windows. Sessions cannot be recovered after a VM restart.
-Independent recovery is experimental and private. Distribution, terminal
-sessions and privileged launch are outside the current build.
+## One-shot commands
+
+```elixir
+Sub.run("/usr/bin/sort", [],
+  input: "z\na\n", max_input_bytes: 4096, max_output_bytes: 8192, timeout: 5000)
+```
+
+Run closes stdin and drains both pipes concurrently. Each required byte limit
+is 0-64 MiB. Both binaries share the output cap. A separate 256 KiB native window
+bounds unacknowledged output. Completion returns
+`{:ok, %{result: result, stdout: out, stderr: err}}` even on nonzero exit.
+Execution gets 1-60,000 ms and cleanup gets up to 15 seconds. Overflow or
+timeout triggers cancellation. Errors preserve uncertainty and return no partial
+bytes. Never automatically replay a command.
+
+## Independent services
+
+Provision a trusted namespace as described in the maintenance guide. The caller
+supplies `persist_anchor`, which returns `:ok` only after a durable write.
+
+```elixir
+alias Sub.Independent, as: I
+opts = [session_id: :crypto.strong_rand_bytes(16), operation_id: :crypto.strong_rand_bytes(16),
+        deadline_ms: :infinity, drain_timeout_ms: 5000, stdout: :discard, stderr: :capture,
+        output: %{bytes: 65_536, overflow: :drop_oldest, retention_ms: 30_000}]
+with {:ok, anchor, raw} <- I.plan(namespace_id, executable, args, opts),
+     :ok <- persist_anchor.(anchor),
+     {:ok, ^anchor} <- I.prepare(anchor),
+     {:ok, handle} <- I.connect(anchor) do
+  I.start(handle, raw)
+end
+```
+
+After controller loss, load the anchor, call `I.reconnect(anchor)` and
+`I.reconcile_start(handle)` on the returned handle. Never retry an uncertain
+START. Keep raw launch bytes private. Takeover fences the prior attachment.
+It cannot undo an accepted operation or reconstruct a dead owner.
+
+Finite workloads allow blocking capture up to a 24-hour runtime. Indefinite
+operation requires explicit infinity and either the stderr tail above or full
+discard with blocking overflow. Loss is reported through gaps. Final retention
+is 1-60,000 ms. Full discard reserves zero output bytes for either lifetime,
+while every live session still occupies a slot.
 
 ## Working with a session
 
@@ -81,8 +121,7 @@ drain deadline expires, output may be truncated even after a successful exit.
 
 Direct sessions have no persistent recovery. The namespace reserves retained-output capacity,
 not total RSS. Unknown acquisition/custody can retain admission debt until VM
-restart; a lost controller is not a confirmed cleanup. Resource and failure
-qualification continues for the private independent profile.
+restart; a lost controller is not a confirmed cleanup. Live Independent sessions retain their own native reservations.
 
 ### Admission failures
 
@@ -147,7 +186,7 @@ cache with a single writer.
 Run `cargo test --workspace --locked` in the repository's `native` directory to test
 ownership, retention and the native protocol. The dependency-free Rust core
 makes lifecycle and I/O decisions. The external helper owns OS resources.
-Independent recovery remains private. The [maintenance guide](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md)
+The [maintenance guide](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md)
 describes which guarantees have been verified.
 
 To build the API reference locally, run `mix deps.get` and

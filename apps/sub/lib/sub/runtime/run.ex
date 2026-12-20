@@ -1,0 +1,283 @@
+defmodule Sub.Runtime.Run do
+  @moduledoc false
+  alias Sub.{Core, Runtime}
+  alias Sub.Contract.{Error, Result}
+  @block 65_536
+  @cleanup 15_000
+
+  def run(exe, args, opts) do
+    start = now()
+
+    with {:ok, spec, input, cap, timeout} <- Core.run_options(opts) do
+      caller = self()
+
+      {pid, ref} =
+        spawn_monitor(fn ->
+          Process.flag(:trap_exit, true)
+          monitor = Process.monitor(caller)
+          result = execute(exe, args, spec, input, cap, start + timeout, monitor)
+          send(caller, {self(), result})
+        end)
+
+      receive do
+        {^pid, result} ->
+          Process.demonitor(ref, [:flush])
+          result
+
+        {:DOWN, ^ref, :process, ^pid, _} ->
+          {:error, Error.new(:worker_failed, :run, :reconcile)}
+      end
+    end
+  end
+
+  defp execute(exe, args, spec, input, cap, deadline, monitor) do
+    left = deadline - now()
+
+    opts =
+      [
+        owner_death: :terminate,
+        timeout: left,
+        deadline_ms: left,
+        output: %{bytes: 4 * @block, overflow: :block, retention_ms: 60_000}
+      ] ++ spec
+
+    with true <- left > 0,
+         {:ok, h} <- Runtime.spawn_until(exe, args, opts, deadline) do
+      owner = self()
+
+      readers =
+        for ch <- [:stdout, :stderr], into: %{} do
+          pid = worker(fn -> read(owner, h, ch, 0, deadline) end)
+          {pid, ch}
+        end
+
+      writer = worker(fn -> write(h, input, 0, deadline) end)
+
+      collect(%{
+        h: h,
+        monitor: monitor,
+        deadline: deadline,
+        error: nil,
+        left: cap,
+        stdout: {[], <<>>},
+        stderr: {[], <<>>},
+        workers: Map.put(readers, writer, :stdin)
+      })
+    else
+      false -> {:error, Error.new(:timeout, :run)}
+      error -> error
+    end
+  end
+
+  defp worker(fun) do
+    spawn_link(fn ->
+      case fun.() do
+        :ok -> :ok
+        {:error, %Error{} = error} -> exit({:run_error, error})
+      end
+    end)
+  end
+
+  defp write(h, <<>>, _, deadline) do
+    with {:ok, _} <- call(h, {:close_stdin, []}, deadline), do: :ok
+  end
+
+  defp write(h, input, offset, deadline) do
+    size = min(byte_size(input), @block)
+    <<chunk::binary-size(size), rest::binary>> = input
+    op = :crypto.strong_rand_bytes(16)
+
+    with {:ok, receipt} <-
+           call(h, {:write, chunk, [op_id: op, expected_offset: offset]}, deadline),
+         :ok <- delivered(h, receipt, deadline) do
+      write(h, rest, offset + size, deadline)
+    else
+      {:error, e} -> {:error, %{e | operation_id: op, session_id: h.id}}
+    end
+  end
+
+  defp delivered(_, %{state: :written}, _), do: :ok
+
+  defp delivered(h, %{state: :accepted, op_id: op}, deadline) do
+    with {:ok, status} <- call(h, {:await_write, op}, deadline),
+         do: delivered(h, status, deadline)
+  end
+
+  defp delivered(_, %{state: :unknown}, _),
+    do: {:error, Error.new(:outcome_unknown, :write, :reconcile)}
+
+  defp delivered(_, _, _), do: {:error, Error.new(:stdin_closed, :write)}
+
+  # No next read until the coordinator has charged this chunk and ACK has returned.
+  defp read(owner, h, ch, cursor, deadline) do
+    case call(h, {:read, ch, cursor, @block}, deadline) do
+      {:ok, %{eof?: true}} ->
+        :ok
+
+      {:ok, %{gap: nil, data: data, next_cursor: next}} ->
+        send(owner, {:chunk, self(), data})
+
+        receive do
+          {:accepted, next_deadline} ->
+            with :ok <- call(h, {:ack, ch, next}, next_deadline),
+                 do: read(owner, h, ch, next, next_deadline)
+        end
+
+      {:ok, _} ->
+        {:error, Error.new(:output_gap, :read)}
+
+      error ->
+        error
+    end
+  end
+
+  defp call(h, op, deadline) do
+    case deadline - now() do
+      ms when ms > 0 -> Runtime.call(h, op, {:deadline, deadline})
+      _ -> {:error, Error.new(:timeout, :run, :reconcile)}
+    end
+  end
+
+  defp collect(%{workers: workers} = s) when map_size(workers) == 0, do: finish(s)
+
+  defp collect(s) do
+    monitor = s.monitor
+    left = s.deadline - now()
+
+    if left <= 0 do
+      expire(s)
+    else
+      receive do
+        {:chunk, pid, data} when is_map_key(s.workers, pid) ->
+          next = charge(s, s.workers[pid], data)
+          send(pid, {:accepted, next.deadline})
+          collect(next)
+
+        {:DOWN, ^monitor, :process, _, _} ->
+          collect(fail(s, Error.new(:cancelled, :run)))
+
+        {:EXIT, pid, reason} when is_map_key(s.workers, pid) ->
+          s = %{s | workers: Map.delete(s.workers, pid)}
+
+          case reason do
+            :normal -> collect(s)
+            {:run_error, e} -> collect(fail(s, e))
+            _ -> collect(fail(s, Error.new(:worker_failed, :run)))
+          end
+      after
+        left -> expire(s)
+      end
+    end
+  end
+
+  defp charge(%{error: %Error{}} = s, _, _), do: s
+
+  defp charge(s, _, data) when byte_size(data) > s.left,
+    do: fail(s, Error.new(:output_limit, :run))
+
+  defp charge(s, ch, data) do
+    {blocks, tail} = s[ch]
+    buf = <<tail::binary, data::binary>>
+    buffer = if byte_size(buf) >= @block, do: {[buf | blocks], <<>>}, else: {blocks, buf}
+    Map.put(%{s | left: s.left - byte_size(data)}, ch, buffer)
+  end
+
+  defp expire(%{error: nil} = s), do: collect(fail(s, Error.new(:timeout, :run)))
+
+  defp expire(s) do
+    Enum.each(s.workers, fn {pid, _} -> Process.exit(pid, :kill) end)
+    unresolved(s, Error.new(:cleanup_unconfirmed, :wait, :reconcile))
+  end
+
+  defp fail(%{error: %Error{}} = s, _), do: s
+
+  defp fail(s, e) do
+    deadline = now() + @cleanup
+    for {pid, :stdin} <- s.workers, do: Process.exit(pid, :kill)
+    # Stop admission has its own slot. Readers continue while the request runs.
+    cancel =
+      worker(fn ->
+        with {:ok, _} <- call(s.h, {:control, :cancel, []}, deadline), do: :ok
+      end)
+
+    %{
+      s
+      | error: e,
+        deadline: deadline,
+        workers: Map.put(s.workers, cancel, :cancel),
+        stdout: {[], <<>>},
+        stderr: {[], <<>>}
+    }
+  end
+
+  # Session.submit has a reply grace period. Bound the coordinator separately.
+  defp bounded(s, op) do
+    h = s.h
+    deadline = s.deadline
+    owner = self()
+    pid = spawn_link(fn -> send(owner, {self(), call(h, op, deadline)}) end)
+    monitor = s.monitor
+
+    receive do
+      {^pid, result} ->
+        result
+
+      {:EXIT, ^pid, _} ->
+        {:error, Error.new(:worker_failed, :run, :reconcile)}
+
+      {:DOWN, ^monitor, :process, _, _} when is_nil(s.error) and op == {:wait, :final} ->
+        Process.exit(pid, :kill)
+        {:error, Error.new(:cancelled, :run)}
+    after
+      max(0, deadline - now()) ->
+        Process.exit(pid, :kill)
+        {:error, Error.new(:timeout, :run, :reconcile)}
+    end
+  end
+
+  defp finish(s) do
+    case bounded(s, {:wait, :final}) do
+      {:ok, %Result{cleanup: {:confirmed, _}} = result} ->
+        # The command has settled. Release against the remaining cleanup budget.
+        s = if s.error, do: s, else: %{s | deadline: now() + @cleanup}
+
+        case bounded(s, :forget) do
+          :ok -> outcome(s, result)
+          {:error, e} -> unresolved(s, %{e | stage: :forget})
+        end
+
+      {:ok, _} ->
+        unresolved(s, Error.new(:cleanup_unconfirmed, :wait))
+
+      {:error, e} when is_nil(s.error) ->
+        collect(fail(s, e))
+
+      {:error, e} ->
+        unresolved(s, e)
+    end
+  end
+
+  defp outcome(%{error: %Error{} = e}, _), do: {:error, e}
+  defp outcome(_, %{termination_reason: :deadline}), do: {:error, Error.new(:timeout, :run)}
+  defp outcome(_, %{output_complete?: false}), do: {:error, Error.new(:output_gap, :read)}
+
+  defp outcome(s, result),
+    do: {:ok, %{result: result, stdout: join(s.stdout), stderr: join(s.stderr)}}
+
+  defp join({blocks, tail}), do: IO.iodata_to_binary(Enum.reverse(blocks, [tail]))
+
+  defp unresolved(s, e) do
+    cause = s.error || e
+
+    {:error,
+     %{
+       e
+       | retry: :reconcile,
+         session_id: s.h.id,
+         operation_id: cause.operation_id,
+         detail: %{handle: s.h, cause: cause.code, stage: e.stage}
+     }}
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+end

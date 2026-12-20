@@ -445,6 +445,45 @@ defmodule Sub.ClientTest do
     {_, [{:finish, :call, :ok}]} = reply(s, op, ack)
   end
 
+  test "discard admission charges process slots alongside retained output debt" do
+    slots = Map.new(1..192, &{&1, {nil, 4096, :inactive}})
+    limit = %{bytes: 192 * 4096, max_records: 256, max_active: 64}
+
+    full =
+      Enum.reduce(193..256, slots, fn i, acc ->
+        assert Core.direct?(acc, limit, i, 0)
+        refute Core.direct?(acc, limit, i, 1)
+        Map.put(acc, i, {nil, 0, :active})
+      end)
+
+    refute Core.direct?(full, %{limit | max_records: 257}, 257, 0)
+    refute Core.direct?(full, %{limit | max_active: 65}, 257, 0)
+  end
+
+  test "explicit writes dispatch once, implicit offsets observe first" do
+    for offset <- [0, 42] do
+      op = {:write, <<7>>, [expected_offset: offset, op_id: @op_id]}
+
+      {s, [{:io, token, {:request, 1, :write, payload}, _}]} =
+        step(connected(), {:command, :call, self(), op, 100})
+
+      assert payload == <<@op_id::binary, offset::64, 7>>
+
+      {_, [{:reply, :call, {:error, %Error{operation_id: @op_id, session_id: id}}}]} =
+        step(s, {:expire, :call, :timeout}, 101)
+
+      assert id == @handle.id
+
+      {_, effects} =
+        step(s, {:completed, token, {:error, Error.new(:invalid_spec, :write)}, :connected}, 1)
+
+      assert [{:finish, :call, {:error, %Error{operation_id: @op_id}}}] = effects
+    end
+
+    {_, [{:io, _, {:request, 1, :snapshot, _}, _}]} =
+      step(connected(), {:command, :call, self(), {:write, <<7>>, []}, 100})
+  end
+
   test "unrelated or inconsistent write progress fences the sender and preserves identity" do
     r = %{
       "op_id" => hex(@op_id),

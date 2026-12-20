@@ -5,6 +5,10 @@ defmodule Sub.ArtifactBoundaryTest do
     Sub.Isolated.run(Sub.IsolatedArtifacts, :manifest, [])
   end
 
+  test "direct attempts verify once even with warm VM identity" do
+    assert :ok = Sub.Isolated.run(Sub.IsolatedArtifacts, :direct_probe, [Sub.TestFixture.path()])
+  end
+
   test "obsolete files and receipts cannot select a helper for any bootstrap operation" do
     Sub.Isolated.run(Sub.IsolatedArtifacts, :obsolete, [])
   end

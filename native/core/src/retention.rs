@@ -177,13 +177,12 @@ impl Channel {
 
 impl Retention {
     pub fn new(capture: Capture, limit: usize, policy: Overflow) -> Result<Self, Error> {
-        if !(1..=MAX_RETAINED).contains(&limit) {
+        let Capture::Pipes { stdout, stderr } = capture;
+        let present = [stdout, stderr];
+        if limit > MAX_RETAINED || (limit == 0) == (stdout || stderr) {
             return Err(Error::Invalid);
         }
-        let page_size = limit.min(CHUNK);
-        let present = match capture {
-            Capture::Pipes { stdout, stderr } => [stdout, stderr],
-        };
+        let page_size = limit.clamp(1, CHUNK);
         let mut streams = [None, None];
         for (slot, present) in streams.iter_mut().zip(present) {
             if present {

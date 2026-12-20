@@ -10,6 +10,9 @@ defmodule Sub.Transport do
   defdelegate target(), to: Artifacts
   defdelegate channel(c), to: Wire
 
+  defdelegate binding_for(namespace, access), to: Artifacts
+  defdelegate manage(namespace, action), to: Sub.Transport.Management
+
   defdelegate independent_generation(path, namespace),
     to: Sub.Transport.Independent,
     as: :generation
@@ -90,13 +93,21 @@ defmodule Sub.Transport do
     _ -> {:error, Error.new(:unreachable, :attach, :reconcile)}
   end
 
-  def open(args, hello, timeout, controller) do
+  def open(hello, timeout, controller) do
     deadline = System.monotonic_time(:millisecond) + timeout
 
-    with {:ok, _} <- remaining(deadline),
-         {:ok, path} <- artifact(),
+    with {:ok, path, identity} <- Artifacts.direct(controller, deadline),
          {:ok, _} <- remaining(deadline),
-         {:ok, conn} <- open_port(path, ["direct" | args], controller) do
+         :ok <- alive(controller),
+         args = [
+           "direct",
+           hello.namespace_id,
+           hello.session_id,
+           hello.incarnation,
+           System.pid(),
+           identity
+         ],
+         {:ok, conn} <- open_port(path, args, controller) do
       case handshake(conn, hello, deadline) do
         {:ok, snapshot, attached} ->
           {:ok, snapshot, attached}
@@ -106,6 +117,10 @@ defmodule Sub.Transport do
           {:error, error}
       end
     end
+  end
+
+  defp alive(controller) do
+    if Process.alive?(controller), do: :ok, else: exit(:shutdown)
   end
 
   defp remaining(deadline) do
@@ -127,7 +142,8 @@ defmodule Sub.Transport do
   end
 
   defp handshake(conn, hello, deadline) do
-    with {:ok, timeout} <- remaining(deadline),
+    with :ok <- alive(conn.controller),
+         {:ok, timeout} <- remaining(deadline),
          {:ok, value, [%{kind: :attached, epoch: 1}], conn} <-
            request(conn, :hello, hello, timeout, nil) do
       {:ok, value["state_summary"], %{conn | epoch: 1}}

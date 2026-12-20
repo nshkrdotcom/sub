@@ -7,6 +7,7 @@ defmodule Sub.Core do
   defdelegate down(slots, ref), to: Sub.Core.Admission
   defdelegate idle_independent?(state), to: Sub.Core.Admission
   defdelegate validate(executable, args, opts, context), to: Validate
+  defdelegate run_options(opts), to: Validate
   defdelegate capacity(config), to: Validate
   defdelegate options(kind, opts), to: Validate
   defdelegate operation(op), to: Validate

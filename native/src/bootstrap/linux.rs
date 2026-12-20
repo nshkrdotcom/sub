@@ -11,6 +11,10 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
+pub(super) fn principal() -> io::Result<String> {
+    Ok(process::geteuid().as_raw().to_string())
+}
+
 pub(super) fn open_file(
     path: &Path,
     create: bool,

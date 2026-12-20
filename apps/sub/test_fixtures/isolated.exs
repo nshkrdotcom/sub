@@ -4,6 +4,95 @@ defmodule Sub.IsolatedAdmission do
   @supervisor Sub.Runtime.SessionSupervisor
   @table :sub_pending_starts
 
+  def run_failures(fixture, dir) do
+    observer = self()
+
+    for fault <- [:worker, :caller, :ack] do
+      ready = Path.join(dir, Atom.to_string(fault))
+      gate = ready <> ".go"
+      timeout = if fault == :ack, do: 3000, else: 15_000
+      opts = [timeout: timeout, max_input_bytes: 0, max_output_bytes: 1]
+
+      {caller, ref} =
+        spawn_monitor(fn ->
+          send(observer, {:outcome, fault, Sub.run(fixture, ["run-gate", ready, gate], opts)})
+        end)
+
+      Sub.TestMarker.expect!(fixture, ready, "ready")
+      [{_, session, :worker, _}] = DynamicSupervisor.which_children(@supervisor)
+      retired = Process.monitor(session)
+      deadline = System.monotonic_time(:millisecond) + 10_000
+
+      state =
+        Sub.TestSignals.await(
+          session,
+          fn ->
+            s = :sys.get_state(session)
+            if map_size(s.client.waiting) == 2, do: {:ok, s}, else: false
+          end,
+          deadline
+        )
+
+      [reader | _] = Map.values(state.client.waiting)
+      executor = state.worker
+
+      case fault do
+        :worker ->
+          Process.exit(reader.caller, :kill)
+          assert_receive {:outcome, :worker, {:error, %Error{code: :worker_failed}}}, 10_000
+
+        :caller ->
+          Process.exit(caller, :kill)
+
+        :ack ->
+          key = {Sub.Transport, executor}
+
+          :persistent_term.put(key, fn _, kind, _ ->
+            if kind == :ack do
+              send(observer, {:ack, self()})
+
+              receive do
+                :release -> :ok
+              after
+                10_000 -> flunk("ACK barrier expired")
+              end
+            end
+          end)
+
+          try do
+            File.write!(gate, "1")
+            assert_receive {:ack, ^executor}, 5000
+
+            Sub.TestSignals.await(
+              session,
+              fn ->
+                case :sys.get_state(session).client.active do
+                  %{op: {:ack, :stdout, 1}, deadline: expires, abandoned?: true} ->
+                    assert expires == reader.deadline and expires == state.start_deadline
+                    {:ok, :expired}
+
+                  _ ->
+                    false
+                end
+              end,
+              deadline
+            )
+
+            send(executor, :release)
+            assert_receive {:outcome, :ack, {:error, %Error{code: :timeout}}}, 10_000
+            refute_received {:ack, ^executor}
+          after
+            :persistent_term.erase(key)
+          end
+      end
+
+      assert_receive {:DOWN, ^ref, :process, ^caller, _}, 10_000
+      assert_receive {:DOWN, ^retired, :process, ^session, _}, 10_000
+    end
+
+    :ok
+  end
+
   def saturation(fixture, dir) do
     marker = Path.join(dir, "must-not-launch")
     parent = self()
@@ -151,6 +240,103 @@ defmodule Sub.IsolatedArtifacts do
   @windows match?({:win32, _}, :os.type())
   @suffix if(@windows, do: ".exe", else: "")
 
+  def start_resident(ns, fixture, gate, ready, deadline) do
+    entry = Sub.TestFixture.bind!(ns)
+
+    opts = [
+      session_id: fresh(),
+      operation_id: fresh(),
+      deadline_ms: deadline,
+      drain_timeout_ms: 2000,
+      stdout: :discard,
+      stderr: :capture,
+      cancel_plan: [kill: 0],
+      output: %{bytes: 4096, overflow: :drop_oldest, retention_ms: 1200}
+    ]
+
+    {:ok, a, raw} =
+      Sub.Independent.plan(entry.id, fixture, ["detached-diagnostics", gate, ready], opts)
+
+    File.write!(gate <> ".anchor", :erlang.term_to_binary(a), [:exclusive, :sync])
+    {:ok, ^a} = Sub.Independent.prepare(a)
+    {:ok, h} = Sub.Independent.connect(a)
+    {:ok, %{pid: pid}} = Sub.Independent.start(h, raw)
+    {a, pid}
+  end
+
+  def direct_probe(fixture) do
+    caller = self()
+    handler = make_ref()
+    events = [[:sub, :artifact, :verify], [:sub, :vm_identity, :probe]]
+    :ok = :telemetry.attach_many(handler, events, &__MODULE__.trace/4, caller)
+
+    try do
+      assert {:error, _} = Artifacts.direct(self(), System.monotonic_time(:millisecond))
+      {manifest, raw, decoded} = installed()
+      path = helper(decoded)
+      bytes = File.read!(path)
+      File.write!(manifest, "{}")
+      assert {:error, _} = Artifacts.vm_identity(self())
+      File.write!(manifest, raw)
+      assert_receive {:verify, :artifact_integrity}
+
+      {dead, ref} = spawn_monitor(fn -> :ok end)
+      assert_receive {:DOWN, ^ref, :process, ^dead, :normal}, 5000
+
+      assert catch_exit(Artifacts.direct(dead, System.monotonic_time(:millisecond) + 5000)) ==
+               :shutdown
+
+      # Both attempts must see the cold cache before either probe can finish.
+      probes =
+        for _ <- 1..2,
+            do:
+              Task.async(fn ->
+                Artifacts.direct(self(), System.monotonic_time(:millisecond) + 10_000)
+              end)
+
+      for _ <- probes do
+        assert_receive {:verify, :ok}, 5000
+        assert_receive {:probe, _pid}, 5000
+      end
+
+      for task <- probes, do: send(task.pid, :probe_now)
+      assert [{:ok, ^path, identity}, {:ok, ^path, identity}] = Task.await_many(probes, 10_000)
+
+      for _ <- 1..2 do
+        assert {:ok, h} =
+                 Sub.spawn(fixture, ["noop"], stdin: :closed, stdout: :discard, stderr: :discard)
+
+        assert {:ok, _} = Sub.wait(h)
+        assert :ok = Sub.forget(h)
+        assert_receive {:verify, :ok}
+        refute_received {:probe, _}
+        refute_received {:verify, _}
+      end
+
+      File.write!(manifest, "{}")
+      assert {:error, %Error{code: :artifact_integrity}} = Sub.spawn(fixture, ["noop"])
+      File.write!(manifest, raw)
+      File.write!(path, bytes <> <<0>>)
+      assert {:error, %Error{code: :artifact_integrity}} = Sub.spawn(fixture, ["noop"])
+      :ok
+    after
+      :telemetry.detach(handler)
+    end
+  end
+
+  def trace([:sub, _, :probe], _, _, caller) do
+    send(caller, {:probe, self()})
+
+    receive do
+      :probe_now -> :ok
+    after
+      10_000 -> flunk("cold probe barrier expired")
+    end
+  end
+
+  def trace([:sub, _, action], _, data, caller),
+    do: send(caller, {action, Map.get(data, :outcome, :ok)})
+
   def manifest() do
     {manifest, original, current} = installed()
     assert {:ok, %{path: path, sha256: digest}} = Artifacts.verified()
@@ -217,6 +403,7 @@ defmodule Sub.IsolatedArtifacts do
     {manifest, original, current} = installed()
     {obsolete, receipt, fake} = inert_artifact(current)
     anchor = synthetic_anchor(fake["sha256"])
+    Sub.TestFixture.bind!(anchor.path)
 
     try do
       for raw <- [nil, JSON.encode!(fake), "{", JSON.encode!(Map.put(fake, "size", 1))] do
@@ -239,6 +426,7 @@ defmodule Sub.IsolatedArtifacts do
   end
 
   def live(fixture, ns, dir) do
+    Sub.TestFixture.bind!(ns)
     {manifest, original, current} = installed()
     {alternate, receipt, fake} = inert_artifact(current)
     id = fresh()
@@ -312,13 +500,16 @@ defmodule Sub.IsolatedArtifacts do
   end
 
   defp mismatch!(result, anchor) do
-    assert {:error, %Error{code: :build_mismatch, stage: :recover, retry: :never} = error} =
-             result
+    assert {:error, %Error{code: code, retry: :never} = error} = result
 
-    assert error.session_id == anchor.handle.id
-    assert error.operation_id == anchor.operation_id
-    assert error.detail.namespace == anchor.handle.namespace
-    assert error.detail.incarnation == anchor.handle.incarnation
+    if code == :build_mismatch do
+      assert error.session_id == anchor.handle.id
+      assert error.operation_id == anchor.operation_id
+      assert error.detail.namespace == anchor.handle.namespace
+      assert error.detail.incarnation == anchor.handle.incarnation
+    else
+      assert code == :artifact_integrity and error.detail.reason == :namespace_binding
+    end
   end
 
   defp installed do

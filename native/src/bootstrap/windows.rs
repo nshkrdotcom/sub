@@ -26,6 +26,17 @@ use windows_sys::Win32::{
 #[path = "windows_create.rs"]
 mod creation;
 
+pub(super) fn principal() -> io::Result<String> {
+    let mut buffer = [0usize; 128];
+    let user = creation::token_user(&mut buffer)?;
+    // SAFETY: TokenUser returned a validated SID in this live aligned buffer.
+    let bytes = unsafe {
+        let len = GetLengthSid(user) as usize;
+        std::slice::from_raw_parts(user.cast::<u8>(), len)
+    };
+    Ok(super::local::digest(bytes))
+}
+
 pub(super) fn open_file(
     path: &Path,
     create: bool,

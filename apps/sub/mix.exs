@@ -34,9 +34,9 @@ defmodule Sub.MixProject do
           Project: ["CHANGELOG.md", "LICENSE"]
         ],
         groups_for_modules: [
-          "Public API": [Sub],
+          "Public API": [Sub, Sub.Independent],
           "Session lifecycle":
-            ~r/^Sub\.Contract\.(Capabilities|SpawnSpec|Handle|Status|Event|Result|Error)$/,
+            ~r/^Sub\.Contract\.(Capabilities|SpawnSpec|RecoveryAnchor|Handle|Status|Event|Result|Error)$/,
           "Input and output": ~r/^Sub\.Contract\.(Cursor|ReadResult|WriteReceipt|WriteStatus)$/
         ]
       ]

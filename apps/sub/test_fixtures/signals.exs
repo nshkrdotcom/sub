@@ -34,6 +34,21 @@ defmodule Sub.TestSignals do
     end
   end
 
+  def await_snapshot!(ref, id, check) do
+    snapshot(ref, id, check, System.monotonic_time(:millisecond) + 5000)
+  end
+
+  defp snapshot(ref, id, check, deadline) do
+    receive do
+      {:sub, ^ref, ^id, seq, %{snapshot: status}} ->
+        :ok = Sub.ack_monitor(ref, seq)
+        if check.(status), do: status, else: snapshot(ref, id, check, deadline)
+    after
+      max(0, deadline - System.monotonic_time(:millisecond)) ->
+        flunk("missing lifecycle snapshot")
+    end
+  end
+
   def restart_child!(old) do
     supervisor = Process.whereis(Sub.Runtime.Supervisor)
     trace = :trace.session_create(:restart, self(), [])

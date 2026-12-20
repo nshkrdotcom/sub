@@ -15,7 +15,12 @@ defmodule Sub.Runtime.Session do
   # The mailbox carries tokens, not request payloads. A dead submitter cannot
   # strand an anonymous credit: the next demand can reap its unclaimed row.
   def submit(pid, table, op, timeout) do
-    deadline = System.monotonic_time(:millisecond) + timeout
+    deadline =
+      case timeout do
+        {:deadline, at} -> at
+        ms -> System.monotonic_time(:millisecond) + ms
+      end
+
     token = make_ref()
     slots = slots_for(op)
 

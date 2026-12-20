@@ -284,6 +284,8 @@ defmodule Sub.TestFixture do
 
     case System.cmd(fixture, ["private-dir", path], stderr_to_stdout: true) do
       {_, 0} ->
+        if kind == :namespace, do: bind!(path)
+
         ExUnit.after_suite(fn
           %{failures: 0} ->
             if kind == :namespace, do: {_, 0} = System.cmd(fixture, ["wait-retired", path])
@@ -298,6 +300,40 @@ defmodule Sub.TestFixture do
       {message, code} ->
         raise "private directory creation failed (#{code}): #{message}"
     end
+  end
+
+  # Register unique test namespaces without overwriting concurrent fixtures.
+  def bind!(path, opts \\ []) do
+    root = Keyword.get(opts, :priv, Path.expand(to_string(:code.priv_dir(:sub))))
+    manifest = JSON.decode!(File.read!(Path.join(root, "installed-native.json")))
+
+    entry = %{
+      id: Base.decode16!(Path.basename(path), case: :lower),
+      path: path,
+      priv: root,
+      package_version: manifest["package_version"],
+      sha256: manifest["sha256"],
+      mode: Keyword.get(opts, :mode, :current)
+    }
+
+    entry = if opts[:audit_dir], do: Map.put(entry, :audit_dir, opts[:audit_dir]), else: entry
+
+    # Serialize the one application-config write per fresh private directory.
+    # Each isolated VM owns its own registrar for the life of the suite.
+    case Agent.start(fn -> :ok end, name: __MODULE__) do
+      {:ok, _} -> :ok
+      {:error, {:already_started, _}} -> :ok
+    end
+
+    Agent.update(__MODULE__, fn :ok ->
+      entries = Application.get_env(:sub, :independent_namespaces, [])
+
+      Application.put_env(:sub, :independent_namespaces, [
+        entry | Enum.reject(entries, &(&1.id == entry.id))
+      ])
+    end)
+
+    entry
   end
 
   def witness(path, pid, id, fixture \\ path()) do

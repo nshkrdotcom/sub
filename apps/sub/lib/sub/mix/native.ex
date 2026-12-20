@@ -87,17 +87,27 @@ defmodule Sub.Mix.Native do
           executable!(fixture)
 
           if System.get_env("SUB_TEST_PEER_BUILD") == "1" do
-            cargo.(["build", "--locked", "--target-dir", target_dir, "--bin", "subd"])
-            peer = Path.join([target_dir, "debug", "subd" <> suffix])
-            verify_development_artifact!(signing, peer)
+            # Only the debug binary depends on the fixture package version.
+            # Share the native library, dependency cache and signing session.
+            for {dir, label} <- [{"sub-peer", nil}, {"sub-peer-alt", version() <> "-fixture"}] do
+              cargo!(
+                report,
+                ["build", "--locked", "--target-dir", target_dir, "--bin", "subd"],
+                label
+              )
 
-            install!(
-              File.read!(peer),
-              target,
-              provenance,
-              signing,
-              Path.join(Mix.Project.build_path(), "sub-peer")
-            )
+              peer = Path.join([target_dir, "debug", "subd" <> suffix])
+              verify_development_artifact!(signing, peer)
+
+              install!(
+                File.read!(peer),
+                target,
+                provenance,
+                signing,
+                Path.join(Mix.Project.build_path(), dir),
+                label || version()
+              )
+            end
           end
         end
 
@@ -115,7 +125,7 @@ defmodule Sub.Mix.Native do
     end
   end
 
-  def cargo!(report, args) do
+  def cargo!(report, args, label \\ nil) do
     offline =
       if System.get_env("SUB_OFFLINE") in ["1", "true"] and "--offline" not in args,
         do: ["--offline"],
@@ -128,7 +138,7 @@ defmodule Sub.Mix.Native do
         cd: report.workspace,
         into: IO.stream(:stdio, :line),
         stderr_to_stdout: true,
-        env: [{"RUSTUP_AUTO_INSTALL", "0"}]
+        env: [{"RUSTUP_AUTO_INSTALL", "0"}, {"SUB_TEST_PEER_VERSION", label}]
       )
 
     if code != 0, do: Mix.raise("Cargo #{command} failed with exit status #{code}")
@@ -145,11 +155,18 @@ defmodule Sub.Mix.Native do
     end
   end
 
-  def install!(binary, target, provenance, signing \\ nil, destination \\ priv())
+  def install!(
+        binary,
+        target,
+        provenance,
+        signing \\ nil,
+        destination \\ priv(),
+        label \\ version()
+      )
       when byte_size(binary) in 1..@max_bytes do
     hash = digest(binary)
     suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
-    name = "subd-#{version()}-#{target}-#{hash}#{suffix}"
+    name = "subd-#{label}-#{target}-#{hash}#{suffix}"
     dir = Path.join(destination, "native")
     File.mkdir_p!(dir)
     path = Path.join(dir, name)
@@ -161,7 +178,7 @@ defmodule Sub.Mix.Native do
 
     case Sub.NativeCommand.run(path, ["version"], 5000) do
       {:ok, output} ->
-        unless String.trim(output) == "subd #{version()} protocol 1.0",
+        unless String.trim(output) == "subd #{label} protocol 1.0",
           do: Mix.raise("native executable version mismatch")
 
       {:error, detail} ->
@@ -175,7 +192,7 @@ defmodule Sub.Mix.Native do
         "target" => target,
         "protocol_major" => 1,
         "provenance" => provenance,
-        "package_version" => version()
+        "package_version" => label
       })
 
     atomic!(Path.join(destination, "installed-native.json"), JSON.encode!(manifest))

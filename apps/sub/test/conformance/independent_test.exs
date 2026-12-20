@@ -136,6 +136,30 @@ defmodule Sub.IndependentTest do
     end
   end
 
+  test "Independent validates retention and indefinite admission before START" do
+    ctx = %{lifetime: :independent, windows: false, env: %{}, cwd: "/", transport: :port, id: nil}
+
+    opts = [
+      session_id: @h.id,
+      drain_timeout_ms: 1000,
+      deadline_ms: :infinity,
+      stdout: :discard,
+      stderr: :discard,
+      output: %{bytes: 65_536, overflow: :block, retention_ms: 1}
+    ]
+
+    validate = fn o -> Core.validate("/bin/echo", [], o, ctx) end
+    assert {:ok, %{native: %{output_bytes: 0, deadline_ms: nil}}, digest} = validate.(opts)
+    assert {:ok, _, ^digest} = validate.(Keyword.put(opts, :output, %{opts[:output] | bytes: 0}))
+    assert {:error, _} = validate.(Keyword.delete(opts, :deadline_ms))
+    capture = Keyword.put(opts, :stderr, :capture)
+    assert {:error, _} = validate.(capture)
+    lossy = Keyword.put(capture, :output, %{opts[:output] | overflow: :drop_oldest})
+    assert {:ok, _, _} = validate.(lossy)
+    assert {:error, _} = validate.(Keyword.put(lossy, :stdout, :capture))
+    assert {:error, _} = validate.(Keyword.put(lossy, :output, %{lossy[:output] | bytes: 0}))
+  end
+
   test "private connections adopt the connection caller rather than a planning owner" do
     caller = self()
 
@@ -292,8 +316,7 @@ defmodule Sub.IndependentMutationTest do
     for wave <- 1..2 do
       ns = Sub.TestFixture.private_dir!()
       dir = Sub.TestFixture.private_dir!()
-      peer = wave == 2 and System.get_env("SUB_TEST_PEER_BUILD") == "1"
-      task = Task.async(fn -> run_vm("lose_pressure", ns, dir, :terminated, peer) end)
+      task = Task.async(fn -> run_vm("lose_pressure", ns, dir, :terminated) end)
       cut = await_pressure_cut!(dir, System.monotonic_time(:millisecond) + 25_000)
 
       # Compare OS identity before and after pinning, rather than killing a
@@ -335,12 +358,12 @@ defmodule Sub.IndependentMutationTest do
         label: "external VM and direct-root death witnesses"
       )
 
-      if wave == 2 and not peer do
+      if wave == 2 do
         for _ <- 1..2, do: :ok = Sub.TestRecords.rotate!(ns)
         assert os_identity!(cut.pid) == cut.root
       end
 
-      recovery = Task.async(fn -> run_vm("recover_pressure", ns, dir, :normal, peer) end)
+      recovery = Task.async(fn -> run_vm("recover_pressure", ns, dir, :normal) end)
       await_barrier!(Path.join(dir, "cancel-ready"), System.monotonic_time(:millisecond) + 25_000)
       assert os_identity!(cut.pid) == cut.root
       independent = open_death_witness!("watch", cut.pid)
@@ -438,7 +461,7 @@ defmodule Sub.IndependentMutationTest do
     ArgumentError -> :ok
   end
 
-  defp run_vm(phase, ns, dir, outcome \\ :normal, peer \\ false) do
+  defp run_vm(phase, ns, dir, outcome \\ :normal) do
     erl = System.find_executable("erl") || raise "erl missing"
     # Bootstrap only the installed Elixir distribution. Let the normal Mix
     # loader select this project's already compiled, signed test application.
@@ -448,7 +471,7 @@ defmodule Sub.IndependentMutationTest do
     assert {:ok, %{path: helper, sha256: digest}} = Sub.Transport.Artifacts.verified()
 
     script = """
-    [file, phase, ns, dir, fixture, priv, helper, digest, peer] = System.argv()
+    [file, phase, ns, dir, fixture, priv, helper, digest] = System.argv()
     Mix.start()
     Mix.env(:test)
 
@@ -466,25 +489,9 @@ defmodule Sub.IndependentMutationTest do
       {:ok, %{path: selected, sha256: ^digest}} = artifact
       ^helper = Path.expand(selected)
       true = Application.get_env(:sub, :transport_reply_loss_test_hook)
-      if peer == "true" do
-        root = Path.expand(Path.join(Mix.Project.build_path(),"sub-peer"))
-        %{"sha256"=>sha}=JSON.decode!(File.read!(Path.join(root,"installed-native.json")))
-        true = sha != digest
-        namespace=Base.decode16!(Path.basename(ns),case: :lower)
-        binding=%{priv: root, namespaces: [namespace], sha256: sha,protocol: {1,0},generation: 1,record: 1}
-        Application.put_env(:sub,:independent_build,%{binding | sha256: String.duplicate("0",64)})
-        {:error,%{code: :artifact_integrity}}=Sub.Transport.Artifacts.for_namespace(namespace)
-        Application.put_env(:sub,:independent_build,binding)
-        {:ok,%{sha256: ^sha}}=Sub.Transport.Artifacts.for_namespace(namespace)
-        {:ok,%{sha256: ^digest}}=Sub.Transport.Artifacts.verified()
-        IO.puts("SUB_PEER_BUILD " <> phase <> " owner=" <> sha <> " direct=" <> digest)
-        if phase == "recover_pressure" do
-          Code.require_file("test_fixtures/marker.exs")
-          Code.require_file("test_fixtures/fixture.exs")
-          Code.require_file("test_fixtures/records.exs")
-          for _ <- 1..2, do: :ok = Sub.TestRecords.rotate!(ns)
-        end
-      end
+      Code.require_file("test_fixtures/marker.exs")
+      Code.require_file("test_fixtures/fixture.exs")
+      Sub.TestFixture.bind!(ns)
       Code.require_file(file)
       Sub.TestMutationRecovery.run(phase, ns, dir, fixture)
     end)
@@ -512,8 +519,7 @@ defmodule Sub.IndependentMutationTest do
             Path.expand(Sub.TestFixture.path()),
             priv,
             Path.expand(helper),
-            digest,
-            to_string(peer)
+            digest
           ],
         cd: @app,
         stderr_to_stdout: true

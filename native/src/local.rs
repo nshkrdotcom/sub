@@ -87,7 +87,7 @@ fn matches_proof(proof: &str, expected: &[u8; 32]) -> bool {
     std::hint::black_box(different) == 0
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct LocalHello {
     namespace_id: String,
@@ -461,6 +461,109 @@ pub(crate) async fn bridge(endpoint: &str) -> io::Result<()> {
     {
         Either::Left((r, _)) => r.map(|_| ()),
         Either::Right((r, _)) => r.map(|_| ()),
+    }
+}
+
+// The management client uses the same authenticated takeover and scoped CANCEL
+// as a replacement controller. It never learns a PID from an untrusted caller.
+pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()> {
+    use crate::streaming::packet;
+    #[cfg(windows)]
+    let peer = tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint)?;
+    #[cfg(target_os = "linux")]
+    let peer = tokio::net::UnixStream::connect(endpoint).await?;
+    let (read, write) = tokio::io::split(peer);
+    let mut input = crate::packets(read);
+    let mut out = crate::writer(write);
+    let [namespace_id, session_id, incarnation] = auth.anchor.ids.clone();
+    let hello = LocalHello {
+        namespace_id,
+        session_id,
+        incarnation,
+        artifact: auth.anchor.artifact.clone(),
+        minor: 0,
+        client_nonce: hex(&random()?),
+        takeover: true,
+    };
+    out.send(packet(HELLO, 1, 0, json!(hello))?).await?;
+    let challenge = Frame::decode(input.try_next().await?.ok_or_else(invalid)?)?;
+    let value = challenge.value()?;
+    let nonce = value["server_nonce"].as_str().ok_or_else(invalid)?;
+    if (challenge.kind, challenge.request, challenge.epoch) != (CHALLENGE, 1, 0)
+        || !fixed_hex(nonce, 32)
+    {
+        return Err(invalid());
+    }
+    let transcript = auth.transcript(&hello, nonce);
+    if !matches_proof(
+        value["proof"].as_str().ok_or_else(invalid)?,
+        &mac(&auth.key, &transcript, b"server"),
+    ) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    out.send(packet(
+        AUTH,
+        2,
+        0,
+        json!({"proof":hex(&mac(&auth.key,&transcript,b"client"))}),
+    )?)
+    .await?;
+    let attached = Frame::decode(input.try_next().await?.ok_or_else(invalid)?)?;
+    let epoch = attached.epoch;
+    if (attached.kind, attached.request) != (ATTACHED, 2) || epoch == 0 {
+        return Err(invalid());
+    }
+    let state = &attached.value()?["state_summary"];
+    if state["namespace_id"] != hello.namespace_id
+        || state["session_id"] != hello.session_id
+        || state["incarnation"] != hello.incarnation
+    {
+        return Err(invalid());
+    }
+    if state["phase"] == "finalized" {
+        return Ok(());
+    }
+    let mut request = 2;
+    if state["control_request"] == "none" {
+        request += 1;
+        out.send(packet(
+            CANCEL,
+            request,
+            epoch,
+            json!({"scope":"containment"}),
+        )?)
+        .await?;
+    }
+    loop {
+        let frame = Frame::decode(input.try_next().await?.ok_or_else(invalid)?)?;
+        if frame.epoch != epoch {
+            return Err(invalid());
+        }
+        let value = frame.value()?;
+        match frame.kind {
+            EVENT if frame.request == 0 => {
+                if value["snapshot"]["phase"] == "finalized" {
+                    return Ok(());
+                }
+                request += 1;
+                out.send(packet(
+                    EVENT_ACK,
+                    request,
+                    epoch,
+                    json!({"event_seq":value["event_seq"]}),
+                )?)
+                .await?;
+            }
+            REPLY if value["status"] == "ok" => {
+                let snapshot = &value["result"];
+                if snapshot["phase"] == "finalized"
+                    || snapshot["pid"].is_null() && snapshot["phase"].is_string()
+                {
+                    return Ok(());
+                }
+            }
+            _ => return Err(invalid()),
+        }
     }
 }
 

@@ -418,14 +418,7 @@ defmodule Sub.Core.Client do
   defp command(%{lifetime: :independent} = s, {:write, bytes, opts}, f) do
     case {Keyword.get(opts, :op_id), Keyword.get(opts, :expected_offset)} do
       {<<_::128>> = op, offset} when is_integer(offset) ->
-        request(
-          s,
-          :write,
-          <<op::binary, offset::64, bytes::binary>>,
-          {:write_result, op, offset, byte_size(bytes)},
-          :mutate,
-          f
-        )
+        write_request(s, op, offset, bytes, f)
 
       _ ->
         finish(s, error(:invalid_spec, :write), f)
@@ -435,7 +428,10 @@ defmodule Sub.Core.Client do
   defp command(s, {:write, bytes, opts}, f) do
     op = Keyword.get(opts, :op_id, s.active.op_id)
 
-    request(s, :snapshot, %{}, {:write_offset, op, bytes, opts}, :observe, f)
+    case Keyword.fetch(opts, :expected_offset) do
+      {:ok, offset} -> write_request(s, op, offset, bytes, f)
+      :error -> request(s, :snapshot, %{}, {:write_offset, op, bytes}, :observe, f)
+    end
   end
 
   defp command(s, {:close_stdin, _opts}, f) do
@@ -681,22 +677,10 @@ defmodule Sub.Core.Client do
     end
   end
 
-  defp continue(s, {:write_offset, op, bytes, opts}, {:ok, snap, _}, f) do
+  defp continue(s, {:write_offset, op, bytes}, {:ok, snap, _}, f) do
     case accept_snapshot(s, snap) do
       {:ok, s, effects} ->
-        offset = Keyword.get(opts, :expected_offset, s.snapshot.accepted_input)
-
-        prepend(
-          request(
-            s,
-            :write,
-            <<op::binary, offset::64, bytes::binary>>,
-            {:write_result, op, offset, byte_size(bytes)},
-            :mutate,
-            f
-          ),
-          effects
-        )
+        prepend(write_request(s, op, s.snapshot.accepted_input, bytes, f), effects)
 
       _ ->
         invalid_write(s, op, f)
@@ -728,7 +712,7 @@ defmodule Sub.Core.Client do
     end
   end
 
-  defp continue(s, {:write_offset, op, _, _}, {:error, e}, f), do: write_error(s, e, op, f)
+  defp continue(s, {:write_offset, op, _}, {:error, e}, f), do: write_error(s, e, op, f)
   defp continue(s, {:write_result, op, _, _}, {:error, e}, f), do: write_error(s, e, op, f)
   defp continue(s, {:write_status, op, _}, {:error, e}, f), do: write_error(s, e, op, f)
 
@@ -772,6 +756,17 @@ defmodule Sub.Core.Client do
   defp continue(s, :internal, _, f), do: finish(s, :ok, f)
   defp continue(s, _, {:error, _} = e, f), do: finish(s, e, f)
   defp continue(s, _, _, f), do: finish(s, error(:protocol_mismatch, :transport, :reconcile), f)
+
+  defp write_request(s, op, offset, bytes, f) do
+    request(
+      s,
+      :write,
+      <<op::binary, offset::64, bytes::binary>>,
+      {:write_result, op, offset, byte_size(bytes)},
+      :mutate,
+      f
+    )
+  end
 
   defp invalid_write(s, op, f),
     do: write_error(s, Error.new(:protocol_mismatch, :write, :reconcile), op, f)

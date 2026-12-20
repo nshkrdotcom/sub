@@ -819,7 +819,7 @@ defmodule NativeStartupTest do
       drain_timeout_ms: 100,
       required_capabilities: [["vm_death_watch", true]],
       overflow: "block",
-      output_bytes: 1,
+      output_bytes: 0,
       retention_ms: 60_000,
       cancel_plan: [["kill", 0]]
     }

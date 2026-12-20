@@ -57,12 +57,14 @@ defmodule Sub.Runtime do
     end
   end
 
-  def spawn(exe, args, opts) do
+  def spawn(exe, args, opts), do: spawn_until(exe, args, opts, nil)
+
+  def spawn_until(exe, args, opts, absolute) do
     started = System.monotonic_time()
 
     result =
       with {:ok, timeout} <- timeout(opts) do
-        deadline = System.monotonic_time(:millisecond) + timeout
+        deadline = absolute || System.monotonic_time(:millisecond) + timeout
         Namespace.with_start(&prepare_start(&1, exe, args, opts, deadline))
       end
 
@@ -81,8 +83,10 @@ defmodule Sub.Runtime do
     result
   end
 
-  # Private engineering entry points. Public Sub.spawn/3 still selects only
-  # the direct profile. The caller stores the returned anchor before prepare.
+  defdelegate manage(namespace, action), to: Transport
+  defdelegate binding_for(namespace, access), to: Transport
+  defdelegate run(exe, args, opts), to: Sub.Runtime.Run
+
   defdelegate plan_independent(path, exe, args, opts, operation, claim_ms),
     to: Sub.Runtime.Independent,
     as: :plan
@@ -201,7 +205,7 @@ defmodule Sub.Runtime do
       remaining = deadline - System.monotonic_time(:millisecond)
 
       if remaining > 0,
-        do: call(config.handle, :start, remaining),
+        do: call(config.handle, :start, {:deadline, deadline}),
         else: {:error, Error.new(:timeout, :spawn, :safe)}
     end
   end

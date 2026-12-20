@@ -1,5 +1,5 @@
 defmodule Sub.Contract.RecoveryAnchor do
-  @moduledoc false
+  @moduledoc "Persisted identity of a planned Independent operation. Contains no authentication key."
   alias Sub.Contract.Handle
 
   # Private local profile. An anchor identifies the original authority and
@@ -9,6 +9,7 @@ defmodule Sub.Contract.RecoveryAnchor do
   @enforce_keys [:path, :handle, :operation_id, :digest, :artifact, :bytes, :claim_ms]
   defstruct @enforce_keys ++ [profile: :local_vm_independent]
 
+  @type t :: %__MODULE__{}
   def valid?(%__MODULE__{
         path: path,
         handle: %Handle{namespace: <<_::128>>, id: <<_::128>>, incarnation: <<_::128>>},
@@ -21,7 +22,7 @@ defmodule Sub.Contract.RecoveryAnchor do
       }) do
     is_binary(path) and byte_size(path) in 1..4096 and String.valid?(path) and
       not String.contains?(path, <<0>>) and fixed_digest?(digest) and fixed_digest?(artifact) and
-      is_integer(bytes) and bytes in 1..67_108_864 and is_integer(claim) and claim in 100..30_000
+      is_integer(bytes) and bytes in 0..67_108_864 and is_integer(claim) and claim in 100..30_000
   end
 
   def valid?(_), do: false

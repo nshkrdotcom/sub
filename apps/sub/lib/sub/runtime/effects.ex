@@ -211,17 +211,7 @@ defmodule Sub.Runtime.Effects do
       takeover: takeover
     }
 
-    result =
-      with {:ok, identity} <- Transport.vm_identity(owner) do
-        if not Process.alive?(owner), do: exit(:shutdown)
-
-        Transport.open(
-          [hex(h.namespace), hex(h.id), hex(h.incarnation), System.pid(), identity],
-          hello,
-          timeout,
-          owner
-        )
-      end
+    result = Transport.open(hello, timeout, owner)
 
     :telemetry.execute(
       [:sub, :attachment, :change],

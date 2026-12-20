@@ -60,6 +60,14 @@ fn wire_check(count: u16) -> io::Result<()> {
         })
 }
 
+fn package_version() -> &'static str {
+    #[cfg(debug_assertions)]
+    if let Some(version) = option_env!("SUB_TEST_PEER_VERSION") {
+        return version;
+    }
+    env!("CARGO_PKG_VERSION")
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args
@@ -69,7 +77,7 @@ fn main() -> io::Result<()> {
         .as_slice()
     {
         ["version"] | ["version", "--await-receipt"] => line(
-            concat!("subd ", env!("CARGO_PKG_VERSION"), " protocol 1.0"),
+            &format!("subd {} protocol 1.0", package_version()),
             args.len() == 2,
         ),
         ["vm-identity", pid] | ["vm-identity", pid, "--await-receipt"] => line(
@@ -102,6 +110,7 @@ fn main() -> io::Result<()> {
         [
             "independent-prepare"
             | "independent-owner"
+            | "independent-manage"
             | "independent-admission"
             | "independent-generation"
             | "independent-retire"

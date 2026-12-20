@@ -55,48 +55,83 @@ defmodule Sub.Transport.Artifacts do
     result
   end
 
-  # Only installation configuration can select a second build. The anchor
-  # supplies no executable path. Both builds use this exact contract.
-  def for_namespace(<<_::128>> = namespace) do
-    case Application.get_env(:sub, :independent_build) do
-      nil ->
-        verified()
+  # No path supplied by an anchor or a public call can select an installation.
+  def binding_for(namespace, access) do
+    entries = Application.get_env(:sub, :independent_namespaces, [])
 
-      %{namespaces: ids, priv: dir, sha256: hash, protocol: {1, 0}, generation: 1, record: 1}
-      when is_list(ids) and is_binary(dir) and is_binary(hash) ->
-        if namespace in ids do
-          with :absolute <- Path.type(dir),
-               {:ok, %{sha256: ^hash}} = result <- verified_executable(dir) do
-            result
-          else
-            {:error, _} = error -> error
-            _ -> integrity(:namespace_binding)
-          end
-        else
-          verified()
-        end
+    with true <- is_list(entries) and length(entries) in 1..256,
+         true <- Enum.all?(entries, &valid_entry?/1),
+         true <- Enum.uniq_by(entries, & &1.id) == entries,
+         true <- Enum.uniq_by(entries, &path_key(&1.path)) == entries,
+         %{} = entry <- Enum.find(entries, &(&1.id == namespace)),
+         true <- entry.mode == :current or access == :recover do
+      {:ok, entry}
+    else
+      _ -> integrity(:namespace_binding)
+    end
+  rescue
+    _ -> integrity(:namespace_binding)
+  end
 
-      _ ->
+  defp path_key(path) do
+    if match?({:win32, _}, :os.type()), do: String.downcase(path), else: path
+  end
+
+  defp valid_entry?(
+         %{
+           id: <<_::128>> = id,
+           path: path,
+           priv: priv,
+           package_version: version,
+           sha256: hash,
+           mode: mode
+         } = entry
+       ) do
+    mode in [:current, :retained] and is_binary(hash) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash) and
+      is_binary(version) and Regex.match?(~r/\A[0-9A-Za-z.+-]{1,64}\z/, version) and
+      absolute?(path) and absolute?(priv) and
+      Path.basename(path) == Base.encode16(id, case: :lower) and
+      (mode == :retained or
+         (priv == Path.expand(to_string(:code.priv_dir(:sub))) and
+            version == to_string(Application.spec(:sub, :vsn)))) and
+      (not Map.has_key?(entry, :audit_dir) or
+         (absolute?(entry.audit_dir) and
+            not String.starts_with?(path_key(entry.audit_dir) <> "/", path_key(path) <> "/")))
+  end
+
+  defp valid_entry?(_), do: false
+
+  defp absolute?(s),
+    do:
+      is_binary(s) and not String.contains?(s, <<0>>) and Path.type(s) == :absolute and
+        Path.expand(s) == s
+
+  def for_namespace(namespace, access \\ :recover) do
+    with {:ok, entry} <- binding_for(namespace, access),
+         {:ok, selected} <- verified_executable(entry.priv, entry.package_version) do
+      if selected.sha256 == entry.sha256 do
+        {:ok, Map.put(selected, :binding, entry)}
+      else
         integrity(:namespace_binding)
+      end
     end
   end
 
-  defp verified_executable(priv) when is_list(priv), do: verified_executable(List.to_string(priv))
+  defp verified_executable(priv),
+    do: verified_executable(to_string(priv), to_string(Application.spec(:sub, :vsn)))
 
-  defp verified_executable(dir) when is_binary(dir) do
+  defp verified_executable(dir, version) do
     with {:ok, target} <- target(),
          {:ok, raw, _} <-
            read_regular(Path.join(dir, "installed-native.json"), @max_manifest, :manifest),
          {:ok, manifest} <- decode_manifest(raw),
-         {:ok, name, size, hash} <- validate_manifest(manifest, target),
+         {:ok, name, size, hash} <- validate_manifest(manifest, target, version),
          path = Path.join([dir, "native", name]),
          {:ok, binary, stat} <- read_regular(path, @max_bytes, :helper),
          :ok <- verify_helper(binary, stat, size, hash) do
       {:ok, %{path: path, sha256: hash}}
     end
   end
-
-  defp verified_executable(_), do: integrity(:installation)
 
   defp decode_manifest(raw) do
     case JSON.decode(raw) do
@@ -105,11 +140,10 @@ defmodule Sub.Transport.Artifacts do
     end
   end
 
-  defp validate_manifest(manifest, target) do
+  defp validate_manifest(manifest, target, version) do
     windows = target == "x86_64-pc-windows-msvc"
     suffix = if windows, do: ".exe", else: ""
     provenances = if windows, do: ["source", "source-development-signed"], else: ["source"]
-    version = to_string(Application.spec(:sub, :vsn))
 
     with %{
            "schema" => 1,
@@ -181,14 +215,52 @@ defmodule Sub.Transport.Artifacts do
   defp integrity(reason),
     do: {:error, Error.new(:artifact_integrity, :artifact, :never, %{reason: reason})}
 
-  def vm_identity(controller) do
-    with {:ok, path} <- executable(),
-         {:ok, raw} <-
-           Sub.NativeCommand.run(path, ["vm-identity", System.pid()], 5000,
-             controller: controller
+  def direct(controller, deadline) do
+    with {:ok, _} <- budget(controller, deadline),
+         {:ok, path} <- executable(),
+         {:ok, id} <- identity(controller, deadline, path),
+         {:ok, _} <- budget(controller, deadline) do
+      {:ok, path, id}
+    end
+  end
+
+  def vm_identity(controller),
+    do: identity(controller, System.monotonic_time(:millisecond) + 5000, nil)
+
+  defp budget(controller, deadline) do
+    if is_pid(controller) and not Process.alive?(controller), do: exit(:shutdown)
+    left = deadline - System.monotonic_time(:millisecond)
+    if left > 0, do: {:ok, left}, else: {:error, Error.new(:timeout, :transport, :reconcile)}
+  end
+
+  defp identity(controller, deadline, selected) do
+    key = {__MODULE__, :vm_identity, System.pid()}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        with {:ok, path} <- if(selected, do: {:ok, selected}, else: executable()),
+             {:ok, timeout} <- budget(controller, deadline),
+             {:ok, id} <- probe_identity(path, timeout, controller),
+             {:ok, _} <- budget(controller, deadline) do
+          :persistent_term.put(key, id)
+          {:ok, id}
+        end
+
+      id ->
+        {:ok, id}
+    end
+  end
+
+  defp probe_identity(path, timeout, controller) do
+    :telemetry.execute([:sub, :vm_identity, :probe], %{count: 1}, %{})
+
+    with {:ok, raw} <-
+           Sub.NativeCommand.run(path, ["vm-identity", System.pid()], timeout,
+             controller: controller,
+             max_bytes: 132
            ),
          id = String.trim(raw),
-         true <- byte_size(id) in 1..128 do
+         true <- valid_identity?(id) do
       {:ok, id}
     else
       {:error, %Error{} = error} ->
@@ -206,6 +278,13 @@ defmodule Sub.Transport.Artifacts do
          Error.new(:unsupported_capability, :bootstrap, :never, %{
            reason: :vm_identity_unavailable
          })}
+    end
+  end
+
+  defp valid_identity?(id) do
+    case :os.type() do
+      {:win32, _} -> Regex.match?(~r/\A[0-9]{1,20}\z/, id)
+      _ -> Regex.match?(~r/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9]{1,20}\z/, id)
     end
   end
 

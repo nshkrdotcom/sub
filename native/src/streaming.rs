@@ -34,15 +34,10 @@ type Writer = Reader;
 // overlapped endpoint. Same-process peer verification precedes acquisition.
 #[cfg(windows)]
 async fn pair(read: bool) -> io::Result<(Reader, File)> {
-    use std::{
-        fs::OpenOptions,
-        hash::{BuildHasher, RandomState},
-        os::windows::io::AsRawHandle,
-    };
-    let name = format!(
-        r"\\.\pipe\sub-direct-{:016x}",
-        RandomState::new().hash_one(std::process::id())
-    );
+    use std::{fs::OpenOptions, os::windows::io::AsRawHandle};
+    let random = crate::local::random()?;
+    let nonce = u128::from_le_bytes(random[..16].try_into().expect("16-byte nonce"));
+    let name = format!(r"\\.\pipe\sub-direct-{nonce:032x}");
     let server = tokio::net::windows::named_pipe::ServerOptions::new()
         .first_pipe_instance(true)
         .max_instances(1)
@@ -623,7 +618,7 @@ mod tests {
                     drain_timeout_ms: 1000,
                     required_capabilities: Vec::new(),
                     overflow: "block".into(),
-                    output_bytes: 65536,
+                    output_bytes: 0,
                     retention_ms: 1000,
                     cancel_plan: vec![("kill".into(), 0)],
                 };

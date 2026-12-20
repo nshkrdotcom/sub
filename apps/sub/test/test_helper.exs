@@ -9,7 +9,7 @@ defmodule Sub.Isolated do
 
   # Tests that replace the installation, kill the namespace or suspend the
   # supervisor need a separate application and VM, even with unique session IDs.
-  def run(module, operation, args) do
+  def run(module, operation, args, installation \\ nil) do
     root = Sub.TestFixture.private_dir!(:installation)
     app = Path.join(root, "sub")
     source = :code.lib_dir(:sub) |> to_string()
@@ -17,13 +17,19 @@ defmodule Sub.Isolated do
     File.cp_r!(Path.join(source, "ebin"), Path.join(app, "ebin"))
     priv = Path.join(app, "priv")
     File.mkdir_p!(Path.join(priv, "native"))
-    {:ok, %{path: helper}} = Sub.Transport.Artifacts.verified()
-    File.cp!(helper, Path.join([priv, "native", Path.basename(helper)]))
+    source_priv = installation || Path.join(source, "priv")
+    manifest_path = Path.join(source_priv, "installed-native.json")
+    manifest = JSON.decode!(File.read!(manifest_path))
+    name = manifest["name"]
+    File.cp!(Path.join([source_priv, "native", name]), Path.join([priv, "native", name]))
+    File.cp!(manifest_path, Path.join(priv, "installed-native.json"))
 
-    File.cp!(
-      Path.join([source, "priv", "installed-native.json"]),
-      Path.join(priv, "installed-native.json")
-    )
+    if installation do
+      appfile = Path.join(app, "ebin/sub.app")
+      {:ok, [{:application, :sub, attrs}]} = :file.consult(String.to_charlist(appfile))
+      attrs = Keyword.put(attrs, :vsn, String.to_charlist(manifest["package_version"]))
+      File.write!(appfile, :io_lib.format(~c"~p.~n", [{:application, :sub, attrs}]))
+    end
 
     paths =
       Enum.map(
