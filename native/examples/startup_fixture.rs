@@ -28,20 +28,33 @@ fn main() -> io::Result<()> {
         {
             return placement::admission_relay(helper, ns_path, ns, true);
         }
+        [mode, flag] if mode == "placement-relay-regression" && flag == "--await-receipt" => {
+            return placement::relay_regression(true);
+        }
         [mode, path, _ns] if mode == "independent-admission" => {
             return match std::path::Path::new(path)
                 .file_name()
                 .and_then(|n| n.to_str())
             {
+                Some("fault-valid") => writeln!(
+                    io::stdout(),
+                    "{{\"schema\":1,\"limits\":{{}},\"capacity\":{{}}}}"
+                ),
                 Some("fault-oversize") => {
-                    io::stdout().write_all(&vec![b'x'; 16_384])?;
+                    io::stdout().write_all(&[b'x'; 16_384])?;
                     io::stdout().flush()
                 }
+                Some("fault-stderr-oversize") => {
+                    io::stderr().write_all(&[b'x'; 16_384])?;
+                    io::stderr().flush()
+                }
                 Some("fault-stall") => {
-                    std::thread::sleep(Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_secs(20));
                     Ok(())
                 }
-                Some("fault-malformed") => writeln!(io::stdout(), "{{\"schema\":2}}"),
+                Some("fault-malformed") => writeln!(io::stdout(), "not JSON"),
+                Some("fault-schema") => writeln!(io::stdout(), "{{\"schema\":2}}"),
+                Some("fault-exit") => Err(io::Error::other("injected admission failure")),
                 _ => Err(io::ErrorKind::InvalidInput.into()),
             };
         }

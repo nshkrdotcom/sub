@@ -141,22 +141,16 @@ defmodule Sub.PlacementPolicyTest do
     refute Sub.TestFixture.local_independent_retired?([], %{clean | independent_poisoned?: true})
   end
 
-  test "bounded admission relay rejects malformed, oversized and stalled helper invocations" do
-    fixture = Sub.TestFixture.path()
-    base = Path.expand(System.tmp_dir!())
-    ns = String.duplicate("ab", 16)
+  test "bounded admission relay observes the expected faults and a successful control" do
+    assert {:ok, raw} =
+             Sub.NativeCommand.run(
+               Sub.TestFixture.path(),
+               ["placement-relay-regression"],
+               30_000,
+               max_bytes: 1024
+             )
 
-    for fault <- ["fault-malformed", "fault-oversize", "fault-stall"] do
-      fault_path = Path.join(base, fault)
-
-      assert {:error, _} =
-               Sub.NativeCommand.run(
-                 fixture,
-                 ["placement-admission", fixture, fault_path, ns],
-                 15_000,
-                 max_bytes: 8192
-               )
-    end
+    assert {:ok, %{"schema" => 1, "relay_regression" => "passed"}} = JSON.decode(raw)
   end
 end
 
@@ -228,7 +222,6 @@ defmodule Sub.PlacementRefusalTest do
     assert record["anchor"] == RecoveryAnchor.wire(anchor)
     assert record["phase"] == "reserved"
     assert %{"owner" => nil, "endpoint" => nil} = record
-    assert Map.has_key?(record, "owner") and Map.has_key?(record, "endpoint")
 
     census = Sub.TestFixture.admission_census!(anchor)
     assert census["schema"] == 1

@@ -163,14 +163,18 @@ pub(super) fn probe(await_receipt: bool) -> io::Result<()> {
     receipt_line(&obs.json(), await_receipt)
 }
 
-const RELAY_CHILD_TIMEOUT: Duration = Duration::from_secs(3);
+// The BEAM caller allows 20 seconds: 5 for the child and its pipes, 5
+// for exact-handle rollback, 5 for the receipt, plus scheduling margin.
+const RELAY_CHILD_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_MAX_BYTES: usize = 8192;
+
+type PipeResult = io::Result<Vec<u8>>;
 
 fn spawn_pipe_reader(
     pipe: impl Read + Send + 'static,
     max_bytes: usize,
-) -> io::Result<std::sync::mpsc::Receiver<io::Result<Vec<u8>>>> {
+) -> io::Result<std::sync::mpsc::Receiver<PipeResult>> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread::Builder::new().spawn(move || {
         let mut buf = Vec::new();
@@ -183,16 +187,99 @@ fn spawn_pipe_reader(
     Ok(rx)
 }
 
+fn poll_pipe(
+    rx: &std::sync::mpsc::Receiver<PipeResult>,
+    result: &mut Option<Vec<u8>>,
+    max_bytes: usize,
+) -> io::Result<()> {
+    if result.is_some() {
+        return Ok(());
+    }
+    match rx.try_recv() {
+        Ok(bytes) => {
+            let bytes = bytes?;
+            if bytes.len() > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "admission child output exceeded bound",
+                ));
+            }
+            *result = Some(bytes);
+            Ok(())
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => Ok(()),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            Err(io::Error::other("admission pipe reader disconnected"))
+        }
+    }
+}
+
 fn terminate_owned_child(child: &mut Child) -> io::Result<()> {
+    // A failed kill can race with natural exit. Only a successful wait
+    // observation (on this owned Child, never a recycled PID) settles it.
     let _ = child.kill();
     let until = Instant::now() + RELAY_ROLLBACK_TIMEOUT;
     loop {
-        if child.try_wait()?.is_some() {
-            return Ok(());
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => (),
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "admission child termination rollback unconfirmed: {e}"
+                )));
+            }
         }
         if Instant::now() >= until {
             return Err(io::Error::other(
                 "admission child termination rollback unconfirmed",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn collect_bounded_output(
+    child: &mut Child,
+    deadline: Instant,
+    max_bytes: usize,
+) -> io::Result<Output> {
+    let out = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing admission stdout pipe"))?;
+    let err = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing admission stderr pipe"))?;
+    let out_rx = spawn_pipe_reader(out, max_bytes)?;
+    let err_rx = spawn_pipe_reader(err, max_bytes)?;
+    let (mut stdout, mut stderr, mut status) = (None, None, None);
+    loop {
+        // Detect overflow before waiting for exit: a flooding child may be
+        // blocked in a pipe write. Both readers are capped independently.
+        poll_pipe(&out_rx, &mut stdout, max_bytes)?;
+        poll_pipe(&err_rx, &mut stderr, max_bytes)?;
+        if status.is_none() {
+            status = child.try_wait()?;
+        }
+        match (status, stdout.take(), stderr.take()) {
+            (Some(status), Some(stdout), Some(stderr)) => {
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            (observed, out, err) => {
+                status = observed;
+                stdout = out;
+                stderr = err;
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "bounded admission child timed out",
             ));
         }
         thread::sleep(Duration::from_millis(10));
@@ -205,47 +292,33 @@ fn invoke_bounded_json(
     timeout: Duration,
     max_bytes: usize,
 ) -> io::Result<Value> {
+    let deadline = Instant::now() + timeout;
     let mut child = command(exe)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let out_rx = spawn_pipe_reader(child.stdout.take().expect("piped stdout"), max_bytes)?;
-    let err_rx = spawn_pipe_reader(child.stderr.take().expect("piped stderr"), max_bytes)?;
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    // Every error after spawn, including reader startup, I/O or wait
+    // failure, must settle the exact child before returning. JSON decoding
+    // occurs only after successful exit observation and bounded pipe drains.
+    let output = match collect_bounded_output(&mut child, deadline, max_bytes) {
+        Ok(output) => output,
+        Err(error) => {
+            if let Err(cleanup) = terminate_owned_child(&mut child) {
+                return Err(io::Error::other(format!("{error}; {cleanup}")));
+            }
+            return Err(error);
         }
-        if Instant::now() >= deadline {
-            terminate_owned_child(&mut child)?;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "bounded admission child timed out",
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
     };
-    let stdout = out_rx.recv_timeout(Duration::from_secs(2)).map_err(|_| {
-        io::Error::new(io::ErrorKind::TimedOut, "admission stdout drain timed out")
-    })??;
-    let stderr = err_rx.recv_timeout(Duration::from_secs(2)).map_err(|_| {
-        io::Error::new(io::ErrorKind::TimedOut, "admission stderr drain timed out")
-    })??;
-    if stdout.len() > max_bytes || stderr.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "admission child output exceeded bound",
-        ));
-    }
-    if !status.success() {
-        let diag = String::from_utf8_lossy(&stderr);
+    if !output.status.success() {
+        let diag = String::from_utf8_lossy(&output.stderr);
         let snippet: String = diag.chars().take(256).collect();
         return Err(io::Error::other(format!(
-            "admission helper exited {status}: {snippet}"
+            "admission helper exited {}: {snippet}",
+            output.status
         )));
     }
-    serde_json::from_slice(&stdout).map_err(|_| {
+    serde_json::from_slice(&output.stdout).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid admission helper JSON output",
@@ -253,12 +326,7 @@ fn invoke_bounded_json(
     })
 }
 
-pub(super) fn admission_relay(
-    helper: &str,
-    ns_path: &str,
-    ns: &str,
-    await_receipt: bool,
-) -> io::Result<()> {
+fn admission_report(helper: &str, ns_path: &str, ns: &str) -> io::Result<Value> {
     if !Path::new(ns_path).is_absolute()
         || ns.len() != 32
         || !ns
@@ -282,7 +350,74 @@ pub(super) fn admission_relay(
             "invalid independent-admission report",
         ));
     }
-    receipt_line(&report, await_receipt)
+    Ok(report)
+}
+
+pub(super) fn admission_relay(
+    helper: &str,
+    ns_path: &str,
+    ns: &str,
+    await_receipt: bool,
+) -> io::Result<()> {
+    receipt_line(&admission_report(helper, ns_path, ns)?, await_receipt)
+}
+
+// The fault modes are inert invocations of this fixture itself. Check the
+// actual relay failure, not merely a nonzero exit at the outer BEAM port.
+// The success control also prevents a broken fixture or launch from making
+// every negative case pass for the same unrelated reason.
+pub(super) fn relay_regression(await_receipt: bool) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let base = std::env::temp_dir();
+    let invoke = |mode: &str| admission_report(text(&exe)?, text(&base.join(mode))?, NS);
+    assert_eq!(
+        invoke("fault-valid")?,
+        json!({"schema": 1, "limits": {}, "capacity": {}})
+    );
+    for (mode, kind, message) in [
+        (
+            "fault-malformed",
+            io::ErrorKind::InvalidData,
+            "invalid admission helper JSON output",
+        ),
+        (
+            "fault-schema",
+            io::ErrorKind::InvalidData,
+            "invalid independent-admission report",
+        ),
+        (
+            "fault-oversize",
+            io::ErrorKind::InvalidData,
+            "admission child output exceeded bound",
+        ),
+        (
+            "fault-stderr-oversize",
+            io::ErrorKind::InvalidData,
+            "admission child output exceeded bound",
+        ),
+        (
+            "fault-stall",
+            io::ErrorKind::TimedOut,
+            "bounded admission child timed out",
+        ),
+        (
+            "fault-exit",
+            io::ErrorKind::Other,
+            "admission helper exited ",
+        ),
+    ] {
+        let error = invoke(mode).expect_err("fault unexpectedly accepted");
+        assert_eq!(error.kind(), kind, "{mode}: {error}");
+        assert!(error.to_string().starts_with(message), "{mode}: {error}");
+        assert!(
+            !error.to_string().contains("rollback unconfirmed"),
+            "{mode}: {error}"
+        );
+    }
+    receipt_line(
+        &json!({"schema": 1, "relay_regression": "passed"}),
+        await_receipt,
+    )
 }
 
 // Child handles belong to the fixture, including failure paths before Job
