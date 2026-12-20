@@ -1,0 +1,228 @@
+defmodule Sub.Core.Observation do
+  @moduledoc false
+  alias Sub.Contract.{Cursor, Status}
+
+  @reasons ~w(natural deadline cancelled vm_down owner_down unknown spawn_error output_quota spool_failure)
+  @channels ~w(stdout stderr)
+  @max 18_446_744_073_709_551_615
+
+  def expected(config) do
+    native = config[:spec] && config.spec.native
+    anchor = config[:anchor]
+
+    %{
+      platform: config[:platform],
+      scope: native && Atom.to_string(native.containment),
+      limit:
+        cond do
+          native -> native.output_bytes
+          anchor -> anchor.bytes
+          true -> 67_108_864
+        end,
+      channels:
+        native && for(ch <- [:stdout, :stderr], native[ch] == :capture, do: Atom.to_string(ch)),
+      operation: anchor && hex(anchor.operation_id)
+    }
+  end
+
+  def decode(%{connection: %{epoch: epoch}, expected: e} = s, m) when is_map(m) do
+    cap = m["capabilities"]
+    platform = cap["platform"]
+    scope = m["containment_actual"]
+    op = m["startup_operation"]
+    pid = m["pid"]
+    phase = m["phase"]
+    streams = m["streams"]
+
+    with true <-
+           m["namespace_id"] == hex(s.handle.namespace) and m["session_id"] == hex(s.handle.id) and
+             m["incarnation"] == hex(s.handle.incarnation),
+         true <-
+           m["attached"] == true and m["freshness"] == "authoritative" and
+             Cursor.parse(m["attachment_epoch"]) == epoch,
+         true <- platform in ["linux", "windows"] and e.platform in [nil, platform],
+         true <- cap["transport"] == transport(s.lifetime, platform),
+         true <- is_boolean(m["stdin_closed"]) and is_boolean(m["stdin_close_requested"]),
+         true <- m["control_request"] in ~w(none cancel kill) and uint?(m["event_seq"]),
+         true <- Cursor.parse(m["written_input"]) <= Cursor.parse(m["accepted_input"]),
+         true <-
+           (is_nil(op) and phase in ~w(prepared finalizing) and is_nil(pid)) or
+             (not is_nil(e.operation) and op == e.operation),
+         true <- phase?(phase, pid, m),
+         true <-
+           if(is_nil(pid),
+             do: is_nil(scope) and streams == %{},
+             else:
+               pid in 1..4_294_967_295 and scope?(platform, scope) and e.scope in [nil, scope] and
+                 cap["containment_actual"] == scope
+           ),
+         true <- is_nil(m["root_exit"]) or exit?(platform, m["root_exit"]),
+         true <- is_nil(m["cleanup"]) or cleanup?(m["cleanup"], scope),
+         bytes when is_integer(bytes) and bytes <= e.limit <- total(streams),
+         true <- bytes === m["retained_bytes"],
+         true <-
+           is_nil(pid) or is_nil(e.channels) or
+             Enum.sort(Map.keys(streams)) == Enum.sort(e.channels),
+         true <- final?(m, platform, scope, e.limit) do
+      {:ok, Status.from_wire(m)}
+    else
+      _ -> :error
+    end
+  rescue
+    _ -> :error
+  end
+
+  def decode(_, _), do: :error
+
+  defp transport(:terminate_on_vm_exit, _), do: "port"
+  defp transport(:independent, "windows"), do: "local_pipe"
+  defp transport(:independent, "linux"), do: "local_socket"
+  defp scope?("windows", s), do: s == "strong"
+  defp scope?("linux", s), do: s in ~w(root group)
+
+  defp phase?(phase, pid, m) when phase in ~w(prepared starting running) do
+    phase == "running" == not is_nil(pid) and is_nil(m["root_exit"]) and is_nil(m["cleanup"]) and
+      is_nil(m["startup_failure"]) and
+      phase == "prepared" == is_nil(m["startup_operation"])
+  end
+
+  defp phase?("finalizing", nil, m),
+    do: is_nil(m["root_exit"]) and m["startup_failure"] in ~w(spawn_failed unsupported_capability)
+
+  defp phase?("finalizing", _, _), do: true
+
+  defp phase?("finalized", pid, m),
+    do: not is_nil(pid) and m["stdin_closed"] and not is_nil(m["root_exit"])
+
+  defp phase?(_, _, _), do: false
+
+  defp exit?("linux", ["code", n]), do: n in 0..255
+  defp exit?("linux", ["signal", n, nil, b]), do: n in 1..64 and is_boolean(b)
+  defp exit?("windows", ["windows_code", n]), do: n in 0..4_294_967_295
+  defp exit?("windows", ["unknown", "exit_status"]), do: true
+  defp exit?(_, _), do: false
+
+  defp cleanup?(["confirmed", s], s), do: is_binary(s)
+
+  defp cleanup?(
+         [
+           "unconfirmed",
+           "observation_failed",
+           %{"scope" => s, "reason" => "native_observation_or_force_failed"}
+         ],
+         s
+       ), do: is_binary(s)
+
+  defp cleanup?(
+         [
+           "unconfirmed",
+           "cleanup_timeout",
+           %{"scope" => s, "reason" => "cleanup_budget_elapsed"}
+         ],
+         s
+       ), do: is_binary(s)
+
+  defp cleanup?(_, _), do: false
+
+  defp final?(%{"phase" => "finalized", "final" => r} = m, platform, scope, limit)
+       when is_map(r) do
+    frozen = r["stream_summaries"]
+    live = m["streams"]
+
+    r["id"] == m["session_id"] and r["incarnation"] == m["incarnation"] and
+      r["root_exit"] === m["root_exit"] and exit?(platform, r["root_exit"]) and
+      r["termination_reason"] in @reasons and
+      r["termination_reason"] == (m["stop_reason"] || "natural") and
+      uint?(r["started_at_wall_ms"]) and uint?(r["finished_at_wall_ms"]) and
+      uint?(r["elapsed_ms"]) and
+      uint?(r["final_event_seq"]) and r["final_event_seq"] <= m["event_seq"] and
+      r["containment_requested"] == scope and r["containment_actual"] == scope and
+      cleanup?(r["cleanup"], scope) and
+      (r["cleanup"] == m["cleanup"] or m["cleanup"] == ["confirmed", scope]) and
+      total(frozen) <= limit and map_size(frozen) == map_size(live) and
+      Enum.all?(frozen, fn {ch, v} ->
+        v["closed"] and trim(v, Cursor.parse(live[ch]["ack"])) == live[ch]
+      end) and
+      r["output_complete"] == Enum.all?(frozen, fn {_, v} -> v["complete"] end)
+  end
+
+  defp final?(%{"phase" => p, "final" => nil}, _, _, _) when p != "finalized", do: true
+  defp final?(_, _, _, _), do: false
+
+  defp total(streams) when is_map(streams) do
+    Enum.reduce(streams, 0, fn {ch, v}, n ->
+      [ack, first, last, next] =
+        Enum.map(~w(ack earliest retained_end next), &Cursor.parse(v[&1]))
+
+      dropped = v["dropped_oldest"]
+      discarded = v["discarded"]
+      true = ch in @channels and ack <= first and first <= last and last <= next
+
+      true =
+        is_boolean(dropped) and is_boolean(discarded) and (first == ack or dropped) and
+          (last == next or discarded)
+
+      true =
+        {Map.fetch!(v, "end"), Map.fetch!(v, "reason")} in [
+          {nil, nil},
+          {"eof", nil},
+          {"truncated", "read_failure"},
+          {"truncated", "drain_timeout"}
+        ]
+
+      true =
+        v["closed"] == (v["end"] != nil) and
+          v["complete"] == (v["end"] == "eof" and not dropped and not discarded)
+
+      n + last - first
+    end)
+  end
+
+  defp trim(v, cursor) do
+    true = cursor >= Cursor.parse(v["ack"]) and cursor <= Cursor.parse(v["next"])
+
+    %{
+      v
+      | "ack" => to_string(cursor),
+        "earliest" => to_string(max(cursor, Cursor.parse(v["earliest"]))),
+        "retained_end" => to_string(max(cursor, Cursor.parse(v["retained_end"])))
+    }
+  end
+
+  def acknowledge(%Status{phase: :finalized, cleanup: {:confirmed, _}} = snap, ch, cursor, bytes) do
+    streams = Map.update!(snap.streams, ch, &trim(&1, cursor))
+
+    if total(streams) === bytes,
+      do: {:ok, %{snap | streams: streams, retained_bytes: bytes}},
+      else: :error
+  rescue
+    _ -> :error
+  end
+
+  def acknowledge(_, _, _, _), do: :defer
+
+  def advances?(nil, _), do: true
+
+  def advances?(old, new) do
+    old.startup_operation in [nil, new.startup_operation] and old.pid in [nil, new.pid] and
+      old.root_exit in [nil, new.root_exit] and old.final in [nil, new.final] and
+      old.containment_actual in [:unknown, new.containment_actual] and
+      (not match?({:confirmed, _}, old.cleanup) or old.cleanup == new.cleanup) and
+      (not old.stdin_close_requested? or new.stdin_close_requested?) and
+      (is_nil(old.pid) or not old.stdin_closed? or new.stdin_closed?) and
+      old.accepted_input <= new.accepted_input and old.written_input <= new.written_input and
+      Enum.all?(old.streams, fn {ch, v} ->
+        current = new.streams[ch]
+
+        is_map(current) and
+          Enum.all?(
+            ~w(ack earliest next retained_end),
+            &(Cursor.parse(v[&1]) <= Cursor.parse(current[&1]))
+          ) and
+          (not v["closed"] or v["end"] == current["end"])
+      end)
+  end
+
+  defp uint?(n), do: n in 0..@max
+  defp hex(b), do: Base.encode16(b, case: :lower)
+end

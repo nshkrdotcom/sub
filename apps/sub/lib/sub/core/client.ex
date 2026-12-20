@@ -11,7 +11,7 @@ defmodule Sub.Core.Client do
     WriteStatus
   }
 
-  alias Sub.Core.{Delivery, Monitors}
+  alias Sub.Core.{Delivery, Monitors, Observation}
   @max_cursor 18_446_744_073_709_551_615
   @event_tags ~w(snapshot finalized monitor_overrun)a
 
@@ -20,6 +20,7 @@ defmodule Sub.Core.Client do
   def new(config) do
     %{
       handle: config.handle,
+      expected: Observation.expected(config),
       lifetime: config.lifetime,
       spec: config[:spec],
       anchor: config[:anchor],
@@ -146,7 +147,7 @@ defmodule Sub.Core.Client do
               {:ok, s, effects} ->
                 prepend(continue(s, next, {:ok, s.snapshot}, f), effects)
 
-              :error ->
+              _ ->
                 {s, effects} = disconnect(s)
                 prepend(continue(s, next, error(:protocol_mismatch, :attach), f), effects)
             end
@@ -194,9 +195,10 @@ defmodule Sub.Core.Client do
          _f
        )
        when is_integer(seq) and seq >= 0 and is_map(snapshot) do
-    with true <- snapshot["event_seq"] == seq,
-         {:ok, snap} <- decode_snapshot(s, snapshot),
+    with true <- snapshot["event_seq"] === seq,
          {:ok, s, effects} <- accept_snapshot(s, snapshot) do
+      snap = s.snapshot
+
       tag =
         if snap.phase == :finalized,
           do: :finalized,
@@ -216,6 +218,7 @@ defmodule Sub.Core.Client do
            queue: s.queue ++ resumed
        }, effects ++ notices}
     else
+      :stale -> {s, []}
       _ -> disconnect(s)
     end
   end
@@ -387,7 +390,7 @@ defmodule Sub.Core.Client do
     do: request(s, :snapshot, %{}, {:status, {:wait, scope}}, :observe, f)
 
   defp command(s, {:await_write, <<_::128>> = op}, f),
-    do: request(s, :op_status, %{op_id: hex(op)}, {:write_status, :wait}, :observe, f)
+    do: request(s, :op_status, %{op_id: hex(op)}, {:write_status, op, :wait}, :observe, f)
 
   defp command(s, :forget, f), do: request(s, :snapshot, %{}, {:status, :forget}, :observe, f)
 
@@ -418,7 +421,7 @@ defmodule Sub.Core.Client do
           s,
           :write,
           <<op::binary, offset::64, bytes::binary>>,
-          {:write_result, op},
+          {:write_result, op, offset, byte_size(bytes)},
           :mutate,
           f
         )
@@ -439,7 +442,7 @@ defmodule Sub.Core.Client do
   end
 
   defp command(s, {:op_status, <<_::128>> = op}, f),
-    do: request(s, :op_status, %{op_id: hex(op)}, {:write_status, :once}, :observe, f)
+    do: request(s, :op_status, %{op_id: hex(op)}, {:write_status, op, :once}, :observe, f)
 
   defp command(s, {:read, channel, cursor, bytes}, f) do
     ch = Channel.code(channel)
@@ -456,7 +459,7 @@ defmodule Sub.Core.Client do
 
   defp command(s, {:ack, channel, cursor}, f) do
     ch = Channel.code(channel)
-    request(s, :ack, <<ch, cursor::64>>, {:ack, cursor}, :mutate, f)
+    request(s, :ack, <<ch, cursor::64>>, {:ack, Atom.to_string(channel), cursor}, :mutate, f)
   end
 
   defp command(s, {:control, :interrupt, _opts}, f) do
@@ -532,8 +535,9 @@ defmodule Sub.Core.Client do
           prepend(finish(s, start_unknown(s), f), effects)
         end
 
-      :error ->
-        finish(s, error(:protocol_mismatch, :start, :reconcile), f)
+      _ ->
+        {s, effects} = disconnect(s)
+        prepend(finish(s, start_unknown(s), f), effects)
     end
   end
 
@@ -589,9 +593,7 @@ defmodule Sub.Core.Client do
   end
 
   defp continue(s, {:state_request, kind}, {:ok, value, _}, f) when kind in [:cancel, :kill] do
-    with {:ok, snap} <- decode_snapshot(s, value),
-         true <- control_rank(snap.control_request) >= control_rank(kind),
-         {:ok, s, effects} <- accept_snapshot(s, value) do
+    with {:ok, s, effects} <- accept_snapshot(s, value, kind) do
       prepend(finish(s, {:ok, value}, f), effects)
     else
       _ -> finish(s, error(:protocol_mismatch, :control, :reconcile), f)
@@ -604,7 +606,15 @@ defmodule Sub.Core.Client do
   defp continue(s, :start_connected, {:ok, _}, f) do
     spec = s.spec
     payload = %{op_id: hex(s.active.op_id), spec: spec.native, spec_digest: f.spec_digest}
-    request(s, :start, payload, :started, :local, f)
+
+    request(
+      put_in(s.expected.operation, hex(s.active.op_id)),
+      :start,
+      payload,
+      :started,
+      :local,
+      f
+    )
   end
 
   defp continue(s, :started, {:ok, v, _}, f) do
@@ -614,7 +624,8 @@ defmodule Sub.Core.Client do
         prepend(finish(%{s | spec: nil}, {:ok, s.handle}, f), effects)
 
       _ ->
-        finish(%{s | spec: nil}, start_unknown(s), f)
+        {s, effects} = disconnect(s)
+        prepend(finish(%{s | spec: nil}, start_unknown(s), f), effects)
     end
   end
 
@@ -642,7 +653,7 @@ defmodule Sub.Core.Client do
       {:ok, s, effects} ->
         prepend(status_result(s, purpose, f), effects)
 
-      :error ->
+      _ ->
         {s, effects} = disconnect(s)
         prepend(finish(s, error(:protocol_mismatch, :transport, :reconcile), f), effects)
     end
@@ -658,47 +669,40 @@ defmodule Sub.Core.Client do
             s,
             :write,
             <<op::binary, offset::64, bytes::binary>>,
-            {:write_result, op},
+            {:write_result, op, offset, byte_size(bytes)},
             :mutate,
             f
           ),
           effects
         )
 
-      :error ->
+      _ ->
         finish(s, error(:protocol_mismatch, :write), f)
     end
   end
 
-  defp continue(s, {:write_result, op}, {:ok, r, _}, f) do
-    value =
-      try do
-        case WriteReceipt.from_wire(r) do
-          %WriteReceipt{op_id: ^op} = receipt -> {:ok, receipt}
-          _ -> error(:protocol_mismatch, :write, :reconcile)
-        end
-      rescue
-        _ -> error(:protocol_mismatch, :write, :reconcile)
-      end
-
-    finish(s, value, f)
+  defp continue(s, {:write_result, op, offset, length}, {:ok, value, _}, f) do
+    case WriteReceipt.decode(value, op) do
+      {:ok, %{input_offset: ^offset, accepted_bytes: ^length}} = result -> finish(s, result, f)
+      _ -> invalid_write(s, op, f)
+    end
   end
 
-  defp continue(s, {:write_result, op}, {:error, e}, f),
-    do: finish(s, {:error, %{e | operation_id: op, session_id: s.handle.id}}, f)
-
-  defp continue(s, {:write_status, mode}, {:ok, value, _}, f) do
-    result =
-      try do
-        {:ok, WriteStatus.from_wire(value)}
-      rescue
-        _ -> error(:protocol_mismatch, :write)
+  defp continue(s, {:write_status, op, mode}, {:ok, value, _}, f) do
+    with {:ok, receipt} <- WriteReceipt.decode(value, op),
+         true <- WriteReceipt.advances?(s.active[:progress], receipt) do
+      if mode == :wait and receipt.state == :accepted do
+        park(%{s | active: Map.put(s.active, :progress, receipt)}, f)
+      else
+        finish(s, {:ok, struct!(WriteStatus, Map.from_struct(receipt))}, f)
       end
-
-    if mode == :wait and match?({:ok, %WriteStatus{state: :accepted}}, result),
-      do: park(s, f),
-      else: finish(s, result, f)
+    else
+      _ -> invalid_write(s, op, f)
+    end
   end
+
+  defp continue(s, {:write_result, op, _, _}, {:error, e}, f), do: write_error(s, e, op, f)
+  defp continue(s, {:write_status, op, _}, {:error, e}, f), do: write_error(s, e, op, f)
 
   defp continue(s, {:read, _, _, _}, {:error, %Error{code: :busy, retry: :safe}}, f),
     do: park(s, f)
@@ -709,11 +713,20 @@ defmodule Sub.Core.Client do
     finish(s, value, f)
   end
 
-  defp continue(s, {:ack, cursor}, {:ok, value, _}, f) do
-    if is_map(value) and value["ack"] == Integer.to_string(cursor) do
-      acknowledge(s, value, f)
+  defp continue(s, {:ack, channel, cursor}, {:ok, value, _}, f) do
+    with %{"ack" => echo, "channel" => ^channel} <- value,
+         true <- echo == Integer.to_string(cursor),
+         {:ok, snap} <-
+           Observation.acknowledge(s.snapshot, channel, cursor, value["terminal_retained_bytes"]) do
+      effects =
+        if s.lifetime == :terminate_on_vm_exit and snap.retained_bytes < s.snapshot.retained_bytes,
+          do: [{:shrink, snap.retained_bytes}],
+          else: []
+
+      prepend(finish(%{s | snapshot: snap}, :ok, f), effects)
     else
-      finish(s, error(:protocol_mismatch, :ack, :reconcile), f)
+      :defer -> finish(s, :ok, f)
+      _ -> finish(s, error(:protocol_mismatch, :ack, :reconcile), f)
     end
   end
 
@@ -725,24 +738,18 @@ defmodule Sub.Core.Client do
   defp continue(s, {:event_ack, _}, _, f),
     do: finish(s, error(:protocol_mismatch, :transport, :reconcile), f)
 
+  defp continue(s, :internal, {:ok, value, frames}, f),
+    do: continue(s, {:state_request, :cancel}, {:ok, value, frames}, f)
+
   defp continue(s, :internal, _, f), do: finish(s, :ok, f)
   defp continue(s, _, {:error, _} = e, f), do: finish(s, e, f)
   defp continue(s, _, _, f), do: finish(s, error(:protocol_mismatch, :transport, :reconcile), f)
 
-  defp acknowledge(s, value, f) do
-    effects =
-      with :terminate_on_vm_exit <- s.lifetime,
-           %Status{phase: :finalized, retained_bytes: retained} = snap <- s.snapshot,
-           true <- cleanup_confirmed?(snap),
-           bytes when is_integer(bytes) and bytes >= 0 <- value["terminal_retained_bytes"],
-           true <- is_integer(retained) and bytes <= retained do
-        [{:shrink, bytes}]
-      else
-        _ -> []
-      end
+  defp invalid_write(s, op, f),
+    do: write_error(s, Error.new(:protocol_mismatch, :write, :reconcile), op, f)
 
-    prepend(finish(s, :ok, f), effects)
-  end
+  defp write_error(s, e, op, f),
+    do: finish(s, {:error, %{e | operation_id: op, session_id: s.handle.id}}, f)
 
   defp status_result(s, :public, f), do: finish(s, {:ok, s.snapshot}, f)
 
@@ -788,65 +795,27 @@ defmodule Sub.Core.Client do
     end
   end
 
-  defp decode_snapshot(%{connection: %{epoch: epoch}} = s, v) when is_map(v) do
-    with true <- v["namespace_id"] == hex(s.handle.namespace),
-         true <- v["session_id"] == hex(s.handle.id),
-         true <- v["incarnation"] == hex(s.handle.incarnation),
-         true <- v["freshness"] == "authoritative",
-         true <- independent_snapshot?(s, v),
-         true <- Cursor.parse(v["attachment_epoch"]) == epoch,
-         seq when is_integer(seq) and seq >= 0 <- v["event_seq"],
-         %Status{phase: phase} = snap <- Status.from_wire(v),
-         true <- phase != :unknown,
-         true <-
-           cursor?(snap.accepted_input) and cursor?(snap.written_input) and
-             snap.written_input <= snap.accepted_input,
-         true <- is_boolean(snap.attached?),
-         true <- is_boolean(snap.stdin_closed?) and is_boolean(snap.stdin_close_requested?),
-         true <- snap.control_request in [:none, :cancel, :kill],
-         true <- phase == :finalized == match?(%Result{}, snap.final),
-         true <-
-           is_nil(snap.final) or
-             (snap.final.id == s.handle.id and snap.final.incarnation == s.handle.incarnation) do
-      {:ok, snap}
-    else
-      _ -> :error
-    end
-  rescue
-    _ -> :error
-  end
-
-  defp decode_snapshot(_, _), do: :error
-
-  defp independent_snapshot?(%{lifetime: :independent, anchor: a}, v) do
-    op = v["startup_operation"]
-
-    op == hex(a.operation_id) or
-      (is_nil(op) and v["phase"] in ["prepared", "finalizing"] and is_nil(v["pid"]))
-  end
-
-  defp independent_snapshot?(_, _), do: true
-
   defp control_rank(:none), do: 0
   defp control_rank(:cancel), do: 1
   defp control_rank(:kill), do: 2
 
-  defp accept_snapshot(s, v) do
-    case decode_snapshot(s, v) do
+  defp accept_snapshot(s, v, required \\ :none) do
+    case Observation.decode(s, v) do
       {:ok, snap} ->
         gen = s.connection.generation
 
         cond do
-          s.snapshot_generation == gen and not is_nil(s.snapshot) and
-              s.snapshot.event_seq > snap.event_seq ->
-            {:ok, s, []}
+          s.snapshot != nil and s.snapshot.event_seq > snap.event_seq ->
+            :stale
 
-          s.snapshot && s.snapshot.final && snap.final != s.snapshot.final ->
+          control_rank(snap.control_request) < control_rank(required) ->
             :error
 
-          s.snapshot &&
-              ((s.snapshot.stdin_close_requested? and not snap.stdin_close_requested?) or
-                 control_rank(snap.control_request) < control_rank(s.snapshot.control_request)) ->
+          s.snapshot != nil and
+              control_rank(snap.control_request) < control_rank(s.snapshot.control_request) ->
+            :error
+
+          not Observation.advances?(s.snapshot, snap) ->
             :error
 
           true ->
@@ -868,7 +837,7 @@ defmodule Sub.Core.Client do
 
             shrink =
               if s.lifetime == :terminate_on_vm_exit and snap.phase == :finalized and
-                   cleanup_confirmed?(snap), do: [{:shrink, snap.retained_bytes || 0}], else: []
+                   cleanup_confirmed?(snap), do: [{:shrink, snap.retained_bytes}], else: []
 
             {s, expiry} = if snap.phase == :finalized, do: direct_retention(s), else: {s, []}
             {:ok, s, telemetry ++ notices ++ shrink ++ expiry}
@@ -903,7 +872,6 @@ defmodule Sub.Core.Client do
 
   defp final_telemetry(s, _), do: {s, []}
 
-  defp cleanup_confirmed?(%Status{cleanup: :not_requested}), do: true
   defp cleanup_confirmed?(%Status{cleanup: {:confirmed, _}}), do: true
   defp cleanup_confirmed?(_), do: false
 
@@ -1010,6 +978,7 @@ defmodule Sub.Core.Client do
   defp timeout_result(%{active: %{sent?: sent} = call} = s) do
     op_id =
       case call.op do
+        {kind, op} when kind in [:op_status, :await_write] -> op
         {:write, _, opts} -> Keyword.get(opts, :op_id, call.op_id)
         {:independent_start, _} -> s.anchor.operation_id
         :reconcile_start -> s.anchor.operation_id

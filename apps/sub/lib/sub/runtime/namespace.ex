@@ -216,7 +216,8 @@ defmodule Sub.Runtime.Namespace do
 
   def handle_call({:shrink, pid, bytes}, _from, s) do
     case s.slots do
-      %{^pid => {ref, old, _active}} when bytes >= 0 and bytes <= old ->
+      %{^pid => {ref, old, state}}
+      when state in [:engaged, :inactive] and is_integer(bytes) and bytes >= 0 and bytes <= old ->
         {:reply, :ok, put_in(s.slots[pid], {ref, bytes, :inactive})}
 
       _ ->

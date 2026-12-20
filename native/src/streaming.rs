@@ -501,7 +501,7 @@ impl Pipes {
         if self.retention.acknowledge(channel(p[0]), through).is_err() {
             return f.reply_error("invalid_spec", "ack", "undelivered_cursor");
         }
-        let mut value = json!({"ack":through.to_string()});
+        let mut value = json!({"channel":name(channel(p[0])),"ack":through.to_string()});
         if terminal {
             value["terminal_retained_bytes"] = json!(self.retained());
         }

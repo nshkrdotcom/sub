@@ -581,8 +581,8 @@ defmodule Sub.TestMutationRecovery do
 
       assert request > 0
 
-      assert %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256} =
-               WriteReceipt.from_wire(receipt)
+      assert {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256}} =
+               WriteReceipt.decode(receipt, op)
 
       assert {{:error,
                %Error{

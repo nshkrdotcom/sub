@@ -39,6 +39,14 @@ defmodule Sub.IndependentTest do
       "freshness" => "authoritative",
       "attached" => true,
       "phase" => phase,
+      "pid" => if(phase == "running", do: 42),
+      "containment_actual" => if(phase == "running", do: "root"),
+      "capabilities" => %{
+        "platform" => "linux",
+        "transport" => "local_socket",
+        "containment_actual" => "root"
+      },
+      "final" => nil,
       "startup_operation" => if(phase == "prepared", do: nil, else: hex(@op)),
       "event_seq" => 0,
       "accepted_input" => "0",

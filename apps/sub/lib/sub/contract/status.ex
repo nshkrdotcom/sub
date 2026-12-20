@@ -6,6 +6,7 @@ defmodule Sub.Contract.Status do
     :id,
     :incarnation,
     :phase,
+    :startup_operation,
     :root_exit,
     :final,
     :event_seq,
@@ -30,6 +31,7 @@ defmodule Sub.Contract.Status do
     %__MODULE__{
       id: Base.decode16!(m["session_id"], case: :lower),
       incarnation: Base.decode16!(m["incarnation"], case: :lower),
+      startup_operation: m["startup_operation"],
       phase:
         Enum.find(
           [:prepared, :starting, :running, :finalizing, :finalized],
@@ -39,11 +41,11 @@ defmodule Sub.Contract.Status do
       root_exit: Result.exit(m["root_exit"]),
       final: Result.from_wire(m["final"]),
       event_seq: m["event_seq"],
-      attachment_epoch: Sub.Contract.Cursor.parse(m["attachment_epoch"] || "0"),
+      attachment_epoch: Sub.Contract.Cursor.parse(m["attachment_epoch"]),
       attached?: m["attached"],
       freshness: if(m["freshness"] == "authoritative", do: :authoritative, else: :stale),
-      accepted_input: Sub.Contract.Cursor.parse(m["accepted_input"] || "0"),
-      written_input: Sub.Contract.Cursor.parse(m["written_input"] || "0"),
+      accepted_input: Sub.Contract.Cursor.parse(m["accepted_input"]),
+      written_input: Sub.Contract.Cursor.parse(m["written_input"]),
       stdin_closed?: m["stdin_closed"],
       stdin_close_requested?: m["stdin_close_requested"],
       control_request:

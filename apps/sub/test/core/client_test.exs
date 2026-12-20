@@ -28,6 +28,15 @@ defmodule Sub.ClientTest do
         "attached" => true,
         "freshness" => "authoritative",
         "phase" => "running",
+        "pid" => 42,
+        "startup_operation" => hex(@op_id),
+        "containment_actual" => "root",
+        "capabilities" => %{
+          "platform" => "linux",
+          "transport" => "port",
+          "containment_actual" => "root"
+        },
+        "final" => nil,
         "event_seq" => seq,
         "accepted_input" => "0",
         "written_input" => "0",
@@ -35,7 +44,18 @@ defmodule Sub.ClientTest do
         "stdin_close_requested" => false,
         "control_request" => "none",
         "streams" => %{
-          "stdout" => %{"ack" => "0", "earliest" => "0", "next" => "0", "eof" => false}
+          "stdout" => %{
+            "ack" => "0",
+            "earliest" => "0",
+            "next" => "0",
+            "closed" => false,
+            "complete" => false,
+            "retained_end" => "0",
+            "dropped_oldest" => false,
+            "discarded" => false,
+            "end" => nil,
+            "reason" => nil
+          }
         },
         "retained_bytes" => 0
       },
@@ -45,7 +65,7 @@ defmodule Sub.ClientTest do
 
   defp connected do
     %{
-      new()
+      put_in(new().expected.operation, hex(@op_id))
       | connection: %{generation: 1, epoch: 1},
         snapshot: Status.from_wire(snapshot(1, 1)),
         snapshot_generation: 1
@@ -168,7 +188,18 @@ defmodule Sub.ClientTest do
     {:io, token, {:connect, gen, false}, _} = List.last(effects)
 
     {s, effects} =
-      step(s, {:completed, token, {:ok, snapshot(0, 1, %{"phase" => "prepared"}), 1}, :connected})
+      step(
+        s,
+        {:completed, token,
+         {:ok,
+          snapshot(0, 1, %{
+            "phase" => "prepared",
+            "pid" => nil,
+            "containment_actual" => nil,
+            "startup_operation" => nil,
+            "streams" => %{}
+          }), 1}, :connected}
+      )
 
     {:io, start_token, {:request, ^gen, :start, _}, _} = List.last(effects)
     {s, []} = step(s, {:expire, :starter, :down}, 1)
@@ -214,5 +245,132 @@ defmodule Sub.ClientTest do
     assert {:finish, :observer,
             {:ok, %Status{stdin_close_requested?: true, stdin_closed?: false}}} =
              List.last(effects)
+  end
+
+  defp final do
+    base = snapshot(2, 1)
+
+    stream = %{
+      base["streams"]["stdout"]
+      | "next" => "4",
+        "retained_end" => "4",
+        "closed" => true,
+        "end" => "eof",
+        "complete" => true
+    }
+
+    streams = %{"stdout" => stream}
+
+    r = %{
+      "id" => base["session_id"],
+      "incarnation" => base["incarnation"],
+      "root_exit" => ["code", 0],
+      "termination_reason" => "natural",
+      "started_at_wall_ms" => 2,
+      "finished_at_wall_ms" => 1,
+      "elapsed_ms" => 3,
+      "stream_summaries" => streams,
+      "output_complete" => true,
+      "containment_requested" => "root",
+      "containment_actual" => "root",
+      "cleanup" => ["confirmed", "root"],
+      "final_event_seq" => 2
+    }
+
+    Map.merge(base, %{
+      "phase" => "finalized",
+      "root_exit" => r["root_exit"],
+      "final" => r,
+      "cleanup" => r["cleanup"],
+      "streams" => streams,
+      "retained_bytes" => 4,
+      "stdin_closed" => true
+    })
+  end
+
+  defp reply(s, op, value) do
+    {s, [{:io, token, _, _}]} = step(s, {:command, :call, self(), op, 100})
+    step(s, {:completed, token, {:ok, value, []}, :connected})
+  end
+
+  test "only a current coherent terminal observation can retire a session" do
+    good = final()
+
+    for {path, bad} <- [
+          {["retained_bytes"], nil},
+          {["retained_bytes"], 4.0},
+          {["retained_bytes"], -1},
+          {["cleanup"], ["not_requested"]},
+          {["cleanup"], ["confirmed", "group"]},
+          {["attachment_epoch"], "01"},
+          {["startup_operation"], hex(@handle.id)},
+          {["final", "root_exit"], ["code", 1]},
+          {["final", "elapsed_ms"], -1},
+          {["final", "id"], "bad"},
+          {["final", "output_complete"], false},
+          {["streams", "stdout", "next"], "18446744073709551616"},
+          {["streams", "stdout", "ack"], "1"},
+          {["event_seq"], 0}
+        ] do
+      {s, effects} = reply(connected(), :forget, put_in(good, path, bad))
+      assert is_nil(s.connection)
+      assert [{:close, 1}, {:finish, :call, {:error, %Error{code: :protocol_mismatch}}}] = effects
+    end
+
+    late = [
+      "unconfirmed",
+      "cleanup_timeout",
+      %{"scope" => "root", "reason" => "cleanup_budget_elapsed"}
+    ]
+
+    pending = good |> put_in(["cleanup"], late) |> put_in(["final", "cleanup"], late)
+    {s, effects} = reply(connected(), :forget, pending)
+    refute Enum.any?(effects, &match?({:shrink, _}, &1))
+    {_, effects} = reply(s, :forget, put_in(pending, ["cleanup"], good["cleanup"]))
+    assert {:shrink, 4} in effects
+    assert {:finish, :call, :ok} in effects
+  end
+
+  test "acknowledged bytes come from the named interval exactly once" do
+    {s, _} = reply(connected(), :status, final())
+    ack = %{"channel" => "stdout", "ack" => "2", "terminal_retained_bytes" => 2}
+    op = {:ack, :stdout, 2}
+
+    for bad <- [%{ack | "channel" => "stderr"}, %{ack | "terminal_retained_bytes" => 0}] do
+      {_, [{:close, 1}, {:finish, :call, {:error, %Error{code: :protocol_mismatch}}}]} =
+        reply(s, op, bad)
+    end
+
+    {s, [{:shrink, 2}, {:finish, :call, :ok}]} = reply(s, op, ack)
+    assert s.snapshot.final.stream_summaries["stdout"]["ack"] == "0"
+    {_, [{:finish, :call, :ok}]} = reply(s, op, ack)
+    {^s, []} = event(s, 1)
+  end
+
+  test "unrelated or inconsistent write progress fences the sender and preserves identity" do
+    r = %{
+      "op_id" => hex(@op_id),
+      "input_offset" => "0",
+      "accepted_bytes" => 2,
+      "written_bytes" => 1,
+      "state" => "accepted",
+      "completion_unconfirmed" => false
+    }
+
+    for {key, bad} <- [
+          {"op_id", hex(@handle.id)},
+          {"written_bytes", 3},
+          {"input_offset", "-1"},
+          {"state", "written"},
+          {"completion_unconfirmed", true}
+        ] do
+      {_, [{:close, 1}, {:finish, :call, {:error, %Error{operation_id: @op_id, session_id: id}}}]} =
+        reply(connected(), {:op_status, @op_id}, Map.put(r, key, bad))
+
+      assert id == @handle.id
+    end
+
+    {_, [{:finish, :call, {:ok, %{state: :accepted}}}]} =
+      reply(connected(), {:op_status, @op_id}, r)
   end
 end

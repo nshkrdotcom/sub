@@ -107,7 +107,14 @@ defmodule Sub.Runtime.Session do
 
       {:ok,
        %{
-         client: Core.client(config),
+         client:
+           Core.client(
+             Map.put(
+               config,
+               :platform,
+               if(match?({:win32, _}, :os.type()), do: "windows", else: "linux")
+             )
+           ),
          admission: admission,
          worker: worker,
          spec_digest: config.spec_digest,

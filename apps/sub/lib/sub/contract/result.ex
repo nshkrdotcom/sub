@@ -24,18 +24,17 @@ defmodule Sub.Contract.Result do
           | {:windows_code, 0..4_294_967_295}
           | {:unknown, atom()}
   @type t :: %__MODULE__{}
-  @tags ~w(natural cancelled deadline owner_down vm_down output_quota spawn_error guardian_lost unknown persistence_failure spool_failure root group strong confirmed unconfirmed not_requested observation_failed cleanup_timeout spawn_failed custodian_lost)a
+  @tags ~w(natural cancelled deadline owner_down vm_down output_quota spawn_error guardian_lost unknown persistence_failure spool_failure root group strong confirmed unconfirmed not_requested observation_failed cleanup_timeout spawn_failed custodian_lost exit_status)a
   def atom(v), do: Enum.find(@tags, :unknown, &(Atom.to_string(&1) == v))
   def exit(nil), do: nil
   def exit(["code", n]), do: {:code, n}
   def exit(["windows_code", n]), do: {:windows_code, n}
   def exit(["signal", n, _, core]), do: {:signal, n, nil, core}
   def exit(["unknown", r]), do: {:unknown, atom(r)}
-  def exit(_), do: {:unknown, :unknown}
+
   def cleanup(["confirmed", s]), do: {:confirmed, atom(s)}
   def cleanup(["unconfirmed", s, d]), do: {:unconfirmed, atom(s), d}
-  def cleanup(["not_requested"]), do: :not_requested
-  def cleanup(_), do: nil
+  def cleanup(nil), do: nil
   def from_wire(nil), do: nil
 
   def from_wire(m) do
