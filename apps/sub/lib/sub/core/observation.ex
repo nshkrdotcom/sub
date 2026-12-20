@@ -35,6 +35,15 @@ defmodule Sub.Core.Observation do
     streams = m["streams"]
 
     with true <-
+           Enum.all?(
+             ~w(pid containment_actual startup_operation startup_failure cleanup root_exit stop_reason),
+             &Map.has_key?(m, &1)
+           ),
+         true <- is_nil(m["stop_reason"]) or m["stop_reason"] in @reasons,
+         true <-
+           is_nil(m["startup_failure"]) or
+             m["startup_failure"] in ~w(spawn_failed unsupported_capability),
+         true <-
            m["namespace_id"] == hex(s.handle.namespace) and m["session_id"] == hex(s.handle.id) and
              m["incarnation"] == hex(s.handle.incarnation),
          true <-
@@ -206,7 +215,8 @@ defmodule Sub.Core.Observation do
   def advances?(nil, _), do: true
 
   def advances?(old, new) do
-    old.startup_operation in [nil, new.startup_operation] and old.pid in [nil, new.pid] and
+    phase_rank(old.phase) <= phase_rank(new.phase) and
+      old.startup_operation in [nil, new.startup_operation] and old.pid in [nil, new.pid] and
       old.root_exit in [nil, new.root_exit] and old.final in [nil, new.final] and
       old.containment_actual in [:unknown, new.containment_actual] and
       (not match?({:confirmed, _}, old.cleanup) or old.cleanup == new.cleanup) and
@@ -224,6 +234,12 @@ defmodule Sub.Core.Observation do
           (not v["closed"] or v["end"] == current["end"])
       end)
   end
+
+  defp phase_rank(:prepared), do: 0
+  defp phase_rank(:starting), do: 1
+  defp phase_rank(:running), do: 2
+  defp phase_rank(:finalizing), do: 3
+  defp phase_rank(:finalized), do: 4
 
   defp uint?(n), do: n in 0..@max
   defp hex(b), do: Base.encode16(b, case: :lower)

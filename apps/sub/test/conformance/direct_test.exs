@@ -37,13 +37,60 @@ defmodule Sub.DirectTest do
   end
 
   @tag :tmp_dir
-  test "concurrent direct sessions and retirement", %{fixture: fixture, dir: dir} do
-    for wave <- 1..3 do
-      handles =
-        for i <- 1..8, do: spawn!(fixture, dir, "exit", "wave-#{wave}-#{i}", stdin: :closed)
+  test "concurrent direct sessions route only configured pipes and retire", %{
+    fixture: fixture,
+    dir: dir
+  } do
+    data = <<0, 255, 42>>
+    err = <<0, 255, 13, 10, "err">>
 
-      for h <- handles do
-        {:ok, %Result{root_exit: @exit}} = Sub.wait(h, timeout: 10_000)
+    layouts = [
+      {:capture, :capture, %{stdout: data, stderr: err}},
+      {:capture, :merge, %{stdout: data <> err}},
+      {:capture, :discard, %{stdout: data}},
+      {:discard, :capture, %{stderr: err}},
+      {:discard, :discard, %{}}
+    ]
+
+    for wave <- 1..2 do
+      sessions =
+        for {out, error, expected} <- layouts, i <- 1..2 do
+          h =
+            spawn!(fixture, dir, "echo", "#{wave}-#{out}-#{error}-#{i}",
+              stdout: out,
+              stderr: error
+            )
+
+          {h, expected}
+        end
+
+      # All roots are waiting for EOF until the last live status is witnessed.
+      pids =
+        for {h, _} <- sessions do
+          assert {:ok, %Status{phase: :running, pid: pid, stdin_closed?: false}} = Sub.status(h)
+          pid
+        end
+
+      assert length(Enum.uniq(pids)) == length(sessions)
+
+      for {h, expected} <- sessions do
+        assert {:ok, _} = Sub.write(h, data)
+        assert {:ok, _} = Sub.close_stdin(h)
+
+        assert {:ok, %Result{root_exit: @exit, output_complete?: true} = final} =
+                 Sub.wait(h, timeout: 10_000)
+
+        assert {:ok, %Status{streams: streams}} = Sub.status(h)
+
+        assert Enum.sort(Map.keys(streams)) ==
+                 Enum.sort(Enum.map(Map.keys(expected), &Atom.to_string/1))
+
+        for {channel, bytes} <- expected do
+          assert read_all(h, channel, 0, []) == bytes
+          assert :ok = Sub.ack(h, channel, byte_size(bytes))
+        end
+
+        assert {:ok, %Status{retained_bytes: 0, final: ^final}} = Sub.status(h)
         forget(h)
       end
     end
@@ -57,7 +104,12 @@ defmodule Sub.DirectTest do
       assert {:error, %Error{code: :invalid_spec}} = Sub.capabilities(opts)
     end
 
-    for opts <- [[io: :terminal], [lifetime: :recover], [containment: :unknown]] do
+    for opts <- [
+          [io: :terminal],
+          [lifetime: :recover],
+          [containment: :unknown],
+          [stdout: :discard, stderr: :merge]
+        ] do
       {:error, %Error{code: :invalid_spec}} = Sub.spawn(fixture, ["hold", marker], opts)
       refute File.exists?(marker)
     end

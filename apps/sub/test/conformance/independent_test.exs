@@ -47,6 +47,10 @@ defmodule Sub.IndependentTest do
         "containment_actual" => "root"
       },
       "final" => nil,
+      "root_exit" => nil,
+      "stop_reason" => nil,
+      "startup_failure" => nil,
+      "cleanup" => nil,
       "startup_operation" => if(phase == "prepared", do: nil, else: hex(@op)),
       "event_seq" => 0,
       "accepted_input" => "0",

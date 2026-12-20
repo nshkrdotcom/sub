@@ -38,6 +38,10 @@ defmodule Sub.ClientTest do
           "containment_actual" => "root"
         },
         "final" => nil,
+        "root_exit" => nil,
+        "stop_reason" => nil,
+        "startup_failure" => nil,
+        "cleanup" => nil,
         "event_seq" => seq,
         "accepted_input" => "0",
         "written_input" => "0",
@@ -68,8 +72,7 @@ defmodule Sub.ClientTest do
     %{
       put_in(new().expected.operation, hex(@op_id))
       | connection: %{generation: 1, epoch: 1},
-        snapshot: Status.from_wire(snapshot(1, 1)),
-        snapshot_generation: 1
+        snapshot: Status.from_wire(snapshot(1, 1))
     }
   end
 
@@ -94,6 +97,17 @@ defmodule Sub.ClientTest do
       assert :unrelated = Core.down(slots, first)
       assert {:release, %{}} = Core.down(slots, last)
       assert :unrelated = Core.down(%{}, last)
+    end
+  end
+
+  test "an older event releases its window without replacing a newer reply" do
+    {s, [{:finish, :call, {:ok, snap}}]} = reply(connected(), :status, snapshot(3, 1))
+    {s, [{:io, _, {:request, 1, :event_ack, %{event_seq: 2}}, _}]} = event(s, 2)
+    assert s.snapshot == snap
+
+    for key <- ~w(root_exit stop_reason startup_failure cleanup) do
+      {bad, _} = reply(connected(), :status, Map.delete(snapshot(2, 1), key))
+      assert is_nil(bad.connection)
     end
   end
 

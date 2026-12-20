@@ -31,7 +31,6 @@ defmodule Sub.Core.Client do
       owner_action: nil,
       connection: nil,
       snapshot: nil,
-      snapshot_generation: nil,
       queue: [],
       waiting: %{},
       active: nil,
@@ -219,7 +218,7 @@ defmodule Sub.Core.Client do
            queue: s.queue ++ resumed
        }, effects ++ notices}
     else
-      :stale -> {s, []}
+      :stale -> {%{s | event_ack: {gen, seq}}, []}
       _ -> disconnect(s)
     end
   end
@@ -625,8 +624,9 @@ defmodule Sub.Core.Client do
 
   defp continue(s, :started, {:ok, v, _}, f) do
     case accept_snapshot(s, v) do
-      {:ok, %{snapshot: %{phase: phase}} = s, effects}
-      when phase in [:running, :finalizing, :finalized] ->
+      {:ok, %{snapshot: %{phase: phase, pid: pid}} = s, effects}
+      when is_integer(pid) and phase in [:running, :finalizing, :finalized] and
+             :erlang.map_get("startup_failure", v) == nil ->
         prepend(finish(%{s | spec: nil}, {:ok, s.handle}, f), effects)
 
       _ ->
@@ -823,8 +823,6 @@ defmodule Sub.Core.Client do
   defp accept_snapshot(s, v, required \\ :none) do
     case Observation.decode(s, v) do
       {:ok, snap} ->
-        gen = s.connection.generation
-
         cond do
           s.snapshot != nil and s.snapshot.event_seq > snap.event_seq ->
             :stale
@@ -840,7 +838,7 @@ defmodule Sub.Core.Client do
             :error
 
           true ->
-            s = %{s | snapshot: snap, snapshot_generation: gen}
+            s = %{s | snapshot: snap}
             {s, telemetry} = final_telemetry(s, snap)
 
             {s, notices} =
