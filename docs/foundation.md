@@ -26,7 +26,7 @@ can have an unknown suffix. Kernel writes cannot prove application consumption.
 
 | Owner and site | Budget, interruption and positive evidence |
 | --- | --- |
-| Namespace, Session and Effects | 32 startup tickets and 60 ordinary, 3 progress and 1 stop slots per session. Caller loss abandons the response. A stop can pass queued work but waits for the in-flight exchange, bounded separately at 5000 ms. Both actor and worker must exit to return independent credit. |
+| Namespace, Session and Effects | 32 startup tickets and 60 ordinary, 3 progress and 1 stop slots per session. Caller loss abandons the response. One stop can follow an ordinary request while its reply is pending. Both replies remain ordered under the original 5000 ms exchange limit. Both actor and worker must exit to return independent credit. |
 | Registry, Namespace and SessionSupervisor | One-for-all prevents a fresh registry from coexisting with old actors. Actor and worker loss are local. Shared child loss tears down sessions. Surviving counts fence the affected admission class after ledger loss. Fresh VM recovery requires the original independent owner. |
 | bootstrap bounded, guard, reserve and publish | Synchronous opens, ACL checks, digest reads, sync and rename may block. Guard wait is 250 ms. A timed-out worker can still commit. Verify the exact record and life lock. Interrupted publication remains debt. |
 | startup register, acquire_inner and abort | Seal once. Independent acquisition has a 5 s budget and stays with the owner after peer loss. Check time after cwd validation. OS create itself is synchronous. Watch direct VM identity across launch. |

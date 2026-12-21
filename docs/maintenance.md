@@ -124,8 +124,22 @@ coverage. Full Windows qualification requires the unfiltered native trials,
 unfiltered `mix test --warnings-as-errors`, and signed consumer/release
 qualification (`integration/port_only/qualify.exs`) under `require-independent`
 on an unrestricted Windows reference host.
-Diagnostic logs report placement scope without exposing credentials or private
-namespace contents.
+Set SUB_TEST_EVIDENCE=1 during qualification to include placement, live
+build identities and recovery details. Ordinary passing tests keep the
+ExUnit progress display. Child failures include their output. Each destructive
+case starts fresh VMs from the same compiled test support and installed app.
+The supervisor, registry and ledger failures run independently. The ledger
+case includes all three attachment states. The other two target a blocked
+client. The pressure trials cover recovery before and after two rotations.
+Suite cleanup waits for namespace lifetime locks in one native invocation
+before removing copied installations. On Windows it also waits for the
+matching owner process to release the executable.
+
+Each helper selection verifies the installed file in bounded chunks.
+Planning reuses its exact encoded START bytes. Preparation remains a separate
+operation after durable anchor storage. On Windows the relay sends the
+verified record as a bounded first packet, then forwards the authenticated
+exchange on the same pipe. Linux resolves once and opens the local socket.
 
 ## Custody and failure boundaries
 
@@ -198,14 +212,12 @@ owners by exact anchor in a fresh VM; never clear a poisoned count or launch a
 replacement workload to bypass it. Preserve uncertain custody instead of
 deleting evidence or respawning.
 
-The private local retirement grace is 2000 ms after startup and admitted
-requests have settled, with no in-flight native operation, and either no
-connection or neither a local owner nor a subscriber. A parked request
-prevents retirement until its caller leaves or the request resolves. A stale
-disconnected client does not remain resident merely because a subscriber or
-owner is alive. Reconnect cancels an obsolete idle timer; its token cannot
-retire a newly attached client. These are VM-local rules, not bounds on native
-custody, settlement, or time spent in a stalled VM.
+An Independent client retires as soon as the local owner and last
+subscriber leave and all calls, parked readers and native operations settle.
+A disconnected client with interested parties keeps a 2000 ms reconnect
+window. A successful reconnect invalidates the old timer token. Both the
+actor and the executor must exit before their slot returns. Native custody
+and retention continue independently.
 
 A native prepare may return a bounded `prepare_refusal` receipt with schema 1,
 stage `bootstrap`, effect `not_reserved_by_attempt`, a fixed reason and the
@@ -311,11 +323,14 @@ sufficient even without per-caller attribution. If still necessary, repeat the
 same state request; do not turn retrying CANCEL into KILL. A local timeout
 remains distinct from transport loss and from the effect. A caller deadline
 bounds its wait, not an already-sent correlated exchange. The executor owns a
-separate 5000 ms exchange deadline; the stop-only admission slot prioritizes
-queued control but does not preempt that exchange. A queued CANCEL can expire
-before dispatch (retry safe); a remaining request can encounter a disconnected
-transport and require reconciliation. Do not promise a 500 ms cancellation
-bound behind a stalled exchange or cancel accepted writes on caller abandonment.
+separate 5000 ms exchange deadline. One CANCEL or KILL can follow an ordinary
+request before its reply arrives, using the next request ID and the same
+epoch. The executor validates both replies in order against the original
+exchange deadline. START, implicit-offset discovery, forget and other stops
+remain serialized. A stop that might have been sent requires reconciliation
+after loss. A queued call that expires before dispatch is safe to retry.
+An unresponsive owner or blocked send can still delay acceptance. Never
+infer completion from sending a stop or abandon accepted writes on timeout.
 For an independent session, recover the exact anchor and observe native state
 before repeating control. Native request-failure telemetry reports the actual
 adapter (`port` or `socket`), wire operation, lifetime, error stage and outcome;

@@ -3,10 +3,8 @@ defmodule Sub.Runtime.Effects do
   alias Sub.Contract.Error
   alias Sub.Transport
 
-  # One linked I/O executor per session owns the transport handle. The session
-  # GenServer remains available to receive callers, deadlines, DOWNs and events.
-  # The pure client issues at most one native operation at a time. Local caller
-  # expiry does not abort a native request or permit a second credit in flight.
+  # One linked executor owns the transport. The session may dispatch one
+  # stop behind a normal request. All completions are delivered in wire order.
   def start_link(owner, config) do
     spawn_link(fn ->
       Process.flag(:trap_exit, true)
@@ -56,22 +54,44 @@ defmodule Sub.Runtime.Effects do
         end
 
       {:run, token, {:request, ^generation, kind, payload}, deadline} when not is_nil(conn) ->
-        {result, conn} =
+        target = {owner, generation}
+
+        result =
           if expired?(deadline) do
-            {{:error, Error.new(:timeout, :request, :safe)}, conn}
+            {:error, Error.new(:timeout, :request, :safe), conn}
           else
-            request(
-              conn,
-              kind,
-              payload,
-              transport_timeout(deadline),
-              {owner, generation},
-              config.lifetime
-            )
+            Transport.request(conn, kind, payload, transport_timeout(deadline), target)
           end
 
-        link = if conn, do: :connected, else: :disconnected
-        send(owner, {:io_completed, self(), token, result, link})
+        pending =
+          case result do
+            {:ok, _, _, conn} -> Map.get(conn, :stop)
+            {:error, _, conn} -> Map.get(conn, :stop)
+          end
+
+        conn = complete(result, kind, token, target, config.lifetime)
+
+        conn =
+          case pending do
+            nil ->
+              conn
+
+            {stop_token, control, sent, until} when not is_nil(conn) ->
+              Transport.stop_response(Map.delete(conn, :stop), control, sent, until, target)
+              |> complete(control, stop_token, target, config.lifetime)
+
+            {stop_token, _, _, _} ->
+              error =
+                Error.new(
+                  if(config.lifetime == :independent, do: :unreachable, else: :guardian_lost),
+                  :transport,
+                  :reconcile
+                )
+
+              send(owner, {:io_completed, self(), stop_token, {:error, error}, :disconnected})
+              nil
+          end
+
         loop(owner, config, conn, if(conn, do: generation))
 
       {:run, token, {:request, _, _, _}, _} ->
@@ -164,34 +184,42 @@ defmodule Sub.Runtime.Effects do
     end
   end
 
-  defp request(conn, kind, payload, timeout, event_target, lifetime) do
-    case Transport.request(conn, kind, payload, timeout, event_target) do
-      {:ok, value, frames, conn} ->
-        {{:ok, value, frames}, conn}
+  defp complete(response, kind, token, {owner, _}, lifetime) do
+    {result, conn} =
+      case response do
+        {:ok, value, frames, conn} ->
+          {{:ok, value, frames}, conn}
 
-      {:error, %Error{code: code, stage: stage} = error, conn} ->
-        if code in [:guardian_lost, :protocol_mismatch, :stale_attachment, :transport_down] or
-             (code == :timeout and stage == :transport) do
-          :telemetry.execute([:sub, :native, :failure], %{count: 1}, %{
-            stage: stage,
-            outcome: code,
-            transport: conn.adapter,
-            operation: kind,
-            lifetime: lifetime
-          })
+        {:error, %Error{code: code, stage: stage} = error, conn} ->
+          if code in [:guardian_lost, :protocol_mismatch, :stale_attachment, :transport_down] or
+               (code == :timeout and stage == :transport) do
+            :telemetry.execute([:sub, :native, :failure], %{count: 1}, %{
+              stage: stage,
+              outcome: code,
+              transport: conn.adapter,
+              operation: kind,
+              lifetime: lifetime
+            })
 
-          Transport.close(conn)
+            Transport.close(conn)
 
-          error =
-            if lifetime == :independent and code in [:guardian_lost, :transport_down],
-              do: %{error | code: :unreachable},
-              else: error
+            error =
+              if lifetime == :independent and code in [:guardian_lost, :transport_down],
+                do: %{error | code: :unreachable},
+                else: error
 
-          {{:error, error}, nil}
-        else
-          {{:error, error}, conn}
-        end
-    end
+            {{:error, error}, nil}
+          else
+            {{:error, error}, conn}
+          end
+      end
+
+    send(
+      owner,
+      {:io_completed, self(), token, result, if(conn, do: :connected, else: :disconnected)}
+    )
+
+    conn
   end
 
   defp connect(owner, %{lifetime: :independent, anchor: anchor}, takeover, timeout),

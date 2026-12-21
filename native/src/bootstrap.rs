@@ -1358,6 +1358,9 @@ pub fn command(args: &[String]) -> io::Result<()> {
                     Some(reason) => {
                         serde_json::json!({"schema": 1, "namespace": ns, "artifact": namespace.artifact, "incarnation": incarnation, "reason": reason})
                     }
+                    None if await_receipt => {
+                        serde_json::json!({"schema":1, "namespace": ns, "artifact": namespace.artifact, "incarnation": incarnation, "reason": "unverifiable"})
+                    }
                     None => return Err(error),
                 },
             };
@@ -1395,11 +1398,16 @@ pub fn command(args: &[String]) -> io::Result<()> {
             let endpoint = obs
                 .record
                 .endpoint
+                .as_deref()
                 .ok_or_else(|| invalid("endpoint not published"))?;
+            let report = serde_json::to_vec(&obs)?;
+            if report.len() > 8192 {
+                return Err(invalid("resolution exceeds limit"));
+            }
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(local::bridge(&endpoint))
+                .block_on(local::bridge(endpoint, report))
         }
         [mode, path, rest @ ..]
             if matches!(mode.as_str(), "independent-prepare" | "independent-owner") =>

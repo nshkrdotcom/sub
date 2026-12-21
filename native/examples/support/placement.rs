@@ -170,6 +170,10 @@ fn checked(output: Output) -> io::Result<Value> {
 }
 
 fn admission_report(helper: &str, ns_path: &str, ns: &str) -> io::Result<Value> {
+    timed_admission(helper, ns_path, ns, CHILD_TIMEOUT)
+}
+
+fn timed_admission(helper: &str, ns_path: &str, ns: &str, limit: Duration) -> io::Result<Value> {
     if !Path::new(ns_path).is_absolute()
         || ns.len() != 32
         || !ns
@@ -181,7 +185,10 @@ fn admission_report(helper: &str, ns_path: &str, ns: &str) -> io::Result<Value> 
             "invalid placement-admission arguments",
         ));
     }
-    let report = checked(invoke(helper, &["independent-admission", ns_path, ns])?)?;
+    let report = checked(child::run(
+        command(helper).args(["independent-admission", ns_path, ns]),
+        limit,
+    )?)?;
     if report["schema"] != 1 || !report["limits"].is_object() || !report["capacity"].is_object() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -202,7 +209,14 @@ pub(super) fn admission_relay(helper: &str, ns_path: &str, ns: &str) -> io::Resu
 pub(super) fn relay_regression() -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let base = std::env::temp_dir();
-    let invoke = |mode: &str| admission_report(text(&exe)?, text(&base.join(mode))?, NS);
+    let invoke = |mode: &str| {
+        let limit = if mode == "fault-stall" {
+            Duration::from_millis(200)
+        } else {
+            CHILD_TIMEOUT
+        };
+        timed_admission(text(&exe)?, text(&base.join(mode))?, NS, limit)
+    };
     assert_eq!(
         invoke("fault-valid")?,
         json!({"schema": 1, "limits": {}, "capacity": {}})
@@ -638,6 +652,40 @@ impl OwnerWitness {
     }
 }
 
+// Dropping the lifetime lock precedes Windows unmapping the executable.
+// Wait on the matching OS process before removing a private installation.
+#[cfg(windows)]
+pub(crate) fn wait_retired(dir: &std::path::Path) -> io::Result<()> {
+    let bytes = std::fs::read(dir.join("record"))?;
+    let record: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if record["owner"].is_null() {
+        return Ok(());
+    }
+    let pid = record["owner"]["pid"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let identity = record["owner"]["identity"]
+        .as_str()
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let witness = match OwnerWitness::open(pid) {
+        Ok(witness) => witness,
+        Err(e)
+            if e.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    match sub_native::startup::vm_identity(pid) {
+        Ok(actual) if actual == identity => witness.exited(),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(windows)]
 use win::OwnerWitness;
 #[cfg(windows)]
@@ -886,7 +934,7 @@ mod win {
     }
     pub(super) struct OwnerWitness(OwnedHandle);
     impl OwnerWitness {
-        pub(super) fn pin(pid: u32, identity: &str) -> io::Result<Self> {
+        pub(super) fn open(pid: u32) -> io::Result<Self> {
             // SAFETY: transfer the exact live process handle once, never kill by PID.
             let raw = unsafe {
                 OpenProcess(
@@ -898,7 +946,10 @@ mod win {
             if raw.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let witness = Self(unsafe { OwnedHandle::from_raw_handle(raw) });
+            Ok(Self(unsafe { OwnedHandle::from_raw_handle(raw) }))
+        }
+        pub(super) fn pin(pid: u32, identity: &str) -> io::Result<Self> {
+            let witness = Self::open(pid)?;
             witness.live()?;
             assert_eq!(sub_native::startup::vm_identity(pid)?, identity);
             assert!(

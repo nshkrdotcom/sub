@@ -22,6 +22,11 @@ defmodule Sub.Core.Validate do
   end
 
   def validate(executable, args, opts, ctx) do
+    with {:ok, spec, digest, _} <- encode_spec(executable, args, opts, ctx),
+         do: {:ok, spec, digest}
+  end
+
+  def encode_spec(executable, args, opts, ctx) do
     lifetime = Map.get(ctx, :lifetime, :terminate_on_vm_exit)
     keys = if lifetime == :independent, do: @common_options, else: @direct_options
     owner = if lifetime == :independent, do: nil, else: ctx.owner
@@ -90,7 +95,7 @@ defmodule Sub.Core.Validate do
           required_capabilities: required
         })
 
-      with {:ok, native, digest} <- bounded_native(native) do
+      with {:ok, native, digest, encoded} <- bounded_native(native) do
         {:ok,
          %SpawnSpec{
            session_id: compact(Keyword.get(opts, :session_id, ctx.id) || ctx.id),
@@ -98,7 +103,7 @@ defmodule Sub.Core.Validate do
            owner: Keyword.get(opts, :owner, owner),
            owner_death: owner_death,
            native: native
-         }, digest}
+         }, digest, encoded}
       end
     else
       {:error, %Error{} = error} -> {:error, error}
@@ -135,7 +140,7 @@ defmodule Sub.Core.Validate do
 
       if byte_size(encoded) <= @max_start_bytes do
         digest = :crypto.hash(:sha256, encoded) |> Base.encode16(case: :lower)
-        {:ok, compact(native), digest}
+        {:ok, compact(native), digest, encoded}
       else
         start_size_error()
       end

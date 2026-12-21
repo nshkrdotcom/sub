@@ -151,21 +151,26 @@ fn main() -> io::Result<()> {
     }
     // A final result can outlive the client. Wait for its owner before
     // deleting any test namespace, including on Unix where unlink would work.
-    if let [mode, path] = args.as_slice()
+    if let [mode, paths @ ..] = args.as_slice()
         && mode == "wait-retired"
+        && !paths.is_empty()
     {
-        let path = std::path::PathBuf::from(path);
+        let paths = paths.to_vec();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let result = (|| {
-                for dir in std::fs::read_dir(path)? {
-                    let dir = dir?;
-                    if dir.file_type()?.is_dir() {
-                        OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .open(dir.path().join("life"))?
-                            .lock()?;
+                for path in paths {
+                    for dir in std::fs::read_dir(path)? {
+                        let dir = dir?;
+                        if dir.file_type()?.is_dir() {
+                            let life = OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .open(dir.path().join("life"))?;
+                            life.lock()?;
+                            #[cfg(windows)]
+                            placement::wait_retired(&dir.path())?;
+                        }
                     }
                 }
                 Ok(())
@@ -574,7 +579,15 @@ fn transport(fault: &str) -> io::Result<()> {
     use sub_native::wire::{EVENT, Frame, PONG, REPLY, SNAPSHOT_REPLY};
     let mut input = io::stdin().lock();
     let mut size = [0; 4];
-    input.read_exact(&mut size)?;
+    // The port-owner death case deliberately closes without a request.
+    if input.read(&mut size[..1])? == 0 {
+        return if fault == "silent" {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::UnexpectedEof.into())
+        };
+    }
+    input.read_exact(&mut size[1..])?;
     let size = u32::from_be_bytes(size) as usize;
     if size > 262_144 {
         return Err(io::ErrorKind::InvalidData.into());
@@ -589,6 +602,36 @@ fn transport(fault: &str) -> io::Result<()> {
         output.flush()
     };
     match fault {
+        "pending" => {
+            // Withhold the first reply until the next stop is on the wire.
+            let mut size_buffer = [0; 4];
+            input.read_exact(&mut size_buffer)?;
+            let len = u32::from_be_bytes(size_buffer) as usize;
+            if len > 1024 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut next = vec![0; len];
+            input.read_exact(&mut next)?;
+            let stop = Frame::decode(Bytes::from(next))?;
+            if stop.kind() != sub_native::wire::CANCEL
+                || stop.epoch() != request.epoch()
+                || stop.request() != request.request() + 1
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            packet(&Frame::encode(
+                PONG,
+                request.request(),
+                request.epoch(),
+                b"{}",
+            )?)?;
+            packet(&Frame::encode(
+                REPLY,
+                stop.request(),
+                stop.epoch(),
+                br#"{"status":"ok","result":{"control_request":"cancel"}}"#,
+            )?)?;
+        }
         "valid" => packet(&Frame::encode(
             PONG,
             request.request(),

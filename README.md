@@ -149,9 +149,11 @@ one stop-only slot. Progress and stop requests may also use ordinary capacity.
 A request rejected with `:busy` has not been submitted. A bounded request is
 stored in the session's ETS table before a small notification is sent; dead or
 expired unclaimed submissions are reclaimed on demand. Once claimed, only the
-session releases the slot, including after caller loss. Cancellation can pass
-queued observations and input work but cannot interrupt a native request
-already in flight.
+session releases the slot, including after caller loss. One cancellation or kill request can pass
+queued work and reach the owner while an ordinary reply is pending. Both
+replies are checked in order. Startup, implicit write offset discovery,
+forget and successive stop requests stay serialized. A missing receipt
+still requires reconciliation.
 
 ### Native transport
 

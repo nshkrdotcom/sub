@@ -444,13 +444,16 @@ impl Listener {
 }
 
 #[cfg(windows)]
-pub(crate) async fn bridge(endpoint: &str) -> io::Result<()> {
+pub(crate) async fn bridge(endpoint: &str, report: Vec<u8>) -> io::Result<()> {
     use futures_util::future::{Either, select};
     use std::pin::pin;
     use tokio::net::windows::named_pipe::ClientOptions;
     let peer = ClientOptions::new().open(endpoint)?;
     let (mut from_peer, mut to_peer) = tokio::io::split(peer);
     let (mut input, mut output) = crate::inherited()?;
+    // The same verified observation selects this pipe and supplies the
+    // controller's first packet. Flush it before forwarding any peer traffic.
+    crate::writer(&mut output).send(Bytes::from(report)).await?;
     // Raw bounded byte copy only. No key, parser, session state, replay, or
     // launch policy. The controller must authenticate the actual peer.
     match select(

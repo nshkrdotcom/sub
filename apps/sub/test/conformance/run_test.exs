@@ -43,6 +43,6 @@ defmodule Sub.RunTest do
     end
 
     assert {:error, %{code: :timeout}} =
-             Sub.run(TestFixture.path(), ["run-wait"], Keyword.put(opts, :timeout, 1500))
+             Sub.run(TestFixture.path(), ["run-wait"], Keyword.put(opts, :timeout, 400))
   end
 end

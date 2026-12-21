@@ -165,12 +165,26 @@ defmodule Sub.ClientTest do
     assert {:close, 1} in effects
   end
 
-  test "queued stop intent passes observations without interrupting a correlated request" do
+  test "one stop passes a pending credit, preserves FIFO correlation and expires as uncertain" do
     {s, [{:io, token, {:request, 1, :credit, _}, 100}]} = read(connected())
     {s, []} = step(s, {:command, :second, self(), {:read, :stderr, 0, 8}, 100})
-    {s, []} = step(s, {:command, :stopper, self(), {:control, :cancel, []}, 100})
-    assert Enum.map(s.queue, & &1.id) == [:stopper, :second]
-    {_, [{:io, _, {:request, 1, :cancel, _}, 100}]} = busy(s, token)
+
+    {s, [{:io, stop, {:request, 1, :cancel, _}, 20}]} =
+      step(s, {:command, :stopper, self(), {:control, :cancel, []}, 20})
+
+    {s, []} = step(s, {:command, :next, self(), {:control, :kill, []}, 100})
+    assert Enum.map(s.queue, & &1.id) == [:next, :second]
+    assert s.flight.token == token
+
+    {s, [{:reply, :stopper, {:error, %Error{code: :timeout, retry: :reconcile}}}]} =
+      step(s, {:expire, :stopper, :timeout}, 20)
+
+    {s, []} = busy(s, token)
+    assert s.flight.token == stop
+    assert s.active.abandoned?
+
+    {_, [{:release, :stopper}, {:io, _, {:request, 1, :kill, _}, 100}]} =
+      step(s, {:completed, stop, {:error, Error.new(:busy, :request)}, :connected}, 21)
   end
 
   test "request normalization bounds values before crossing the actor boundary" do

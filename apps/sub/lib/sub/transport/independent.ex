@@ -167,17 +167,7 @@ defmodule Sub.Transport.Independent do
     with true <- RecoveryAnchor.valid?(anchor),
          {:ok, path} <- bound_artifact(anchor, if(takeover, do: :recover, else: :current)),
          [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"],
-         {:ok, record} <-
-           command(
-             path,
-             ["independent-resolve", anchor.path, ns, sid, inc],
-             anchor,
-             deadline,
-             controller
-           ),
-         {:ok, key} <- credential(anchor, record),
-         {:ok, left} <- remaining(deadline),
-         {:ok, conn} <- open(path, anchor, record, left, controller) do
+         {:ok, conn, key} <- open(path, anchor, [anchor.path, ns, sid, inc], deadline, controller) do
       # Key and proof exist only in this handshake stack, not in the connection
       # returned to Effects or the GenServer state/registry/telemetry.
       result = authenticate(conn, anchor, key, takeover, deadline)
@@ -297,12 +287,32 @@ defmodule Sub.Transport.Independent do
     end
   end
 
-  defp open(path, anchor, record, timeout, controller) do
+  defp open(path, anchor, ids, deadline, controller) do
     if match?({:win32, _}, :os.type()) do
-      [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"]
-      Transport.open_port(path, ["independent-bridge", anchor.path, ns, sid, inc], controller)
+      with {:ok, _} <- remaining(deadline),
+           {:ok, conn} <- Transport.open_port(path, ["independent-bridge" | ids], controller) do
+        with {:ok, raw} when byte_size(raw) <= 8192 <- Transport.receive_frame(conn, deadline),
+             {:ok, report} <- JSON.decode(raw),
+             {:ok, record} <- decode_receipt(report, [], anchor),
+             {:ok, key} <- credential(anchor, record) do
+          {:ok, conn, key}
+        else
+          result ->
+            Transport.close(conn)
+
+            case result do
+              {:error, %Error{}} = error -> error
+              _ -> {:error, Error.new(:unreachable, :attach, :reconcile)}
+            end
+        end
+      end
     else
-      Transport.open_socket(record["endpoint"], timeout, controller)
+      with {:ok, record} <-
+             command(path, ["independent-resolve" | ids], anchor, deadline, controller),
+           {:ok, key} <- credential(anchor, record),
+           {:ok, left} <- remaining(deadline),
+           {:ok, conn} <- Transport.open_socket(record["endpoint"], left, controller),
+           do: {:ok, conn, key}
     end
   end
 

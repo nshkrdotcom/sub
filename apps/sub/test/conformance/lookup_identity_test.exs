@@ -310,7 +310,7 @@ defmodule Sub.LookupIdentityTest do
       deadline_ms: 60_000,
       drain_timeout_ms: 1000,
       cancel_plan: [kill: 0],
-      output: %{bytes: 65_536, overflow: :block, retention_ms: 5000}
+      output: %{bytes: 65_536, overflow: :block, retention_ms: 2000}
     ]
   end
 

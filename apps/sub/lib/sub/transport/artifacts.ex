@@ -127,8 +127,7 @@ defmodule Sub.Transport.Artifacts do
          {:ok, manifest} <- decode_manifest(raw),
          {:ok, name, size, hash} <- validate_manifest(manifest, target, version),
          path = Path.join([dir, "native", name]),
-         {:ok, binary, stat} <- read_regular(path, @max_bytes, :helper),
-         :ok <- verify_helper(binary, stat, size, hash) do
+         :ok <- verify_helper(path, size, hash) do
       {:ok, %{path: path, sha256: hash}}
     end
   end
@@ -192,19 +191,49 @@ defmodule Sub.Transport.Artifacts do
     end
   end
 
-  defp verify_helper(binary, stat, size, hash) do
-    cond do
-      byte_size(binary) != size ->
+  # Keep the trust boundary per attempt. A full helper can be 64 MiB.
+  defp verify_helper(path, size, hash) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular, size: ^size} = stat} when size in 1..@max_bytes ->
+        if executable_mode?(stat) do
+          case File.open(
+                 path,
+                 [:read, :binary, :raw],
+                 &digest_file(&1, size, :crypto.hash_init(:sha256))
+               ) do
+            {:ok, ^hash} -> :ok
+            {:ok, :invalid} -> integrity({:helper, :read})
+            {:ok, _} -> integrity(:helper_digest)
+            _ -> integrity({:helper, :unavailable})
+          end
+        else
+          integrity(:helper_mode)
+        end
+
+      {:error, :enoent} ->
+        {:error, Error.new(:artifact_missing, :artifact, :never, %{part: :helper})}
+
+      {:ok, %File.Stat{type: :regular}} ->
         integrity(:helper_size)
 
-      not executable_mode?(stat) ->
-        integrity(:helper_mode)
+      {:ok, _} ->
+        integrity({:helper, :type})
 
-      Base.encode16(:crypto.hash(:sha256, binary), case: :lower) != hash ->
-        integrity(:helper_digest)
+      _ ->
+        integrity({:helper, :unavailable})
+    end
+  end
 
-      true ->
-        :ok
+  defp digest_file(file, left, context) do
+    case :file.read(file, min(262_144, left + 1)) do
+      :eof when left == 0 ->
+        Base.encode16(:crypto.hash_final(context), case: :lower)
+
+      {:ok, chunk} when byte_size(chunk) > 0 and byte_size(chunk) <= left ->
+        digest_file(file, left - byte_size(chunk), :crypto.hash_update(context, chunk))
+
+      _ ->
+        :invalid
     end
   end
 

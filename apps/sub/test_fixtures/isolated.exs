@@ -10,7 +10,7 @@ defmodule Sub.IsolatedAdmission do
     for fault <- [:worker, :caller, :ack, :lost] do
       ready = Path.join(dir, Atom.to_string(fault))
       gate = ready <> ".go"
-      timeout = if fault == :ack, do: 3000, else: 15_000
+      timeout = 15_000
       opts = [timeout: timeout, max_input_bytes: 0, max_output_bytes: 1]
 
       {caller, ref} =
@@ -47,12 +47,17 @@ defmodule Sub.IsolatedAdmission do
         mode when mode in [:ack, :lost] ->
           key = {Sub.Transport, executor}
 
-          :persistent_term.put(key, fn _, kind, _ ->
-            if kind == :ack do
+          closed = Process.monitor(executor)
+
+          :persistent_term.put(key, fn conn, kind, _ ->
+            # Events and a pipelined stop re-enter the receive loop for
+            # the same ACK. Hold each distinct wire request exactly once.
+            if kind == :ack and Process.put(key, conn.request) != conn.request do
               send(observer, {:ack, self()})
 
               receive do
                 :release -> :ok
+                {:EXIT, ^session, _} -> exit(:shutdown)
               after
                 10_000 -> flunk("ACK barrier expired")
               end
@@ -76,6 +81,9 @@ defmodule Sub.IsolatedAdmission do
                                }}},
                              10_000
             else
+              %{caller: sender, op: {:ack, :stdout, 1}} = :sys.get_state(session).client.active
+              Sub.TestSignals.expire_call!(session, sender)
+
               Sub.TestSignals.await(
                 session,
                 fn ->
@@ -95,6 +103,7 @@ defmodule Sub.IsolatedAdmission do
               assert_receive {:outcome, :ack, {:error, %Error{code: :timeout}}}, 10_000
             end
 
+            assert_receive {:DOWN, ^closed, :process, ^executor, _}, 10_000
             refute_received {:ack, ^executor}
           after
             :persistent_term.erase(key)
@@ -210,7 +219,7 @@ defmodule Sub.IsolatedAdmission do
       spawn(fn ->
         result =
           Sub.spawn(fixture, ["hold", marker],
-            timeout: 2000,
+            timeout: 350,
             env: %{"SUB_STARTUP_TOKEN" => "expired"}
           )
 
@@ -460,7 +469,7 @@ defmodule Sub.IsolatedArtifacts do
                    deadline_ms: 60_000,
                    drain_timeout_ms: 1000,
                    cancel_plan: [kill: 0],
-                   output: %{bytes: 65_536, overflow: :block, retention_ms: 5000}
+                   output: %{bytes: 65_536, overflow: :block, retention_ms: 2000}
                  ],
                  fresh(),
                  15_000

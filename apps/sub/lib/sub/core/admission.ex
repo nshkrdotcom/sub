@@ -27,6 +27,13 @@ defmodule Sub.Core.Admission do
   defp retire(slots, actor, %{actor: nil, worker: nil}), do: {:release, Map.delete(slots, actor)}
   defp retire(slots, actor, refs), do: {:keep, Map.put(slots, actor, refs)}
 
+  # Only a disconnected client with interested parties needs a grace window
+  # for reconnect. No local observer can benefit from retaining an empty slot.
+  def retire_unobserved?(%{client: %{lifetime: :independent, owner: nil, monitors: monitors}} = s)
+      when map_size(monitors) == 0, do: idle_independent?(s)
+
+  def retire_unobserved?(_), do: false
+
   # A disconnected snapshot is never a local authority, even if a caller or
   # subscriber remains alive. A connected actor with neither owner nor
   # subscribers retires when its outstanding requests have settled. The

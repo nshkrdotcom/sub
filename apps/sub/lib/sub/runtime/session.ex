@@ -312,7 +312,7 @@ defmodule Sub.Runtime.Session do
     s = Enum.reduce(effects, %{s | client: client}, &interpret/2)
 
     cond do
-      s.stop? and s.client.lifetime == :independent ->
+      s.client.lifetime == :independent and (s.stop? or Core.retire_unobserved?(s)) ->
         {:stop, :normal, stop_independent(s)}
 
       s.stop? ->

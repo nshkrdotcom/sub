@@ -1,6 +1,3 @@
-Code.require_file("marker.exs", __DIR__)
-Code.require_file("signals.exs", __DIR__)
-
 defmodule Sub.TestMutationRecovery do
   @moduledoc false
   import ExUnit.Assertions
@@ -8,6 +5,24 @@ defmodule Sub.TestMutationRecovery do
   alias Sub.{Runtime, Transport, Wire}
   alias Sub.Runtime.Namespace
   import Sub.TestSignals, only: [await: 3]
+
+  def main do
+    {:ok, _} = Application.ensure_all_started(:elixir)
+    [phase, ns, dir, fixture, priv] = Enum.map(:init.get_plain_arguments(), &List.to_string/1)
+    {:ok, _} = Application.ensure_all_started(:ex_unit)
+    Application.put_env(:sub, :transport_reply_loss_test_hook, true, persistent: true)
+    {:ok, _} = Application.ensure_all_started(:sub)
+    ^priv = Path.expand(to_string(:code.priv_dir(:sub)))
+    entry = Sub.TestFixture.bind!(ns)
+    {:ok, selected} = Sub.Transport.Artifacts.verified()
+    assert selected.sha256 == entry.sha256
+    run(phase, ns, dir, fixture)
+    System.halt(0)
+  catch
+    kind, reason ->
+      IO.puts(:stderr, Exception.format(kind, reason, __STACKTRACE__))
+      System.halt(1)
+  end
 
   @chunk 65_536
   @max_chunks 4
@@ -26,7 +41,7 @@ defmodule Sub.TestMutationRecovery do
       deadline_ms: 45_000,
       drain_timeout_ms: 1000,
       cancel_plan: [kill: 0],
-      output: %{bytes: 1_048_576, overflow: :block, retention_ms: 5000}
+      output: %{bytes: 1_048_576, overflow: :block, retention_ms: 2000}
     ]
 
     assert {:ok, anchor, raw} =
@@ -255,7 +270,12 @@ defmodule Sub.TestMutationRecovery do
       deadline_ms: 45_000,
       drain_timeout_ms: 1000,
       cancel_plan: [interrupt: @grace_ms, kill: 0],
-      output: %{bytes: 65_536, overflow: :block, retention_ms: 10_000}
+      # Only Windows exits before the fresh recovery VM starts.
+      output: %{
+        bytes: 65_536,
+        overflow: :block,
+        retention_ms: if(windows?(), do: 5000, else: 2000)
+      }
     ]
 
     assert {:ok, anchor, raw} = Runtime.plan_independent(ns, exe, args, opts, fresh(), 15_000)
@@ -505,7 +525,7 @@ defmodule Sub.TestMutationRecovery do
       deadline_ms: 45_000,
       drain_timeout_ms: 1000,
       cancel_plan: [kill: 0],
-      output: %{bytes: 65_536, overflow: :block, retention_ms: 10_000}
+      output: %{bytes: 65_536, overflow: :block, retention_ms: 2000}
     ]
 
     assert {:ok, anchor, raw} =
@@ -544,108 +564,39 @@ defmodule Sub.TestMutationRecovery do
              )
 
     try do
-      # Use the real framed reply from the native authority. Do not inject an
-      # error or change the transport deadline. An event preceding that reply
-      # still has to pass through the normal active-once receive loop.
-      :persistent_term.put({Transport, worker}, fn conn, kind, deadline ->
-        if kind == :write do
-          case queued_reply(conn) do
-            :event ->
-              :ok
+      {frame, reply_hash} =
+        lose_reply(
+          h,
+          anchor,
+          :write,
+          fn -> Sub.write(h, data, op_id: op, expected_offset: 0, timeout: 10_000) end,
+          {:takeover, op}
+        )
 
-            {frame, bytes} ->
-              send(observer, {:stalled_write, conn.adapter, frame, hash(bytes), deadline})
-
-              receive do
-                :release_unexpected -> raise "stalled reply was released early"
-              after
-                max(0, deadline - System.monotonic_time(:millisecond)) + 1 -> :ok
-              end
-          end
-        end
-      end)
-
-      caller =
-        Task.async(fn ->
-          timed(fn -> Sub.write(h, data, op_id: op, expected_offset: 0, timeout: 1000) end)
-        end)
-
-      assert_receive {:stalled_write, ^adapter,
-                      %{
-                        kind: :reply,
-                        request: request,
-                        epoch: 1,
-                        payload: %{"status" => "ok", "result" => receipt}
-                      }, reply_hash, deadline},
-                     3000
-
-      assert request > 0
+      request = frame.request
 
       assert {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256}} =
-               WriteReceipt.decode(receipt, op)
-
-      assert {{:error,
-               %Error{
-                 code: :timeout,
-                 stage: :request,
-                 retry: :reconcile,
-                 operation_id: ^op,
-                 session_id: ^id
-               }}, write_ms} = Task.await(caller, 4000)
-
-      assert write_ms >= 900 and write_ms < 3500
-      assert System.monotonic_time(:millisecond) < deadline
-
-      # A caller abandoned the WRITE, not its native acceptance. The stop
-      # slot does not preempt the single correlated flight. The short CANCEL
-      # must expire before dispatch, with a different retry classification.
-      assert {{:error, %Error{code: :timeout, stage: :request, retry: :safe}}, short_ms} =
-               timed(fn -> Sub.cancel(h, timeout: 500) end)
-
-      assert short_ms >= 450 and short_ms < 2500
-
-      assert %{active: %{abandoned?: true}, flight: %{action: {:request, _, :write, _}}} =
-               :sys.get_state(actor).client
-
-      assert System.monotonic_time(:millisecond) < deadline
-
-      cancel = Task.async(fn -> timed(fn -> Sub.cancel(h, timeout: 10_000) end) end)
-
-      await(
-        actor,
-        fn ->
-          state = :sys.get_state(actor).client
-
-          if state.flight && Enum.any?(state.queue, &match?({:control, :cancel, _}, &1.op)),
-            do: {:ok, :queued},
-            else: false
-        end,
-        deadline
-      )
-
-      # The transport itself expires its absolute deadline and closes the
-      # connection. A still-queued CANCEL cannot silently become a success.
-      assert {{:error,
-               %Error{
-                 code: :unreachable,
-                 stage: :transport,
-                 retry: :reconcile,
-                 session_id: ^id,
-                 operation_id: nil
-               }}, queued_ms} = Task.await(cancel, 12_000)
+               WriteReceipt.decode(frame.payload["result"], op)
 
       assert_receive {:native_failure, %{count: 1},
                       %{
                         stage: :transport,
-                        outcome: :timeout,
+                        outcome: :guardian_lost,
                         transport: ^adapter,
                         operation: :write,
                         lifetime: :independent
-                      } = metadata, failed_at},
-                     1000
+                      } = metadata, _},
+                     5000
 
       assert map_size(metadata) == 5
-      assert failed_at >= deadline and failed_at - deadline < 3000
+
+      await(
+        actor,
+        fn ->
+          if :sys.get_state(actor).idle_timer, do: {:ok, :idle}, else: false
+        end,
+        System.monotonic_time(:millisecond) + 5000
+      )
 
       assert %{
                client: %{connection: nil, flight: nil, monitors: monitors},
@@ -656,7 +607,7 @@ defmodule Sub.TestMutationRecovery do
 
       # Reconcile the original authority rather than re-launching. The live
       # dialogue and original receipt prove that neither caller timeout nor
-      # queued CANCEL destroyed the accepted bytes or applied cancellation.
+      # a queued CLOSE destroyed the accepted bytes or closed input.
       :persistent_term.erase({Transport, worker})
       assert {:ok, ^h} = Runtime.reconnect_independent(anchor, timeout: 10_000)
       inc = h.incarnation
@@ -666,7 +617,7 @@ defmodule Sub.TestMutationRecovery do
       # The subsequent synchronous state read is a mailbox-order barrier.
       send(actor, {:retire_independent, stale_token})
 
-      assert %{idle_timer: nil, client: %{connection: %{epoch: 2}, monitors: monitors}} =
+      assert %{idle_timer: nil, client: %{connection: %{epoch: 3}, monitors: monitors}} =
                :sys.get_state(actor)
 
       assert Map.has_key?(monitors, subscription)
@@ -677,7 +628,7 @@ defmodule Sub.TestMutationRecovery do
                pid: ^pid,
                phase: :running,
                freshness: :authoritative,
-               attachment_epoch: 2,
+               attachment_epoch: 3,
                control_request: :none,
                accepted_input: 256,
                stdin_closed?: false,
@@ -685,7 +636,7 @@ defmodule Sub.TestMutationRecovery do
              } = status(h)
 
       assert identity(pid) == root
-      assert {:ok, %Status{pid: ^pid, attachment_epoch: 2}} = Runtime.reconcile_start(h)
+      assert {:ok, %Status{pid: ^pid, attachment_epoch: 3}} = Runtime.reconcile_start(h)
 
       assert {:ok,
               %WriteStatus{
@@ -762,16 +713,11 @@ defmodule Sub.TestMutationRecovery do
         Map.merge(facts(anchor, [{op, 0}, {second, 256}], vm, pid, root), %{
           request: request,
           cut_epoch: 1,
-          recovered_epoch: 2,
+          recovered_epoch: 3,
           reply_sha256: reply_hash,
-          write_caller_ms: write_ms,
-          short_cancel_ms: short_ms,
-          queued_cancel_ms: queued_ms,
           retry_cancel_ms: retry_ms,
-          transport_deadline_overrun_ms: failed_at - deadline,
           write_retry: :reconcile,
-          short_cancel_retry: :safe,
-          queued_cancel_outcome: :unreachable,
+          queued_close_retry: :safe,
           transport_failure: metadata,
           accepted_input: @dialogue_bytes,
           written_input: @dialogue_bytes,
@@ -782,7 +728,7 @@ defmodule Sub.TestMutationRecovery do
           root_exit: exit,
           cleanup: scope
         }),
-        label: "stalled WRITE and queued CANCEL"
+        label: "stalled WRITE and fenced connection"
       )
     after
       :persistent_term.erase({Transport, worker})
@@ -800,10 +746,12 @@ defmodule Sub.TestMutationRecovery do
     data = dialogue_data(0)
     caller = self()
 
-    # Three separate native owners in one namespace, with different local
-    # attachment states. Keep all roots alive without relying on a sleep.
+    # Exercise the full credit matrix at ledger loss. Each sibling failure
+    # separately proves the interrupted client is fenced and recoverable.
+    modes = if class == "ledger", do: [:attached, :detached, :blocked], else: [:blocked]
+
     records =
-      for mode <- [:attached, :detached, :blocked] do
+      for mode <- modes do
         id = fresh()
         marker = Path.join(dir, Atom.to_string(mode))
         op = fresh()
@@ -863,7 +811,7 @@ defmodule Sub.TestMutationRecovery do
       end
 
     assert %{independent: clients} = :sys.get_state(Namespace)
-    assert map_size(clients) == 3 and :atomics.get(count, 1) == 3
+    assert map_size(clients) == length(modes) and :atomics.get(count, 1) == length(modes)
 
     monitors =
       for %{actor: actor, worker: worker} <- records,
@@ -876,16 +824,14 @@ defmodule Sub.TestMutationRecovery do
     old_supervisor = Process.whereis(Sub.Runtime.SessionSupervisor)
     assert is_pid(old_namespace) and is_pid(old_registry) and is_pid(old_supervisor)
 
-    # The blocked worker has a real accepted CLOSE reply in its mailbox,
-    # not a synthetic timeout. Bound the receive barrier by the ordinary
-    # transport deadline even if actor shutdown does not kill the worker.
+    # Keep the real CLOSE reply unread until the controller exits.
     {frame, reply_hash} =
       lose_reply(
         blocked.anchor.handle,
         blocked.anchor,
         :close_stdin,
-        fn -> Sub.close_stdin(blocked.anchor.handle, timeout: 1000) end,
-        :transport_deadline
+        fn -> Sub.close_stdin(blocked.anchor.handle, timeout: 10_000) end,
+        :actor_exit
       )
 
     assert %{"stdin_close_requested" => true, "accepted_input" => "256"} =
@@ -900,7 +846,14 @@ defmodule Sub.TestMutationRecovery do
         "supervisor" -> old_supervisor
       end
 
-    Sub.TestSignals.restart_child!(failed)
+    # This crash is the stimulus. Limit capture to the isolated VM.
+    if class == "registry" do
+      {_, log} = ExUnit.CaptureLog.with_log(fn -> Sub.TestSignals.restart_child!(failed) end)
+      if Sub.TestFixture.evidence?(), do: IO.write(log)
+    else
+      Sub.TestSignals.restart_child!(failed)
+    end
+
     refute Process.whereis(Namespace) == old_namespace
     IO.puts("SUB_FAILURE_DOMAIN " <> class)
 
@@ -922,7 +875,7 @@ defmodule Sub.TestMutationRecovery do
 
     lost = :atomics.get(count, 1)
     assert remaining == %{}
-    assert lost in 0..3
+    assert lost in 0..length(modes)
     if class == "ledger", do: assert(lost == 3)
     assert poisoned? == lost > 0
 
@@ -1092,7 +1045,7 @@ defmodule Sub.TestMutationRecovery do
     data = dialogue_data(0)
     await_local_empty()
 
-    # Reuse one VM and one logical namespace across both waves. Each root
+    # Reuse one VM and one logical namespace across the four failure modes. Each root
     # stays gated while its local client disappears; recovery must attach
     # to that exact root, not re-START it or substitute native capacity.
     for {mode, wave} <-
@@ -1187,8 +1140,8 @@ defmodule Sub.TestMutationRecovery do
               h,
               anchor,
               :close_stdin,
-              fn -> Sub.close_stdin(h, timeout: 1000) end,
-              :transport_deadline
+              fn -> Sub.close_stdin(h, timeout: 10_000) end,
+              :takeover
             )
 
           assert %{"stdin_close_requested" => true, "accepted_input" => "256"} =
@@ -1227,11 +1180,12 @@ defmodule Sub.TestMutationRecovery do
 
       assert {:ok, ^h} = Runtime.reconnect_independent(anchor, timeout: 10_000)
       close_requested = mode == :disconnected_monitor
+      epoch = if close_requested, do: 3, else: 2
 
       assert %Status{
                phase: :running,
                pid: ^pid,
-               attachment_epoch: 2,
+               attachment_epoch: ^epoch,
                accepted_input: 256,
                written_input: 256,
                stdin_close_requested?: ^close_requested,
@@ -1270,7 +1224,7 @@ defmodule Sub.TestMutationRecovery do
           actor_worker_and_table_retired: true,
           parked_reader_outcome: mode,
           credits_after_retirement: 0,
-          recovered_epoch: 2,
+          recovered_epoch: epoch,
           close_requested_before_retry: close_requested,
           each_stream_sha256: hash(data),
           cleanup: scope,
@@ -1619,7 +1573,7 @@ defmodule Sub.TestMutationRecovery do
       deadline_ms: 45_000,
       drain_timeout_ms: 1000,
       cancel_plan: [kill: 0],
-      output: %{bytes: 65_536, overflow: :block, retention_ms: 5000}
+      output: %{bytes: 65_536, overflow: :block, retention_ms: 2000}
     ]
   end
 
@@ -1643,18 +1597,16 @@ defmodule Sub.TestMutationRecovery do
           {frame, bytes} ->
             send(observer, {:mutation_reply, self(), conn.port, frame, hash(bytes)})
 
-            # The VM-cut tests park through actual VM exit. A local ledger
-            # crash instead keeps the worker within its transport deadline.
-            wait =
-              if hold == :vm_exit,
-                do: 15_000,
-                else: max(0, deadline - System.monotonic_time(:millisecond)) + 1
-
             receive do
-              :release_unexpected -> raise "reply-loss barrier was released"
+              {:EXIT, ^actor, _} ->
+                exit(:shutdown)
+
+              :discard_reply ->
+                # Consume the exact accepted frame, leaving normal transport
+                # code to observe loss of the socket or relay on takeover.
+                assert {:ok, ^bytes} = Transport.receive_frame(conn, deadline)
             after
-              wait ->
-                if hold == :vm_exit, do: raise("reply-loss barrier expired"), else: :ok
+              15_000 -> flunk("reply-loss barrier expired")
             end
         end
       end
@@ -1669,12 +1621,44 @@ defmodule Sub.TestMutationRecovery do
 
     assert request > 0
 
-    assert {:error, %Error{code: :timeout, retry: :reconcile, operation_id: nil, session_id: ^id}} =
+    operation =
+      case hold do
+        {:takeover, op} -> op
+        _ -> nil
+      end
+
+    Sub.TestSignals.expire_call!(actor, caller.pid)
+
+    assert {:error,
+            %Error{code: :timeout, retry: :reconcile, operation_id: ^operation, session_id: ^id}} =
              Task.await(caller, 5000)
 
     assert Process.alive?(actor) and Process.alive?(worker)
     assert {^frame, bytes} = matching_reply(worker, request, 1, port)
     assert hash(bytes) == reply_hash
+
+    if operation do
+      queued = Task.async(fn -> Sub.close_stdin(h, timeout: 10_000) end)
+      await_local(actor, fn s -> Enum.any?(s.client.queue, &(&1.caller == queued.pid)) end)
+      Sub.TestSignals.expire_call!(actor, queued.pid)
+      assert {:error, %Error{code: :timeout, retry: :safe}} = Task.await(queued, 5000)
+    end
+
+    if hold == :takeover or operation != nil do
+      :persistent_term.erase({Transport, worker})
+      send(worker, :discard_reply)
+      previous = Process.flag(:trap_exit, true)
+
+      try do
+        assert {:ok, _, %{epoch: 2} = replacement} =
+                 Sub.Transport.Independent.connect(anchor, true, 10_000, self())
+
+        Transport.close(replacement)
+      after
+        Process.flag(:trap_exit, previous)
+      end
+    end
+
     {frame, reply_hash}
   end
 

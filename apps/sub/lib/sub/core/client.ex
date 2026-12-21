@@ -36,6 +36,7 @@ defmodule Sub.Core.Client do
       waiting: %{},
       active: nil,
       flight: nil,
+      stop_flight: nil,
       serial: 0,
       monitors: %{},
       event_ack: nil,
@@ -72,7 +73,8 @@ defmodule Sub.Core.Client do
       deadline <= f.now ->
         {s, [{:finish, id, error(:timeout, :request, :safe)}]}
 
-      length(s.queue) + map_size(s.waiting) + active_count >= 64 ->
+      length(s.queue) + map_size(s.waiting) + active_count + if(s.stop_flight, do: 1, else: 0) >=
+          64 ->
         {s, [{:finish, id, error(:busy, :request, :safe)}]}
 
       true ->
@@ -105,6 +107,15 @@ defmodule Sub.Core.Client do
         prepend(finish(s, timeout_result(s), f), reply)
       end
     end
+  end
+
+  defp reduce(%{stop_flight: {call, flight}} = s, {:expire, id, reason}, _f) when call.id == id do
+    effects =
+      if reason == :timeout and not call.abandoned?,
+        do: [{:reply, id, timeout_result(%{s | active: call})}],
+        else: []
+
+    {%{s | stop_flight: {%{call | abandoned?: true}, flight}}, effects}
   end
 
   defp reduce(s, {:expire, id, reason}, _f) do
@@ -239,9 +250,7 @@ defmodule Sub.Core.Client do
     {%{s | monitors: monitors}, effects}
   end
 
-  # Stop intent may pass queued observation and input work, but never interrupts
-  # the one correlated native operation already in flight. Write/close order
-  # is unchanged, and repeated controls remain in arrival order.
+  # Preserve control order while passing queued data and observations.
   defp enqueue(queue, %{op: {:control, kind, _}} = call) do
     {controls, rest} =
       Enum.split_while(queue, fn
@@ -255,6 +264,34 @@ defmodule Sub.Core.Client do
   defp enqueue(queue, call), do: queue ++ [call]
 
   defp pump(%{stopping?: true} = s, _), do: {s, []}
+  # Native replies stay FIFO. Only a monotone stop can follow an outstanding
+  # exchange. Never split a launch, a forget or an implicit-offset WRITE.
+  defp pump(%{active: nil, flight: nil, stop_flight: {call, flight}} = s, _) do
+    {%{s | active: call, flight: flight, stop_flight: nil}, []}
+  end
+
+  defp pump(
+         %{
+           stop_flight: nil,
+           connection: %{generation: gen},
+           flight: %{action: {:request, gen, current, _}},
+           active: active,
+           queue: [%{op: {:control, kind, _}} = stop | rest]
+         } = s,
+         f
+       )
+       when kind in [:cancel, :kill] and current not in [:start, :cancel, :kill] and
+              active.op != :forget and stop.deadline > f.now do
+    if current == :snapshot and match?({:write, _, _}, active.op) do
+      {s, []}
+    else
+      {next, effects} = command(%{s | active: stop, flight: nil, queue: rest}, stop.op, f)
+
+      {%{next | active: active, flight: s.flight, stop_flight: {next.active, next.flight}},
+       effects}
+    end
+  end
+
   defp pump(%{active: active} = s, _) when not is_nil(active), do: {s, []}
   defp pump(%{flight: flight} = s, _) when not is_nil(flight), do: {s, []}
 

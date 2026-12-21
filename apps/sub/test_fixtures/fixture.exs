@@ -133,6 +133,8 @@ defmodule Sub.TestFixture do
   def scope_label(:windows_live_eligible), do: "windows-live-eligible"
   def scope_label(:windows_restricted), do: "windows-restricted"
 
+  def evidence?, do: System.get_env("SUB_TEST_EVIDENCE") == "1"
+
   def configure_placement! do
     platform = current_platform()
     fixture = path()
@@ -181,14 +183,19 @@ defmodule Sub.TestFixture do
       scope: scope
     }
 
+    registrar!()
     :persistent_term.put(@placement_key, state)
-    log_placement(state)
+    if evidence?(), do: log_placement(state)
 
     ExUnit.after_suite(fn stats ->
-      IO.puts(
-        "SUB_TEST_PLACEMENT_RESULT scope=#{scope_label(scope)} " <>
-          "total=#{stats.total} failures=#{stats.failures} excluded=#{stats.excluded} skipped=#{stats.skipped}"
-      )
+      cleanup!(fixture, stats.failures)
+
+      if evidence?(),
+        do:
+          IO.puts(
+            "SUB_TEST_PLACEMENT_RESULT scope=#{scope_label(scope)} " <>
+              "total=#{stats.total} failures=#{stats.failures} excluded=#{stats.excluded} skipped=#{stats.skipped}"
+          )
     end)
 
     state
@@ -286,19 +293,36 @@ defmodule Sub.TestFixture do
       {_, 0} ->
         if kind == :namespace, do: bind!(path)
 
-        ExUnit.after_suite(fn
-          %{failures: 0} ->
-            if kind == :namespace, do: {_, 0} = System.cmd(fixture, ["wait-retired", path])
-            File.rm_rf!(path)
-
-          _ ->
-            IO.warn("Preserved private test directory #{path}")
-        end)
-
+        Agent.update(__MODULE__, &[{kind, path} | &1])
         path
 
       {message, code} ->
         raise "private directory creation failed (#{code}): #{message}"
+    end
+  end
+
+  # Private installations can still be in use by a namespace created
+  # earlier in a test. Wait for all owners before deleting any files.
+  defp cleanup!(fixture, failures) do
+    dirs = Agent.get_and_update(__MODULE__, &{&1, []})
+
+    if failures == 0 do
+      namespaces = for {:namespace, path} <- dirs, do: path
+
+      if namespaces != [] do
+        {_, 0} = System.cmd(fixture, ["wait-retired" | namespaces])
+      end
+
+      for {_, path} <- dirs, do: File.rm_rf!(path)
+    else
+      for {_, path} <- dirs, do: IO.warn("Preserved private test directory #{path}")
+    end
+  end
+
+  defp registrar! do
+    case Agent.start(fn -> [] end, name: __MODULE__) do
+      {:ok, _} -> :ok
+      {:error, {:already_started, _}} -> :ok
     end
   end
 
@@ -320,17 +344,16 @@ defmodule Sub.TestFixture do
 
     # Serialize the one application-config write per fresh private directory.
     # Each isolated VM owns its own registrar for the life of the suite.
-    case Agent.start(fn -> :ok end, name: __MODULE__) do
-      {:ok, _} -> :ok
-      {:error, {:already_started, _}} -> :ok
-    end
+    registrar!()
 
-    Agent.update(__MODULE__, fn :ok ->
+    Agent.update(__MODULE__, fn dirs ->
       entries = Application.get_env(:sub, :independent_namespaces, [])
 
       Application.put_env(:sub, :independent_namespaces, [
         entry | Enum.reject(entries, &(&1.id == entry.id))
       ])
+
+      dirs
     end)
 
     entry

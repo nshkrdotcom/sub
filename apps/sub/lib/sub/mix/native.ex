@@ -132,6 +132,7 @@ defmodule Sub.Mix.Native do
         else: []
 
     [command | rest] = args
+    rest = if Mix.env() == :test and command == "build", do: ["--quiet" | rest], else: rest
 
     {_, code} =
       System.cmd(report.rustup, ["run", report.toolchain, "cargo", command] ++ offline ++ rest,

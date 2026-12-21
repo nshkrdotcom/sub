@@ -17,6 +17,21 @@ defmodule Sub.TransportTest do
     end
   end
 
+  test "a stop reaches a blocked peer before the first reply, then receipts arrive in order" do
+    peer("pending", fn conn ->
+      at = System.monotonic_time(:millisecond) + 5000
+      send(self(), {:run, 9, {:request, 1, :cancel, %{scope: :containment}}, at})
+
+      assert {:ok, %{}, [%{kind: :pong, request: 2}], first} =
+               Transport.request(conn, :ping, %{}, 5000, {self(), 1})
+
+      {{9, :cancel, :ok, deadline}, next} = Map.pop(first, :stop)
+
+      assert {:ok, %{"control_request" => "cancel"}, [%{request: 3}], _} =
+               Transport.stop_response(next, :cancel, :ok, deadline, {self(), 1})
+    end)
+  end
+
   test "one exact correlated response" do
     peer("valid", fn conn ->
       assert {:ok, %{}, [%{kind: :pong, request: 2}], _} =

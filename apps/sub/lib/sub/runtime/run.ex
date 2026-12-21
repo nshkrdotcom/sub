@@ -59,8 +59,8 @@ defmodule Sub.Runtime.Run do
         deadline: deadline,
         error: nil,
         left: cap,
-        stdout: {[], <<>>},
-        stderr: {[], <<>>},
+        stdout: {[], [], 0},
+        stderr: {[], [], 0},
         workers: Map.put(readers, writer, :stdin)
       })
     else
@@ -176,9 +176,24 @@ defmodule Sub.Runtime.Run do
     do: fail(s, Error.new(:output_limit, :run))
 
   defp charge(s, ch, data) do
-    {blocks, tail} = s[ch]
-    buf = <<tail::binary, data::binary>>
-    buffer = if byte_size(buf) >= @block, do: {[buf | blocks], <<>>}, else: {blocks, buf}
+    # Keep at most one partial block of small reads as iodata. Avoid
+    # repeatedly copying the accumulated tail for byte-at-a-time producers.
+    {blocks, pending, n} = s[ch]
+    size = n + byte_size(data)
+
+    buffer =
+      cond do
+        n == 0 and size >= @block ->
+          {[data | blocks], [], 0}
+
+        size >= @block ->
+          block = IO.iodata_to_binary(Enum.reverse([data | pending]))
+          {[block | blocks], [], 0}
+
+        true ->
+          {blocks, [data | pending], size}
+      end
+
     Map.put(%{s | left: s.left - byte_size(data)}, ch, buffer)
   end
 
@@ -205,8 +220,8 @@ defmodule Sub.Runtime.Run do
       | error: e,
         deadline: deadline,
         workers: Map.put(s.workers, cancel, :cancel),
-        stdout: {[], <<>>},
-        stderr: {[], <<>>}
+        stdout: {[], [], 0},
+        stderr: {[], [], 0}
     }
   end
 
@@ -264,7 +279,7 @@ defmodule Sub.Runtime.Run do
   defp outcome(s, result),
     do: {:ok, %{result: result, stdout: join(s.stdout), stderr: join(s.stderr)}}
 
-  defp join({blocks, tail}), do: IO.iodata_to_binary(Enum.reverse(blocks, [tail]))
+  defp join({blocks, tail, _}), do: IO.iodata_to_binary(Enum.reverse(blocks, Enum.reverse(tail)))
 
   defp unresolved(s, e) do
     cause = s.error || e

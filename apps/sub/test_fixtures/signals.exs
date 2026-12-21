@@ -2,6 +2,16 @@ defmodule Sub.TestSignals do
   @moduledoc false
   import ExUnit.Assertions
 
+  # Deliver the session's own expiry event only after the target call is
+  # admitted and its real native response is held by the caller of this helper.
+  def expire_call!(actor, caller) do
+    %{client: client} = :sys.get_state(actor)
+    call = Enum.find([client.active | client.queue], &match?(%{caller: ^caller}, &1))
+    assert %{id: id, abandoned?: false} = call
+    send(actor, {:call_expired, id})
+    :ok
+  end
+
   # Arm before checking. Trace delivery is just a wakeup, never the assertion.
   # Ignore the :sys.get_state requests made by the check itself.
   def await(pid, check, deadline) do

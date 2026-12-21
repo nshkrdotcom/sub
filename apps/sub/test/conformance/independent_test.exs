@@ -260,62 +260,43 @@ defmodule Sub.IndependentTest do
 end
 
 # A separate real-process predicate, not another pure-client model test.
-defmodule Sub.IndependentMutationTest do
-  use ExUnit.Case, async: true
-  @moduletag :requires_independent_placement
-
-  setup do
-    Sub.TestFixture.require_live_placement!()
-  end
-
-  @app Path.expand("../..", __DIR__)
-  @fixture Path.join(@app, "test_fixtures/mutation_recovery.exs")
-
-  @tag timeout: 90_000
-  test "lost correlated CLOSE reply reconciles a pending write in a fresh VM" do
-    ns = Sub.TestFixture.private_dir!()
-    dir = Sub.TestFixture.private_dir!()
-    run_vm("lose_close", ns, dir)
-    run_vm("recover_close", ns, dir)
-  end
-
-  @tag timeout: 90_000
-  test "lost correlated CANCEL reply reconciles the original root in a fresh VM" do
-    ns = Sub.TestFixture.private_dir!()
-    dir = Sub.TestFixture.private_dir!()
-    run_vm("lose_cancel", ns, dir)
-    run_vm("recover_cancel", ns, dir)
-  end
-
-  @tag timeout: 90_000
-  test "stalled WRITE reply separates caller expiry, queued CANCEL and transport loss" do
-    ns = Sub.TestFixture.private_dir!()
-    dir = Sub.TestFixture.private_dir!()
-    run_vm("stall_write", ns, dir)
-  end
-
-  for class <- ~w(ledger registry supervisor) do
+# ExUnit schedules modules concurrently. Every recovery scenario owns fresh
+# directories, BEAM instances and native authorities.
+for {name, phases} <- [
+      {Sub.CloseRecoveryTest, ~w(lose_close recover_close)},
+      {Sub.CancelRecoveryTest, ~w(lose_cancel recover_cancel)},
+      {Sub.WriteRecoveryTest, ~w(stall_write)},
+      {Sub.LedgerRecoveryTest, ~w(lose_ledger recover_ledger)},
+      {Sub.RegistryRecoveryTest, ~w(lose_registry recover_ledger)},
+      {Sub.SupervisorRecoveryTest, ~w(lose_supervisor recover_ledger)},
+      {Sub.LocalRetirementTest, ~w(local_lifecycle)}
+    ] do
+  defmodule name do
+    use ExUnit.Case, async: true
+    @moduletag :requires_independent_placement
+    @phases phases
     @tag timeout: 90_000
-    test "#{class} loss fences local clients and a fresh VM recovers original roots" do
+    test "preserves native ownership and reconciles #{hd(@phases)}" do
+      Sub.TestFixture.require_live_placement!()
       ns = Sub.TestFixture.private_dir!()
-      dir = Sub.TestFixture.private_dir!()
-      run_vm("lose_" <> unquote(class), ns, dir)
-      run_vm("recover_ledger", ns, dir)
+      dir = Sub.TestFixture.private_dir!(:installation)
+      for phase <- @phases, do: Sub.Isolated.run_vm(phase, ns, dir)
     end
   end
+end
 
-  @tag timeout: 120_000
-  test "long-lived VM retires independent actors after owner, subscriber and connection loss" do
-    ns = Sub.TestFixture.private_dir!()
-    dir = Sub.TestFixture.private_dir!()
-    run_vm("local_lifecycle", ns, dir)
-  end
+defmodule Sub.IndependentMutationTest do
+  use ExUnit.Case, async: true
+  import Sub.Isolated, only: [run_vm: 4]
+  @moduletag :requires_independent_placement
 
   @tag timeout: 120_000
   test "hard VM death kills the direct root but preserves independent pressure and fences stale epoch" do
+    Sub.TestFixture.require_live_placement!()
+
     for wave <- 1..2 do
       ns = Sub.TestFixture.private_dir!()
-      dir = Sub.TestFixture.private_dir!()
+      dir = Sub.TestFixture.private_dir!(:installation)
       task = Task.async(fn -> run_vm("lose_pressure", ns, dir, :terminated) end)
       cut = await_pressure_cut!(dir, System.monotonic_time(:millisecond) + 25_000)
 
@@ -346,17 +327,19 @@ defmodule Sub.IndependentMutationTest do
       assert :ok = Task.await(task, 10_000)
       assert os_identity!(cut.pid) == cut.root
 
-      IO.inspect(
-        %{
-          vm_pid: cut.vm_pid,
-          direct_pid: cut.direct_pid,
-          independent_pid: cut.pid,
-          exact_vm_exited: true,
-          exact_direct_root_exited: true,
-          independent_root_identity_preserved: true
-        },
-        label: "external VM and direct-root death witnesses"
-      )
+      if Sub.TestFixture.evidence?(),
+        do:
+          IO.inspect(
+            %{
+              vm_pid: cut.vm_pid,
+              direct_pid: cut.direct_pid,
+              independent_pid: cut.pid,
+              exact_vm_exited: true,
+              exact_direct_root_exited: true,
+              independent_root_identity_preserved: true
+            },
+            label: "external VM and direct-root death witnesses"
+          )
 
       if wave == 2 do
         for _ <- 1..2, do: :ok = Sub.TestRecords.rotate!(ns)
@@ -376,14 +359,16 @@ defmodule Sub.IndependentMutationTest do
         elapsed = System.monotonic_time(:millisecond) - started
         finish_witness!(independent)
 
-        IO.inspect(
-          %{
-            independent_pid: cut.pid,
-            exact_root_exited: true,
-            cancel_go_to_observed_exit_ms: elapsed
-          },
-          label: "external independent-root death witness"
-        )
+        if Sub.TestFixture.evidence?(),
+          do:
+            IO.inspect(
+              %{
+                independent_pid: cut.pid,
+                exact_root_exited: true,
+                cancel_go_to_observed_exit_ms: elapsed
+              },
+              label: "external independent-root death witness"
+            )
       after
         close_witness(independent)
       end
@@ -459,80 +444,5 @@ defmodule Sub.IndependentMutationTest do
     if Port.info(port), do: Port.close(port)
   rescue
     ArgumentError -> :ok
-  end
-
-  defp run_vm(phase, ns, dir, outcome \\ :normal) do
-    erl = System.find_executable("erl") || raise "erl missing"
-    # Bootstrap only the installed Elixir distribution. Let the normal Mix
-    # loader select this project's already compiled, signed test application.
-    lib = :code.lib_dir(:elixir) |> to_string() |> Path.dirname()
-    paths = Enum.flat_map(Path.wildcard(Path.join(lib, "*/ebin")), &["-pa", &1])
-    priv = Path.expand(to_string(:code.priv_dir(:sub)))
-    assert {:ok, %{path: helper, sha256: digest}} = Sub.Transport.Artifacts.verified()
-
-    script = """
-    [file, phase, ns, dir, fixture, priv, helper, digest] = System.argv()
-    Mix.start()
-    Mix.env(:test)
-
-    Mix.Project.in_project(:sub, ".", fn _ ->
-      # Programmatic Mix entry does not perform the CLI's config-loading step.
-      Mix.Task.run("loadconfig")
-      true = Application.get_env(:sub, :transport_reply_loss_test_hook)
-      Mix.Task.run("app.start", ["--no-compile"])
-      actual_priv = Path.expand(to_string(:code.priv_dir(:sub)))
-      artifact = Sub.Transport.Artifacts.verified()
-      IO.inspect(%{expected_priv: priv, actual_priv: actual_priv,
-        app_path: Mix.Project.app_path(), artifact: artifact},
-        label: "child VM application selection")
-      ^priv = actual_priv
-      {:ok, %{path: selected, sha256: ^digest}} = artifact
-      ^helper = Path.expand(selected)
-      true = Application.get_env(:sub, :transport_reply_loss_test_hook)
-      Code.require_file("test_fixtures/marker.exs")
-      Code.require_file("test_fixtures/fixture.exs")
-      Sub.TestFixture.bind!(ns)
-      Code.require_file(file)
-      Sub.TestMutationRecovery.run(phase, ns, dir, fixture)
-    end)
-
-    System.halt(0)
-    """
-
-    {output, status} =
-      System.cmd(
-        erl,
-        ["-noshell", "+S", "2:2"] ++
-          paths ++
-          [
-            "-s",
-            "elixir",
-            "start_cli",
-            "-extra",
-            "-e",
-            script,
-            "--",
-            @fixture,
-            phase,
-            ns,
-            dir,
-            Path.expand(Sub.TestFixture.path()),
-            priv,
-            Path.expand(helper),
-            digest
-          ],
-        cd: @app,
-        stderr_to_stdout: true
-      )
-
-    IO.write(output)
-
-    case outcome do
-      :normal -> assert status == 0, "#{phase} VM failed (#{status}): #{output}"
-      :terminated -> refute status == 0, "#{phase} VM exited normally instead of being killed"
-    end
-
-    IO.puts("#{phase} child VM exited with status #{status}")
-    :ok
   end
 end

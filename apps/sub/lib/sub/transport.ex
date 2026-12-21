@@ -213,11 +213,17 @@ defmodule Sub.Transport do
   def rearm(%{adapter: :socket, port: socket}), do: :inet.setopts(socket, active: :once)
   def rearm(_), do: :ok
 
-  def receive_frame(conn, deadline) do
+  def receive_frame(conn, deadline), do: receive_frame(conn, deadline, nil)
+
+  defp receive_frame(conn, deadline, generation) do
     %{port: port, controller: controller, adapter: adapter} = conn
 
     with {:ok, left} <- remaining(deadline) do
       receive do
+        {:run, token, {:request, ^generation, kind, payload}, until}
+        when not is_nil(generation) and kind in [:cancel, :kill] ->
+          {:stop, token, kind, payload, until}
+
         {^port, {:data, frame}} when adapter == :port ->
           {:ok, frame}
 
@@ -266,7 +272,23 @@ defmodule Sub.Transport do
   defp receive_response(conn, kind, deadline, frames, target) do
     before_receive(conn, kind, deadline)
     # Test absolute deadline before every receive, including queued events.
-    case receive_frame(conn, deadline) do
+    generation = if target && not Map.has_key?(conn, :stop), do: elem(target, 1)
+
+    case receive_frame(conn, deadline, generation) do
+      {:stop, token, control, payload, until} ->
+        # The earlier request retains its number until its full response has
+        # been validated. The next frame uses a distinct monotonically increasing ID.
+        result =
+          with {:ok, frame} <- Wire.encode(control, conn.request + 1, conn.epoch, payload),
+               {:ok, _} <- remaining(until),
+               do: send_frame(conn, frame, min(until, deadline))
+
+        conn = Map.put(conn, :stop, {token, control, result, deadline})
+
+        if result == {:error, :closed},
+          do: down(conn, :closed),
+          else: receive_response(conn, kind, deadline, frames, target)
+
       {:ok, frame} ->
         case Wire.decode(frame) do
           {:ok, %{kind: :event} = decoded} ->
@@ -298,9 +320,17 @@ defmodule Sub.Transport do
     end
   end
 
-  # No retired request can have a reply pending: exactly one flight is sent,
-  # and any uncertain flight closes the port. Do not silently discard stale,
-  # wrong-kind, or wrong-epoch frames.
+  def stop_response(conn, kind, :ok, deadline, target) do
+    receive_response(%{conn | request: conn.request + 1}, kind, deadline, [], target)
+  end
+
+  def stop_response(conn, _, {:error, :busy}, _, _),
+    do: {:error, Error.new(:busy, :transport, :safe), conn}
+
+  def stop_response(conn, _, _, _, _),
+    do: {:error, Error.new(:timeout, :request, :safe), conn}
+
+  # Never skip an unexpected kind, epoch or request ID to reach a later reply.
   defp response(conn, kind, frames, %{request: req, epoch: epoch} = f)
        when req == conn.request do
     case {kind, f.kind, f.payload} do

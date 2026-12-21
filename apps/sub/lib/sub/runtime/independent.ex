@@ -12,7 +12,7 @@ defmodule Sub.Runtime.Independent do
          {:ok, <<_::128>> = ns} <- Base.decode16(Path.basename(path), case: :lower),
          true <- match?(<<_::128>>, operation),
          true <- is_integer(claim_ms) and claim_ms in 100..30_000,
-         {:ok, spec, digest} <- Core.validate(exe, args, opts, context()),
+         {:ok, spec, digest, raw} <- Core.encode_spec(exe, args, opts, context()),
          {:ok, artifact, incarnation} <- Transport.independent_generation(path, ns),
          anchor = %RecoveryAnchor{
            path: path,
@@ -23,9 +23,7 @@ defmodule Sub.Runtime.Independent do
            bytes: spec.native.output_bytes,
            claim_ms: claim_ms
          },
-         true <- RecoveryAnchor.valid?(anchor),
-         raw = JSON.encode!(spec.native),
-         true <- Base.encode16(:crypto.hash(:sha256, raw), case: :lower) == digest do
+         true <- RecoveryAnchor.valid?(anchor) do
       {:ok, anchor, raw}
     else
       {:error, %Error{} = error} -> {:error, error}
