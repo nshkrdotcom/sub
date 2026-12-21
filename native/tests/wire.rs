@@ -112,7 +112,7 @@ fn bounded_json_matches_container_depth_and_key_limits() {
 
 fn hello() -> Value {
     json!({"namespace_id":"01".repeat(16),"session_id":"02".repeat(16),"incarnation":"03".repeat(16),
-        "vm_identity":"04".repeat(32),"client_nonce":"05".repeat(32),"minor":0,"takeover":false})
+        "vm_identity":"04".repeat(32),"minor":0})
 }
 
 #[test]
@@ -120,10 +120,12 @@ fn strict_direct_hello() {
     let good = hello();
     assert!(Hello::parse(&frame(HELLO, 1, 0, &good)).is_ok());
     assert!(Hello::parse(&frame(HELLO, 1, 1, &good)).is_err());
+    assert!(Hello::parse(&frame(HELLO, 2, 0, &good)).is_err());
     for (key, val) in [
         ("minor", json!(1)),
         ("minor", json!("0")),
-        ("takeover", json!(true)),
+        ("takeover", json!(false)),
+        ("client_nonce", json!("05".repeat(32))),
         ("namespace_id", json!("A0".repeat(16))),
         ("session_id", json!("00")),
         ("extra", json!(0)),

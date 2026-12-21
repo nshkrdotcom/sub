@@ -18,9 +18,7 @@ defmodule NativeWireTest do
       session_id: String.duplicate("02", 16),
       incarnation: String.duplicate("03", 16),
       vm_identity: String.duplicate("04", 32),
-      client_nonce: String.duplicate("05", 32),
-      minor: 0,
-      takeover: false
+      minor: 0
     }
 
     spec = %{
@@ -86,10 +84,11 @@ defmodule NativeWireTest do
       for h <- [
             Map.put(hello, :minor, 1),
             Map.delete(hello, :minor),
-            Map.put(hello, :takeover, true),
+            Map.put(hello, :takeover, false),
+            Map.put(hello, :client_nonce, String.duplicate("05", 32)),
             Map.put(hello, :extra, 1)
           ],
-          do: encode(:hello, 9, 0, h)
+          do: encode(:hello, 1, 0, h)
 
     bad_start =
       for s <- [
@@ -101,7 +100,7 @@ defmodule NativeWireTest do
           do: encode(:start, 10, 1, %{start | spec: s})
 
     expected_errors =
-      List.duplicate({9, 0, "protocol_mismatch"}, length(bad_hello)) ++
+      List.duplicate({1, 0, "protocol_mismatch"}, length(bad_hello)) ++
         List.duplicate({10, 1, "invalid_spec"}, length(bad_start))
 
     for {response, {request, expected_epoch, expected_code}} <-

@@ -832,9 +832,7 @@ defmodule NativeStartupTest do
       session_id: @session,
       incarnation: @incarnation,
       vm_identity: hash(owner),
-      client_nonce: String.duplicate("07", 32),
-      minor: 0,
-      takeover: false
+      minor: 0
     }
 
   defp direct(helper, owner, identity),

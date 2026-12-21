@@ -95,16 +95,10 @@ defmodule Sub.Core.Client do
     s = %{s | flight: nil}
 
     case action do
-      {:connect, generation, _takeover} ->
-        {:connecting, next} = next
-
+      :connect ->
         case result do
-          {:ok, snapshot, epoch} when is_integer(epoch) and epoch > 0 ->
-            s = %{
-              s
-              | connection: %{generation: generation, epoch: epoch},
-                event_ack: nil
-            }
+          {:ok, snapshot} ->
+            s = %{s | connection: %{generation: token, epoch: 1}}
 
             case accept_snapshot(s, snapshot) do
               {:ok, s, effects} ->
@@ -277,7 +271,7 @@ defmodule Sub.Core.Client do
   defp command(s, :start, f) do
     if s.spec do
       {s, effects} = adopt(s, s.spec.owner)
-      prepend(connect(s, false, :start_connected, f), effects)
+      prepend(run(put_in(s.active.sent?, true), :connect, :start_connected), effects)
     else
       finish(s, error(:session_exists, :start, :reconcile), f)
     end
@@ -370,13 +364,6 @@ defmodule Sub.Core.Client do
   end
 
   defp command(s, _, f), do: finish(s, error(:invalid_spec, :request), f)
-
-  defp connect(s, takeover, next, f) do
-    if expired?(s, f),
-      do: finish(s, timeout_result(s), f),
-      else:
-        run(put_in(s.active.sent?, true), {:connect, s.serial + 1, takeover}, {:connecting, next})
-  end
 
   defp request(s, kind, payload, next, policy, f) do
     cond do
@@ -748,7 +735,7 @@ defmodule Sub.Core.Client do
 
     stop? =
       stop? or
-        (call.op == :start and s.lifetime == :terminate_on_vm_exit and
+        (call.op == :start and
            (expired?(s, f) or (match?({:error, _}, result) and not retain_launch_failure?)))
 
     finish_call(s, result, f, stop?, if(expired?(s, f), do: timeout_result(s)))

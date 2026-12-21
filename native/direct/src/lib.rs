@@ -11,23 +11,16 @@ pub mod wire {
         pub session_id: SessionId,
         pub incarnation: Incarnation,
         pub vm_identity: String,
-        pub client_nonce: String,
         pub minor: u8,
-        pub takeover: bool,
     }
     impl Hello {
         pub fn parse(frame: &Frame) -> io::Result<Self> {
-            if frame.kind != HELLO || frame.epoch != 0 {
+            if (frame.kind, frame.request, frame.epoch) != (HELLO, 1, 0) {
                 return Err(invalid());
             }
             let hello =
                 <Self as serde::Deserialize>::deserialize(frame.value()?).map_err(|_| invalid())?;
-            if hello.minor != 0
-                || hello.takeover
-                || ![&hello.vm_identity, &hello.client_nonce]
-                    .iter()
-                    .all(|s| fixed_hex(s, 32))
-            {
+            if hello.minor != 0 || !fixed_hex(&hello.vm_identity, 32) {
                 return Err(invalid());
             }
             Ok(hello)

@@ -1,6 +1,9 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Acquisition {
     #[default]
+    Open,
+    Admitted,
+    Preparing,
     Refused,
     Uncertain,
     NoExecution,
@@ -63,7 +66,6 @@ pub struct Final {
 
 #[derive(Default)]
 pub struct OwnerPolicy {
-    sealed: bool,
     sequence: Sequence,
     control: Control,
     acquisition: Acquisition,
@@ -83,7 +85,7 @@ impl OwnerPolicy {
             Phase::Finalizing
         } else if self.acquisition == Acquisition::Acquired {
             Phase::Running
-        } else if self.sealed {
+        } else if self.sealed() {
             Phase::Starting
         } else {
             Phase::Prepared
@@ -124,7 +126,7 @@ impl OwnerPolicy {
         self.frozen
     }
     pub fn sealed(&self) -> bool {
-        self.sealed
+        self.acquisition != Acquisition::Open
     }
     pub fn sequence(&self) -> u64 {
         self.sequence.0
@@ -135,8 +137,33 @@ impl OwnerPolicy {
     pub fn acquisition(&self) -> Acquisition {
         self.acquisition
     }
-    pub fn seal(&mut self) {
-        self.sealed = true;
+    pub fn admit(&mut self) -> bool {
+        if self.sealed() {
+            return false;
+        }
+        self.acquisition = Acquisition::Admitted;
+        true
+    }
+    pub fn begin_acquisition(&mut self) -> bool {
+        if self.acquisition != Acquisition::Admitted || self.control != Control::None {
+            return false;
+        }
+        self.acquisition = Acquisition::Preparing;
+        true
+    }
+    // Only a returned preparation failure proves non-entry. A lost
+    // acquisition future leaves the reservation charged.
+    pub fn abandon(&mut self) {
+        self.acquisition = match self.acquisition {
+            Acquisition::Open | Acquisition::Admitted => Acquisition::Refused,
+            Acquisition::Preparing => Acquisition::Uncertain,
+            other => other,
+        };
+    }
+    pub fn preparation_failed(&mut self) {
+        if self.acquisition == Acquisition::Preparing {
+            self.acquisition = Acquisition::Refused;
+        }
     }
     pub fn changed(&mut self) {
         self.sequence.0 = self
@@ -154,8 +181,7 @@ impl OwnerPolicy {
         true
     }
     pub fn enter_launch(&mut self) -> Option<Launch<'_>> {
-        if !self.sealed || self.control != Control::None || self.acquisition != Acquisition::Refused
-        {
+        if self.acquisition != Acquisition::Preparing || self.control != Control::None {
             return None;
         }
         self.acquisition = Acquisition::Uncertain;
@@ -180,7 +206,7 @@ impl Launch<'_> {
 fn one_launch_and_monotone_control() {
     let mut p = OwnerPolicy::default();
     assert!(p.enter_launch().is_none());
-    p.seal();
+    assert!(p.admit() && p.begin_acquisition());
     p.enter_launch().unwrap().acquired();
     assert!(p.enter_launch().is_none());
     assert!(p.request(Control::Kill));
@@ -202,7 +228,9 @@ fn generated_orders_never_repeat_launch() {
             trace.push(event);
             let before = (owner.control(), owner.sequence());
             match event {
-                0 => owner.seal(),
+                0 => {
+                    owner.admit();
+                }
                 1..=3 => {
                     if let Some(permit) = owner.enter_launch() {
                         launches += 1;
@@ -213,6 +241,10 @@ fn generated_orders_never_repeat_launch() {
                         }
                     }
                 }
+                4 => {
+                    owner.begin_acquisition();
+                }
+                5 => owner.abandon(),
                 6 => {
                     owner.request(Control::Cancel);
                 }
@@ -232,7 +264,7 @@ fn generated_orders_never_repeat_launch() {
 fn exit_order_and_late_confirmation_do_not_rewrite_a_frozen_result() {
     for exited_first in [true, false] {
         let mut p = OwnerPolicy::default();
-        p.seal();
+        assert!(p.admit() && p.begin_acquisition());
         p.enter_launch().unwrap().acquired();
         assert_eq!(p.phase(false), Phase::Running);
         if exited_first {

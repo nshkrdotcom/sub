@@ -261,7 +261,7 @@ defmodule Sub.ClientTest do
   defp dispatched_start do
     s = %{new() | spec: %{owner: nil, native: %{}}}
     {s, effects} = step(s, {:command, :starter, self(), :start, 100})
-    {:io, token, {:connect, gen, false}, _} = List.last(effects)
+    {:io, token, :connect, _} = List.last(effects)
 
     {s, effects} =
       step(
@@ -274,10 +274,10 @@ defmodule Sub.ClientTest do
             "containment_actual" => nil,
             "startup_operation" => nil,
             "streams" => %{}
-          }), 1}, :connected}
+          })}, :connected}
       )
 
-    {:io, start_token, {:request, ^gen, :start, _}, _} = List.last(effects)
+    {:io, start_token, {:request, ^token, :start, _}, _} = List.last(effects)
     {s, start_token}
   end
 

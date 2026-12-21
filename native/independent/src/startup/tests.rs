@@ -672,7 +672,7 @@ fn acquisition_evidence_seal_and_failed_start_accounting() -> io::Result<()> {
         // Inject failure at the exact known pre-effect branch. This is
         // not a claim to have forced OS allocator or pipe failure.
         let guard = f.hold_admission()?;
-        assert_eq!(owner.policy.acquisition(), Acquisition::Refused);
+        assert_eq!(owner.policy.acquisition(), Acquisition::Admitted);
         owner.independent_acquisition_failed()?;
         assert!(owner.settlement.is_some());
         assert!(owner.root.is_none());
@@ -697,9 +697,9 @@ fn acquisition_evidence_seal_and_failed_start_accounting() -> io::Result<()> {
         let mut owner = Owner::independent(f.reserve_and_claim()?)?;
         let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
         assert!(owner.register(intent)?);
-        owner.reservation.as_mut().unwrap().enter_acquisition()?;
+        assert!(owner.policy.begin_acquisition());
         assert!(owner.acquire().await.is_err());
-        owner.abort()?;
+        owner.abort();
         f.assert_state("sealed", true)?;
         drop(owner);
         f.assert_state("sealed", false)?;
@@ -717,7 +717,7 @@ fn acquisition_evidence_seal_and_failed_start_accounting() -> io::Result<()> {
         assert!(owner.root.is_none());
         assert!(!owner.register(intent)?);
         assert_eq!(owner.policy.acquisition(), Acquisition::NoExecution);
-        owner.abort()?;
+        owner.abort();
         f.assert_state("never_started", true)?;
         assert!(matches!(
             step::<Pending<io::Result<Bytes>>, TestSink>(&mut owner, None).await?,
@@ -830,6 +830,7 @@ fn acquisition_evidence_admission_and_post_seal_expiry() -> io::Result<()> {
         owner.acquisition_at = Some(Instant::now());
         detached(&mut owner).await?;
         f.assert_state("sealed", true)?;
+        assert_eq!(owner.policy.acquisition(), Acquisition::Uncertain);
         assert!(owner.failure.is_some());
         assert!(owner.acquire().await.is_err());
         drop(owner);

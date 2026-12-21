@@ -123,7 +123,7 @@ impl Owner {
             anchor.operation.clone().try_into()?,
             anchor.digest.clone().try_into()?,
         ));
-        self.policy.seal();
+        self.policy.abandon();
         self.failure = Some(("spawn_failed", "claim_expired"));
         self.policy.changed();
         self.expires = Some(at + NEGATIVE_TTL);
@@ -157,6 +157,7 @@ impl Owner {
     // Keep the sealed reservation on ambiguous failure. Reconcile any root
     // we actually acquired through the original owner cleanup machinery.
     fn independent_acquisition_failed(&mut self) -> io::Result<()> {
+        self.policy.abandon();
         self.admitted_spec = None;
         self.acquisition_at = None;
         if self.reservation.is_some() {
@@ -218,21 +219,7 @@ impl Owner {
             }
             self.acquisition_at = Some(Instant::now() + ACQUISITION_LIMIT);
         }
-        self.work.register(start)
-    }
-    fn expire_acquisition(&mut self) -> io::Result<()> {
-        let entered = self
-            .reservation
-            .as_ref()
-            .ok_or_else(invalid)?
-            .acquisition_entered();
-        if entered
-            && self.policy.acquisition() == Acquisition::Refused
-            && self.policy.enter_launch().is_none()
-        {
-            return Err(invalid());
-        }
-        self.independent_acquisition_failed()
+        Ok(self.work.register(start))
     }
     async fn acquire(&mut self) -> io::Result<()> {
         self.acquire_with(Pipes::prepare).await
@@ -241,15 +228,10 @@ impl Owner {
         &mut self,
         prepare: impl AsyncFnOnce(&Spec) -> io::Result<(Pipes, [File; 3])>,
     ) -> io::Result<()> {
-        if let Some(reservation) = &mut self.reservation {
-            if !self.work.policy.sealed()
-                || self.work.intent.is_none()
-                || self.work.root.is_some()
-                || self.work.failure.is_some()
-            {
-                return Err(invalid());
-            }
-            reservation.enter_acquisition()?;
+        if self.policy.acquisition() != Acquisition::Admitted
+            || self.reservation.as_ref().is_some_and(|r| !r.is_sealed())
+        {
+            return Err(invalid());
         }
         let result = self.work.acquire_with(prepare).await;
         if result.is_err() && self.reservation.is_some() {
@@ -285,13 +267,9 @@ fn dispatch<I, O>(
             )?
         };
         attachment.tx.push(response, None)?;
-    } else if unstarted
-        && owner.failure.is_some()
-        && let Some(r) = &owner.reservation
-    {
-        let no_effect = !r.acquisition_entered();
+    } else if unstarted && owner.failure.is_some() && owner.reservation.is_some() {
         owner.expires = Some(Instant::now() + NEGATIVE_TTL);
-        if no_effect {
+        if owner.policy.acquisition().negative() {
             owner.begin_settlement(Settlement::NeverStarted)?;
         }
     }
@@ -349,7 +327,7 @@ where
         if claim.is_some() {
             owner.expire_claim()?
         } else if acquisition.is_some() {
-            owner.expire_acquisition()?
+            owner.independent_acquisition_failed()?
         } else {
             owner.try_settlement()?
         }

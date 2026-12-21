@@ -3,6 +3,9 @@ defmodule Sub.Runtime.Effects do
   alias SubCore.Contract.Error
   alias Sub.Transport
 
+  # Caller expiry cannot interrupt an exchange already submitted to the guardian.
+  @transport_timeout 5000
+
   # One linked executor owns the transport. The session may dispatch one
   # stop behind a normal request. All completions are delivered in wire order.
   def start_link(owner, config) do
@@ -21,22 +24,16 @@ defmodule Sub.Runtime.Effects do
       {:EXIT, ^owner, _} ->
         exit(:shutdown)
 
-      {:run, token, {:connect, gen, takeover}, deadline} ->
-        Transport.close(conn)
-
+      {:run, token, :connect, deadline} when is_nil(conn) ->
         result =
-          before_deadline(deadline, config.lifetime, fn timeout ->
-            connect(owner, config, takeover, timeout)
-          end)
+          if expired?(deadline),
+            do: {:error, Error.new(:timeout, :request, :safe)},
+            else: connect(owner, config)
 
         case result do
           {:ok, snapshot, new_conn} ->
-            send(
-              owner,
-              {:io_completed, self(), token, {:ok, snapshot, new_conn.epoch}, :connected}
-            )
-
-            loop(owner, config, new_conn, gen)
+            send(owner, {:io_completed, self(), token, {:ok, snapshot}, :connected})
+            loop(owner, config, new_conn, token)
 
           {:error, _} = error ->
             send(owner, {:io_completed, self(), token, error, :disconnected})
@@ -50,7 +47,7 @@ defmodule Sub.Runtime.Effects do
           if expired?(deadline) do
             {:error, Error.new(:timeout, :request, :safe), conn}
           else
-            Transport.request(conn, kind, payload, transport_timeout(deadline), target)
+            Transport.request(conn, kind, payload, @transport_timeout, target)
           end
 
         pending =
@@ -129,19 +126,7 @@ defmodule Sub.Runtime.Effects do
     loop(owner, config, nil, nil)
   end
 
-  # The transport deadline is separate from the caller's wait deadline. A
-  # short application timeout cannot interrupt the reply/credit sequence, but a
-  # failed transport is closed when its own deadline expires.
-  defp transport_timeout(_deadline), do: 5000
   defp expired?(deadline), do: deadline <= System.monotonic_time(:millisecond)
-
-  defp before_deadline(deadline, _lifetime, fun) do
-    if expired?(deadline) do
-      {:error, Error.new(:timeout, :request, :safe)}
-    else
-      fun.(transport_timeout(deadline))
-    end
-  end
 
   defp complete(response, kind, token, {owner, _}, lifetime) do
     {result, conn} =
@@ -176,7 +161,7 @@ defmodule Sub.Runtime.Effects do
     conn
   end
 
-  defp connect(owner, config, takeover, timeout) do
+  defp connect(owner, config) do
     started = System.monotonic_time()
     h = config.handle
 
@@ -185,12 +170,10 @@ defmodule Sub.Runtime.Effects do
       session_id: hex(h.id),
       incarnation: hex(h.incarnation),
       vm_identity: :crypto.hash(:sha256, System.pid()) |> hex(),
-      client_nonce: hex(:crypto.strong_rand_bytes(32)),
-      minor: 0,
-      takeover: takeover
+      minor: 0
     }
 
-    result = Transport.open(hello, timeout, owner)
+    result = Transport.open(hello, @transport_timeout, owner)
 
     :telemetry.execute(
       [:sub, :attachment, :change],

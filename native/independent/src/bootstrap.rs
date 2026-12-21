@@ -1024,7 +1024,6 @@ impl Namespace {
             dir,
             record,
             claim_at,
-            acquisition_entered: false,
             key,
             _life: life,
         })
@@ -1043,7 +1042,6 @@ pub(crate) struct Reservation {
     dir: PathBuf,
     record: Record,
     claim_at: Deadline,
-    acquisition_entered: bool,
     key: [u8; 32],
     _life: File,
 }
@@ -1150,16 +1148,6 @@ impl Reservation {
         self.validate_current()?;
         self.publish_phase(next, None)?;
         Ok(true)
-    }
-    pub(crate) fn enter_acquisition(&mut self) -> io::Result<()> {
-        if self.record.phase != Phase::Sealed || self.acquisition_entered {
-            return Err(invalid("acquisition already entered or not sealed"));
-        }
-        self.acquisition_entered = true;
-        Ok(())
-    }
-    pub(crate) fn acquisition_entered(&self) -> bool {
-        self.acquisition_entered
     }
     // Only the owner may use these after positive pre-effect or cleanup
     // evidence. No Drop implementation ever forgives an uncertain record.

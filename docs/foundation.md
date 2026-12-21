@@ -8,7 +8,10 @@ The adapter supplies time. The application can run many independent sessions.
 
 SP1 uses a 24-byte header with major 1, kind, zero flags, 64-bit request and
 epoch and zero reserved bytes in network order. Check the handshake at attach,
-then correlate connection, epoch, kind and request. Only unsolicited events use request zero. Each CREDIT receives one correlated response containing data, a gap, stream end, busy or error. The packet cap
+then correlate connection, epoch, kind and request. Direct HELLO uses request 1
+at epoch 0 and binds the original VM and session identities. Direct stays on
+epoch 1. Only Independent supports challenge authentication and takeover.
+Only unsolicited events use request zero. Each CREDIT receives one correlated response containing data, a gap, stream end, busy or error. The packet cap
 is 262144 bytes, control cap 245760, chunk cap 65536 and credit cap 131072.
 IDs 0x15, 0x18, 0x19 and 0x1a are reserved for unsupported operations in this
 profile. Channels are stdout 1 and stderr 2. ACK echoes channel and cursor.
@@ -28,7 +31,7 @@ can have an unknown suffix. Kernel writes cannot prove application consumption.
 | Namespace, Session and Effects | 32 startup tickets and 60 ordinary, 3 progress and 1 stop slots per session. Caller loss abandons the response. One stop can follow an ordinary request while its reply is pending. Both replies remain ordered under the original 5000 ms exchange limit. Both actor and worker must exit to return independent credit. |
 | Registry, Namespace and SessionSupervisor | One-for-all prevents a fresh registry from coexisting with old actors. Actor and worker loss are local. Shared child loss tears down sessions. The product ledger survives this group. Surviving counts fence the affected admission class after ledger loss. Fresh VM recovery requires the original independent owner. |
 | bootstrap bounded, guard, reserve and publish | Synchronous opens, ACL checks, digest reads, sync and rename may block. Guard wait is 250 ms. A timed-out worker can still commit. Verify the exact record and life lock. Interrupted publication remains debt. |
-| startup register, acquire_inner and abort | Seal once. Independent acquisition has a 5 s budget and stays with the owner after peer loss. Check time after cwd validation. OS create itself is synchronous. Watch direct VM identity across launch. |
+| startup register, acquire_inner and abort | Consume START once. Interrupted preparation keeps its charge. Independent acquisition has a 5 s budget and stays with the owner after peer loss. Check time after cwd validation. OS create itself is synchronous. Watch direct VM identity across launch. |
 | Root wait, population, Grace and Cleanup | Sample exit before stop. Force has a 5 s budget after bounded grace. Require observed root status and empty scope. Timeout freezes uncertainty. Later observations can confirm it. |
 | Pipes poll, Outbox and attachment retirement | Pending polls consume no bytes. Ordered close drains one payload. Delivery credit requires submission. Disconnect revokes unacknowledged rights. Only captured readers affect output drain. |
 | Reservation settlement and release | Retry known contention at 25 ms within the original retention window. Reclamation requires published settlement and a vacant lock. Standalone release tests observe VM death and exact root exit. |
@@ -45,4 +48,4 @@ windows-spawn 0.1.0, rustix 1.1.4, libc 0.2.191 or windows-sys 0.61.2.
 | lib.rs inherited and streaming.rs pair | Check pipe type, duplicate necessary ends and transfer each owned handle once. Abandoned overlapped input can have unobserved progress. | Wire, duplex and stalled write |
 | local.rs random, polling, pipe and peek | OS fills a bounded buffer. Borrow buffers and descriptors only during calls. Reject failed reads and stale peers. | Authenticated takeover and peer retirement |
 | bootstrap/linux.rs spawn and bootstrap_reader | Set a new session and close-on-exec boundary in the child. Take bootstrap stdin ownership once. | Claim proof and worker death |
-| bootstrap/windows_create.rs and bootstrap/windows.rs | SID and ACL buffers live through creation. Free descriptors once. Check local file, directory, reparse and Job properties, wait on owned witnesses and transfer bootstrap handle once. | Private namespace checks, contested claims and placement refusal |
+| platform/src/windows_create.rs and bootstrap/windows.rs | SID and ACL buffers live through creation. Free descriptors once. Check local file, directory, reparse and Job properties, wait on owned witnesses and transfer bootstrap handle once. | Private namespace checks, contested claims and placement refusal |

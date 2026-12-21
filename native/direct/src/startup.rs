@@ -65,19 +65,20 @@ where
     I: Stream<Item = io::Result<Bytes>> + Unpin,
 {
     if !owner.admitted_spec.as_ref().is_some_and(supported) {
+        owner.policy.abandon();
         owner.admitted_spec = None;
         owner.failure = Some(("unsupported_capability", "startup_profile"));
         attachment.tx.push(start_reply(owner, f)?, None)?;
         return Ok(true);
     }
     if vm.dead()? {
-        owner.abort()?;
+        owner.abort();
         return Ok(false);
     }
     let mut cancel = attachment.queued(owner).await?;
     if cancel.is_none() {
         if vm.dead()? {
-            owner.abort()?;
+            owner.abort();
             return Ok(false);
         }
         if owner.acquire().await.is_err() {
@@ -94,13 +95,13 @@ where
             ));
         }
         if vm.dead()? {
-            owner.abort()?;
+            owner.abort();
             return Ok(false);
         }
         cancel = attachment.queued(owner).await?;
     }
     if let Some(c) = cancel {
-        owner.abort()?;
+        owner.abort();
         owner.stop(cancellation(c.value()?));
         // START lookahead has already consumed the correlated control frame.
         // Preserve acquisition rollback, and publish the same acceptance fact
@@ -142,7 +143,7 @@ async fn serve(owner: &mut Workload, vm: &VmWatch, vm_digest: &str) -> io::Resul
             Step::Closed | Step::Expired => return Ok(()),
             Step::Command(f) => {
                 if let Some(start) = dispatch(owner, &mut attachment, &f)?
-                    && owner.register(start)?
+                    && owner.register(start)
                     && !acquire_direct(owner, vm, &mut attachment, &f).await?
                 {
                     return Ok(());

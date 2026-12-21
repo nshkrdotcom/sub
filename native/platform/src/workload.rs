@@ -114,8 +114,8 @@ pub fn cancellation(value: &Value) -> Termination {
 
 fn outcome(a: Acquisition) -> &'static str {
     match a {
-        Acquisition::Refused => "refused",
-        Acquisition::Uncertain => "uncertain",
+        Acquisition::Open | Acquisition::Admitted | Acquisition::Refused => "refused",
+        Acquisition::Preparing | Acquisition::Uncertain => "uncertain",
         Acquisition::NoExecution => "no_execution",
         Acquisition::Acquired => "acquired",
     }
@@ -283,26 +283,23 @@ impl Workload {
         }
         Ok(())
     }
-    pub fn register(&mut self, start: Start) -> io::Result<bool> {
-        if self.policy.sealed() {
-            return Ok(false);
+    pub fn register(&mut self, start: Start) -> bool {
+        if !self.policy.admit() {
+            return false;
         }
-        self.policy.seal();
         self.intent = Some((start.op_id, start.spec_digest));
         self.admitted_spec = Some(start.spec);
         self.policy.changed();
-        Ok(true)
+        true
     }
-    pub fn abort(&mut self) -> io::Result<()> {
+    pub fn abort(&mut self) {
         self.admitted_spec = None;
         self.acquisition_at = None;
-        if self.failure.is_some() {
-            return Ok(());
+        if self.failure.is_none() {
+            self.policy.abandon();
+            self.failure = Some(("spawn_failed", "cancelled_before_publication"));
+            self.policy.changed();
         }
-        self.policy.seal();
-        self.failure = Some(("spawn_failed", "cancelled_before_publication"));
-        self.policy.changed();
-        Ok(())
     }
     fn scope(&self) -> &str {
         self.containment_requested
@@ -333,9 +330,15 @@ impl Workload {
         // This is the only path from admitted spec to native launch. Direct
         // still races its outer VM witness; independent acquisition is never
         // raced against the attachment. The seal has a separate fallback timer.
+        if !self.policy.begin_acquisition() {
+            return Err(invalid());
+        }
         let spec = self.admitted_spec.take().ok_or_else(invalid)?;
         let result = self.acquire_inner(&spec, prepare).await;
         self.acquisition_at = None;
+        if result.is_err() {
+            self.policy.preparation_failed();
+        }
         if let Err(err) = &result
             && self.launch_error.is_none()
         {
@@ -994,7 +997,7 @@ pub fn dispatch<I, O>(
                     Control::Cancel
                 }) {
                     if owner.root.is_none() {
-                        owner.abort()?;
+                        owner.abort();
                     } else {
                         let reason = cancellation(f.value()?);
                         if f.kind == KILL {
