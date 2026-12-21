@@ -29,41 +29,6 @@ defmodule SubInd.Transport do
     to: SubInd.Transport.Independent,
     as: :connect
 
-  # Keep the Port.open link: controller -> executor -> port is the custody
-  # chain. The executor traps exits to distinguish port failure from controller
-  # death; a hard-killed executor must still close its linked port.
-  def open_port(path, args, controller) do
-    platform_options =
-      if match?({:win32, _}, :os.type()),
-        do: [:eof, :overlapped_io],
-        else: [:exit_status]
-
-    port =
-      Port.open(
-        {:spawn_executable, String.to_charlist(path)},
-        platform_options ++
-          [
-            :binary,
-            {:packet, 4},
-            :use_stdio,
-            :hide,
-            args: Enum.map(args, &String.to_charlist/1)
-          ]
-      )
-
-    {:ok,
-     %{
-       port: port,
-       adapter: :port,
-       controller: controller,
-       request: 0,
-       epoch: 0,
-       event_pending: nil
-     }}
-  rescue
-    _ -> {:error, Error.new(:artifact_missing, :transport)}
-  end
-
   # AF_UNIX stream using OTP's bounded packet-4 receive window. Only the
   # linked executor controls the socket. No auxiliary relay on Linux.
   def open_socket(endpoint, timeout, controller) do

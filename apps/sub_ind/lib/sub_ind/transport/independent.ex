@@ -291,7 +291,7 @@ defmodule SubInd.Transport.Independent do
   defp open(path, anchor, ids, deadline, controller) do
     if match?({:win32, _}, :os.type()) do
       with {:ok, _} <- remaining(deadline),
-           {:ok, conn} <- Transport.open_port(path, ["independent-bridge" | ids], controller) do
+           {:ok, conn} <- NativeCommand.open_port(path, ["independent-bridge" | ids], controller) do
         with {:ok, raw} when byte_size(raw) <= 8192 <- Transport.receive_frame(conn, deadline),
              {:ok, report} <- JSON.decode(raw),
              {:ok, record} <- decode_receipt(report, [], anchor),

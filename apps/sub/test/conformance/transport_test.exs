@@ -1,11 +1,12 @@
 defmodule Sub.TransportTest do
   use ExUnit.Case, async: true
   alias SubCore.Contract.Error
+  alias SubCore.NativeCommand
   alias Sub.Transport
 
   defp peer(fault, fun) do
     Process.flag(:trap_exit, true)
-    {:ok, conn} = Transport.open_port(Sub.TestFixture.path(), ["transport", fault], self())
+    {:ok, conn} = NativeCommand.open_port(Sub.TestFixture.path(), ["transport", fault], self())
     # The peer is test-only; the actual port owner, framing and request
     # receive loop are production code. Exercise the attached epoch.
     conn = %{conn | epoch: 1, request: 1}
@@ -23,7 +24,7 @@ defmodule Sub.TransportTest do
       send(self(), {:run, 9, {:request, 1, :cancel, %{scope: :containment}}, at})
 
       assert {:ok, %{}, [%{kind: :pong, request: 2}], first} =
-               Transport.request(conn, :ping, %{}, 5000, {self(), 1})
+               Transport.request(conn, :ping, String.duplicate("p", 245_758), 5000, {self(), 1})
 
       {{9, :cancel, :ok, deadline}, next} = Map.pop(first, :stop)
 
@@ -76,7 +77,7 @@ defmodule Sub.TransportTest do
     {owner, owner_ref} =
       spawn_monitor(fn ->
         Process.flag(:trap_exit, true)
-        {:ok, conn} = Transport.open_port(path, ["transport", "silent"], test)
+        {:ok, conn} = NativeCommand.open_port(path, ["transport", "silent"], test)
         send(test, {:opened, self(), conn.port})
 
         receive do
@@ -115,7 +116,7 @@ defmodule Sub.TransportTest do
 
         spawn_link(fn ->
           Process.flag(:trap_exit, true)
-          {:ok, conn} = Transport.open_port(path, ["transport", "silent"], controller)
+          {:ok, conn} = NativeCommand.open_port(path, ["transport", "silent"], controller)
           send(test, {:opened, self(), conn.port})
 
           receive do

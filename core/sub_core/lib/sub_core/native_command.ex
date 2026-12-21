@@ -1,6 +1,49 @@
 defmodule SubCore.NativeCommand do
   @moduledoc false
-  use Boundary, top_level?: true, type: :strict, deps: [], exports: []
+  use Boundary, top_level?: true, type: :strict, deps: [SubCore], exports: []
+  alias SubCore.Contract.Error
+
+  # Keep the Port.open link: controller -> executor -> port is the custody
+  # chain. The executor traps exits to distinguish port failure from controller
+  # death; a hard-killed executor must still close its linked port.
+  def open_port(path, args, controller) do
+    platform_options =
+      if match?({:win32, _}, :os.type()),
+        do: [:eof, :overlapped_io],
+        else: [:exit_status]
+
+    # A legal request can fill the default 8 KiB port queue before a stop
+    # or event ACK is submitted. Allow two framed packets, keeping :nosuspend.
+    packet = SubCore.Wire.Frame.packet_limit() + 4
+    limits = {packet, 2 * packet}
+
+    port =
+      Port.open(
+        {:spawn_executable, String.to_charlist(path)},
+        platform_options ++
+          [
+            :binary,
+            {:packet, 4},
+            {:busy_limits_port, limits},
+            {:busy_limits_msgq, limits},
+            :use_stdio,
+            :hide,
+            args: Enum.map(args, &String.to_charlist/1)
+          ]
+      )
+
+    {:ok,
+     %{
+       port: port,
+       adapter: :port,
+       controller: controller,
+       request: 0,
+       epoch: 0,
+       event_pending: nil
+     }}
+  rescue
+    _ -> {:error, Error.new(:artifact_missing, :transport)}
+  end
 
   # OTP's Windows port driver can report exit before its pending stdout read.
   # Our one-line native commands optionally wait for a receipt so that both

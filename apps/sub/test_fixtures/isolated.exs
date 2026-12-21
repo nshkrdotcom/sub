@@ -272,7 +272,6 @@ defmodule Sub.IsolatedArtifacts do
       assert {:error, _} = Artifacts.direct(self(), System.monotonic_time(:millisecond))
       {manifest, raw, decoded} = installed()
       path = helper(decoded)
-      bytes = File.read!(path)
       File.write!(manifest, "{}")
       assert {:error, _} = Artifacts.vm_identity(self())
       File.write!(manifest, raw)
@@ -313,9 +312,13 @@ defmodule Sub.IsolatedArtifacts do
 
       File.write!(manifest, "{}")
       assert {:error, %Error{code: :artifact_integrity}} = Sub.spawn(fixture, ["noop"])
-      File.write!(manifest, raw)
-      File.write!(path, bytes <> <<0>>)
-      assert {:error, %Error{code: :artifact_integrity}} = Sub.spawn(fixture, ["noop"])
+      # Windows can still hold the image after forget. Exercise the same
+      # helper size mismatch through the isolated manifest.
+      File.write!(manifest, JSON.encode!(%{decoded | "size" => decoded["size"] + 1}))
+
+      assert {:error, %Error{code: :artifact_integrity, detail: %{reason: :helper_size}}} =
+               Sub.spawn(fixture, ["noop"])
+
       :ok
     after
       :telemetry.detach(handler)
@@ -379,7 +382,7 @@ defmodule Sub.IsolatedArtifacts do
         File.rmdir!(manifest)
       end
 
-      {alternate, receipt, fake} = inert_artifact(current)
+      {alternate, fake} = inert_artifact(current)
 
       try do
         File.write!(manifest, JSON.encode!(fake))
@@ -388,7 +391,6 @@ defmodule Sub.IsolatedArtifacts do
         assert {:error, %Error{code: :artifact_integrity, detail: %{reason: :helper_digest}}} =
                  Artifacts.verified()
       after
-        File.rm(receipt)
         File.rm(alternate)
       end
     after
@@ -415,10 +417,9 @@ defmodule Sub.IsolatedArtifacts do
     name = "subd-#{current["package_version"]}-#{current["target"]}-#{digest}#{@suffix}"
     fake = Map.merge(current, %{"sha256" => digest, "size" => byte_size(bytes), "name" => name})
     path = helper(fake)
-    receipt = Path.join([priv(), "native", "verified-#{digest}.json"])
     File.write!(path, bytes, [:binary, :exclusive])
     unless @windows, do: File.chmod!(path, 0o700)
-    {path, receipt, fake}
+    {path, fake}
   end
 
   def artifact_rejection(dir) do

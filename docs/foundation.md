@@ -12,7 +12,9 @@ then correlate connection, epoch, kind and request. Direct HELLO uses request 1
 at epoch 0 and binds the original VM and session identities. Direct stays on
 epoch 1. Only Independent supports challenge authentication and takeover.
 Only unsolicited events use request zero. Each CREDIT receives one correlated response containing data, a gap, stream end, busy or error. The packet cap
-is 262144 bytes, control cap 245760, chunk cap 65536 and credit cap 131072.
+is 262144 bytes, control cap 245760, chunk cap 65536 and credit cap 131072. The OTP port and its message queue use busy thresholds
+of one and two maximum packets including the four-byte prefix. This leaves
+room to submit a stop behind a large request without suspending the executor.
 IDs 0x15, 0x18, 0x19 and 0x1a are reserved for unsupported operations in this
 profile. Channels are stdout 1 and stderr 2. ACK echoes channel and cursor.
 Cursor text is canonical unsigned decimal through u64. Duplicate keys and

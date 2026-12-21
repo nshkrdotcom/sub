@@ -37,6 +37,8 @@ defmodule SubCore.Wire.Frame do
   @async [:event]
   @max 262_144
   @max_cursor 18_446_744_073_709_551_615
+  def packet_limit, do: @max
+
   def encode(kind, req, epoch, payload)
       when is_integer(req) and req >= 0 and req <= 18_446_744_073_709_551_615 and
              is_integer(epoch) and epoch >= 0 and epoch <= 18_446_744_073_709_551_615 do
