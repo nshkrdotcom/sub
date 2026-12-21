@@ -1,6 +1,6 @@
 defmodule Sub.TransportTest do
   use ExUnit.Case, async: true
-  alias Sub.Contract.Error
+  alias SubCore.Contract.Error
   alias Sub.Transport
 
   defp peer(fault, fun) do

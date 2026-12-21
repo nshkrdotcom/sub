@@ -1,4 +1,4 @@
-use sub_native::retention::{
+use sub_platform::retention::{
     Append, CHUNK, Capture, Channel, End, Error, Gap, MAX_CREDIT, MAX_RETAINED, Overflow, Read,
     Retention,
 };

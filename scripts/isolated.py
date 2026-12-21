@@ -1,0 +1,31 @@
+"""Run one CI test project with the other product absent from its source tree."""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+project, = sys.argv[1:]
+sources = {
+    'core/sub_core': ['native/tests/contracts/sp1.json'],
+    'apps/sub': ['scripts', 'native/rust-toolchain.toml', 'native/core', 'native/platform',
+                 'native/direct', 'native/examples', 'native/tests'],
+    'apps/sub_ind': ['scripts', 'native/rust-toolchain.toml', 'native/core', 'native/platform',
+                     'native/independent', 'native/examples', 'native/tests/contracts.rs',
+                     'native/tests/contracts', 'native/tests/retention.rs'],
+}
+files = subprocess.check_output(['git','ls-files','-z','--',project,'core/sub_core',
+                                 *sources[project]], cwd=root).decode().split(chr(0))
+with tempfile.TemporaryDirectory(prefix='sub-source-') as tmp:
+    for f in filter(None,files):
+        dest = Path(tmp)/f
+        dest.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copyfile(root/f,dest)
+    env = dict(os.environ, MIX_ENV='test', MIX_DEPS_PATH=str(root/project/'deps'),
+               CARGO_TARGET_DIR=str(Path(tmp)/'target'))
+    if project == 'core/sub_core':
+        env['RUSTUP_TOOLCHAIN'] = 'absent'
+    mix = shutil.which('mix.bat' if os.name == 'nt' else 'mix')
+    subprocess.run([mix,'test','--warnings-as-errors'],cwd=Path(tmp)/project,env=env,check=True)

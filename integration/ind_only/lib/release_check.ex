@@ -1,0 +1,10 @@
+defmodule IndependentConsumer do
+  def verify do
+    {:ok, _} = Application.ensure_all_started(:sub_ind)
+    {:ok, %{path: path}} = SubInd.Transport.Artifacts.verified()
+    {"subd_ind " <> _, 0} = System.cmd(path, ["version"])
+    false = Code.ensure_loaded?(Sub)
+    false = Code.ensure_loaded?(Mix)
+    :ok
+  end
+end

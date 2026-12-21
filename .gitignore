@@ -4,6 +4,11 @@
 **/doc/
 **/erl_crash.dump
 /native/target/
+/native/*/target/
+/apps/sub_ind/priv/native/
+/apps/sub_ind/priv/installed-native.json
+/apps/sub_ind/priv/test-fixtures/
+/apps/sub_ind/tmp/
 /apps/sub/priv/native/
 /apps/sub/priv/installed-native.json
 /apps/sub/priv/test-fixtures/

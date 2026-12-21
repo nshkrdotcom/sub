@@ -1,0 +1,172 @@
+defmodule SubCore.Calls do
+  @moduledoc false
+  alias SubCore.Contract.Error
+  # Preserve control order while passing queued data and observations.
+  def enqueue(queue, %{op: {:control, kind, _}} = call) do
+    {controls, rest} =
+      Enum.split_while(queue, fn
+        %{op: {:control, other, _}} -> kind == :interrupt or other != :interrupt
+        _ -> false
+      end)
+
+    controls ++ [call | rest]
+  end
+
+  def enqueue(queue, call), do: queue ++ [call]
+
+  def internal(s, op, f),
+    do: %{
+      s
+      | active: %{
+          id: nil,
+          op: op,
+          deadline: f.now + 5000,
+          abandoned?: false,
+          sent_start?: false,
+          sent?: false
+        }
+    }
+
+  def run(s, action, continuation) do
+    token = s.serial + 1
+    flight = %{token: token, action: action, continuation: continuation}
+    {%{s | serial: token, flight: flight}, [{:io, token, action, s.active.deadline}]}
+  end
+
+  def adopt(s, owner) do
+    token = s.serial + 1
+
+    {%{s | serial: token, owner: if(owner, do: %{pid: owner, token: token})},
+     [{:watch_owner, owner, token}]}
+  end
+
+  def stale(s) do
+    snapshot = if s.snapshot, do: %{s.snapshot | freshness: :stale}, else: nil
+    %{s | connection: nil, snapshot: snapshot, event_ack: nil}
+  end
+
+  def expired?(s, f), do: s.active.abandoned? or s.active.deadline <= f.now
+
+  def prepend({s, effects}, previous), do: {s, previous ++ effects}
+  def error(code, stage, retry \\ :never), do: {:error, Error.new(code, stage, retry)}
+  def hex(b), do: Base.encode16(b, case: :lower)
+
+  def expire(s, id, reason) do
+    effect =
+      if reason == :timeout,
+        do: {:finish, id, error(:timeout, :request, :safe)},
+        else: {:release, id}
+
+    case Map.pop(s.waiting, id) do
+      {%{}, waiting} ->
+        {%{s | waiting: waiting}, [effect]}
+
+      {nil, _} ->
+        case Enum.split_with(s.queue, &(&1.id == id)) do
+          {[_], rest} -> {%{s | queue: rest}, [effect]}
+          _ -> {s, []}
+        end
+    end
+  end
+
+  def enqueue_call(s, id, caller, op, deadline, f) do
+    active_count = if s.active && s.active.id, do: 1, else: 0
+
+    cond do
+      deadline <= f.now ->
+        {s, [{:finish, id, error(:timeout, :request, :safe)}]}
+
+      length(s.queue) + map_size(s.waiting) + active_count + if(s.stop_flight, do: 1, else: 0) >=
+          64 ->
+        {s, [{:finish, id, error(:busy, :request, :safe)}]}
+
+      true ->
+        call = %{
+          id: id,
+          caller: caller,
+          op: op,
+          deadline: deadline,
+          op_id: f.op_id,
+          monitor_ref: f.monitor_ref,
+          abandoned?: false,
+          sent_start?: false,
+          sent?: false
+        }
+
+        {%{s | queue: enqueue(s.queue, call)}, []}
+    end
+  end
+
+  def finish_call(s, result, f, stop?, timeout) do
+    call = s.active
+
+    effects =
+      cond do
+        is_nil(call.id) -> []
+        call.abandoned? -> [{:release, call.id}]
+        expired?(s, f) -> [{:finish, call.id, timeout}]
+        true -> [{:finish, call.id, result}]
+      end
+
+    s = %{s | active: nil, stopping?: stop?}
+    {s, if(stop?, do: [:stop | effects], else: effects)}
+  end
+
+  alias SubCore.Contract.{WriteReceipt, WriteStatus}
+
+  def dispatch(s, kind, payload, next, policy) do
+    active = %{s.active | sent?: true} |> Map.put(:observed_event, s.last_event)
+    active = if kind == :start, do: %{active | sent_start?: true}, else: active
+
+    run(
+      %{s | active: active},
+      {:request, s.connection.generation, kind, payload},
+      {:requested, kind, payload, next, policy}
+    )
+  end
+
+  def observe_write(s, {:write_result, op, offset, length}, value) do
+    with {:ok, %{input_offset: ^offset, accepted_bytes: ^length} = receipt} <-
+           WriteReceipt.decode(value, op),
+         {:ok, latest} <- WriteReceipt.observe(s.latest_write, receipt) do
+      {:ok, %{s | latest_write: latest}, receipt}
+    else
+      _ -> {:error, op}
+    end
+  end
+
+  def observe_write(s, {:write_status, op, mode}, value) do
+    with {:ok, receipt} <- WriteReceipt.decode(value, op),
+         {:ok, latest} <- WriteReceipt.observe(s.latest_write, receipt) do
+      s = %{s | latest_write: latest}
+
+      if mode == :wait and receipt.state == :accepted,
+        do: {:park, s},
+        else: {:ok, s, struct!(WriteStatus, Map.from_struct(receipt))}
+    else
+      _ -> {:error, op}
+    end
+  end
+
+  def disconnected_waiters(s, result) do
+    effects = Enum.map(s.waiting, fn {id, _} -> {:finish, id, result} end)
+    {%{s | waiting: %{}}, effects}
+  end
+
+  def disconnect(s, result) do
+    effects = if s.connection, do: [{:close, s.connection.generation}], else: []
+    prepend(disconnected_waiters(stale(s), result), effects)
+  end
+
+  def park_call(s) do
+    if s.last_event > Map.get(s.active, :observed_event, -1) do
+      {%{s | active: nil, queue: s.queue ++ [s.active]}, []}
+    else
+      {%{s | active: nil, waiting: Map.put(s.waiting, s.active.id, s.active)}, []}
+    end
+  end
+
+  def control_rank(:none), do: 0
+  def control_rank(:cancel), do: 1
+  def control_rank(:kill), do: 2
+end

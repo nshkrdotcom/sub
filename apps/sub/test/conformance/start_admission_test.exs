@@ -1,7 +1,8 @@
 defmodule Sub.StartAdmissionTest do
   use ExUnit.Case, async: true
 
-  alias Sub.Contract.{Error, Handle}
+  alias SubCore.Contract.{Error}
+  alias Sub.Contract.{Handle}
   alias Sub.Runtime.{Namespace, Session}
 
   test "a refused admission releases its registry key before the actor exits" do
@@ -12,7 +13,7 @@ defmodule Sub.StartAdmissionTest do
     }
 
     key = {handle.namespace, handle.id}
-    capacity = :sys.get_state(Namespace).capacity
+    capacity = :sys.get_state(Sub.Runtime.Ledger).capacity
 
     config = %{
       handle: handle,

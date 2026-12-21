@@ -1,90 +1,12 @@
 defmodule Sub.Runtime.Session do
   @moduledoc false
   use GenServer, restart: :temporary
-  alias Sub.Contract.Error
+  alias SubCore.Contract.Error
   alias Sub.Core
-  alias Sub.Runtime.{Effects, Namespace}
+  alias Sub.Runtime.{Effects, Namespace, Ledger}
+  import SubCore.Slots, only: [reap: 1]
+  defdelegate submit(pid, table, op, timeout), to: SubCore.Slots
   @registry Sub.Runtime.Registry
-  @ordinary_slots 1..60
-  @progress_slots 61..63
-  @stop_slot 64
-  @independent_idle_ms 2000
-
-  # Each slot is either an unclaimed request {slot, token, caller, deadline, op}
-  # or an actor-owned reservation {slot, token}. Only the session removes rows.
-  # The mailbox carries tokens, not request payloads. A dead submitter cannot
-  # strand an anonymous credit: the next demand can reap its unclaimed row.
-  def submit(pid, table, op, timeout) do
-    deadline =
-      case timeout do
-        {:deadline, at} -> at
-        ms -> System.monotonic_time(:millisecond) + ms
-      end
-
-    token = make_ref()
-    slots = slots_for(op)
-
-    slot = reserve_slot(table, slots, token, deadline, op)
-
-    slot =
-      if is_nil(slot) and reclaimable(table) != [] do
-        :ok = GenServer.call(pid, :reap_admission, remaining(deadline))
-        reserve_slot(table, slots, token, deadline, op)
-      else
-        slot
-      end
-
-    if slot do
-      GenServer.call(pid, {:admitted, slot, token}, remaining(deadline))
-    else
-      {:error, Error.new(:busy, :request, :safe)}
-    end
-  rescue
-    ArgumentError -> {:error, Error.new(:guardian_lost, :request, :reconcile)}
-  catch
-    :exit, {:timeout, _} -> {:error, Error.new(:timeout, :request, :reconcile)}
-    :exit, _ -> {:error, Error.new(:guardian_lost, :request, :reconcile)}
-  end
-
-  defp remaining(deadline), do: max(1, deadline - System.monotonic_time(:millisecond) + 1000)
-
-  defp reserve_slot(table, slots, token, deadline, op) do
-    Enum.find(slots, fn slot ->
-      :ets.insert_new(table, {slot, token, self(), deadline, op})
-    end)
-  end
-
-  # Keep one stop-only slot even if both ordinary and progress calls fill up.
-  # Progress calls can also use ordinary capacity, but never the stop slot.
-  defp slots_for({:control, kind, _}) when kind in [:kill, :cancel],
-    do: [@stop_slot | Enum.to_list(1..63)]
-
-  defp slots_for(op) do
-    if progress?(op),
-      do: Enum.to_list(@progress_slots) ++ Enum.to_list(@ordinary_slots),
-      else: @ordinary_slots
-  end
-
-  defp progress?({:control, :interrupt, _}), do: true
-  defp progress?({:ack, _, _}), do: true
-  defp progress?({:ack_monitor, _, _}), do: true
-  defp progress?({:demonitor, _}), do: true
-  defp progress?({:close_stdin, _}), do: true
-  defp progress?(:forget), do: true
-  defp progress?(_), do: false
-
-  defp reclaimable(table) do
-    now = System.monotonic_time(:millisecond)
-
-    # Project metadata only; do not copy unclaimed binary payloads into the actor.
-    for [slot, caller, deadline] <- :ets.match(table, {:"$1", :_, :"$2", :"$3", :_}),
-        deadline <= now or not Process.alive?(caller),
-        do: slot
-  end
-
-  defp reap(table) do
-    Enum.each(reclaimable(table), &:ets.delete(table, &1))
-  end
 
   def start_link(config), do: GenServer.start_link(__MODULE__, config)
 
@@ -130,7 +52,6 @@ defmodule Sub.Runtime.Session do
          owner_ref: nil,
          subscribers: %{},
          timers: %{},
-         idle_timer: nil,
          stop?: false
        }}
     else
@@ -145,14 +66,10 @@ defmodule Sub.Runtime.Session do
     end
   end
 
-  defp registry_value(%{lifetime: :independent, handle: h, anchor: a}, slots), do: {h, slots, a}
   defp registry_value(%{handle: h}, slots), do: {h, slots}
 
-  defp start_worker(%{lifetime: :independent} = config),
-    do: Namespace.reserve_independent(self(), Map.drop(config, [:spec]))
-
   defp start_worker(%{lifetime: :terminate_on_vm_exit, spec: spec} = config) do
-    with :ok <- Namespace.reserve(self(), spec.native.output_bytes) do
+    with :ok <- Ledger.reserve(self(), spec.native.output_bytes) do
       {:ok, Effects.start_link(self(), Map.drop(config, [:spec]))}
     end
   end
@@ -179,17 +96,6 @@ defmodule Sub.Runtime.Session do
       _ ->
         {:reply, {:error, Error.new(:timeout, :request, :safe)}, s}
     end
-  end
-
-  defp admit(
-         %{client: %{lifetime: :independent}} = s,
-         from,
-         slot,
-         {:independent_connect, _} = op,
-         deadline
-       ) do
-    {s, deadline} = claim_startup(s, deadline)
-    admit_command(s, from, slot, op, deadline)
   end
 
   defp admit(%{startup_timer: nil} = s, _from, slot, :start, _deadline) do
@@ -256,21 +162,9 @@ defmodule Sub.Runtime.Session do
   # The caller can die after start_child succeeds but before sending :start.
   # No native acquisition is possible yet, so retire that reservation.
   def handle_info(:unclaimed_start, %{startup_timer: timer} = s) when not is_nil(timer) do
-    if s.client.lifetime == :terminate_on_vm_exit, do: :ok = Namespace.release_unstarted(self())
+    :ok = Ledger.release_unstarted(self())
     {:stop, :normal, s}
   end
-
-  def handle_info({:retire_independent, token}, %{idle_timer: {token, _}} = s) do
-    s = %{s | idle_timer: nil}
-
-    if Core.idle_independent?(s) do
-      {:stop, :normal, stop_independent(s)}
-    else
-      {:noreply, refresh_idle(s)}
-    end
-  end
-
-  def handle_info({:retire_independent, _}, s), do: {:noreply, s}
 
   def handle_info({:call_expired, id}, s), do: transition(s, {:expire, id, :timeout})
 
@@ -310,60 +204,25 @@ defmodule Sub.Runtime.Session do
 
     {client, effects} = Core.client_step(s.client, input, facts)
     s = Enum.reduce(effects, %{s | client: client}, &interpret/2)
-
-    cond do
-      s.client.lifetime == :independent and (s.stop? or Core.retire_unobserved?(s)) ->
-        {:stop, :normal, stop_independent(s)}
-
-      s.stop? ->
-        {:stop, :normal, s}
-
-      true ->
-        {:noreply, refresh_idle(s)}
-    end
-  end
-
-  defp refresh_idle(s) do
-    case {Core.idle_independent?(s), s.idle_timer} do
-      {true, nil} ->
-        token = make_ref()
-        ref = Process.send_after(self(), {:retire_independent, token}, @independent_idle_ms)
-        %{s | idle_timer: {token, ref}}
-
-      {false, {_, ref}} ->
-        Process.cancel_timer(ref)
-        %{s | idle_timer: nil}
-
-      _ ->
-        s
-    end
-  end
-
-  defp stop_independent(s) do
-    # Normal explicit stop can leave admitted calls queued behind it. They
-    # must not receive success or disappear without an operational outcome.
-    h = s.client.handle
-    Registry.unregister(@registry, {h.namespace, h.id})
-    error = {:error, Error.new(:guardian_lost, :request, :reconcile)}
-    Enum.reduce(Map.keys(s.calls), s, fn id, acc -> acc |> reply(id, error) |> release(id) end)
+    if s.stop?, do: {:stop, :normal, s}, else: {:noreply, s}
   end
 
   defp interpret(
          {:io, token, {:request, _, :start, _} = action, deadline},
          %{client: %{lifetime: :terminate_on_vm_exit}} = s
        ) do
-    :ok = Namespace.engage(self())
+    :ok = Ledger.engage(self())
     send(s.worker, {:run, token, action, deadline})
     s
   end
 
   defp interpret(:release_rejected, s) do
-    :ok = Namespace.release_rejected(self())
+    :ok = Ledger.release_rejected(self())
     s
   end
 
   defp interpret(:release_unstarted, s) do
-    :ok = Namespace.release_unstarted(self())
+    :ok = Ledger.release_unstarted(self())
     s
   end
 
@@ -422,7 +281,7 @@ defmodule Sub.Runtime.Session do
   end
 
   defp interpret({:shrink, bytes}, s) do
-    Namespace.shrink(self(), bytes)
+    Ledger.shrink(self(), bytes)
     s
   end
 
@@ -439,7 +298,7 @@ defmodule Sub.Runtime.Session do
 
     # The namespace monitor may not have observed this actor's exit yet.
     # Retire an already inactive direct slot before acknowledging forget.
-    if s.client.lifetime == :terminate_on_vm_exit, do: Namespace.release_terminal(self())
+    Ledger.release_terminal(self())
 
     %{s | stop?: true}
   end
@@ -508,15 +367,7 @@ defmodule Sub.Runtime.Session do
   @impl true
   def terminate(_, s) do
     # The executor owns the port. Its death closes the native transport.
-    # For independent custody the worker owns only the local attachment.
-    # Terminate even if trapped in I/O; closing that port/socket is not a
-    # native cancellation or proof of cleanup. Direct shutdown is unchanged.
-    if s.client.lifetime == :independent do
-      Process.unlink(s.worker)
-      Process.exit(s.worker, :kill)
-    else
-      Process.exit(s.worker, :shutdown)
-    end
+    Process.exit(s.worker, :shutdown)
 
     :ok
   end

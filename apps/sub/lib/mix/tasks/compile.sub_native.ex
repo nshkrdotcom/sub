@@ -2,20 +2,23 @@ defmodule Mix.Tasks.Compile.SubNative do
   @moduledoc false
   use Mix.Task.Compiler
   use Boundary, classify_to: Sub.Mix
-  alias Sub.Mix.Native
+  @source Path.expand("../../../../../scripts/native.exs", __DIR__)
+  @external_resource @source
   @impl true
   def run(_args) do
-    "source" = Native.mode()
-    Native.source!()
+    Code.require_file(@source)
+    apply(SubBuild.Native, :source!, [])
 
     {:ok, []}
   end
 
   @impl true
-  def manifests, do: [Path.join(Native.priv(), "installed-native.json")]
+  def manifests,
+    do: [Path.join(Path.join(Mix.Project.app_path(), "priv"), "installed-native.json")]
+
   @impl true
   def clean do
-    File.rm(Path.join(Native.priv(), "installed-native.json"))
+    File.rm(Path.join(Path.join(Mix.Project.app_path(), "priv"), "installed-native.json"))
     :ok
   end
 end

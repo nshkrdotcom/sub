@@ -1,17 +1,10 @@
 defmodule Sub.Core.Client do
   @moduledoc false
-  alias Sub.Contract.{
-    Channel,
-    Cursor,
-    Error,
-    Event,
-    Result,
-    Status,
-    WriteReceipt,
-    WriteStatus
-  }
+  alias SubCore.Contract.{Channel, Cursor, Error, Event, Result}
+  alias Sub.Contract.{Status}
 
-  alias Sub.Core.{Delivery, Monitors, Observation}
+  alias SubCore.{Delivery, Monitors, Observation}
+  import SubCore.Calls
   @max_cursor 18_446_744_073_709_551_615
   @control_fields ~w(namespace_id session_id incarnation phase pid containment_actual root_exit final startup_operation startup_failure cleanup accepted_input written_input stdin_closed event_seq stdin_close_requested control_request stop_reason attachment_epoch attached freshness streams retained_bytes capabilities)
   @event_tags ~w(snapshot finalized monitor_overrun)a
@@ -21,11 +14,9 @@ defmodule Sub.Core.Client do
   def new(config) do
     %{
       handle: config.handle,
-      expected: Observation.expected(config),
+      expected: expected(config),
       lifetime: config.lifetime,
       spec: config[:spec],
-      anchor: config[:anchor],
-      start_state: :disabled,
       owner_death: config[:owner_death] || :detach,
       owner: nil,
       owner_action: nil,
@@ -60,37 +51,13 @@ defmodule Sub.Core.Client do
   end
 
   defp reduce(s, {:command, id, caller, op, deadline}, f) do
-    active_count = if s.active && s.active.id, do: 1, else: 0
-
     cond do
       op == :start and not is_nil(s.spec) and deadline <= f.now ->
         {%{s | stopping?: true},
          [:release_unstarted, :stop, {:finish, id, error(:timeout, :request, :safe)}]}
 
-      match?({:independent_connect, _}, op) and deadline <= f.now ->
-        {s, [{:finish, id, error(:timeout, :attach, :safe)}]}
-
-      deadline <= f.now ->
-        {s, [{:finish, id, error(:timeout, :request, :safe)}]}
-
-      length(s.queue) + map_size(s.waiting) + active_count + if(s.stop_flight, do: 1, else: 0) >=
-          64 ->
-        {s, [{:finish, id, error(:busy, :request, :safe)}]}
-
       true ->
-        call = %{
-          id: id,
-          caller: caller,
-          op: op,
-          deadline: deadline,
-          op_id: f.op_id,
-          monitor_ref: f.monitor_ref,
-          abandoned?: false,
-          sent_start?: false,
-          sent?: false
-        }
-
-        {%{s | queue: enqueue(s.queue, call)}, []}
+        enqueue_call(s, id, caller, op, deadline, f)
     end
   end
 
@@ -118,23 +85,7 @@ defmodule Sub.Core.Client do
     {%{s | stop_flight: {%{call | abandoned?: true}, flight}}, effects}
   end
 
-  defp reduce(s, {:expire, id, reason}, _f) do
-    effect =
-      if reason == :timeout,
-        do: {:finish, id, error(:timeout, :request, :safe)},
-        else: {:release, id}
-
-    case Map.pop(s.waiting, id) do
-      {%{}, waiting} ->
-        {%{s | waiting: waiting}, [effect]}
-
-      {nil, _} ->
-        case Enum.split_with(s.queue, &(&1.id == id)) do
-          {[_], rest} -> {%{s | queue: rest}, [effect]}
-          _ -> {s, []}
-        end
-    end
-  end
+  defp reduce(s, {:expire, id, reason}, _f), do: expire(s, id, reason)
 
   defp reduce(
          %{flight: %{token: token, continuation: next, action: action}} = s,
@@ -191,7 +142,7 @@ defmodule Sub.Core.Client do
     do: disconnected_waiters(stale(s))
 
   defp reduce(
-         %{lifetime: :terminate_on_vm_exit, retention_scheduled?: true} = s,
+         %{retention_scheduled?: true} = s,
          :expire_direct,
          _f
        ),
@@ -249,19 +200,6 @@ defmodule Sub.Core.Client do
     {monitors, effects} = Monitors.remove(s.monitors, ref, pid)
     {%{s | monitors: monitors}, effects}
   end
-
-  # Preserve control order while passing queued data and observations.
-  defp enqueue(queue, %{op: {:control, kind, _}} = call) do
-    {controls, rest} =
-      Enum.split_while(queue, fn
-        %{op: {:control, other, _}} -> kind == :interrupt or other != :interrupt
-        _ -> false
-      end)
-
-    controls ++ [call | rest]
-  end
-
-  defp enqueue(queue, call), do: queue ++ [call]
 
   defp pump(%{stopping?: true} = s, _), do: {s, []}
   # Native replies stay FIFO. Only a monotone stop can follow an outstanding
@@ -336,19 +274,6 @@ defmodule Sub.Core.Client do
 
   defp pump(s, _), do: {s, []}
 
-  defp internal(s, op, f),
-    do: %{
-      s
-      | active: %{
-          id: nil,
-          op: op,
-          deadline: f.now + 5000,
-          abandoned?: false,
-          sent_start?: false,
-          sent?: false
-        }
-    }
-
   defp command(s, :start, f) do
     if s.spec do
       {s, effects} = adopt(s, s.spec.owner)
@@ -356,54 +281,6 @@ defmodule Sub.Core.Client do
     else
       finish(s, error(:session_exists, :start, :reconcile), f)
     end
-  end
-
-  defp command(%{lifetime: :independent, connection: nil} = s, {:independent_connect, mode}, f) do
-    {s, effects} = adopt(s, s.active.caller)
-    prepend(connect(s, mode == :recover, {:independent_connected, mode}, f), effects)
-  end
-
-  defp command(%{lifetime: :independent} = s, {:independent_connect, _}, f) do
-    finish(s, error(:attachment_busy, :attach, :safe), f)
-  end
-
-  defp command(%{lifetime: :independent} = s, {:independent_start, raw}, f) do
-    a = s.anchor
-
-    cond do
-      s.start_state != :ready or is_nil(s.connection) ->
-        finish(s, start_unknown(s), f)
-
-      hex(:crypto.hash(:sha256, raw)) != a.digest ->
-        finish(s, error(:invalid_spec, :start), f)
-
-      true ->
-        # The exact encoded spec is the admitted byte string, not a fresh
-        # environment resolution. Only the envelope is constructed here.
-        payload =
-          "{\"op_id\":\"" <>
-            hex(a.operation_id) <>
-            "\",\"spec_digest\":\"" <>
-            a.digest <> "\",\"spec\":" <> raw <> "}"
-
-        request(
-          %{s | start_state: :uncertain},
-          :start,
-          {:encoded, payload},
-          :independent_started,
-          :mutate,
-          f
-        )
-    end
-  end
-
-  defp command(%{lifetime: :independent} = s, :reconcile_start, f) do
-    request(s, :op_status, %{op_id: hex(s.anchor.operation_id)}, :reconciled_start, :observe, f)
-  end
-
-  defp command(%{lifetime: :independent} = s, :disconnect_independent, f) do
-    {s, effects} = disconnect(s)
-    prepend(finish(s, :ok, f, true), effects)
   end
 
   defp command(s, {:attach, opts}, f) do
@@ -448,18 +325,6 @@ defmodule Sub.Core.Client do
   defp command(s, {:demonitor, ref}, f) do
     {monitors, effects} = Monitors.remove(s.monitors, ref, s.active.caller)
     prepend(finish(%{s | monitors: monitors}, :ok, f), effects)
-  end
-
-  # Independent callers must retain the effect identity and offset before
-  # sending. Native validates both; no replacement VM guesses a new offset.
-  defp command(%{lifetime: :independent} = s, {:write, bytes, opts}, f) do
-    case {Keyword.get(opts, :op_id), Keyword.get(opts, :expected_offset)} do
-      {<<_::128>> = op, offset} when is_integer(offset) ->
-        write_request(s, op, offset, bytes, f)
-
-      _ ->
-        finish(s, error(:invalid_spec, :write), f)
-    end
   end
 
   defp command(s, {:write, bytes, opts}, f) do
@@ -519,96 +384,14 @@ defmodule Sub.Core.Client do
         finish(s, timeout_result(s), f)
 
       s.connection != nil ->
-        s =
-          s |> put_in([:active, :sent?], true) |> put_in([:active, :observed_event], s.last_event)
-
-        s = if kind == :start, do: put_in(s.active.sent_start?, true), else: s
-
-        run(
-          s,
-          {:request, s.connection.generation, kind, payload},
-          {:requested, kind, payload, next, policy}
-        )
+        dispatch(s, kind, payload, next, policy)
 
       true ->
         continue(s, next, connection_error(s), f)
     end
   end
 
-  defp run(s, action, continuation) do
-    token = s.serial + 1
-    flight = %{token: token, action: action, continuation: continuation}
-    {%{s | serial: token, flight: flight}, [{:io, token, action, s.active.deadline}]}
-  end
-
   defp continue(s, {:requested, _, _, next, _}, result, f), do: continue(s, next, result, f)
-
-  defp continue(s, {:independent_connected, :initial}, {:ok, _}, f) do
-    if s.connection.epoch == 1 and s.snapshot.phase == :prepared do
-      finish(%{s | start_state: :ready}, {:ok, s.handle}, f)
-    else
-      {s, effects} = disconnect(s)
-      prepend(finish(s, start_unknown(s), f, true), effects)
-    end
-  end
-
-  defp continue(s, {:independent_connected, :recover}, {:ok, _}, f),
-    do: finish(%{s | start_state: :disabled}, {:ok, s.handle}, f)
-
-  defp continue(s, {:independent_connected, _}, {:error, _} = e, f),
-    do: finish(s, e, f, true)
-
-  defp continue(s, kind, {:ok, snapshot, _}, f)
-       when kind in [:independent_started, :reconciled_start] do
-    case accept_snapshot(s, snapshot) do
-      {:ok, s, effects} ->
-        if snapshot["startup_operation"] == hex(s.anchor.operation_id) and
-             s.snapshot.phase != :prepared do
-          prepend(finish(%{s | start_state: :resolved}, {:ok, s.snapshot}, f), effects)
-        else
-          prepend(finish(s, start_unknown(s), f), effects)
-        end
-
-      _ ->
-        {s, effects} = disconnect(s)
-        prepend(finish(s, start_unknown(s), f), effects)
-    end
-  end
-
-  defp continue(
-         s,
-         :independent_started,
-         {:error,
-          %Error{
-            code: :busy,
-            stage: :start,
-            retry: :safe,
-            detail: %{"reason" => "admission_busy_unaccepted"}
-          } = e},
-         f
-       ) do
-    # Only a delivered explicit native rejection authorizes another START.
-    # A caller that already timed out must reconcile, even if we saw busy.
-    s = if expired?(s, f), do: s, else: %{s | start_state: :ready}
-    finish(s, {:error, bind_start(s, e)}, f)
-  end
-
-  defp continue(s, kind, {:error, %Error{} = e}, f)
-       when kind in [:independent_started, :reconciled_start] do
-    if e.code in [
-         :unreachable,
-         :guardian_lost,
-         :transport_down,
-         :stale_attachment,
-         :timeout,
-         :protocol_mismatch,
-         :operation_expired
-       ] or e.stage == :transport do
-      finish(s, start_unknown(s), f)
-    else
-      finish(%{s | start_state: :resolved}, {:error, bind_start(s, e)}, f)
-    end
-  end
 
   defp continue(s, :interrupted, {:ok, %{"sent" => true}, _}, f), do: finish(s, :ok, f)
 
@@ -724,28 +507,12 @@ defmodule Sub.Core.Client do
     end
   end
 
-  defp continue(s, {:write_result, op, offset, length}, {:ok, value, _}, f) do
-    with {:ok, %{input_offset: ^offset, accepted_bytes: ^length} = receipt} <-
-           WriteReceipt.decode(value, op),
-         {:ok, latest} <- WriteReceipt.observe(s.latest_write, receipt) do
-      finish(%{s | latest_write: latest}, {:ok, receipt}, f)
-    else
-      _ -> invalid_write(s, op, f)
-    end
-  end
-
-  defp continue(s, {:write_status, op, mode}, {:ok, value, _}, f) do
-    with {:ok, receipt} <- WriteReceipt.decode(value, op),
-         {:ok, latest} <- WriteReceipt.observe(s.latest_write, receipt) do
-      s = %{s | latest_write: latest}
-
-      if mode == :wait and receipt.state == :accepted do
-        park(s, f)
-      else
-        finish(s, {:ok, struct!(WriteStatus, Map.from_struct(receipt))}, f)
-      end
-    else
-      _ -> invalid_write(s, op, f)
+  defp continue(s, step, {:ok, value, _}, f)
+       when elem(step, 0) in [:write_result, :write_status] do
+    case observe_write(s, step, value) do
+      {:ok, s, reply} -> finish(s, {:ok, reply}, f)
+      {:park, s} -> park(s, f)
+      {:error, op} -> invalid_write(s, op, f)
     end
   end
 
@@ -756,8 +523,8 @@ defmodule Sub.Core.Client do
   defp continue(s, {:read, _, _, _}, {:error, %Error{code: :busy, retry: :safe}}, f),
     do: park(s, f)
 
-  defp continue(s, {:read, channel, cursor, bytes}, {:ok, r, frames}, f) do
-    value = Delivery.parse(channel, cursor, bytes, r, frames)
+  defp continue(s, {:read, channel, cursor, bytes}, {:ok, _r, frames}, f) do
+    value = Delivery.parse(channel, cursor, bytes, frames)
 
     finish(s, value, f)
   end
@@ -768,7 +535,7 @@ defmodule Sub.Core.Client do
          {:ok, snap} <-
            Observation.acknowledge(s.snapshot, channel, cursor, value["terminal_retained_bytes"]) do
       effects =
-        if s.lifetime == :terminate_on_vm_exit and snap.retained_bytes < s.snapshot.retained_bytes,
+        if snap.retained_bytes < s.snapshot.retained_bytes,
           do: [{:shrink, snap.retained_bytes}],
           else: []
 
@@ -855,13 +622,11 @@ defmodule Sub.Core.Client do
     end
   end
 
-  defp control_rank(:none), do: 0
-  defp control_rank(:cancel), do: 1
-  defp control_rank(:kill), do: 2
-
   defp accept_snapshot(s, v, required \\ :none) do
-    case Observation.decode(s, v) do
-      {:ok, snap} ->
+    case Observation.decode(s, v, "port") do
+      {:ok, raw} ->
+        snap = Status.from_wire(raw)
+
         cond do
           s.snapshot != nil and s.snapshot.event_seq > snap.event_seq ->
             :stale
@@ -894,7 +659,7 @@ defmodule Sub.Core.Client do
               end
 
             shrink =
-              if s.lifetime == :terminate_on_vm_exit and snap.phase == :finalized and
+              if snap.phase == :finalized and
                    cleanup_confirmed?(snap), do: [{:shrink, snap.retained_bytes}], else: []
 
             {s, expiry} = if snap.phase == :finalized, do: direct_retention(s), else: {s, []}
@@ -930,13 +695,6 @@ defmodule Sub.Core.Client do
   defp cleanup_confirmed?(%Status{cleanup: {:confirmed, _}}), do: true
   defp cleanup_confirmed?(_), do: false
 
-  defp adopt(s, owner) do
-    token = s.serial + 1
-
-    {%{s | serial: token, owner: if(owner, do: %{pid: owner, token: token})},
-     [{:watch_owner, owner, token}]}
-  end
-
   # Expiry is local retention policy, not a process lifecycle transition. The
   # direct guardian also enforces a native monotonic expiry after finalization.
   defp direct_retention(
@@ -944,30 +702,14 @@ defmodule Sub.Core.Client do
        ),
        do: {s, []}
 
-  defp direct_retention(%{lifetime: :terminate_on_vm_exit, retention_scheduled?: false} = s) do
+  defp direct_retention(%{retention_scheduled?: false} = s) do
     {%{s | retention_scheduled?: true}, [{:schedule, :expire_direct, s.retention_ms}]}
   end
 
   defp direct_retention(s), do: {s, []}
 
-  defp stale(s) do
-    snapshot = if s.snapshot, do: %{s.snapshot | freshness: :stale}, else: nil
-    %{s | connection: nil, snapshot: snapshot, event_ack: nil}
-  end
-
-  defp disconnect(s) do
-    effects = if s.connection, do: [{:close, s.connection.generation}], else: []
-    prepend(disconnected_waiters(stale(s)), effects)
-  end
-
-  defp disconnected_waiters(s) do
-    effects =
-      Enum.map(s.waiting, fn {id, _} ->
-        {:finish, id, connection_error(s)}
-      end)
-
-    {%{s | waiting: %{}}, effects}
-  end
+  defp disconnect(s), do: disconnect(s, connection_error(s))
+  defp disconnected_waiters(s), do: disconnected_waiters(s, connection_error(s))
 
   # One outstanding event window wakes parked callers. If a newer event
   # arrived during a request, retry once rather than losing that wakeup.
@@ -979,11 +721,8 @@ defmodule Sub.Core.Client do
       is_nil(s.connection) ->
         finish(s, connection_error(s), f)
 
-      s.last_event > Map.get(s.active, :observed_event, -1) ->
-        {%{s | active: nil, queue: s.queue ++ [s.active]}, []}
-
       true ->
-        {%{s | active: nil, waiting: Map.put(s.waiting, s.active.id, s.active)}, []}
+        park_call(s)
     end
   end
 
@@ -1009,34 +748,19 @@ defmodule Sub.Core.Client do
 
     stop? =
       stop? or
-        (match?({:independent_connect, _}, call.op) and call.sent? and expired?(s, f)) or
         (call.op == :start and s.lifetime == :terminate_on_vm_exit and
            (expired?(s, f) or (match?({:error, _}, result) and not retain_launch_failure?)))
 
-    effects =
-      cond do
-        is_nil(call.id) -> []
-        call.abandoned? -> [{:release, call.id}]
-        expired?(s, f) -> [{:finish, call.id, timeout_result(s)}]
-        true -> [{:finish, call.id, result}]
-      end
-
-    s = %{s | active: nil, stopping?: stop?}
-    {s, if(stop?, do: [:stop | effects], else: effects)}
+    finish_call(s, result, f, stop?, if(expired?(s, f), do: timeout_result(s)))
   end
 
   defp timeout_result(%{active: %{op: :start, sent_start?: true}} = s), do: start_unknown(s)
-
-  defp timeout_result(%{active: %{op: {:independent_start, _}, sent_start?: true}} = s),
-    do: start_unknown(s)
 
   defp timeout_result(%{active: %{sent?: sent} = call} = s) do
     op_id =
       case call.op do
         {kind, op} when kind in [:op_status, :await_write] -> op
         {:write, _, opts} -> Keyword.get(opts, :op_id, call.op_id)
-        {:independent_start, _} -> s.anchor.operation_id
-        :reconcile_start -> s.anchor.operation_id
         _ -> nil
       end
 
@@ -1048,23 +772,22 @@ defmodule Sub.Core.Client do
      }}
   end
 
-  defp bind_start(s, e), do: %{e | session_id: s.handle.id, operation_id: s.anchor.operation_id}
-
-  defp start_unknown(%{lifetime: :independent} = s),
-    do: {:error, bind_start(s, Error.new(:outcome_unknown, :start, :reconcile))}
-
   defp start_unknown(s),
     do: {:error, %{Error.new(:outcome_unknown, :start, :reconcile) | session_id: s.handle.id}}
 
-  defp connection_error(%{lifetime: :independent}),
-    do: error(:unreachable, :transport, :reconcile)
-
   defp connection_error(_), do: error(:guardian_lost, :transport, :reconcile)
 
-  defp expired?(s, f), do: s.active.abandoned? or s.active.deadline <= f.now
-
-  defp prepend({s, effects}, previous), do: {s, previous ++ effects}
   defp cursor?(n), do: is_integer(n) and n >= 0 and n <= @max_cursor
-  defp error(code, stage, retry \\ :never), do: {:error, Error.new(code, stage, retry)}
-  defp hex(b), do: Base.encode16(b, case: :lower)
+
+  defp expected(config) do
+    n = config[:spec] && config.spec.native
+
+    %{
+      platform: config[:platform],
+      scope: n && Atom.to_string(n.containment),
+      limit: if(n, do: n.output_bytes, else: 67_108_864),
+      channels: n && for(c <- [:stdout, :stderr], n[c] == :capture, do: Atom.to_string(c)),
+      operation: nil
+    }
+  end
 end

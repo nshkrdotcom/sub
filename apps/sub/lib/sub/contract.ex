@@ -2,20 +2,11 @@ defmodule Sub.Contract do
   @moduledoc false
   use Boundary,
     type: :strict,
-    deps: [],
+    deps: [SubCore],
     exports: [
       Handle,
-      RecoveryAnchor,
       SpawnSpec,
       Capabilities,
-      Error,
-      Event,
-      Result,
-      Cursor,
-      Channel,
-      ReadResult,
-      WriteReceipt,
-      WriteStatus,
       Status
     ]
 end

@@ -1,7 +1,8 @@
 defmodule Sub.ClientTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
-  alias Sub.Contract.{Error, Handle, Status}
+  alias SubCore.Contract.{Error}
+  alias Sub.Contract.{Handle, Status}
   alias Sub.Core
 
   @handle %Handle{namespace: <<1::128>>, id: <<2::128>>, incarnation: <<3::128>>}
@@ -88,16 +89,50 @@ defmodule Sub.ClientTest do
   defp busy(s, token),
     do: step(s, {:completed, token, {:error, Error.new(:busy, :read, :safe)}, :connected})
 
-  test "independent credit returns once after both monitors in either order" do
-    a = make_ref()
-    w = make_ref()
+  test "direct validation enforces platform paths and ownership" do
+    ctx = %{
+      id: @handle.id,
+      owner: self(),
+      cwd: "/tmp",
+      env: %{},
+      windows: false,
+      transport: :port
+    }
 
-    for {first, last} <- [{a, w}, {w, a}] do
-      {:keep, slots} = Core.down(%{self() => %{actor: a, worker: w}}, first)
-      assert :unrelated = Core.down(slots, first)
-      assert {:release, %{}} = Core.down(slots, last)
-      assert :unrelated = Core.down(%{}, last)
+    assert {:ok, %{lifetime: :terminate_on_vm_exit, owner: owner}, _} =
+             Core.validate("/bin/echo", [], [], ctx)
+
+    assert owner == self()
+
+    for {exe, opts} <- [
+          {"relative", []},
+          {"/bin/echo", [cwd: false]},
+          {"/bin/echo", [cwd: "C:/tmp"]},
+          {"/bin/echo", [cancel_plan: [terminate: 1, interrupt: 1, kill: 0]]},
+          {"/bin/echo", [cancel_plan: [interrupt: 1, interrupt: 1, kill: 0]]}
+        ] do
+      assert {:error, %Error{stage: :validation}} = Core.validate(exe, [], opts, ctx)
     end
+
+    win = %{ctx | cwd: "C:/tmp", windows: true}
+
+    for path <- ["C:relative", "/tmp/x", "\\rooted", "\\\\server", "C:/run.cmd"] do
+      assert {:error, _} = Core.validate(path, [], [], win)
+
+      assert {:error, _} =
+               Core.validate("script", [], [launcher: {:interpreter, path, [:executable]}], win)
+    end
+
+    assert {:ok, _, _} = Core.validate("\\\\server\\share\\run.exe", [], [], win)
+
+    assert {:ok, %{owner: nil, owner_death: :detach}, _} =
+             Core.validate("/bin/echo", [], [owner: nil, owner_death: :detach], ctx)
+
+    assert {:error, %Error{code: :invalid_spec}} =
+             Core.validate("/bin/echo", [], [deadline_ms: 1000, deadline_ms: 2000], ctx)
+
+    assert {:error, %Error{code: :invalid_spec}} =
+             Core.validate("/bin/echo", [], [lifetime: :independent], ctx)
   end
 
   test "an older event releases its window without replacing a newer reply" do

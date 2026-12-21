@@ -16,9 +16,9 @@ defmodule SubPortConsumer.MixProject do
   def application, do: [extra_applications: [:logger]]
 
   defp prepare_native(release) do
-    Code.require_file("../../apps/sub/scripts/release.exs", __DIR__)
-    apply(Sub.Dev.Release, :prepare!, [release])
+    Code.require_file("../../scripts/release.exs", __DIR__)
+    apply(SubBuild.Release, :prepare!, [release])
   end
 
-  defp finish_native(release), do: apply(Sub.Dev.Release, :finish!, [release])
+  defp finish_native(release), do: apply(SubBuild.Release, :finish!, [release])
 end

@@ -2,11 +2,11 @@
 root = Path.expand("../..", __DIR__)
 
 for name <- ["contract/channel", "wire/codec", "wire/frame"] do
-  Code.require_file(Path.join(root, "apps/sub/lib/sub/#{name}.ex"))
+  Code.require_file(Path.join(root, "core/sub_core/lib/sub_core/#{name}.ex"))
 end
 
 defmodule NativeWireTest do
-  alias Sub.Wire.Frame
+  alias SubCore.Wire.Frame
   @windows match?({:win32, _}, :os.type())
 
   def run(exe) do
@@ -53,8 +53,8 @@ defmodule NativeWireTest do
       {:ping, 1, 9, %{}, "0130000000000000000000010000000000000009000000007b7d"},
       {:credit, 7, 9, <<2, 42::64, 65_536::32>>,
        "01200000000000000000000700000000000000090000000002000000000000002a00010000"},
-      {:output, 0, 9, <<2, 42::64, 0, 255>>,
-       "01210000000000000000000000000000000000090000000002000000000000002a00ff"},
+      {:output, 7, 9, <<2, 42::64, 0, 255>>,
+       "01210000000000000000000700000000000000090000000002000000000000002a00ff"},
       {:ack, 7, 9, <<2, 44::64>>,
        "01220000000000000000000700000000000000090000000002000000000000002c"}
     ]
@@ -72,9 +72,9 @@ defmodule NativeWireTest do
           encode(:hello, 1, 0, hello),
           encode(:start, 2, 1, start),
           encode(:write, 3, 1, <<0::128, 0::64, :binary.copy(<<255>>, 65_536)::binary>>),
-          encode(:output, 0, 1, <<1, 0::64, :binary.copy(<<0>>, 65_536)::binary>>),
+          encode(:output, 7, 1, <<1, 0::64, :binary.copy(<<0>>, 65_536)::binary>>),
           encode(:event, 0, 1, %{event_seq: 2}),
-          encode(:gap, 0, 1, %{}),
+          encode(:gap, 7, 1, %{}),
           encode(:ping, 4, 1, String.duplicate("z", 245_758))
         ]
 

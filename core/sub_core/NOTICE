@@ -1,0 +1,1 @@
+Sub is licensed under MIT. The native executable and BEAM package use independent third-party dependencies. Distribution must include notices and the dependency inventory generated from the resolved Cargo and Mix lockfiles for the specific release. Dependency licenses are governed by their respective upstream license terms.

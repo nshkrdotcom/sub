@@ -1,0 +1,472 @@
+#[cfg(target_os = "linux")]
+pub use crate::linux::vm_identity;
+#[cfg(windows)]
+pub use crate::windows::vm_identity;
+use crate::{
+    bootstrap::{NEGATIVE_TTL, Reservation, SealOutcome},
+    spec::{Route, Spec, Start, Stdout},
+    streaming::{Pipes, packet},
+    wire::*,
+    workload::*,
+};
+use bytes::Bytes;
+use futures_util::{
+    Sink, Stream,
+    future::{Either, select},
+};
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    io,
+    ops::{AsyncFnOnce, Deref, DerefMut},
+    pin::pin,
+    time::Duration,
+};
+use sub_core::{
+    lifecycle::CleanupState,
+    owner::{Acquisition, Termination},
+};
+use tokio::time::Instant;
+
+const ACQUISITION_LIMIT: Duration = Duration::from_secs(5);
+const SETTLEMENT_RETRY: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy)]
+enum Settlement {
+    NeverStarted,
+    Settled,
+}
+
+pub fn capabilities() -> Value {
+    json!({"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
+        "protocol":[1,0],"transport":if cfg!(windows) {"local_pipe"} else {"local_socket"},"supported":true,
+        "vm_death_watch":false,
+        "containment_available":scopes(),
+        "pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,
+        "terminal":"none","terminal_resize":false,"recoverable":true,
+        "interrupt_modes":if cfg!(windows) { vec![] } else { vec!["sigint"] },"terminate_modes":if cfg!(windows) { vec![] } else { vec!["sigterm"] },"resource_limits":[],"credentials":["current"],
+ "limitations":["private_local_independent","trusted_principal","ram_only"]})
+}
+
+fn supported(spec: &Spec) -> bool {
+    let mut cap = capabilities();
+    cap["containment_actual"] = json!(spec.containment);
+    let containment = scopes().contains(&spec.containment.as_str());
+    containment
+        && spec.required_capabilities.iter().all(|(key, want)| {
+            cap.get(key).is_some_and(|got| {
+                got == want || got.as_array().is_some_and(|items| items.contains(want))
+            })
+        })
+}
+
+fn independent_policy(spec: &Spec) -> bool {
+    spec.deadline_ms.is_none_or(|ms| ms <= 86_400_000)
+        && spec.retention_ms <= 60_000
+        && spec.required_capabilities.is_empty()
+        && match (spec.stdout, spec.stderr, spec.overflow.as_str()) {
+            (Stdout::Discard, Route::Discard, "block")
+            | (Stdout::Discard, Route::Capture, "drop_oldest") => true,
+            (_, _, "block") => spec.deadline_ms.is_some(),
+            _ => false,
+        }
+}
+
+struct Owner {
+    work: Workload,
+    #[cfg(test)]
+    fenced_flush: Option<Duration>,
+    settlement: Option<(Settlement, Instant)>,
+    // Drop the lifetime guard last, after all handles and retained data.
+    reservation: Option<Box<Reservation>>,
+}
+impl Deref for Owner {
+    type Target = Workload;
+    fn deref(&self) -> &Workload {
+        &self.work
+    }
+}
+impl DerefMut for Owner {
+    fn deref_mut(&mut self) -> &mut Workload {
+        &mut self.work
+    }
+}
+impl Owner {
+    fn new(ids: [String; 3]) -> io::Result<Self> {
+        Ok(Self {
+            work: Workload::new(ids, capabilities)?,
+            settlement: None,
+            reservation: None,
+            #[cfg(test)]
+            fenced_flush: None,
+        })
+    }
+    fn independent(reservation: Reservation) -> io::Result<Self> {
+        let ids = reservation.anchor().ids.clone();
+        Ok(Self {
+            reservation: Some(Box::new(reservation)),
+            ..Self::new(ids)?
+        })
+    }
+    fn claim_at(&self) -> Option<Instant> {
+        if self.policy.sealed() {
+            None
+        } else {
+            self.reservation.as_ref().and_then(|r| r.claim_at())
+        }
+    }
+    // Expiry and START admission share one owner and its immutable clock.
+    fn expire_claim(&mut self) -> io::Result<()> {
+        let at = self.claim_at().ok_or_else(invalid)?;
+        let anchor = self.reservation.as_ref().ok_or_else(invalid)?.anchor();
+        self.intent = Some((
+            anchor.operation.clone().try_into()?,
+            anchor.digest.clone().try_into()?,
+        ));
+        self.policy.seal();
+        self.failure = Some(("spawn_failed", "claim_expired"));
+        self.policy.changed();
+        self.expires = Some(at + NEGATIVE_TTL);
+        self.begin_settlement(Settlement::NeverStarted)
+    }
+    fn begin_settlement(&mut self, kind: Settlement) -> io::Result<()> {
+        // Every call has positive eligibility evidence. Attempt once even
+        // with zero retention; never wait for a contended guard.
+        if self.settlement.is_some() {
+            return Err(invalid());
+        }
+        self.settlement = Some((kind, Instant::now()));
+        self.try_settlement()
+    }
+    fn try_settlement(&mut self) -> io::Result<()> {
+        let (kind, _) = self.settlement.ok_or_else(invalid)?;
+        let reservation = self.reservation.as_mut().ok_or_else(invalid)?;
+        let published = match kind {
+            Settlement::NeverStarted => reservation.never_started()?,
+            Settlement::Settled => reservation.settled()?,
+        };
+        self.settlement = if published {
+            None
+        } else {
+            Some((kind, Instant::now() + SETTLEMENT_RETRY))
+        };
+        Ok(())
+    }
+    // An observed failure before process creation is a negative receipt.
+    // After entering native launch, an absent handle is NOT proof of no effect.
+    // Keep the sealed reservation on ambiguous failure. Reconcile any root
+    // we actually acquired through the original owner cleanup machinery.
+    fn independent_acquisition_failed(&mut self) -> io::Result<()> {
+        self.admitted_spec = None;
+        self.acquisition_at = None;
+        if self.reservation.is_some() {
+            self.failure = Some((
+                "spawn_failed",
+                if !self.policy.acquisition().negative() {
+                    "acquisition"
+                } else {
+                    "no_root_acquired"
+                },
+            ));
+            if self.root.is_none() {
+                self.expires = Some(Instant::now() + NEGATIVE_TTL);
+            } else {
+                self.stop(Termination::SpawnError);
+            }
+            if self.policy.acquisition().negative() {
+                self.begin_settlement(Settlement::NeverStarted)?;
+            }
+        }
+        Ok(())
+    }
+    fn attach<I, O>(
+        &mut self,
+        input: I,
+        out: O,
+        first_request: u64,
+    ) -> io::Result<Attachment<I, O>> {
+        let epoch = self.epoch.checked_add(1).ok_or_else(invalid)?;
+        self.work.attach(epoch, input, out, first_request)
+    }
+    fn admits(&self, start: &Start) -> bool {
+        self.reservation.as_ref().is_none_or(|reservation| {
+            let anchor = reservation.anchor();
+            anchor.operation == start.op_id.as_str()
+                && anchor.digest == start.spec_digest.as_str()
+                && anchor.bytes == start.spec.output_bytes
+                && independent_policy(&start.spec)
+                && supported(&start.spec)
+        })
+    }
+    fn register(&mut self, start: Start) -> io::Result<bool> {
+        if self.policy.sealed() {
+            return Ok(false);
+        }
+        if !self.admits(&start) {
+            return Err(invalid());
+        }
+        if let Some(reservation) = &mut self.reservation {
+            // Seal before acquisition. If a future is abandoned after seal,
+            // the same reactor has an absolute reconciliation wake source.
+            match reservation.seal(start.spec.containment.as_str())? {
+                SealOutcome::Sealed => {}
+                SealOutcome::Busy => return Ok(false),
+                SealOutcome::ClaimExpired => {
+                    self.expire_claim()?;
+                    return Ok(false);
+                }
+            }
+            self.acquisition_at = Some(Instant::now() + ACQUISITION_LIMIT);
+        }
+        self.work.register(start)
+    }
+    fn expire_acquisition(&mut self) -> io::Result<()> {
+        let entered = self
+            .reservation
+            .as_ref()
+            .ok_or_else(invalid)?
+            .acquisition_entered();
+        if entered
+            && self.policy.acquisition() == Acquisition::Refused
+            && self.policy.enter_launch().is_none()
+        {
+            return Err(invalid());
+        }
+        self.independent_acquisition_failed()
+    }
+    async fn acquire(&mut self) -> io::Result<()> {
+        self.acquire_with(Pipes::prepare).await
+    }
+    async fn acquire_with(
+        &mut self,
+        prepare: impl AsyncFnOnce(&Spec) -> io::Result<(Pipes, [File; 3])>,
+    ) -> io::Result<()> {
+        if let Some(reservation) = &mut self.reservation {
+            if !self.work.policy.sealed()
+                || self.work.intent.is_none()
+                || self.work.root.is_some()
+                || self.work.failure.is_some()
+            {
+                return Err(invalid());
+            }
+            reservation.enter_acquisition()?;
+        }
+        let result = self.work.acquire_with(prepare).await;
+        if result.is_err() && self.reservation.is_some() {
+            // A recorded acquisition failure is a normal START outcome; a
+            // failed reservation transition is fatal, not a peer disconnect.
+            return self.independent_acquisition_failed();
+        }
+        result
+    }
+}
+fn dispatch<I, O>(
+    owner: &mut Owner,
+    attachment: &mut Attachment<I, O>,
+    f: &Frame,
+) -> Result<Option<()>, DriveError> {
+    let unstarted = owner.root.is_none() && owner.failure.is_none();
+    if let Some(start) = crate::workload::dispatch(&mut owner.work, attachment, f)? {
+        let response = if !owner.admits(&start) {
+            f.reply_error("invalid_spec", "start", "admission_binding")?
+        } else if owner.register(start)? {
+            return Ok(Some(()));
+        } else if owner.policy.sealed() {
+            start_reply(owner, f)?
+        } else {
+            // No seal, no accepted operation, no workload effect.
+            // A matching retry is allowed only under the same claim.
+            packet(
+                REPLY,
+                f.request,
+                owner.epoch,
+                json!({"status":"error","error":{"code":"busy","stage":"start",
+                            "retry":"safe","detail":{"reason":"admission_busy_unaccepted"}}}),
+            )?
+        };
+        attachment.tx.push(response, None)?;
+    } else if unstarted
+        && owner.failure.is_some()
+        && let Some(r) = &owner.reservation
+    {
+        let no_effect = !r.acquisition_entered();
+        owner.expires = Some(Instant::now() + NEGATIVE_TTL);
+        if no_effect {
+            owner.begin_settlement(Settlement::NeverStarted)?;
+        }
+    }
+    Ok(None)
+}
+async fn step<I, O>(
+    owner: &mut Owner,
+    attachment: Option<&mut Attachment<I, O>>,
+) -> Result<Step, DriveError>
+where
+    I: Stream<Item = io::Result<Bytes>> + Unpin,
+    O: Sink<Bytes, Error = io::Error> + Unpin,
+{
+    let was_final = owner.final_result.is_some();
+    owner.finalize();
+    let cleanup_state = owner.cleanup_state();
+    if let Some(reservation) = &owner.reservation
+        && cleanup_state != CleanupState::Pending
+    {
+        if cleanup_state == CleanupState::Confirmed && owner.final_result.is_some() {
+            if reservation.is_sealed() && owner.settlement.is_none() {
+                owner.begin_settlement(Settlement::Settled)?;
+            }
+        } else if owner.expires.is_none() && owner.pipes.as_ref().is_none_or(Pipes::drained) {
+            owner.expires = Some(Instant::now() + NEGATIVE_TTL);
+        }
+    }
+    // A pending transition is not a reason to keep the owner beyond its
+    // deadline, even when a peer has a held command or an event to deliver.
+    if owner.reservation.is_some() && owner.expires.is_some_and(|at| Instant::now() >= at) {
+        return Ok(Step::Expired);
+    }
+    if attachment.is_none() && !was_final && owner.final_result.is_some() {
+        return Ok(Step::Progress);
+    }
+
+    let claim = owner.claim_at();
+    let acquisition = owner.acquisition_at;
+    let settlement = owner.settlement.map(|(_, at)| at);
+    let deadline = claim.or(acquisition).or(settlement);
+    if let Some(at) = deadline {
+        if Instant::now() < at {
+            match select(
+                pin!(timer(deadline)),
+                pin!(crate::workload::step(&mut owner.work, attachment)),
+            )
+            .await
+            {
+                Either::Left(_) => {}
+                Either::Right((result, _)) => return result,
+            }
+        }
+        // Apply the due transition before reporting progress. A new peer
+        // cannot slip between timer readiness and the admission fence.
+        if claim.is_some() {
+            owner.expire_claim()?
+        } else if acquisition.is_some() {
+            owner.expire_acquisition()?
+        } else {
+            owner.try_settlement()?
+        }
+        Ok(Step::Progress)
+    } else {
+        crate::workload::step(&mut owner.work, attachment).await
+    }
+}
+// The owner outlives every peer. A single persistent handshake future is
+// polled alongside the existing owner step; slow peers never get a worker
+// or an owner-wide await. Acquisition is intentionally outside that race.
+pub(crate) async fn prepared(mut reservation: Reservation) -> io::Result<()> {
+    let (mut listener, authority) = reservation.listen()?;
+    // The launcher may have died. Losing it cannot revoke independent custody.
+    let _ = std::io::Write::write_all(&mut io::stdout(), b"1\n");
+    let mut owner = Owner::independent(reservation)?;
+    let result = independent(&mut owner, &mut listener, &authority).await;
+    // Drop rendezvous before releasing lifetime exclusion. Unknown custody
+    // or failed metadata publication remains charged in the reservation.
+    drop(listener);
+    finish_owner(&mut owner, Termination::SpawnError).await;
+    result?;
+    if owner.settlement.is_some() {
+        eprintln!("owner retention expired with metadata settlement pending; debt retained");
+    }
+    if !owner
+        .reservation
+        .as_ref()
+        .ok_or_else(invalid)?
+        .retire_credentials()?
+    {
+        eprintln!("namespace busy at credential retirement; record and credential retained");
+    }
+    Ok(())
+}
+
+async fn independent(
+    owner: &mut Owner,
+    listener: &mut crate::local::Listener,
+    authority: &crate::local::Authority,
+) -> io::Result<()> {
+    let mut current = None;
+    loop {
+        let (input, out, takeover) = {
+            let mut incoming = pin!(listener.authenticated(authority));
+            loop {
+                let turn =
+                    match select(incoming.as_mut(), pin!(step(owner, current.as_mut()))).await {
+                        Either::Left((result, _)) => Either::Left(result),
+                        Either::Right((result, _)) => Either::Right(result),
+                    };
+                match turn {
+                    Either::Left(result) => break result?,
+                    Either::Right(result) => {
+                        let outcome = match result {
+                            Ok(Step::Command(f)) => {
+                                let a = current.as_mut().ok_or_else(invalid)?;
+                                match dispatch(owner, a, &f) {
+                                    Ok(Some(())) => {
+                                        // Accepted acquisition belongs to the owner. A
+                                        // peer loss here affects its receipt, not launch.
+                                        owner.acquire().await?;
+                                        a.tx.push(start_reply(owner, &f)?, None)
+                                            .map(|()| Step::Progress)
+                                            .map_err(DriveError::from)
+                                    }
+                                    Ok(None) => Ok(Step::Progress),
+                                    Err(error) => Err(error),
+                                }
+                            }
+                            other => other,
+                        };
+                        match outcome {
+                            Ok(Step::Progress) => {}
+                            Ok(Step::Expired) => return Ok(()),
+                            Ok(Step::Closed) | Err(DriveError::Peer(_)) => {
+                                if let Some(old) = current.take() {
+                                    owner.retire_attachment(old.epoch);
+                                }
+                            }
+                            Err(DriveError::Owner(error)) => return Err(error),
+                            Ok(Step::Command(_)) => return Err(invalid()),
+                        }
+                    }
+                }
+            }
+        };
+        // An authenticated peer needs explicit takeover permission to displace
+        // a live writer. Check epoch exhaustion before revoking anyone.
+        if owner.epoch == u64::MAX || (owner.connected && !takeover) {
+            continue;
+        }
+        if let Some(old) = current.take() {
+            #[cfg(test)]
+            if old.epoch == 1 {
+                owner.fenced_flush = old.tx.stalled_since.map(|start| start.elapsed());
+            }
+            owner.retire_attachment(old.epoch);
+        }
+        let mut a = owner.attach(input, out, 2)?;
+        a.tx.push(
+            packet(
+                ATTACHED,
+                2,
+                owner.epoch,
+                json!({
+                    "attachment_epoch":owner.epoch.to_string(),
+                    "guardian_build":env!("CARGO_PKG_VERSION"),
+                    "capabilities":owner.profile_capabilities(), "state_summary":owner.snapshot()
+                }),
+            )?,
+            None,
+        )?;
+        // The old authority is gone even if this ATTACHED never flushes.
+        current = Some(a);
+    }
+}
+
+#[cfg(test)]
+mod tests;

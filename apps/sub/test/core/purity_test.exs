@@ -64,15 +64,19 @@ defmodule Sub.PurityTest do
                  ]
 
   test "client core and wire code contain no effects or dynamic dispatch" do
-    files =
-      [Path.join(@root, "lib/sub/core.ex"), Path.join(@root, "lib/sub/wire.ex")] ++
-        [Path.join(@root, "lib/sub/contract.ex")] ++
-        Path.wildcard(Path.join(@root, "lib/sub/contract/**/*.ex")) ++
-        Path.wildcard(Path.join(@root, "lib/sub/core/**/*.ex")) ++
-        Path.wildcard(Path.join(@root, "lib/sub/wire/**/*.ex"))
+    shared = Path.expand("../../core/sub_core/lib/sub_core", @root)
 
-    assert "lib/sub/core/client.ex" in Enum.map(files, &Path.relative_to(&1, @root))
-    assert "lib/sub/wire/codec.ex" in Enum.map(files, &Path.relative_to(&1, @root))
+    files =
+      Path.wildcard(Path.join(@root, "lib/sub/{core,contract}.ex")) ++
+        Path.wildcard(Path.join(@root, "lib/sub/{core,contract}/**/*.ex")) ++
+        Path.wildcard(Path.join(shared, "{wire,contract}/**/*.ex")) ++
+        Enum.map(
+          ~w(wire observation monitors delivery parameters calls),
+          &Path.join(shared, &1 <> ".ex")
+        )
+
+    assert Path.join(@root, "lib/sub/core/client.ex") in files
+    assert Path.join(shared, "wire/codec.ex") in files
 
     for path <- files do
       ast = path |> File.read!() |> Code.string_to_quoted!()
@@ -83,9 +87,11 @@ defmodule Sub.PurityTest do
   end
 
   test "compiled policy imports stay inside the pure application graph" do
-    modules = Application.spec(:sub, :modules)
+    modules = Application.spec(:sub, :modules) ++ Application.spec(:sub_core, :modules)
     roots = Enum.filter(modules, &pure_module?/1)
-    assert Sub.Contract.Status in roots and Sub.Core.Client in roots and Sub.Wire.Codec in roots
+
+    assert Sub.Contract.Status in roots and Sub.Core.Client in roots and
+             SubCore.Wire.Codec in roots
 
     for mod <- roots do
       bad = forbidden_imports(mod, modules)
@@ -93,7 +99,7 @@ defmodule Sub.PurityTest do
     end
 
     # Real compiled shell code exercises the same rule as a negative control.
-    assert Enum.any?(forbidden_imports(Sub.Runtime.Namespace, modules), fn {mod, _, _} ->
+    assert Enum.any?(forbidden_imports(Sub.Runtime.Ledger, modules), fn {mod, _, _} ->
              mod == :atomics
            end)
   end
@@ -101,9 +107,22 @@ defmodule Sub.PurityTest do
   defp pure_module?(mod) do
     name = Atom.to_string(mod)
 
-    Enum.any?([Sub.Core, Sub.Wire, Sub.Contract], fn root ->
-      root == mod or String.starts_with?(name, Atom.to_string(root) <> ".")
-    end)
+    Enum.any?(
+      [
+        Sub.Core,
+        SubCore.Wire,
+        Sub.Contract,
+        SubCore.Contract,
+        SubCore.Observation,
+        SubCore.Monitors,
+        SubCore.Delivery,
+        SubCore.Parameters,
+        SubCore.Calls
+      ],
+      fn root ->
+        root == mod or String.starts_with?(name, Atom.to_string(root) <> ".")
+      end
+    )
   end
 
   defp forbidden_imports(mod, modules) do
@@ -168,7 +187,8 @@ defmodule Sub.PurityTest do
         cd: fixture,
         stderr_to_stdout: true,
         env: [
-          {"SUB_BOUNDARY_PATH", Path.join(@root, "deps/boundary")},
+          {"SUB_BOUNDARY_PATH",
+           Path.join(System.get_env("MIX_DEPS_PATH", Path.join(@root, "deps")), "boundary")},
           {"MIX_ENV", "test"},
           {"MIX_BUILD_PATH", nil},
           {"MIX_DEPS_PATH", nil}

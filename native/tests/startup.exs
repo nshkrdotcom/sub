@@ -10,18 +10,16 @@ for name <- [
       "contract/error",
       "contract/read_result",
       "contract/write_receipt",
-      "contract/capabilities",
       "contract/result",
-      "contract/status",
-      "core/delivery",
+      "delivery",
       "wire/codec",
       "wire/frame"
     ] do
-  Code.require_file(Path.join(root, "apps/sub/lib/sub/#{name}.ex"))
+  Code.require_file(Path.join(root, "core/sub_core/lib/sub_core/#{name}.ex"))
 end
 
 defmodule NativeStartupTest do
-  alias Sub.Wire.Frame
+  alias SubCore.Wire.Frame
   @windows match?({:win32, _}, :os.type())
   @namespace String.duplicate("01", 16)
   @session String.duplicate("02", 16)
@@ -30,7 +28,7 @@ defmodule NativeStartupTest do
   @other_op String.duplicate("05", 16)
   @cancel %{scope: "containment"}
 
-  def run(helper, fixture) do
+  def run(helper, fixture, independent) do
     dir =
       Path.join(
         System.tmp_dir!(),
@@ -80,7 +78,8 @@ defmodule NativeStartupTest do
         "p" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
       )
 
-    port = open(fixture, ["placement", helper, placement_root], [:exit_status, :stderr_to_stdout])
+    port =
+      open(fixture, ["placement", independent, placement_root], [:exit_status, :stderr_to_stdout])
 
     try do
       placement_output(port, System.monotonic_time(:millisecond) + 120_000, 65_536)
@@ -373,8 +372,8 @@ defmodule NativeStartupTest do
       request = <<op::binary, 0::64, data::binary>>
       send_frame(p, :write, 4, 1, request)
 
-      {:ok, %Sub.Contract.WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: n}} =
-        Sub.Contract.WriteReceipt.decode(ok(p, 4), op)
+      {:ok, %SubCore.Contract.WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: n}} =
+        SubCore.Contract.WriteReceipt.decode(ok(p, 4), op)
 
       true = n == byte_size(data)
       send_frame(p, :write, 5, 1, request)
@@ -394,8 +393,8 @@ defmodule NativeStartupTest do
 
       send_frame(p, :op_status, req, 1, %{op_id: Base.encode16(op, case: :lower)})
 
-      {:ok, %Sub.Contract.WriteReceipt{state: :written, written_bytes: ^n}} =
-        Sub.Contract.WriteReceipt.decode(ok(p, req), op)
+      {:ok, %SubCore.Contract.WriteReceipt{state: :written, written_bytes: ^n}} =
+        SubCore.Contract.WriteReceipt.decode(ok(p, req), op)
 
       snap = wait_snapshot(p, req + 1, System.monotonic_time(:millisecond) + 5000)
       exit_kind = if @windows, do: "windows_code", else: "code"
@@ -425,10 +424,10 @@ defmodule NativeStartupTest do
       :busy ->
         read_all(p, acknowledge_change(p, req, deadline), channel, cursor, acc, deadline)
 
-      %Sub.Contract.ReadResult{eof?: true, next_cursor: ^cursor} ->
+      %SubCore.Contract.ReadResult{eof?: true, next_cursor: ^cursor} ->
         {acc, req}
 
-      %Sub.Contract.ReadResult{data: bytes, next_cursor: next, gap: nil}
+      %SubCore.Contract.ReadResult{data: bytes, next_cursor: next, gap: nil}
       when byte_size(bytes) > 0 ->
         true = byte_size(acc) + byte_size(bytes) <= 131_072
         send_frame(p, :ack, req, 1, <<Frame.channel(channel), next::64>>)
@@ -448,11 +447,8 @@ defmodule NativeStartupTest do
       } ->
         {:busy, req + 1}
 
-      %{kind: kind, request: 0} = data when kind in [:output, :gap, :stream_end] ->
-        %{kind: :reply, request: ^req, payload: %{"status" => "ok", "result" => value}} =
-          reply = frame(p)
-
-        {:ok, result} = Sub.Core.Delivery.parse(channel, cursor, limit, value, [data, reply])
+      %{kind: kind, request: ^req, epoch: 1} = data when kind in [:output, :gap, :stream_end] ->
+        {:ok, result} = SubCore.Delivery.parse(channel, cursor, limit, [data])
         {result, req + 1}
     end
   end
@@ -516,19 +512,21 @@ defmodule NativeStartupTest do
       from = String.to_integer(earliest)
       true = from == 2_097_152 - 1024
 
-      {%Sub.Contract.ReadResult{gap: {0, ^from, "drop_oldest"}}, req} =
+      {%SubCore.Contract.ReadResult{gap: {0, ^from, "drop_oldest"}}, req} =
         read_once(p, req, :stdout, 0, 1024)
 
       send_frame(p, :ack, req, 1, <<1, from::64>>)
       _ = ok(p, req)
 
-      {%Sub.Contract.ReadResult{data: bytes, next_cursor: 2_097_152}, req} =
+      {%SubCore.Contract.ReadResult{data: bytes, next_cursor: 2_097_152}, req} =
         read_once(p, req + 1, :stdout, from, 1024)
 
       true = bytes == :binary.copy(<<0xA5>>, 1024)
       send_frame(p, :ack, req, 1, <<1, 2_097_152::64>>)
       _ = ok(p, req)
-      {%Sub.Contract.ReadResult{eof?: true}, _} = read_once(p, req + 1, :stdout, 2_097_152, 1024)
+
+      {%SubCore.Contract.ReadResult{eof?: true}, _} =
+        read_once(p, req + 1, :stdout, 2_097_152, 1024)
     end)
 
     IO.puts("STREAMING drop-oldest retains newest suffix and explicit acknowledged gap")
@@ -991,5 +989,5 @@ defmodule NativeStartupTest do
   end
 end
 
-[helper, fixture] = System.argv()
-NativeStartupTest.run(Path.expand(helper), Path.expand(fixture))
+[helper, fixture, independent] = System.argv()
+NativeStartupTest.run(Path.expand(helper), Path.expand(fixture), Path.expand(independent))

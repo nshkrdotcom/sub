@@ -1,6 +1,7 @@
 defmodule Sub.Contract.Status do
   @moduledoc "An observed native snapshot. A stale observation is never evidence of liveness."
-  alias Sub.Contract.{Capabilities, Result}
+  alias SubCore.Contract.{Result}
+  alias Sub.Contract.{Capabilities}
 
   defstruct [
     :id,
@@ -41,11 +42,11 @@ defmodule Sub.Contract.Status do
       root_exit: Result.decode_exit(m["root_exit"]),
       final: Result.from_wire(m["final"]),
       event_seq: m["event_seq"],
-      attachment_epoch: Sub.Contract.Cursor.parse(m["attachment_epoch"]),
+      attachment_epoch: SubCore.Contract.Cursor.parse(m["attachment_epoch"]),
       attached?: m["attached"],
       freshness: if(m["freshness"] == "authoritative", do: :authoritative, else: :stale),
-      accepted_input: Sub.Contract.Cursor.parse(m["accepted_input"]),
-      written_input: Sub.Contract.Cursor.parse(m["written_input"]),
+      accepted_input: SubCore.Contract.Cursor.parse(m["accepted_input"]),
+      written_input: SubCore.Contract.Cursor.parse(m["written_input"]),
       stdin_closed?: m["stdin_closed"],
       stdin_close_requested?: m["stdin_close_requested"],
       control_request:

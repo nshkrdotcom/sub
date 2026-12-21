@@ -60,7 +60,8 @@ defmodule Sub.TestSignals do
   end
 
   def restart_child!(old) do
-    supervisor = Process.whereis(Sub.Runtime.Supervisor)
+    ledger? = old == Process.whereis(Sub.Runtime.Ledger)
+    supervisor = Process.whereis(if ledger?, do: Sub.Runtime.Root, else: Sub.Runtime.Supervisor)
     trace = :trace.session_create(:restart, self(), [])
 
     try do
@@ -70,7 +71,8 @@ defmodule Sub.TestSignals do
       assert_receive {:DOWN, ^monitor, :process, ^old, :killed}, 5000
       assert_receive {:trace, ^supervisor, :receive, {:EXIT, ^old, :killed}}, 5000
       # This call queues behind the exit that starts the one-for-all restart.
-      children = Supervisor.which_children(supervisor)
+      if ledger?, do: Supervisor.which_children(supervisor)
+      children = Supervisor.which_children(Sub.Runtime.Supervisor)
       assert {Sub.Runtime.Namespace, pid, _, _} = List.keyfind(children, Sub.Runtime.Namespace, 0)
       assert is_pid(pid) and pid != old
       assert is_pid(Process.whereis(Sub.Runtime.SessionSupervisor))

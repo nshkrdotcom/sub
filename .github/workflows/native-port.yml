@@ -10,8 +10,9 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/native/target
       SUB_TEST_PLACEMENT_POLICY: ${{ matrix.os == 'windows-2025' && 'allow-restricted' || 'require-independent' }}
     defaults:
       run:
@@ -24,26 +25,43 @@ jobs:
           elixir-version: '1.20.5'
       - run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
       - run: python check_core.py
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
-      - run: cargo test --workspace --locked
-      - run: cargo build --release --locked --lib --bin subd --example beam --example startup_fixture
-      - run: mix format --check-formatted examples/beam.exs
-      - run: elixir examples/beam.exs target/release/examples/beam${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: mix format --check-formatted tests/wire.exs
-      - run: elixir tests/wire.exs target/release/subd${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: mix format --check-formatted tests/startup.exs
-      - run: elixir tests/startup.exs target/release/subd${{ runner.os == 'Windows' && '.exe' || '' }} target/release/examples/startup_fixture${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: mix deps.get --only test
-        working-directory: apps/sub
+      - name: Qualify Rust roots
+        shell: bash
+        run: |
+          for root in core platform direct independent; do
+            (cd "$root" && cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
+          done
+          cargo build --manifest-path direct/Cargo.toml --release --locked --lib --bin subd --example beam --example startup_fixture
+          cargo build --manifest-path independent/Cargo.toml --release --locked --bin subd_ind
+      - name: Exercise protocol and process custody
+        shell: bash
+        run: |
+          ext=''
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=.exe; fi
+          mix format --check-formatted examples/beam.exs tests/wire.exs tests/startup.exs ../scripts/*.exs
+          elixir examples/beam.exs target/release/examples/beam$ext
+          elixir tests/wire.exs target/release/subd$ext
+          elixir tests/startup.exs target/release/subd$ext target/release/examples/startup_fixture$ext target/release/subd_ind$ext
+      - name: Exercise standalone Mix projects and distributed recovery
+        working-directory: .
+        shell: bash
         env:
           MIX_ENV: test
-      - run: mix format --check-formatted
-        working-directory: apps/sub
-      - run: mix test --warnings-as-errors
-        working-directory: apps/sub
-        env:
-          SUB_TEST_PEER_BUILD: "1"
+        run: |
+          for root in core/sub_core apps/sub apps/sub_ind integration/combined; do
+            (cd "$root" && mix deps.get --only test && mix format --check-formatted)
+            if [[ "$root" == integration/combined ]]; then
+              (cd "$root" && mix test --warnings-as-errors)
+            else
+              SUB_TEST_PEER_BUILD=1 python scripts/isolated.py "$root"
+            fi
+          done
+      - name: Assemble and exercise Independent and combined releases
+        working-directory: .
+        shell: bash
+        run: |
+          (cd integration/ind_only && MIX_ENV=prod mix deps.get --only prod)
+          python scripts/qualify_products.py
       - name: Check standalone release qualification formatting
         run: mix format --check-formatted qualify.exs lib/sub_port_consumer.ex lib/sub_port_consumer/witness.ex
         working-directory: integration/port_only

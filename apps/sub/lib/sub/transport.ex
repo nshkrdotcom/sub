@@ -1,31 +1,18 @@
 defmodule Sub.Transport do
   @moduledoc false
-  use Boundary, type: :strict, deps: [Sub.Contract, Sub.Wire, Sub.NativeCommand], exports: []
-  alias Sub.Contract.Error
+  use Boundary,
+    type: :strict,
+    deps: [SubCore.Artifact, SubCore, Sub.Contract, SubCore.NativeCommand],
+    exports: []
+
+  alias SubCore.Contract.Error
   alias Sub.Transport.Artifacts
-  alias Sub.Wire
+  alias SubCore.Wire
   defdelegate artifact(), to: Artifacts, as: :executable
   defdelegate probe(), to: Artifacts
   defdelegate vm_identity(controller), to: Artifacts
   defdelegate target(), to: Artifacts
   defdelegate channel(c), to: Wire
-
-  defdelegate binding_for(namespace, access), to: Artifacts
-  defdelegate manage(namespace, action), to: Sub.Transport.Management
-
-  defdelegate independent_generation(path, namespace),
-    to: Sub.Transport.Independent,
-    as: :generation
-
-  defdelegate retire_independent_namespace(path, incarnation),
-    to: Sub.Transport.Independent,
-    as: :retire
-
-  defdelegate prepare_independent(anchor, timeout), to: Sub.Transport.Independent, as: :prepare
-
-  defdelegate connect_independent(anchor, takeover, timeout, controller),
-    to: Sub.Transport.Independent,
-    as: :connect
 
   # Keep the Port.open link: controller -> executor -> port is the custody
   # chain. The executor traps exits to distinguish port failure from controller
@@ -60,37 +47,6 @@ defmodule Sub.Transport do
      }}
   rescue
     _ -> {:error, Error.new(:artifact_missing, :transport)}
-  end
-
-  # AF_UNIX stream using OTP's bounded packet-4 receive window. Only the
-  # linked executor controls the socket. No auxiliary relay on Linux.
-  def open_socket(endpoint, timeout, controller) do
-    opts = [
-      :binary,
-      {:packet, 4},
-      {:packet_size, 262_144},
-      {:active, :once},
-      {:send_timeout, timeout},
-      {:send_timeout_close, true}
-    ]
-
-    case :gen_tcp.connect({:local, String.to_charlist(endpoint)}, 0, opts, timeout) do
-      {:ok, socket} ->
-        {:ok,
-         %{
-           port: socket,
-           adapter: :socket,
-           controller: controller,
-           request: 0,
-           epoch: 0,
-           event_pending: nil
-         }}
-
-      {:error, _} ->
-        {:error, Error.new(:unreachable, :attach, :reconcile)}
-    end
-  rescue
-    _ -> {:error, Error.new(:unreachable, :attach, :reconcile)}
   end
 
   def open(hello, timeout, controller) do
@@ -131,8 +87,6 @@ defmodule Sub.Transport do
   end
 
   def close(nil), do: :ok
-
-  def close(%{adapter: :socket, port: socket}), do: :gen_tcp.close(socket)
 
   def close(%{port: port}) do
     Port.close(port)
@@ -182,7 +136,7 @@ defmodule Sub.Transport do
          {:ok, _} <- remaining(deadline),
          :ok <- send_frame(conn, frame, deadline) do
       conn = if kind == :event_ack, do: %{conn | event_pending: nil}, else: conn
-      receive_response(conn, kind, deadline, [], event_target)
+      receive_response(conn, kind, deadline, event_target)
     else
       false -> mismatch(conn)
       {:error, :busy} -> {:error, Error.new(:busy, :transport, :safe), conn}
@@ -192,26 +146,11 @@ defmodule Sub.Transport do
     end
   end
 
-  def send_frame(%{adapter: :socket, port: socket}, frame, deadline) do
-    with {:ok, left} <- remaining(deadline),
-         :ok <- :inet.setopts(socket, send_timeout: left),
-         :ok <- :gen_tcp.send(socket, frame) do
-      :ok
-    else
-      # TCP send errors may follow partial progress. Close rather than
-      # classify them as provably unaccepted.
-      _ -> {:error, :closed}
-    end
-  end
-
   def send_frame(%{port: port}, frame, _deadline) do
     if Port.command(port, frame, [:nosuspend]), do: :ok, else: {:error, :busy}
   rescue
     ArgumentError -> {:error, :closed}
   end
-
-  def rearm(%{adapter: :socket, port: socket}), do: :inet.setopts(socket, active: :once)
-  def rearm(_), do: :ok
 
   def receive_frame(conn, deadline), do: receive_frame(conn, deadline, nil)
 
@@ -226,18 +165,6 @@ defmodule Sub.Transport do
 
         {^port, {:data, frame}} when adapter == :port ->
           {:ok, frame}
-
-        {:tcp, ^port, frame} when adapter == :socket ->
-          case rearm(conn) do
-            :ok -> {:ok, frame}
-            _ -> {:error, :closed}
-          end
-
-        {:tcp_closed, ^port} when adapter == :socket ->
-          {:error, :closed}
-
-        {:tcp_error, ^port, _} when adapter == :socket ->
-          {:error, :closed}
 
         {^port, {:exit_status, status}} ->
           {:error, status}
@@ -269,7 +196,7 @@ defmodule Sub.Transport do
     defp before_receive(_, _, _), do: :ok
   end
 
-  defp receive_response(conn, kind, deadline, frames, target) do
+  defp receive_response(conn, kind, deadline, target) do
     before_receive(conn, kind, deadline)
     # Test absolute deadline before every receive, including queued events.
     generation = if target && not Map.has_key?(conn, :stop), do: elem(target, 1)
@@ -287,7 +214,7 @@ defmodule Sub.Transport do
 
         if result == {:error, :closed},
           do: down(conn, :closed),
-          else: receive_response(conn, kind, deadline, frames, target)
+          else: receive_response(conn, kind, deadline, target)
 
       {:ok, frame} ->
         case Wire.decode(frame) do
@@ -295,18 +222,13 @@ defmodule Sub.Transport do
             with {owner, generation} <- target,
                  {:ok, value, conn} <- event(conn, decoded) do
               send(owner, {:io_event, self(), generation, conn.epoch, value})
-              receive_response(conn, kind, deadline, frames, target)
+              receive_response(conn, kind, deadline, target)
             else
               _ -> mismatch(conn)
             end
 
-          {:ok, %{request: 0, epoch: epoch, kind: channel_kind} = f}
-          when kind == :credit and epoch == conn.epoch and frames == [] and
-                 channel_kind in [:output, :gap, :stream_end] ->
-            receive_response(conn, kind, deadline, [f], target)
-
           {:ok, f} ->
-            response(conn, kind, frames, f)
+            Wire.response(conn, kind, f)
 
           _ ->
             mismatch(conn)
@@ -321,7 +243,7 @@ defmodule Sub.Transport do
   end
 
   def stop_response(conn, kind, :ok, deadline, target) do
-    receive_response(%{conn | request: conn.request + 1}, kind, deadline, [], target)
+    receive_response(%{conn | request: conn.request + 1}, kind, deadline, target)
   end
 
   def stop_response(conn, _, {:error, :busy}, _, _),
@@ -330,37 +252,6 @@ defmodule Sub.Transport do
   def stop_response(conn, _, _, _, _),
     do: {:error, Error.new(:timeout, :request, :safe), conn}
 
-  # Never skip an unexpected kind, epoch or request ID to reach a later reply.
-  defp response(conn, kind, frames, %{request: req, epoch: epoch} = f)
-       when req == conn.request do
-    case {kind, f.kind, f.payload} do
-      {:hello, :attached, value} when epoch == 1 and frames == [] and is_map(value) ->
-        {:ok, value, [f], conn}
-
-      {:snapshot, :snapshot_reply, value} when epoch == conn.epoch and is_map(value) ->
-        {:ok, value, [f], conn}
-
-      {:ping, :pong, value} when epoch == conn.epoch ->
-        {:ok, value, [f], conn}
-
-      {_, :reply, %{"status" => "error", "error" => error}}
-      when epoch == conn.epoch and frames == [] and is_map(error) ->
-        {:error, Error.from_wire(error), conn}
-
-      {_, :error, error} when epoch == conn.epoch and frames == [] and is_map(error) ->
-        {:error, Error.from_wire(error), conn}
-
-      {kind, :reply, %{"status" => "ok", "result" => value}}
-      when kind not in [:hello, :snapshot, :ping] and epoch == conn.epoch and is_map(value) and
-             (kind != :credit or length(frames) == 1) ->
-        {:ok, value, frames ++ [f], conn}
-
-      _ ->
-        mismatch(conn)
-    end
-  end
-
-  defp response(conn, _, _, _), do: mismatch(conn)
   defp mismatch(conn), do: {:error, Error.new(:protocol_mismatch, :transport, :reconcile), conn}
 
   defp down(conn, reason) do

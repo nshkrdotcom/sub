@@ -1,7 +1,7 @@
 defmodule Sub.Runtime.Run do
   @moduledoc false
   alias Sub.{Core, Runtime}
-  alias Sub.Contract.{Error, Result}
+  alias SubCore.Contract.{Error, Result}
   @block 65_536
   @cleanup 15_000
 

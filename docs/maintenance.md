@@ -2,144 +2,21 @@
 
 ## Supported deployment
 
-Use the source workspace. Clean and repeated consumer release checks cover
-the path dependency under integration/port_only. The native workspace and pins
-live outside apps/sub. An unpacked Hex source archive and precompiled release
-artifacts have no qualified assembly path yet.
+This workspace supports source builds on x86-64 Linux GNU and Windows MSVC.
+Keep the relative paths of core/sub_core, scripts, native/core, native/platform,
+native/rust-toolchain.toml and your chosen app and native crate. Tests additionally
+use the repository fixtures and vector corpus. Build each Mix root separately.
+The compilers install content-addressed helpers with schema 1 manifests.
+Verify the product, target, package version, protocol, size and digest.
+Never select helpers by scanning a directory.
 
-
-Sub is a greenfield, source-built Elixir process supervisor. The public execution
-profile is direct, tied to the controller VM. Supported targets are
-`x86_64-unknown-linux-gnu` (default root or opt-in process group) and `x86_64-pc-windows-msvc` (private
-Job custody), with the pinned native and BEAM toolchains. Use a native local
-filesystem and a trusted local BEAM. Nested Windows Job restrictions may prevent
-launch; do not weaken containment to make a launch succeed. Windows pipe-mode
-roots launch detached from the console, with the same explicit standard handles
-and private Job. This prevents implicit allocation of a console at launch; it
-does not prohibit an application from creating its own windows or consoles.
-
-Independent execution requires a provisioned installation. The launcher waits
-on a private pipe for endpoint publication, then verifies the original child,
-record, lifetime lock and OS identity. Loss of the launcher leaves the owner
-independent. Sealing START records the selected containment before acquisition.
-The public attach and detach operations change local owner monitoring, not the
-native attachment epoch or VM lifetime. No durable
-storage, remote transport, terminal, privileged launch or strong Linux descendant
-custody is offered. A root exit is not proof of descendant cleanup or output EOF.
-
-Linux group sessions use PIDFD_SIGNAL_PROCESS_GROUP and a per-session
-subreaper. The guardian holds the original leader pidfd across reaping.
-Group force and signal-zero probes use that identity. Root exit and group
-absence are both necessary for confirmed cleanup. A member leaving the
-group escapes this policy. Guardian death protects the root via PDEATHSIG
-but cannot guarantee group cleanup. Keep conflicting work fenced if the
-guardian is lost or cleanup is unconfirmed. Unsupported kernels must refuse
-group launch. A Job or process group is not an application readiness test.
-
-The C5 reference capacity runs used two VMs, 96 ordinary and 16 simultaneous
-saturated workloads per profile per host. They are descriptive measurements,
-not deployment sizing promises or a latency SLO. Retain direct as the default:
-it avoids the separate native authority and attachment overhead where the
-controller VM owns the workload. Use Independent only with a configured private namespace and verified helper.
-
-## Build and qualification
-
-Use the repository's pinned toolchains (`.tool-versions`,
-`native/rust-toolchain.toml`). From `apps/sub`, run `mix sub.prereqs`,
-`mix deps.get`, `mix format --check-formatted` and
-`mix test --warnings-as-errors`. `mix sub.doctor` reports
-installed direct capabilities. From `native`, run `cargo fmt --all --check`,
-`cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked`.
-The [CI workflow](../.github/workflows/native-port.yml) lists the release
-build and BEAM, wire, startup and placement commands. In signed Windows
-sessions use the release binaries under `$env:CARGO_TARGET_DIR`.
-Keep one writer per private persistent native build cache, and separate Mix
-build outputs by project and environment.
-
-The `integration/port_only` consumer depends on `apps/sub` by path and exercises
-the public direct API. Its repository-owned `qualify.exs` command
-runs the consumer tests, fresh production OTP release assembly, release smoke,
-and exact external VM-death/direct-root exit witnesses. See its README for the
-native fixture prerequisite and signed Windows invocation. Both CI hosts run
-this command, including restricted Windows: direct custody does not require
-independent placement. The release-hold workload ignores stdin and cannot pass
-from EOF or its finite fallback deadline. The reference release
-configuration stages only the current verified helper and manifest, replaces
-the fresh assembled copy of
-Sub's priv directory with those files, and verifies the result. It never cleans
-historical build files or overwrites a previous release. Use a new private
-release output for each assembly, including repeated builds with warm caches.
-A failed or incomplete assembly is not a deployment artifact. The build-time
-steps in `apps/sub/scripts/release.exs` are required for this supported reference
-release; an arbitrary Mix release without them is not qualified. Run the release from outside the checkout using its
-own ERTS and verified native bytes. The build requires the pinned tools; the
-assembled runtime requires neither Mix nor Rust. Qualification must use real
-native hosts; WSL is the Linux reference environment, not a Windows substitute.
-
-On Windows use `scripts/dev.ps1` with the approved development certificate and
-existing private signed cache. The compiler wrapper signs emitted PE files;
-Mix verifies the signature before installing the final bytes. Do not disable
-policy or mutate installed executables. Native source-build manifest identity
-includes schema 1, package version, provenance, target, protocol major, exact
-size and SHA-256. The Windows reference qualification requires the approved
-signed development session; the existing unsigned source-build mode remains
-available for CI. Linux accepts only source provenance. The installer records
-the actual signing mode; runtime checks the target-specific provenance.
-Manifest and executable reads are bounded. The matching manifest is a
-consistency check within the trusted local installation, not an independent
-signature authority. Windows development signatures are not public distribution
-signatures. Public publication and
-trusted distribution signing require separate approval and evidence; no public
-package or precompiled installation is qualified by the local source build.
-
-All ExUnit cases run asynchronously. Cases that suspend supervision, restart
-the namespace or alter installed artifacts use a private peer VM and a copy of
-the verified installation. Linux Rust namespace tests run concurrently in
-separate processes so an unrelated fork cannot inherit a live file lock.
-Use protocol events, process monitors and native file notifications to wait
-for changes. Check the resulting state or exact process identity after wakeup.
-A timeout bounds the observation and cannot stand in for positive evidence.
-
-The test-only startup fixture creates fresh private directories for live lookup,
-admission and artifact tests. Rust tests use the same directory creation code.
-Linux uses mode 0700 under /tmp to bound socket paths. Windows uses an
-inheritable user/SYSTEM DACL on a local drive. Setup failures fail the test.
-A failed suite preserves its private directories for custody investigation.
-Never upload those directories or point tests at operator session data.
-Independent custody is local to one host.
-
-Native placement and ExUnit conformance enforce `SUB_TEST_PLACEMENT_POLICY`.
-The default `require-independent` requires an execution host that allows
-independent-owner placement outside enclosing Windows Jobs and makes the live
-independent suite eligible (`scope=windows-live-eligible` or
-`scope=linux-reference`). Hosted Windows CI sets `allow-restricted`, which
-permits only a positively probed ambient Windows Job restriction
-(`scope=windows-restricted`): it runs direct, pure, pre-reservation and
-restricted-placement refusal assertions while excluding live-independent
-survival cases. Probe, setup or cleanup errors fail under both policies, and
-forcing a live-tagged case onto a restricted host fails its setup prerequisite
-before creating a reservation. Placement scope lines report host eligibility,
-not completed qualification: targeted or filtered runs never establish full
-coverage. Full Windows qualification requires the unfiltered native trials,
-unfiltered `mix test --warnings-as-errors`, and signed consumer/release
-qualification (`integration/port_only/qualify.exs`) under `require-independent`
-on an unrestricted Windows reference host.
-Set SUB_TEST_EVIDENCE=1 during qualification to include placement, live
-build identities and recovery details. Ordinary passing tests keep the
-ExUnit progress display. Child failures include their output. Each destructive
-case starts fresh VMs from the same compiled test support and installed app.
-The supervisor, registry and ledger failures run independently. The ledger
-case includes all three attachment states. The other two target a blocked
-client. The pressure trials cover recovery before and after two rotations.
-Suite cleanup waits for namespace lifetime locks in one native invocation
-before removing copied installations. On Windows it also waits for the
-matching owner process to release the executable.
-
-Each helper selection verifies the installed file in bounded chunks.
-Planning reuses its exact encoded START bytes. Preparation remains a separate
-operation after durable anchor storage. On Windows the relay sends the
-verified record as a bounded first packet, then forwards the authenticated
-exchange on the same pipe. Linux resolves once and opens the local socket.
+Use the release steps in integration/port_only, integration/ind_only or
+integration/combined. Build from source with MIX_ENV=prod into a fresh release
+path. The assembly steps discard build-cache residue in that new output and
+keep one verified executable per product. Retain old installations while
+their live owners need them. Run python scripts/qualify_products.py after
+fetching the consumer dependencies to verify Independent and combined releases.
+See the root README for host policy and distributed tests.
 
 ## Custody and failure boundaries
 
@@ -158,7 +35,7 @@ owner-only 0700 directories. Windows requires private ACLs on a local fixed
 drive. Never take these paths from a workload.
 
 ```elixir
-config :sub, :independent_namespaces, [
+config :sub_ind, :independent_namespaces, [
   %{id: namespace_id, path: namespace_path, priv: application_priv,
     package_version: "0.1.0", sha256: verified_helper_digest,
     mode: :current, audit_dir: private_audit_directory}
@@ -172,7 +49,7 @@ package version available for inspection, takeover, control and retirement.
 Never mix writers or start new work through that binding. Account for each
 namespace separately. Direct always uses the bundled installation.
 
-Use `Sub.Independent.list/1`, `inspect/2` and `admission/1` for read-only
+Use `SubInd.list/1`, `inspect/2` and `admission/1` for read-only
 observations. The generation is the current admission fence. Survivor rows
 keep their original incarnation. An observation cannot authorize control.
 `resume_maintenance/2` finishes only a published deletion list and works
@@ -180,7 +57,7 @@ on retained installations. Full retirement requires positive quiescence.
 
 ### Operator recovery after loss of application data
 
-Use `Sub.Independent.reclaim(namespace_id, session_id, incarnation, operation_id: id, reason: reason)`
+Use `SubInd.reclaim(namespace_id, session_id, incarnation, operation_id: id, reason: reason)`
 only as the trusted local principal. Use a fresh 16-byte ID per action and a
 non-sensitive reason of 1-256 UTF-8 bytes. The audit store serializes operators
 across processes. Flush and atomic publication of intent precede takeover.
@@ -192,7 +69,7 @@ retention may hold resident credit for 60 seconds, longer than a 30-second
 maintenance request. Read admission again for current capacity. Tombstones
 occupy record slots until turnover or retirement.
 
-Budget 1,024 entries of 4 KiB each plus a 4 KiB staging file and the lock.
+Budget 1,024 entries of up to 4 KiB each in a journal and another full snapshot for replacement, plus the lock. Each snapshot is bounded at 4,195,392 bytes.
 Completed receipts are eligible for pruning after 24 hours. After expiry
 reassess the target before acting. Pending intents never expire automatically.
 An unavailable or full audit store blocks new operator mutations. Recover the
@@ -202,7 +79,7 @@ process interruption. Power loss and filesystem rollback are outside scope.
 Native admission and BEAM-local admission are
 separate. A VM has at most 64 independent local actor/worker records, not 64
 native reservations. A local credit returns only after both actor and worker
-DOWN have been observed. If the namespace loses its local map with a nonzero
+DOWN have been observed. The ledger lives outside the client restart group. If it loses its local map with a nonzero
 persistent count, it rejects new local independent clients with
 `namespace_unverifiable` at `attach`, retry `never`, for the rest of that VM.
 Even observed later worker exit cannot reconstruct the lost ledger. This is an
@@ -240,10 +117,10 @@ as independently accepted without the independent review.
 
 ### Private native namespace generation lifecycle
 
-The namespace generation file and each session record use schema 1.
+One guarded schema 1 catalog called generation holds all record rows and turnover inventories. A replacement is flushed before atomic rename. The lifetime lock, credential and IPC endpoint are separate physical resources.
 Readers reject any other schema. Provision one stable private namespace
 directory on the local filesystem. Keep the directory, generation fence and
-admission lock in place while any issued anchor can exist. The public Sub.Independent.plan/4
+admission lock in place while any issued anchor can exist. The public SubInd.plan/4
 operation takes namespace ID, executable, arguments and options.
 It obtains the current verified helper's native generation and uses
 that 128-bit value as the private handle's incarnation. It may initialize an
@@ -276,15 +153,15 @@ A failed prepare or START never rotates the namespace.
 
 Publish the checked successor incarnation and two sorted inventories before
 deletion. Each slot stores a 32-character session ID and the 64-character digest
-of the complete immutable anchor. Two arrays share 256 slots at 104 bytes each
-including separators. With 256 bytes for the envelope the generation limit is
-26,880 bytes. Records remain limited to 4096 bytes. New reservations require the
+of the complete immutable anchor. The catalog permits 256 rows of up to 4096 bytes and
+a total of 1,076,224 bytes. Budget a second copy for replacement.
+New reservations require the
 current incarnation. Survivors retain their original anchor and lifetime lock.
 
 After interruption the next planner resumes only the published deletion list.
 Admissions wait while deletion is pending. Exact survivors can attach and
 settle. Unknown entries, changed identities and missing survivors fail closed.
-Explicit `Sub.Independent.retire_namespace(namespace_id, incarnation)` requires
+Explicit `SubInd.retire_namespace(namespace_id, incarnation)` requires
 positive quiescence. Resume interrupted full retirement with its original
 incarnation. Keep the guard and fence in place. Same-principal tampering, disk
 rollback, owner loss, host reboot and power-loss durability are outside scope.
@@ -293,13 +170,13 @@ rollback, owner loss, host reboot and power-loss durability are outside scope.
 
 On the session protocol, START and ordered WRITE carry 128-bit operation IDs.
 START binds its original admitted spec digest for the incarnation. Use
-`Sub.Independent.reconcile_start/2` to resolve a lost receipt. A WRITE ID binds offset, length
+`SubInd.reconcile_start/2` to resolve a lost receipt. A WRITE ID binds offset, length
 and payload digest within the retained 4096-record history. It cannot reuse the
 START ID. An exact retained repeat returns its current receipt; a conflicting
 retained ID is refused. A write at an old accepted offset is refused even after
 history eviction; the ID is not a permanent deduplication ledger. Do not reuse
 an evicted ID at a fresh offset. Reconcile retained writes through
-`Sub.write_status/2` or `Sub.await_write/3`. Kernel write progress does not
+`SubInd.write_status/2` or `SubInd.await_write/3`. Kernel write progress does not
 establish application consumption or exactly-once application effects.
 
 CLOSE_STDIN, CANCEL and KILL are monotonic state requests in both profiles. No
@@ -337,13 +214,3 @@ adapter (`port` or `socket`), wire operation, lifetime, error stage and outcome;
 it contains no payload, credential, endpoint or raw native error details.
 Stale snapshots do not establish acceptance. Obsolete token-bearing state requests are explicitly
 rejected; there is no dual wire contract. Final results remain immutable.
-
-## Foundation qualification
-
-Run `python check_core.py`, workspace Clippy with warnings denied and
-`cargo test --workspace --locked` in native. Rust and ExUnit consume
-`native/tests/contracts/sp1.json`. Enable `SUB_TEST_PEER_BUILD=1` for the full
-Mix run. The installer verifies two opt-in fixture builds outside release priv.
-The live tests recover through both retained digests across VM replacement.
-Only the normal helper enters a standalone release. See the
-[effects and custody inventory](foundation.md).

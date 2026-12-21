@@ -2,7 +2,7 @@
 #[path = "support/child.rs"]
 mod child;
 #[cfg(windows)]
-#[path = "../src/bootstrap/windows_create.rs"]
+#[path = "../platform/src/windows_create.rs"]
 mod creation;
 #[path = "support/marker.rs"]
 mod marker;
@@ -133,9 +133,7 @@ fn main() -> io::Result<()> {
         for id in ids {
             let dir = std::path::Path::new(root).join(id);
             creation::create_directory(&dir)?;
-            for name in ["life", "record"] {
-                creation::create_file(&dir.join(name), true, true)?;
-            }
+            creation::create_file(&dir.join("life"), true, true)?;
             if phase == "reserved" {
                 creation::create_file(&dir.join("credential"), true, true)?;
             }
@@ -576,7 +574,7 @@ fn witness_exited() -> io::Result<()> {
 // test switches or fault injection in the installed helper.
 fn transport(fault: &str) -> io::Result<()> {
     use bytes::Bytes;
-    use sub_native::wire::{EVENT, Frame, PONG, REPLY, SNAPSHOT_REPLY};
+    use sub_platform::wire::{EVENT, Frame, PONG, REPLY, SNAPSHOT_REPLY};
     let mut input = io::stdin().lock();
     let mut size = [0; 4];
     // The port-owner death case deliberately closes without a request.
@@ -613,7 +611,7 @@ fn transport(fault: &str) -> io::Result<()> {
             let mut next = vec![0; len];
             input.read_exact(&mut next)?;
             let stop = Frame::decode(Bytes::from(next))?;
-            if stop.kind() != sub_native::wire::CANCEL
+            if stop.kind() != sub_platform::wire::CANCEL
                 || stop.epoch() != request.epoch()
                 || stop.request() != request.request() + 1
             {

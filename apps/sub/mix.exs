@@ -34,10 +34,8 @@ defmodule Sub.MixProject do
           Project: ["CHANGELOG.md", "LICENSE"]
         ],
         groups_for_modules: [
-          "Public API": [Sub, Sub.Independent],
-          "Session lifecycle":
-            ~r/^Sub\.Contract\.(Capabilities|SpawnSpec|RecoveryAnchor|Handle|Status|Event|Result|Error)$/,
-          "Input and output": ~r/^Sub\.Contract\.(Cursor|ReadResult|WriteReceipt|WriteStatus)$/
+          "Public API": [Sub],
+          "Session lifecycle": ~r/^Sub\.Contract\.(Capabilities|SpawnSpec|Handle|Status)$/
         ]
       ]
     ]
@@ -66,6 +64,7 @@ defmodule Sub.MixProject do
 
   defp deps do
     [
+      {:sub_core, path: "../../core/sub_core"},
       {:boundary, "~> 0.12", runtime: false},
       {:telemetry, "~> 1.0"},
       {:stream_data, "~> 1.0", only: [:dev, :test], runtime: false},
@@ -80,7 +79,7 @@ defmodule Sub.MixProject do
   end
 
   defp check_prerequisites(_args) do
-    Code.require_file("scripts/prerequisites.exs", __DIR__)
-    Sub.Dev.Prerequisites.check!()
+    Code.require_file("../../scripts/prerequisites.exs", __DIR__)
+    SubBuild.Prerequisites.check!()
   end
 end

@@ -10,8 +10,17 @@
 
 Sub lets Elixir applications start a subprocess, send it binary input and
 read stdout and stderr independently. Direct sessions follow the BEAM VM.
-Independent sessions can survive controller replacement with a live native owner
-on the same host. Source builds support x86-64 Linux and Windows.
+Source builds support x86-64 Linux and Windows.
+
+| Mix project | API | Native crate | Lifetime |
+| --- | --- | --- | --- |
+| [core/sub_core](core/sub_core) | SubCore | none | Shared values, policy, wire and mechanisms |
+| [apps/sub](apps/sub) | Sub | native/direct | subd watches the original VM |
+| [apps/sub_ind](apps/sub_ind) | SubInd | native/independent | subd_ind can survive controller loss on the same host |
+
+Both products depend directly on SubCore. Install either or both as path
+dependencies. Each starts its own application and verifies its own helper.
+A handle belongs to exactly one product.
 
 ## One-shot commands
 
@@ -34,7 +43,7 @@ Provision a trusted namespace as described in the maintenance guide. The caller
 supplies `persist_anchor`, which returns `:ok` only after a durable write.
 
 ```elixir
-alias Sub.Independent, as: I
+alias SubInd, as: I
 opts = [session_id: :crypto.strong_rand_bytes(16), operation_id: :crypto.strong_rand_bytes(16),
         deadline_ms: :infinity, drain_timeout_ms: 5000, stdout: :discard, stderr: :capture,
         output: %{bytes: 65_536, overflow: :drop_oldest, retention_ms: 30_000}]
@@ -121,11 +130,11 @@ drain deadline expires, output may be truncated even after a successful exit.
 
 Direct sessions have no persistent recovery. The namespace reserves retained-output capacity,
 not total RSS. Unknown acquisition/custody can retain admission debt until VM
-restart; a lost controller is not a confirmed cleanup. Live Independent sessions retain their own native reservations.
+restart. a lost controller is not a confirmed cleanup.
 
 ### Admission failures
 
-The registry, admission ledger and session supervisor restart together. If the
+The ledger survives registry, coordinator and session supervisor restarts. If the
 admission ledger is lost while any reservation is outstanding, new spawns fail
 with `:namespace_unverifiable` for the rest of that VM. This is intentional
 fail-closed behavior, not automatic recovery. Restart the VM after investigating
@@ -185,14 +194,28 @@ launcher or namespace setup. For an external compilation cache, set
 `CARGO_TARGET_DIR` on Linux or `SUB_DEV_CACHE_ROOT` on Windows. Use a private
 cache with a single writer.
 
-Run `cargo test --workspace --locked` in the repository's `native` directory to test
-ownership, retention and the native protocol. The dependency-free Rust core
-makes lifecycle and I/O decisions. The external helper owns OS resources.
-The [maintenance guide](docs/maintenance.md)
-describes which guarantees have been verified.
 
-To build the API reference locally, run `mix deps.get` and
-`mix docs` in `apps/sub`, then open `doc/index.html`.
+Use the same commands in each project. See [deployment](docs/maintenance.md).
+
+Run cargo test --locked in each of native/core, native/platform,
+native/direct and native/independent. Run python check_core.py in native.
+For the opt-in distributed suite use the Mix commands above in
+integration/combined. This suite runs real child VMs, kills a controller
+under backpressure and checks recovery, fencing, lost replies, same-ID
+isolation and restart boundaries. It is required for qualification.
+Set SUB_TEST_PEER_BUILD=1 in the Independent project to include turnover
+across three distinct helper digests. Use an unrestricted Windows host
+for live Independent qualification.
+
+## Design and research
+
+See the [current boundaries](docs/foundation.md) and [operator guide](docs/maintenance.md).
+These proposals describe future proof work. No formal verification is claimed.
+
+- [Sub Authority Evidence and Effects](docs/horizon/Sub_Authority_Evidence_and_Effects.md)
+- [Sub Core Laws](docs/horizon/Sub_Core_Laws.md)
+- [Sub Theory of Effectful Authority](docs/horizon/Sub_Theory_of_Effectful_Authority.md)
+- [Sub Verification and Testing](docs/horizon/Sub_Verification_and_Testing.md)
 
 ## License
 

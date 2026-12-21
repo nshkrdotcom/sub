@@ -35,7 +35,7 @@ fn frozen_ping_and_raw_vectors() {
         (ACK, [&[0][..], &max].concat(), false),
     ];
     for (kind, payload, valid) in cases {
-        let req = if kind == OUTPUT { 0 } else { 7 };
+        let req = 7;
         let result = Frame::encode(kind, req, 9, &payload);
         assert_eq!(result.is_ok(), valid, "kind {kind:#x}");
         if let Ok(packet) = result {
@@ -57,12 +57,14 @@ fn invalid_headers_and_request_domains() {
         assert!(Frame::decode(good.slice(..n)).is_err());
     }
     assert!(Frame::encode(PING, 0, 0, b"{}").is_err());
-    for kind in [EVENT, STREAM_END] {
+    {
+        let kind = EVENT;
         assert!(Frame::encode(kind, 1, 9, b"{}").is_err());
         assert!(Frame::encode(kind, 0, 9, b"{}").is_ok());
     }
-    for req in [0, 1] {
-        assert!(Frame::encode(GAP, req, 9, b"{}").is_ok());
+    for kind in [GAP, STREAM_END] {
+        assert!(Frame::encode(kind, 0, 9, b"{}").is_err());
+        assert!(Frame::encode(kind, 1, 9, b"{}").is_ok());
     }
 }
 

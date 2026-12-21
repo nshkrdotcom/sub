@@ -2,7 +2,7 @@ defmodule Sub do
   @moduledoc """
   Binary-safe subprocess sessions with native process ownership.
 
-  Direct sessions are tied to the VM. See Sub.Independent for resident custody. Linux owns the root by default or an explicit process group. Windows owns a private Job.
+  Direct sessions are tied to the VM. Linux owns the root by default or an explicit process group. Windows owns a private Job.
   Handles identify sessions, not operating-system control
   capabilities. Read and acknowledge captured channels independently.
   """
@@ -10,33 +10,16 @@ defmodule Sub do
 
   use Boundary,
     type: :strict,
-    deps: [Sub.NativeCommand],
+    deps: [SubCore, SubCore.NativeCommand, SubCore.Artifact, SubCore.Slots, SubCore.Tickets],
     exports: [
-      Independent,
-      Contract.RecoveryAnchor,
       Contract.Handle,
       Contract.SpawnSpec,
       Contract.Capabilities,
-      Contract.Error,
-      Contract.Event,
-      Contract.Result,
-      Contract.Cursor,
-      Contract.ReadResult,
-      Contract.WriteReceipt,
-      Contract.WriteStatus,
       Contract.Status
     ]
 
-  alias Sub.Contract.{
-    Capabilities,
-    Error,
-    Handle,
-    ReadResult,
-    Result,
-    Status,
-    WriteReceipt,
-    WriteStatus
-  }
+  alias SubCore.Contract.{Error, ReadResult, Result, WriteReceipt, WriteStatus}
+  alias Sub.Contract.{Capabilities, Handle, Status}
 
   alias Sub.{Core, Runtime}
   @type handle :: Handle.t()
@@ -67,7 +50,7 @@ defmodule Sub do
   @spec spawn(binary(), [binary()], keyword()) :: outcome(handle())
   def spawn(executable, args, opts \\ []), do: Runtime.spawn(executable, args, opts)
 
-  @doc "Resolve a direct session identity in this VM. Independent sessions are not discoverable by bare ID."
+  @doc "Resolve a direct session identity in this VM."
   @spec lookup(session_id()) :: outcome(handle())
   def lookup(id), do: Runtime.lookup(id)
   @doc "Observe native lifecycle, stream cursors and attachment."

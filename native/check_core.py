@@ -5,7 +5,7 @@ import re
 import subprocess
 
 metadata = json.loads(subprocess.check_output(
-    ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"]
+    ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps", "--manifest-path", str(Path(__file__).resolve().parent / "core/Cargo.toml")]
 ))
 core, = [p for p in metadata["packages"] if p["name"] == "sub-core"]
 if core["dependencies"] or core["id"] not in metadata["workspace_default_members"]:

@@ -7,6 +7,140 @@
   "generation": 1,
   "record": 1,
   "header_bytes": 24,
+  "transactions": {
+    "kinds": {
+      "hello": 1,
+      "challenge": 2,
+      "auth": 3,
+      "attached": 4,
+      "snapshot": 5,
+      "snapshot_reply": 6,
+      "start": 16,
+      "write": 17,
+      "close_stdin": 18,
+      "op_status": 19,
+      "interrupt": 20,
+      "terminate": 21,
+      "kill": 22,
+      "cancel": 23,
+      "resize": 24,
+      "stats": 25,
+      "release": 26,
+      "credit": 32,
+      "output": 33,
+      "ack": 34,
+      "gap": 35,
+      "stream_end": 36,
+      "event": 37,
+      "event_ack": 38,
+      "ping": 48,
+      "pong": 49,
+      "reply": 50,
+      "error": 51
+    },
+    "raw_bytes": {
+      "write": [
+        25,
+        65560
+      ],
+      "output": [
+        10,
+        65545
+      ],
+      "credit": [
+        13,
+        13
+      ],
+      "ack": [
+        9,
+        9
+      ]
+    },
+    "control_max": 245760,
+    "chunk_max": 65536,
+    "packet_max": 262144,
+    "credit_max": 131072,
+    "request_bits": 64,
+    "epoch_bits": 64,
+    "event_request": 0,
+    "handshake": {
+      "direct": [
+        [
+          "hello",
+          1,
+          0,
+          "attached",
+          1
+        ]
+      ],
+      "independent": [
+        [
+          "hello",
+          1,
+          0,
+          "challenge",
+          0
+        ],
+        [
+          "auth",
+          2,
+          0,
+          "attached",
+          "issued"
+        ]
+      ]
+    },
+    "session": {
+      "request": "increasing",
+      "epoch": "current",
+      "response_id": "echo",
+      "response_epoch": "echo",
+      "success": {
+        "start": [
+          "reply"
+        ],
+        "write": [
+          "reply"
+        ],
+        "close_stdin": [
+          "reply"
+        ],
+        "op_status": [
+          "reply"
+        ],
+        "interrupt": [
+          "reply"
+        ],
+        "kill": [
+          "reply"
+        ],
+        "cancel": [
+          "reply"
+        ],
+        "ack": [
+          "reply"
+        ],
+        "event_ack": [
+          "reply"
+        ],
+        "credit": [
+          "output",
+          "stream_end",
+          "gap"
+        ],
+        "snapshot": [
+          "snapshot_reply"
+        ],
+        "ping": [
+          "pong"
+        ]
+      },
+      "failure": [
+        "reply_error",
+        "error"
+      ]
+    }
+  },
   "frames": [
     {
       "id": "ping",
@@ -147,7 +281,7 @@
     {
       "id": "output_0",
       "direction": "owner_to_client",
-      "hex": "012100000000000000000000000000000000000100000000010000000000000000",
+      "hex": "012100000000000000000001000000000000000100000000010000000000000000",
       "zero_bytes": 0,
       "accept": false,
       "effect": "reject"
@@ -163,7 +297,7 @@
     {
       "id": "output_65536",
       "direction": "owner_to_client",
-      "hex": "012100000000000000000000000000000000000100000000010000000000000000",
+      "hex": "012100000000000000000001000000000000000100000000010000000000000000",
       "zero_bytes": 65536,
       "accept": true,
       "effect": "decode"
@@ -179,7 +313,7 @@
     {
       "id": "output_65537",
       "direction": "owner_to_client",
-      "hex": "012100000000000000000000000000000000000100000000010000000000000000",
+      "hex": "012100000000000000000001000000000000000100000000010000000000000000",
       "zero_bytes": 65537,
       "accept": false,
       "effect": "reject"

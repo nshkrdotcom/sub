@@ -1,6 +1,6 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sub_native::wire::Frame;
+use sub_platform::wire::Frame;
 
 #[test]
 fn sp1_shared_vectors() {
@@ -9,6 +9,34 @@ fn sp1_shared_vectors() {
     assert_eq!(corpus["generation"], 1);
     assert_eq!(corpus["record"], 1);
     assert_eq!(corpus["header_bytes"], 24);
+    let contract = &corpus["transactions"];
+    assert_eq!(contract["packet_max"], sub_platform::MAX_PACKET);
+    assert_eq!(contract["control_max"], sub_platform::wire::MAX_CONTROL);
+    assert_eq!(contract["chunk_max"], sub_platform::wire::CHUNK);
+    for (name, code) in contract["kinds"].as_object().unwrap() {
+        let id = u8::try_from(code.as_u64().unwrap()).unwrap();
+        let request = u64::from(name != "event");
+        let payload = match id {
+            sub_platform::wire::WRITE => vec![0; 25],
+            sub_platform::wire::OUTPUT => vec![1; 10],
+            sub_platform::wire::CREDIT => {
+                let mut data = vec![0; 13];
+                data[0] = 1;
+                data[12] = 1;
+                data
+            }
+            sub_platform::wire::ACK => vec![1; 9],
+            _ => b"{}".to_vec(),
+        };
+        if let Some(widths) = contract["raw_bytes"].get(name) {
+            assert_eq!(widths[0], payload.len());
+        }
+        assert!(Frame::encode(id, request, 1, &payload).is_ok(), "{name}");
+        assert!(
+            Frame::encode(id, 1 - request, 1, &payload).is_err(),
+            "{name}"
+        );
+    }
     for c in corpus["frames"].as_array().unwrap() {
         let hex = c["hex"].as_str().unwrap();
         let mut bytes: Vec<_> = (0..hex.len())
