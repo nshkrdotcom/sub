@@ -8,6 +8,12 @@
 
 # Sub
 
+**In development.** Build from the same source revision on each host.
+Use Direct for workloads tied to the original VM. For recoverable custody,
+choose SubInd explicitly and provision its private storage before launch.
+The optional native agent runs approved profiles on an execution host
+without an Erlang installation. See [host setup](docs/maintenance.md).
+
 Sub lets Elixir applications start a subprocess, send it binary input and
 read stdout and stderr independently. Direct sessions follow the BEAM VM.
 Source builds support x86-64 Linux and Windows.

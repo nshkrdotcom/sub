@@ -1,5 +1,15 @@
 # SubInd
 
+**Development API.** Native custody can survive a controller exit. Recovery
+requires the original host, namespace, guardian and persisted launch intent.
+A new attachment grants custody only. It cannot restore application state
+or prove an interrupted call completed.
+
+On Windows, start the controller or agent from a native session that permits
+Independent placement. A restrictive parent Job can refuse the launch.
+Preserve any reservation and inspect it before attempting reclamation.
+Keep containment and system policy enabled.
+
 ## Independent services
 
 Configure a [private namespace](../../docs/maintenance.md) first. Use fresh 16-byte
@@ -75,7 +85,8 @@ reconnect and management. Bind the returned handle once per attachment with
 
 ## Remote client
 
-Include and start OTP SSL in the controller application for remote use.
+Declare `extra_applications: [:ssl]` in the remote controller Mix application
+so the runtime includes the TLS client modules.
 Configure the [native service](../../docs/maintenance.md#native-agent) separately.
 
 ```elixir

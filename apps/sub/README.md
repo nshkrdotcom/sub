@@ -8,6 +8,11 @@
 
 # Sub
 
+**Development API.** Keep the session on the VM that launched it. A bound
+reference belongs to its endpoint. A write receipt describes delivery to
+the pipe. The workload protocol determines whether a request completed.
+Check the final containment result before releasing capacity.
+
 Sub lets Elixir applications start a subprocess, send it binary input and
 read stdout and stderr independently. Direct sessions follow the BEAM VM.
 Source builds support x86-64 Linux and Windows.
