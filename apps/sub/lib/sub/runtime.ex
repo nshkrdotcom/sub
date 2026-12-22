@@ -71,15 +71,30 @@ defmodule Sub.Runtime do
     end
   end
 
+  def spawn_async(exe, args, opts) do
+    with {:ok, at} <- SubCore.Slots.deadline(opts),
+         {:ok, _} <- SubCore.Slots.trace(opts[:trace]) do
+      Namespace.async(at, fn ticket, caller ->
+        prepare_start(ticket, exe, args, Keyword.drop(opts, [:deadline]), at, caller)
+      end)
+    end
+  end
+
   def spawn(exe, args, opts), do: spawn_until(exe, args, opts, nil)
 
   def spawn_until(exe, args, opts, absolute) do
     started = System.monotonic_time()
 
     result =
-      with {:ok, timeout} <- timeout(opts) do
-        deadline = absolute || System.monotonic_time(:millisecond) + timeout
-        Namespace.with_start(&prepare_start(&1, exe, args, opts, deadline))
+      with {:ok, _} <- timeout(opts),
+           {:ok, at} <- SubCore.Slots.deadline(opts),
+           {:ok, _} <- SubCore.Slots.trace(opts[:trace]) do
+        deadline = absolute || at
+
+        Namespace.wait(
+          deadline,
+          &prepare_start(&1, exe, args, Keyword.drop(opts, [:deadline]), deadline, &2)
+        )
       end
 
     {outcome, stage} =
@@ -99,14 +114,21 @@ defmodule Sub.Runtime do
 
   defdelegate run(exe, args, opts), to: Sub.Runtime.Run
 
-  defp prepare_start(ticket, exe, args, opts, deadline) do
-    with {:ok, spec, digest} <- Core.validate(exe, args, opts, context()),
+  defp prepare_start(ticket, exe, args, opts, deadline, caller) do
+    with {:ok, ctx} <- SubCore.Slots.trace(opts[:trace]),
+         {:ok, spec, digest} <-
+           Core.validate(exe, args, Keyword.delete(opts, :trace), %{context() | owner: caller}),
          {:ok, config} <- config(spec, digest, deadline),
-         :ok <- Namespace.put_start(ticket, config),
+         {:ok, path, identity} <- Transport.direct(self(), deadline),
+         :ok <-
+           Namespace.put_start(
+             ticket,
+             Map.merge(config, %{artifact: {path, identity}, endpoint: caller, trace: ctx})
+           ),
          {:ok, _pid} <- start_session(ticket) do
       remaining = deadline - System.monotonic_time(:millisecond)
 
-      if remaining > 0,
+      if remaining > 0 and Process.alive?(caller),
         do: call(config.handle, :start, {:deadline, deadline}),
         else: {:error, Error.new(:timeout, :spawn, :safe)}
     end
@@ -154,6 +176,24 @@ defmodule Sub.Runtime do
   catch
     :exit, _ -> {:error, Error.new(:guardian_lost, :spawn, :reconcile)}
   end
+
+  def bind(%Handle{} = h) do
+    case Registry.lookup(@registry, {h.namespace, h.id}) do
+      [{pid, {^h, table}}] -> {:ok, {__MODULE__, pid, table, Process.monitor(pid)}}
+      _ -> {:error, Error.new(:stale_attachment, :request, :safe)}
+    end
+  rescue
+    ArgumentError -> unavailable()
+  end
+
+  def bind(_), do: {:error, Error.new(:invalid_spec, :request)}
+
+  def submit({__MODULE__, pid, table, monitor}, command, opts) when is_reference(monitor) do
+    with {:ok, op} <- Core.operation(SubCore.Slots.normalize(command)),
+         do: SubCore.Slots.async({pid, table}, op, opts)
+  end
+
+  def submit(_, _, _), do: {:error, Error.new(:invalid_spec, :request)}
 
   def call(handle, op, timeout \\ @timeout)
 

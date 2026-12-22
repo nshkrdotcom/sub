@@ -163,7 +163,6 @@ defmodule SubInd.PlacementRefusalTest do
   use ExUnit.Case, async: true
   alias SubCore.Contract.{Error}
   alias SubInd.Contract.{RecoveryAnchor}
-  alias SubInd.Runtime
   alias SubInd.Runtime.Ledger, as: Namespace
   alias SubInd.Transport.{Artifacts, Independent}
 
@@ -204,8 +203,8 @@ defmodule SubInd.PlacementRefusalTest do
       output: %{bytes: 65_536, overflow: :block, retention_ms: 5000}
     ]
 
-    assert {:ok, anchor, _raw} =
-             Runtime.plan_independent(ns, fixture, ["dialogue", marker], opts, op, 15_000)
+    assert {:ok, anchor, raw} =
+             SubInd.TestFixture.plan(ns, fixture, ["dialogue", marker], opts, op, 15_000)
 
     assert anchor.artifact == artifact_digest
     assert anchor.handle.namespace == ns_id
@@ -214,7 +213,7 @@ defmodule SubInd.PlacementRefusalTest do
     refute File.exists?(reservation_dir)
 
     assert {:error, %Error{code: :outcome_unknown, stage: :bootstrap, retry: :reconcile} = error} =
-             Runtime.prepare_independent(anchor, timeout: 10_000)
+             SubInd.prepare(SubInd.TestFixture.client(), anchor, raw, timeout: 10_000)
 
     assert error.session_id == id
     assert error.operation_id == op
@@ -246,14 +245,17 @@ defmodule SubInd.PlacementRefusalTest do
     assert cap["reclaimable_prepared"] == 0
 
     assert {:error, %Error{code: :unreachable, stage: :attach, retry: :reconcile} = connect_error} =
-             Runtime.connect_independent(anchor, timeout: 10_000)
+             SubInd.TestFixture.connect(anchor)
 
     assert connect_error.session_id == id
     await_local_retired!(anchor.handle)
 
     assert {:error,
             %Error{code: :unreachable, stage: :attach, retry: :reconcile} = reconnect_error} =
-             Runtime.reconnect_independent(anchor, timeout: 10_000)
+             SubInd.reconnect(SubInd.TestFixture.client(), anchor,
+               attach_id: fresh(),
+               expected_epoch: 1
+             )
 
     assert reconnect_error.session_id == id
     await_local_retired!(anchor.handle)
@@ -262,7 +264,7 @@ defmodule SubInd.PlacementRefusalTest do
 
     assert {:error,
             %Error{code: :session_exists, stage: :bootstrap, retry: :reconcile} = duplicate} =
-             Runtime.prepare_independent(anchor, timeout: 10_000)
+             SubInd.prepare(SubInd.TestFixture.client(), anchor, raw, timeout: 10_000)
 
     assert duplicate.session_id == id
     assert duplicate.operation_id == op
@@ -277,7 +279,13 @@ defmodule SubInd.PlacementRefusalTest do
     assert {:error,
             %Error{code: :namespace_not_quiescent, stage: :bootstrap, retry: :safe} =
               retire_error} =
-             Runtime.retire_independent_namespace(anchor.path, anchor.handle.incarnation)
+             SubInd.Transport.Independent.retire(
+               SubInd.TestFixture.dir(anchor),
+               anchor.handle.incarnation,
+               SubInd.TestFixture.private_dir!(:installation),
+               :crypto.strong_rand_bytes(16),
+               System.monotonic_time(:millisecond) + 30_000
+             )
 
     assert retire_error.detail == %{
              reason: "not_quiescent",
@@ -285,7 +293,7 @@ defmodule SubInd.PlacementRefusalTest do
            }
 
     assert {:ok, ^artifact_digest, current_incarnation} =
-             Independent.generation(anchor.path, anchor.handle.namespace)
+             Independent.generation(SubInd.TestFixture.dir(anchor), anchor.handle.namespace)
 
     assert current_incarnation == anchor.handle.incarnation
 
@@ -297,7 +305,7 @@ defmodule SubInd.PlacementRefusalTest do
 
   defp await_healthy_empty_ledger!, do: await_retired!(nil)
 
-  defp await_local_retired!(handle), do: await_retired!({handle.namespace, handle.id})
+  defp await_local_retired!(handle), do: await_retired!(SubInd.Contract.Handle.key(handle))
 
   defp await_retired!(key) do
     SubInd.TestSignals.await(

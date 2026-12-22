@@ -8,7 +8,7 @@ defmodule Sub.TransportTest do
     Process.flag(:trap_exit, true)
     {:ok, conn} = NativeCommand.open_port(Sub.TestFixture.path(), ["transport", fault], self())
     # The peer is test-only; the actual port owner, framing and request
-    # receive loop are production code. Exercise the attached epoch.
+    # enqueue and correlation code are shared with Session.
     conn = %{conn | epoch: 1, request: 1}
 
     try do
@@ -21,22 +21,22 @@ defmodule Sub.TransportTest do
   test "a stop reaches a blocked peer before the first reply, then receipts arrive in order" do
     peer("pending", fn conn ->
       at = System.monotonic_time(:millisecond) + 5000
-      send(self(), {:run, 9, {:request, 1, :cancel, %{scope: :containment}}, at})
 
-      assert {:ok, %{}, [%{kind: :pong, request: 2}], first} =
-               Transport.request(conn, :ping, String.duplicate("p", 245_758), 5000, {self(), 1})
+      assert {:ok, first} =
+               Transport.enqueue(conn, :ping, String.duplicate("p", 245_758), at, nil)
 
-      {{9, :cancel, :ok, deadline}, next} = Map.pop(first, :stop)
+      assert {:ok, next} = Transport.enqueue(first, :cancel, %{scope: :containment}, at, nil)
+      assert {:ok, %{}, [%{kind: :pong, request: 2}], _} = response(first, :ping, at)
 
       assert {:ok, %{"control_request" => "cancel"}, [%{request: 3}], _} =
-               Transport.stop_response(next, :cancel, :ok, deadline, {self(), 1})
+               response(next, :cancel, at)
     end)
   end
 
   test "one exact correlated response" do
     peer("valid", fn conn ->
       assert {:ok, %{}, [%{kind: :pong, request: 2}], _} =
-               Transport.request(conn, :ping, %{}, 3000, {self(), 1})
+               ping(conn, 3000)
     end)
   end
 
@@ -44,7 +44,7 @@ defmodule Sub.TransportTest do
     test "rejects #{fault}" do
       peer(unquote(fault), fn conn ->
         assert {:error, %Error{code: :protocol_mismatch, retry: :reconcile}, _} =
-                 Transport.request(conn, :ping, %{}, 3000, {self(), 1})
+                 ping(conn, 3000)
       end)
     end
   end
@@ -55,7 +55,7 @@ defmodule Sub.TransportTest do
         started = System.monotonic_time(:millisecond)
 
         assert {:error, %Error{code: :timeout, stage: :transport}, _} =
-                 Transport.request(conn, :ping, %{}, 300, {self(), 1})
+                 ping(conn, 300)
 
         elapsed = System.monotonic_time(:millisecond) - started
         assert elapsed >= 250 and elapsed < 2000
@@ -66,7 +66,7 @@ defmodule Sub.TransportTest do
   test "EOF or port death settles a pending request" do
     peer("exit", fn conn ->
       assert {:error, %Error{code: :guardian_lost}, _} =
-               Transport.request(conn, :ping, %{}, 3000, {self(), 1})
+               ping(conn, 3000)
     end)
   end
 
@@ -106,56 +106,37 @@ defmodule Sub.TransportTest do
     end
   end
 
-  test "controller death aborts a stalled request and closes its port" do
-    test = self()
-    path = Sub.TestFixture.path()
+  defp ping(conn, ms) do
+    at = System.monotonic_time(:millisecond) + ms
+    {:ok, sent} = Transport.enqueue(conn, :ping, %{}, at, nil)
+    response(sent, :ping, at)
+  end
 
-    {controller, controller_ref} =
-      spawn_monitor(fn ->
-        controller = self()
+  defp response(%{port: port} = conn, kind, at) do
+    receive do
+      {^port, {:data, bytes}} ->
+        case SubCore.Wire.decode(bytes) do
+          {:ok, %{kind: :event} = f} ->
+            case Transport.event(conn, f) do
+              {:ok, _, next} -> response(next, kind, at)
+              _ -> SubCore.Wire.response(conn, kind, nil)
+            end
 
-        spawn_link(fn ->
-          Process.flag(:trap_exit, true)
-          {:ok, conn} = NativeCommand.open_port(path, ["transport", "silent"], controller)
-          send(test, {:opened, self(), conn.port})
+          {:ok, f} ->
+            SubCore.Wire.response(conn, kind, f)
 
-          receive do
-            :request ->
-              send(test, {:request_started, self()})
-              result = Transport.request(%{conn | epoch: 1}, :ping, %{}, 5000)
-              send(test, {:unexpected_reply, result})
-
-            {:EXIT, ^controller, _} ->
-              exit(:shutdown)
-          end
-        end)
-
-        receive do
-          :stop -> :ok
+          _ ->
+            SubCore.Wire.response(conn, kind, nil)
         end
-      end)
 
-    try do
-      assert_receive {:opened, worker, port}, 5000
-      worker_ref = Process.monitor(worker)
-      port_ref = :erlang.monitor(:port, port)
+      {^port, _} ->
+        {:error, Error.new(:guardian_lost, :transport), conn}
 
-      try do
-        send(worker, :request)
-        assert_receive {:request_started, ^worker}, 1000
-        Process.exit(controller, :kill)
-        assert_receive {:DOWN, ^controller_ref, :process, ^controller, :killed}, 2000
-        assert_receive {:DOWN, ^worker_ref, :process, ^worker, :shutdown}, 2000
-        assert_receive {:DOWN, ^port_ref, :port, ^port, _}, 2000
-        refute_received {:unexpected_reply, _}
-      after
-        Process.exit(worker, :kill)
-        Process.demonitor(worker_ref, [:flush])
-        :erlang.demonitor(port_ref, [:flush])
-      end
+      {:EXIT, ^port, _} ->
+        {:error, Error.new(:guardian_lost, :transport), conn}
     after
-      Process.exit(controller, :kill)
-      Process.demonitor(controller_ref, [:flush])
+      max(0, at - System.monotonic_time(:millisecond)) ->
+        {:error, Error.new(:timeout, :transport, :reconcile), conn}
     end
   end
 end

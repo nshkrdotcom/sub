@@ -5,6 +5,46 @@ defmodule SubInd.TestFixture do
   @policy_env "SUB_TEST_PLACEMENT_POLICY"
   @placement_key {__MODULE__, :placement}
 
+  def client do
+    {:ok, client} = SubInd.Client.new(route: :local)
+    client
+  end
+
+  def dir(a) do
+    {:ok, entry} = SubInd.Transport.Artifacts.binding_for(a.handle.namespace, :recover)
+    entry.path
+  end
+
+  def plan(path, exe, args, opts, op, ms) do
+    ns = Base.decode16!(Path.basename(path), case: :lower)
+    SubInd.plan(client(), ns, exe, args, [operation_id: op, claim_ms: ms] ++ opts)
+  end
+
+  def connect(a),
+    do: SubInd.connect(client(), a, attach_id: :crypto.strong_rand_bytes(16), timeout: 10_000)
+
+  def recover(a) do
+    h = a.handle
+
+    with {:ok, %{"attachment_epoch" => epoch}} <- SubInd.inspect(client(), h.namespace, h.id) do
+      if is_nil(epoch),
+        do: connect(a),
+        else:
+          SubInd.reconnect(client(), a,
+            expected_epoch: String.to_integer(epoch),
+            attach_id: :crypto.strong_rand_bytes(16),
+            timeout: 10_000
+          )
+    end
+  end
+
+  def claim(takeover),
+    do: %{
+      mode: if(takeover, do: "takeover", else: "connect"),
+      expected_epoch: if(takeover, do: "1"),
+      attach_id: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    }
+
   def path do
     file = if match?({:win32, _}, :os.type()), do: "startup_fixture.exe", else: "startup_fixture"
     Path.join([to_string(:code.priv_dir(:sub_ind)), "test-fixtures", file])
@@ -260,7 +300,7 @@ defmodule SubInd.TestFixture do
     assert {:ok, raw} =
              SubCore.NativeCommand.run(
                exe,
-               ["independent-inspect", anchor.path, ns, sid],
+               ["independent-inspect", SubInd.TestFixture.dir(anchor), ns, sid],
                5_000,
                max_bytes: 8192
              )
@@ -276,7 +316,7 @@ defmodule SubInd.TestFixture do
     assert {:ok, raw} =
              SubCore.NativeCommand.run(
                path(),
-               ["placement-admission", exe, anchor.path, ns],
+               ["placement-admission", exe, SubInd.TestFixture.dir(anchor), ns],
                20_000,
                max_bytes: 8192
              )

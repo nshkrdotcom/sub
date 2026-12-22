@@ -22,6 +22,13 @@ defmodule Sub do
   alias Sub.Contract.{Capabilities, Handle, Status}
 
   alias Sub.{Core, Runtime}
+  @doc "Resolve the current session once. The opaque reference is local to this VM."
+  defdelegate bind(handle), to: Runtime
+  @doc "Submit without waiting for I/O. Receive {:sub_reply, ticket, result} in this process."
+  defdelegate submit(ref, command, opts), to: Runtime
+  @doc "Wait for a ticket within its original budget."
+  defdelegate await(ticket, timeout_ms), to: SubCore.Slots
+
   @type handle :: Handle.t()
   @type error :: Error.t()
   @type channel :: :stdout | :stderr
@@ -48,6 +55,7 @@ defmodule Sub do
 
   @doc "Launch an executable with an argument vector, without an implicit shell."
   @spec spawn(binary(), [binary()], keyword()) :: outcome(handle())
+  defdelegate spawn_async(executable, args, opts), to: Runtime
   def spawn(executable, args, opts \\ []), do: Runtime.spawn(executable, args, opts)
 
   @doc "Resolve a direct session identity in this VM."
@@ -56,6 +64,11 @@ defmodule Sub do
   @doc "Observe native lifecycle, stream cursors and attachment."
   @spec status(handle()) :: outcome(Status.t())
   def status(handle), do: Runtime.call(handle, :status)
+  @doc "Read native custody facts with lease, revision and cleanup scope separated."
+  def observation(handle) do
+    with {:ok, s} <- status(handle), do: {:ok, SubCore.Observation.custody(handle, s)}
+  end
+
   @doc "Return the observed diagnostic root PID; not a control capability."
   @spec os_pid(handle()) :: outcome(non_neg_integer())
   def os_pid(handle) do

@@ -39,32 +39,60 @@ bytes. Never automatically replay a command.
 
 ## Independent services
 
-Provision a trusted namespace as described in the maintenance guide. The caller
-supplies `persist_anchor`, which returns `:ok` only after a durable write.
+Configure a [private namespace](docs/maintenance.md) first. Use fresh 16-byte
+IDs. The caller supplies `persist`, which durably stores the anchor, exact
+sensitive launch bytes and claim ID together before any reservation.
 
 ```elixir
 alias SubInd, as: I
+{:ok, client} = I.Client.new(route: :local)
+claim = :crypto.strong_rand_bytes(16)
 opts = [session_id: :crypto.strong_rand_bytes(16), operation_id: :crypto.strong_rand_bytes(16),
-        deadline_ms: :infinity, drain_timeout_ms: 5000, stdout: :discard, stderr: :capture,
-        output: %{bytes: 65_536, overflow: :drop_oldest, retention_ms: 30_000}]
-with {:ok, anchor, raw} <- I.plan(namespace_id, executable, args, opts),
-     :ok <- persist_anchor.(anchor),
-     {:ok, ^anchor} <- I.prepare(anchor),
-     {:ok, handle} <- I.connect(anchor) do
+        deadline_ms: 60_000, drain_timeout_ms: 5000, stdout: :capture, stderr: :capture,
+        output: %{bytes: 262_144, overflow: :block, retention_ms: 30_000}]
+with {:ok, anchor, raw} <- I.plan(client, namespace_id, executable, args, opts),
+     :ok <- persist.(anchor, raw, claim),
+     {:ok, ^anchor} <- I.prepare(client, anchor, raw),
+     {:ok, handle} <- I.connect(client, anchor, attach_id: claim) do
   I.start(handle, raw)
 end
 ```
 
-After controller loss, load the anchor, call `I.reconnect(anchor)` and
-`I.reconcile_start(handle)` on the returned handle. Never retry an uncertain
-START. Keep raw launch bytes private. Takeover fences the prior attachment.
-It cannot undo an accepted operation or reconstruct a dead owner.
+Read the [Independent guide](apps/sub_ind/README.md) before recovery or remote use.
+Never replay an uncertain START. Keep the original artifact and identity.
 
 Finite workloads allow blocking capture up to a 24-hour runtime. Indefinite
 operation requires explicit infinity and either the stderr tail above or full
 discard with blocking overflow. Loss is reported through gaps. Final retention
 is 1-60,000 ms. Full discard reserves zero output bytes for either lifetime,
 while every live session still occupies a slot.
+
+## Bounded asynchronous commands
+
+```elixir
+deadline = System.monotonic_time(:millisecond) + 5000
+{:ok, ticket} = Sub.spawn_async(executable, args, owner: self(), owner_death: :terminate,
+                               deadline: deadline)
+{:ok, handle} = Sub.await(ticket, 5000)
+{:ok, session} = Sub.bind(handle)
+{:ok, request} = Sub.submit(session, :status, deadline: deadline)
+receive do
+  {:sub_reply, ^request, result} -> result
+after
+  max(0, deadline - System.monotonic_time(:millisecond)) -> :reconcile
+end
+```
+
+Bind once in the long-lived endpoint. Track its monitor and outstanding tickets
+until reply or binding loss. Immediate refusal produces no message. Keep a
+write's original 16-byte ID and offset when submitting
+`{:write, bytes, [op_id: id, expected_offset: offset]}`. A timeout can follow
+delivery. Reconcile through `{:write_status, id}`. Use `{:read, channel, cursor,
+size}` and acknowledge contiguous consumption with `{:ack, channel, next}`.
+The session owns one Port to one guardian watching this VM. Direct has no
+remote route. Across both products use either a local monotonic millisecond
+deadline or a relative timeout. Optional trace fields are a 16-byte trace_id,
+8-byte span_id and nil or 8-byte parent_span_id. IDs must be nonzero.
 
 ## Working with a session
 
@@ -197,7 +225,7 @@ cache with a single writer.
 
 Use the same commands in each project. See [deployment](docs/maintenance.md).
 
-Run cargo test --locked in each of native/core, native/platform,
+Use the locked native workspace for native/core, native/platform,
 native/direct and native/independent. Run python check_core.py in native.
 For the opt-in distributed suite use the Mix commands above in
 integration/combined. This suite runs real child VMs, kills a controller

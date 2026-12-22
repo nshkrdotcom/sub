@@ -43,7 +43,7 @@ fn main() -> io::Result<()> {
         .as_slice()
     {
         ["version"] | ["version", "--await-receipt"] => line(
-            &format!("subd_ind {} protocol 1.0", package_version()),
+            &format!("subd_ind {} protocol 2.0", package_version()),
             args.len() == 2,
         ),
         [
@@ -54,6 +54,7 @@ fn main() -> io::Result<()> {
             | "independent-generation"
             | "independent-retire"
             | "independent-inspect"
+            | "independent-claim"
             | "independent-resolve"
             | "independent-bridge",
             ..,

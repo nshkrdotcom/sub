@@ -48,18 +48,19 @@ defmodule NativeWireTest do
 
     # Exact QC56 golden vectors, without the outer OTP length prefix.
     golden = [
-      {:ping, 1, 9, %{}, "0130000000000000000000010000000000000009000000007b7d"},
+      {:ping, 1, 9, %{},
+       "0230000100000000000000010000000000000009000000000101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101017b7d"},
       {:credit, 7, 9, <<2, 42::64, 65_536::32>>,
-       "01200000000000000000000700000000000000090000000002000000000000002a00010000"},
+       "02200001000000000000000700000000000000090000000001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102000000000000002a00010000"},
       {:output, 7, 9, <<2, 42::64, 0, 255>>,
-       "01210000000000000000000700000000000000090000000002000000000000002a00ff"},
+       "02210001000000000000000700000000000000090000000001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102000000000000002a00ff"},
       {:ack, 7, 9, <<2, 44::64>>,
-       "01220000000000000000000700000000000000090000000002000000000000002c"}
+       "02220001000000000000000700000000000000090000000001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102000000000000002c"}
     ]
 
     packets =
       for {kind, request, epoch, value, hex} <- golden do
-        {:ok, packet} = Frame.encode(kind, request, epoch, value)
+        {:ok, packet} = Frame.encode(kind, request, epoch, value, :binary.copy(<<1>>, 48))
         ^hex = Base.encode16(packet, case: :lower)
         packet
       end
@@ -122,8 +123,9 @@ defmodule NativeWireTest do
       raw_json("{\"x\":1,\"x\":2}"),
       raw_json("1.0"),
       raw_json(String.duplicate("[", 17) <> "0" <> String.duplicate("]", 17)),
-      <<1, 32, 0::16, 1::64, 1::64, 0::32, 1, 0::64, 0::32>>,
-      <<1, 33, 0::16, 0::64, 1::64, 0::32, 1, 18_446_744_073_709_551_615::64, 1>>
+      <<2, 32, 1::16, 1::64, 1::64, 0::32, :binary.copy(<<1>>, 48)::binary, 1, 0::64, 0::32>>,
+      <<2, 33, 1::16, 0::64, 1::64, 0::32, :binary.copy(<<1>>, 48)::binary, 1,
+        18_446_744_073_709_551_615::64, 1>>
     ]
 
     for bad <- bad_frames do
@@ -138,7 +140,7 @@ defmodule NativeWireTest do
       end
     end
 
-    IO.puts("SP1 golden, codec, HELLO/START validation, receipt and framed EOF passed")
+    IO.puts("SP2 golden, codec, HELLO/START validation, receipt and framed EOF passed")
   end
 
   defp fragmented(exe) do
@@ -187,7 +189,7 @@ defmodule NativeWireTest do
 
     try do
       line = read_line(port, <<>>)
-      true = String.starts_with?(line, "subd ") and String.ends_with?(line, " protocol 1.0\n")
+      true = String.starts_with?(line, "subd ") and String.ends_with?(line, " protocol 2.0\n")
 
       receive do
         {^port, {:exit_status, _}} -> raise "helper exited before receipt"
@@ -222,10 +224,11 @@ defmodule NativeWireTest do
       else: read_line(port, data)
   end
 
-  defp raw_json(payload), do: <<1, 48, 0::16, 1::64, 9::64, 0::32, payload::binary>>
+  defp raw_json(payload),
+    do: <<2, 48, 1::16, 1::64, 9::64, 0::32, :binary.copy(<<1>>, 48)::binary, payload::binary>>
 
   defp encode(k, r, e, p) do
-    {:ok, packet} = Frame.encode(k, r, e, p)
+    {:ok, packet} = Frame.encode(k, r, e, p, :binary.copy(<<1>>, 48))
     packet
   end
 

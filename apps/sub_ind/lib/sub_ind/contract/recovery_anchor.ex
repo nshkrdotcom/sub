@@ -6,22 +6,41 @@ defmodule SubInd.Contract.RecoveryAnchor do
   # admitted intent; it never contains the authentication credential.
   # The private handle's incarnation is the native namespace generation.
   # Retirement fences this incarnation before terminal metadata is removed.
-  @enforce_keys [:path, :handle, :operation_id, :digest, :artifact, :bytes, :claim_ms]
-  defstruct @enforce_keys ++ [profile: :local_vm_independent]
+  @enforce_keys [:handle, :operation_id, :digest, :artifact, :bytes, :claim_ms]
+  defstruct @enforce_keys ++
+              [
+                profile_id: "local-explicit",
+                profile_sha256: nil,
+                lease_ms: nil
+              ]
 
   @type t :: %__MODULE__{}
-  def valid?(%__MODULE__{
-        path: path,
-        handle: %Handle{namespace: <<_::128>>, id: <<_::128>>, incarnation: <<_::128>>},
-        operation_id: <<_::128>>,
-        digest: digest,
-        artifact: artifact,
-        bytes: bytes,
-        claim_ms: claim,
-        profile: :local_vm_independent
-      }) do
-    is_binary(path) and byte_size(path) in 1..4096 and String.valid?(path) and
-      not String.contains?(path, <<0>>) and fixed_digest?(digest) and fixed_digest?(artifact) and
+  def valid?(
+        %__MODULE__{
+          handle: %Handle{
+            host: host,
+            namespace: <<_::128>>,
+            id: <<_::128>>,
+            incarnation: <<_::128>>
+          },
+          operation_id: <<_::128>>,
+          digest: digest,
+          artifact: artifact,
+          bytes: bytes,
+          claim_ms: claim,
+          profile_id: profile,
+          profile_sha256: hash,
+          lease_ms: ttl
+        } = a
+      ) do
+    a.operation_id != <<0::128>> and a.handle.namespace != <<0::128>> and
+      a.handle.id != <<0::128>> and (profile != "local-explicit" or hash == digest) and
+      Enum.all?(
+        [host, profile],
+        &(is_binary(&1) and byte_size(&1) in 1..256 and String.valid?(&1) and
+            not String.contains?(&1, <<0>>))
+      ) and fixed_digest?(hash) and (is_nil(ttl) or ttl in 300..300_000) and fixed_digest?(digest) and
+      fixed_digest?(artifact) and
       is_integer(bytes) and bytes in 0..67_108_864 and is_integer(claim) and claim in 100..30_000
   end
 
@@ -34,9 +53,52 @@ defmodule SubInd.Contract.RecoveryAnchor do
       "digest" => a.digest,
       "artifact" => a.artifact,
       "bytes" => a.bytes,
+      "claim_ms" => a.claim_ms,
+      "host" => a.handle.host,
+      "profile_id" => a.profile_id,
+      "profile_sha256" => a.profile_sha256,
+      "principal" => "local",
+      "lease_ms" => a.lease_ms
+    }
+  end
+
+  def portable(a) do
+    h = a.handle
+
+    %{
+      "v" => 2,
+      "host_id" => h.host,
+      "namespace_id" => hex(h.namespace),
+      "generation" => hex(h.incarnation),
+      "session_id" => hex(h.id),
+      "operation_id" => hex(a.operation_id),
+      "intent_sha256" => a.digest,
+      "artifact_sha256" => a.artifact,
+      "profile_id" => a.profile_id,
+      "profile_sha256" => a.profile_sha256,
+      "retained_bytes" => a.bytes,
       "claim_ms" => a.claim_ms
     }
   end
+
+  def hash(a) do
+    m = portable(a)
+
+    fields =
+      Enum.map(
+        ~w(v host_id namespace_id generation session_id operation_id intent_sha256 artifact_sha256 profile_id profile_sha256 retained_bytes claim_ms),
+        &to_string(Map.fetch!(m, &1))
+      )
+
+    hex(:crypto.hash(:sha256, ["sub-anchor-v2", 0, fields(fields)]))
+  end
+
+  def fields(values), do: Enum.map(values, fn v -> <<byte_size(v)::32, v::binary>> end)
+
+  def matches?(a, raw),
+    do:
+      valid?(a) and is_binary(raw) and byte_size(raw) in 1..245_504 and
+        hex(:crypto.hash(:sha256, raw)) == a.digest
 
   defp fixed_digest?(d), do: is_binary(d) and Regex.match?(~r/\A[0-9a-f]{64}\z/, d)
   defp hex(b), do: Base.encode16(b, case: :lower)

@@ -55,7 +55,9 @@ pub fn verified_start(frame: &Frame) -> io::Result<Start> {
     }
     let start = Start::parse(frame)?;
     let raw: Raw<'_> = serde_json::from_slice(frame.payload()).map_err(|_| invalid())?;
-    if digest(raw.spec.get().as_bytes()) != start.spec_digest.as_str() {
+    if raw.spec.get().len() > 245_504
+        || digest(raw.spec.get().as_bytes()) != start.spec_digest.as_str()
+    {
         return Err(invalid());
     }
     Ok(start)
@@ -139,6 +141,7 @@ impl Origin {
 }
 
 pub struct Workload {
+    pub lease_state: &'static str,
     pub origin: Origin,
     pub policy: OwnerPolicy,
     #[cfg(any(test, feature = "test-probes"))]
@@ -195,6 +198,7 @@ impl Workload {
         capabilities: fn() -> Value,
     ) -> io::Result<Self> {
         Ok(Self {
+            lease_state: "not_applicable",
             namespace: namespace.try_into()?,
             session: session.try_into()?,
             incarnation: incarnation.try_into()?,
@@ -278,7 +282,7 @@ impl Workload {
         frame: &Frame,
     ) -> io::Result<()> {
         self.check_attachment(attachment)?;
-        if frame.epoch != self.epoch || frame.request <= attachment.last {
+        if frame.epoch != self.epoch || attachment.last.checked_add(1) != Some(frame.request) {
             return Err(invalid());
         }
         Ok(())
@@ -610,7 +614,7 @@ impl Workload {
             .pipes
             .as_ref()
             .map_or((0, 0, true), Pipes::input_status);
-        json!({"namespace_id":self.namespace,"session_id":self.session,"incarnation":self.incarnation,"phase":phase,
+        json!({"lease":self.lease_state,"namespace_id":self.namespace,"session_id":self.session,"incarnation":self.incarnation,"phase":phase,
             "pid":self.pid,"containment_actual":self.pid.map(|_| self.scope()),"root_exit":self.status.map(exit_value),"final":self.final_result,
             "startup_operation":self.intent.as_ref().map(|(op,_)|op),"startup_failure":self.failure.map(|(code,_)|code),
             "cleanup":self.cleanup_value(self.cleanup_state()),
@@ -645,10 +649,7 @@ fn exit_value(status: ExitStatus) -> Value {
 }
 pub fn start_reply(owner: &Workload, f: &Frame) -> io::Result<Bytes> {
     match owner.failure {
-        Some((code, reason)) => packet(
-            REPLY,
-            f.request,
-            f.epoch,
+        Some((code, reason)) => f.respond(REPLY, f.epoch,
             json!({"status":"error","error":{"code":code,"stage":"start","retry":"never",
                 "detail":{"reason":reason,"launch":owner.launch_error,"outcome":outcome(owner.policy.acquisition()),
                 "operation":owner.intent.as_ref().map(|(op,_)|op)}}}),
@@ -969,8 +970,8 @@ pub fn dispatch<I, O>(
             }
             Ok(start) => return Ok(Some(start)),
         },
-        SNAPSHOT => packet(SNAPSHOT_REPLY, f.request, owner.epoch, owner.snapshot())?,
-        PING => packet(PONG, f.request, owner.epoch, f.value()?.clone())?,
+        SNAPSHOT => f.respond(SNAPSHOT_REPLY, owner.epoch, owner.snapshot())?,
+        PING => f.respond(PONG, owner.epoch, f.value()?.clone())?,
         INTERRUPT => {
             if f.value()? != &json!({"scope":"containment"}) {
                 f.reply_error("invalid_spec", "interrupt", "scope")?

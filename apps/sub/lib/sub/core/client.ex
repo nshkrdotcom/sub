@@ -6,7 +6,7 @@ defmodule Sub.Core.Client do
   alias SubCore.{Delivery, Monitors, Observation}
   import SubCore.Calls
   @max_cursor 18_446_744_073_709_551_615
-  @control_fields ~w(namespace_id session_id incarnation phase pid containment_actual root_exit final startup_operation startup_failure cleanup accepted_input written_input stdin_closed event_seq stdin_close_requested control_request stop_reason attachment_epoch attached freshness streams retained_bytes capabilities)
+  @control_fields ~w(lease namespace_id session_id incarnation phase pid containment_actual root_exit final startup_operation startup_failure cleanup accepted_input written_input stdin_closed event_seq stdin_close_requested control_request stop_reason attachment_epoch attached freshness streams retained_bytes capabilities)
   @event_tags ~w(snapshot finalized monitor_overrun)a
 
   # Only client coordination is kept here. Process phase, final result, stream

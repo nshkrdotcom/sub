@@ -79,7 +79,12 @@ defmodule SubPortConsumer do
   @doc "Exercise the public API using the assembled release's own native helper."
   def release_smoke do
     artifact = installed!()
+    before = Application.started_applications() |> Enum.map(&elem(&1, 0))
     :ok = smoke!()
+    started = Application.started_applications() |> Enum.map(&elem(&1, 0))
+    apps = Application.spec(:sub, :applications)
+    false = Enum.any?([:ssl, :public_key, :inets, :sub_ind], &(&1 in started or &1 in apps))
+    IO.inspect({apps, started -- before}, label: "Direct dependencies and started applications")
     # A durable success receipt avoids the Windows stdout/exit ordering race.
     if receipt = System.get_env("SUB_CONSUMER_SMOKE_RECEIPT") do
       File.write!(receipt, JSON.encode!(artifact), [:exclusive])
@@ -167,12 +172,12 @@ defmodule SubPortConsumer do
     ^size = manifest["size"]
     hash = Base.encode16(:crypto.hash(:sha256, File.read!(path)), case: :lower)
     ^hash = manifest["sha256"]
-    1 = manifest["protocol_major"]
+    2 = manifest["protocol_major"]
     "1.20.5" = System.version()
     "29" = :erlang.system_info(:otp_release) |> List.to_string()
 
-    {:ok, {Sub.Transport, [imports: imports]}} =
-      :beam_lib.chunks(:code.which(Sub.Transport), [:imports])
+    {:ok, {Sub.Runtime.Session, [imports: imports]}} =
+      :beam_lib.chunks(:code.which(Sub.Runtime.Session), [:imports])
 
     false = {:persistent_term, :get, 2} in imports
 

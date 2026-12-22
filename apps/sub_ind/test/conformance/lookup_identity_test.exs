@@ -40,7 +40,7 @@ defmodule SubInd.LookupIdentityTest do
                if(match?({:win32, _}, :os.type()), do: {:windows_code, 42}, else: {:code, 42})
 
       disconnect!(h)
-      assert {:ok, ^h} = Runtime.reconnect_independent(anchor)
+      assert {:ok, ^h} = SubInd.TestFixture.recover(anchor)
 
       assert %Status{
                pid: ^pid,
@@ -62,7 +62,7 @@ defmodule SubInd.LookupIdentityTest do
     opts = options(id, dir)
 
     plan = fn opts ->
-      Runtime.plan_independent(
+      SubInd.TestFixture.plan(
         ns,
         SubInd.TestFixture.path(),
         ["dialogue", marker],
@@ -75,7 +75,7 @@ defmodule SubInd.LookupIdentityTest do
     initial = Enum.sort(File.ls!(ns))
 
     assert {:error, %Error{stage: :validation}} =
-             Runtime.plan_independent(ns, "relative", [], opts, op, 15_000)
+             SubInd.TestFixture.plan(ns, "relative", [], opts, op, 15_000)
 
     assert {:error, %Error{stage: :validation}} = plan.(Keyword.put(opts, :cwd, false))
 
@@ -83,7 +83,7 @@ defmodule SubInd.LookupIdentityTest do
           [owner: self()],
           [owner_death: :detach],
           [transport: :port],
-          [timeout: 1000],
+          [timeout: 1000, deadline: 1000],
           [unknown: true],
           [session_id: fresh()]
         ] do
@@ -91,20 +91,20 @@ defmodule SubInd.LookupIdentityTest do
     end
 
     assert Enum.sort(File.ls!(ns)) == initial
-    assert {:ok, anchor, _raw} = plan.(opts)
+    assert {:ok, anchor, raw} = plan.(opts)
     h = anchor.handle
-    key = {h.namespace, id}
+    key = SubInd.Contract.Handle.key(h)
     reservation = Path.join(ns, Base.encode16(id, case: :lower))
 
     for bad <- invalid_independent_opts() do
       assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
-               Runtime.prepare_independent(anchor, bad)
+               SubInd.prepare(SubInd.TestFixture.client(), anchor, raw, bad)
 
       assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
-               Runtime.connect_independent(anchor, bad)
+               SubInd.connect(SubInd.TestFixture.client(), anchor, bad)
 
       assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
-               Runtime.reconnect_independent(anchor, bad)
+               SubInd.reconnect(SubInd.TestFixture.client(), anchor, bad)
     end
 
     refute File.exists?(reservation)
@@ -122,7 +122,7 @@ defmodule SubInd.LookupIdentityTest do
     opts = Keyword.put(options(id, dir), :containment, scope)
 
     assert {:ok, anchor, raw} =
-             Runtime.plan_independent(
+             SubInd.TestFixture.plan(
                ns,
                SubInd.TestFixture.path(),
                ["dialogue", marker],
@@ -132,14 +132,17 @@ defmodule SubInd.LookupIdentityTest do
              )
 
     h = anchor.handle
-    key = {h.namespace, id}
+    key = SubInd.Contract.Handle.key(h)
     reservation = Path.join(ns, Base.encode16(id, case: :lower))
     invalid = invalid_independent_opts()
 
     refute File.exists?(reservation)
     assert Registry.lookup(@registry, key) == []
-    assert {:ok, ^anchor} = Runtime.prepare_independent(anchor, timeout: 10_000)
-    assert {:ok, ^h} = Runtime.connect_independent(anchor, timeout: 10_000)
+
+    assert {:ok, ^anchor} =
+             SubInd.prepare(SubInd.TestFixture.client(), anchor, raw, timeout: 10_000)
+
+    assert {:ok, ^h} = SubInd.TestFixture.connect(anchor)
 
     try do
       for bad <- invalid do
@@ -161,11 +164,11 @@ defmodule SubInd.LookupIdentityTest do
 
       for bad <- invalid do
         assert {:error, %Error{code: :invalid_spec, stage: :validation}} =
-                 Runtime.reconnect_independent(anchor, bad)
+                 SubInd.reconnect(SubInd.TestFixture.client(), anchor, bad)
       end
 
       assert Registry.lookup(@registry, key) == []
-      assert {:ok, ^h} = Runtime.reconnect_independent(anchor, timeout: 10_000)
+      assert {:ok, ^h} = SubInd.TestFixture.recover(anchor)
 
       assert %Status{phase: :running, pid: ^pid, attachment_epoch: 2, containment_actual: ^scope} =
                status(h)
@@ -211,7 +214,7 @@ defmodule SubInd.LookupIdentityTest do
     marker = Path.join(dir, "root")
 
     assert {:ok, anchor, raw} =
-             Runtime.plan_independent(
+             SubInd.TestFixture.plan(
                ns,
                SubInd.TestFixture.path(),
                ["dialogue", marker],
@@ -220,8 +223,10 @@ defmodule SubInd.LookupIdentityTest do
                15_000
              )
 
-    assert {:ok, ^anchor} = Runtime.prepare_independent(anchor, timeout: 10_000)
-    assert {:ok, h} = Runtime.connect_independent(anchor)
+    assert {:ok, ^anchor} =
+             SubInd.prepare(SubInd.TestFixture.client(), anchor, raw, timeout: 10_000)
+
+    assert {:ok, h} = SubInd.TestFixture.connect(anchor)
     assert {:ok, %Status{phase: :running}} = Runtime.start_independent(h, raw)
     {h, marker, anchor}
   end
@@ -254,7 +259,7 @@ defmodule SubInd.LookupIdentityTest do
   end
 
   defp disconnect!(h) do
-    key = {h.namespace, h.id}
+    key = SubInd.Contract.Handle.key(h)
     [{actor, _}] = Registry.lookup(@registry, key)
     ref = Process.monitor(actor)
     assert :ok = Runtime.disconnect_independent(h)

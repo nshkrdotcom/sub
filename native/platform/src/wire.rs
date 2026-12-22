@@ -1,4 +1,4 @@
-//! Inner SP1 frame validation. The outer packet codec owns the length prefix.
+//! Inner SP2 frame validation. The outer packet codec owns the length prefix.
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
@@ -58,10 +58,13 @@ impl Frame {
         self.kind
     }
     pub fn decode(packet: Bytes) -> io::Result<Self> {
-        if !(24..=crate::MAX_PACKET).contains(&packet.len())
-            || packet[0] != 1
+        if !(72..=crate::MAX_PACKET).contains(&packet.len())
+            || packet[0] != 2
             || !matches!(packet[1], 1..=6 | 0x10..=0x1a | 0x20..=0x26 | 0x30..=0x33)
-            || packet[2..4] != [0; 2]
+            || packet[2..4] != [0, 1]
+            || packet[24..40] == [0; 16]
+            || packet[40..48] == [0; 8]
+            || packet[56..72] == [0; 16]
             || packet[20..24] != [0; 4]
         {
             return Err(invalid());
@@ -72,7 +75,7 @@ impl Frame {
         if (kind == EVENT) != (request == 0) {
             return Err(invalid());
         }
-        let p = &packet[24..];
+        let p = &packet[72..];
         let fits = |offset: usize, n: u64| {
             u64::from_be_bytes(p[offset..offset + 8].try_into().unwrap())
                 .checked_add(n)
@@ -114,7 +117,7 @@ impl Frame {
         })
     }
     pub fn payload(&self) -> &[u8] {
-        &self.packet[24..]
+        &self.packet[72..]
     }
     pub fn value(&self) -> io::Result<&Value> {
         self.value.as_ref().ok_or_else(invalid)
@@ -125,14 +128,39 @@ impl Frame {
 
     /// Construct and validate an outgoing packet using the same contract.
     pub fn encode(kind: u8, request: u64, epoch: u64, payload: &[u8]) -> io::Result<Bytes> {
-        if payload.len() > crate::MAX_PACKET - 24 {
+        let mut ctx = [0; 48];
+        getrandom::getrandom(&mut ctx).map_err(|_| invalid())?;
+        ctx[24..32].fill(0);
+        Self::encode_context(kind, request, epoch, payload, &ctx)
+    }
+    pub fn context(&self) -> &[u8; 48] {
+        self.packet[24..72].try_into().unwrap()
+    }
+    pub fn respond(&self, kind: u8, epoch: u64, value: Value) -> io::Result<Bytes> {
+        Self::encode_context(
+            kind,
+            self.request,
+            epoch,
+            &serde_json::to_vec(&value)?,
+            self.context(),
+        )
+    }
+    pub fn encode_context(
+        kind: u8,
+        request: u64,
+        epoch: u64,
+        payload: &[u8],
+        context: &[u8; 48],
+    ) -> io::Result<Bytes> {
+        if payload.len() > crate::MAX_PACKET - 72 {
             return Err(invalid());
         }
-        let mut b = BytesMut::with_capacity(24 + payload.len());
-        b.extend_from_slice(&[1, kind, 0, 0]);
+        let mut b = BytesMut::with_capacity(72 + payload.len());
+        b.extend_from_slice(&[2, kind, 0, 1]);
         b.put_u64(request);
         b.put_u64(epoch);
         b.put_u32(0);
+        b.extend_from_slice(context);
         b.extend_from_slice(payload);
         Ok(Self::decode(b.freeze())?.into_packet())
     }
@@ -141,7 +169,7 @@ impl Frame {
             "code":code,"stage":stage,"retry":"never","detail":{"reason":detail}
         }}))
         .map_err(|_| invalid())?;
-        Self::encode(REPLY, self.request, self.epoch, &payload)
+        Self::encode_context(REPLY, self.request, self.epoch, &payload, self.context())
     }
 }
 
@@ -181,11 +209,11 @@ pub fn fixed_hex(s: &str, bytes: usize) -> bool {
         && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-struct Bounded(usize);
+struct Bounded(usize, usize);
 impl<'de> DeserializeSeed<'de> for Bounded {
     type Value = Value;
     fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        if self.0 > 16 {
+        if self.0 > self.1 {
             return Err(de::Error::custom("depth"));
         }
         d.deserialize_any(self)
@@ -215,11 +243,11 @@ impl<'de> Visitor<'de> for Bounded {
         Ok(Value::Null)
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
-        if self.0 >= 16 {
+        if self.0 >= self.1 {
             return Err(de::Error::custom("depth"));
         }
         let mut v = Vec::new();
-        while let Some(x) = a.next_element_seed(Bounded(self.0 + 1))? {
+        while let Some(x) = a.next_element_seed(Bounded(self.0 + 1, self.1))? {
             if v.len() >= 4096 {
                 return Err(de::Error::custom("array limit"));
             }
@@ -228,7 +256,7 @@ impl<'de> Visitor<'de> for Bounded {
         Ok(v.into())
     }
     fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
-        if self.0 >= 16 {
+        if self.0 >= self.1 {
             return Err(de::Error::custom("depth"));
         }
         let mut v = Map::new();
@@ -236,17 +264,22 @@ impl<'de> Visitor<'de> for Bounded {
             if v.len() >= 128 || v.contains_key(&k) {
                 return Err(de::Error::custom("duplicate or excessive keys"));
             }
-            v.insert(k, a.next_value_seed(Bounded(self.0 + 1))?);
+            v.insert(k, a.next_value_seed(Bounded(self.0 + 1, self.1))?);
         }
         Ok(v.into())
     }
 }
 pub fn parse_json(b: &[u8]) -> io::Result<Value> {
-    if b.len() > MAX_CONTROL {
+    parse_control(b, MAX_CONTROL, 16)
+}
+pub fn parse_control(b: &[u8], limit: usize, depth: usize) -> io::Result<Value> {
+    if b.len() > limit {
         return Err(invalid());
     }
     let mut d = serde_json::Deserializer::from_slice(b);
-    let v = Bounded(0).deserialize(&mut d).map_err(|_| invalid())?;
+    let v = Bounded(0, depth)
+        .deserialize(&mut d)
+        .map_err(|_| invalid())?;
     d.end().map_err(|_| invalid())?;
     Ok(v)
 }

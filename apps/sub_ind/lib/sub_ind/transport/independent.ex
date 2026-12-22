@@ -7,13 +7,14 @@ defmodule SubInd.Transport.Independent do
   alias SubCore.NativeCommand
   alias SubCore.Wire
 
-  def generation(path, <<_::128>> = namespace) do
+  def generation(path, <<_::128>> = namespace, at \\ now() + 30_000) do
     ns = hex(namespace)
 
     with {:ok, %{path: exe, sha256: digest, binding: %{path: ^path}}} <-
            Artifacts.for_namespace(namespace, :current),
+         {:ok, left} <- remaining(at),
          {:ok, raw} <-
-           NativeCommand.run(exe, ["independent-generation", path, ns], 30_000, max_bytes: 1024),
+           NativeCommand.run(exe, ["independent-generation", path, ns], left, max_bytes: 1024),
          {:ok, receipt} <- JSON.decode(raw) do
       case receipt do
         %{"schema" => 1, "namespace" => ^ns, "artifact" => ^digest, "incarnation" => inc}
@@ -46,16 +47,20 @@ defmodule SubInd.Transport.Independent do
   end
 
   # Explicit private lifecycle operation; no implicit rotation on quota.
-  def retire(path, <<_::128>> = incarnation) when is_binary(path) do
+  def retire(path, <<_::128>> = incarnation, audit, operation, at) when is_binary(path) do
     inc = hex(incarnation)
+    op = hex(operation)
 
     with true <- Path.type(path) == :absolute,
          ns = Path.basename(path),
          {:ok, <<_::128>> = namespace} <- Base.decode16(ns, case: :lower),
          {:ok, %{path: exe, sha256: digest, binding: %{path: ^path}}} <-
            Artifacts.for_namespace(namespace),
+         {:ok, left} <- remaining(at),
          {:ok, raw} <-
-           NativeCommand.run(exe, ["independent-retire", path, ns, inc], 30_000, max_bytes: 1024),
+           NativeCommand.run(exe, ["independent-retire", path, ns, inc, audit, op], left,
+             max_bytes: 1024
+           ),
          {:ok, receipt} <- JSON.decode(raw) do
       case receipt do
         %{
@@ -63,9 +68,10 @@ defmodule SubInd.Transport.Independent do
           "namespace" => ^ns,
           "artifact" => ^digest,
           "retired" => ^inc,
+          "operation_id" => ^op,
           "incarnation" => current
         }
-        when map_size(receipt) == 5 ->
+        when map_size(receipt) == 6 ->
           with {:ok, <<next::128>> = generation} <- Base.decode16(current, case: :lower),
                <<previous::128>> <- incarnation,
                true <- next == previous + 1 do
@@ -105,13 +111,13 @@ defmodule SubInd.Transport.Independent do
     _ -> {:error, Error.new(:outcome_unknown, :bootstrap, :reconcile)}
   end
 
-  def retire(_, _), do: {:error, Error.new(:invalid_spec, :validation)}
+  def retire(_, _, _, _, _), do: {:error, Error.new(:invalid_spec, :validation)}
 
   defp bound_artifact(anchor, access) do
     with {:ok, %{path: path, sha256: digest, binding: binding}} <-
            Artifacts.for_namespace(anchor.handle.namespace, access) do
-      if digest == anchor.artifact and binding.path == anchor.path do
-        {:ok, path}
+      if digest == anchor.artifact do
+        {:ok, path, binding.path}
       else
         {:error,
          Error.new(:build_mismatch, :recover, :never, %{
@@ -128,21 +134,26 @@ defmodule SubInd.Transport.Independent do
     deadline = now() + timeout
 
     with true <- RecoveryAnchor.valid?(anchor),
-         {:ok, path} <- bound_artifact(anchor, :current),
+         {:ok, path, dir} <- bound_artifact(anchor, :current),
          [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"],
          {:ok, record} <-
            command(
              path,
              [
                "independent-prepare",
-               anchor.path,
+               dir,
                ns,
                sid,
                inc,
                hex(anchor.operation_id),
                anchor.digest,
                Integer.to_string(anchor.bytes),
-               Integer.to_string(anchor.claim_ms)
+               Integer.to_string(anchor.claim_ms),
+               anchor.handle.host,
+               anchor.profile_id,
+               anchor.profile_sha256,
+               "local",
+               to_string(anchor.lease_ms || :retain)
              ],
              anchor,
              deadline,
@@ -162,16 +173,17 @@ defmodule SubInd.Transport.Independent do
     end
   end
 
-  def connect(anchor, takeover, timeout, controller) do
+  def connect(anchor, claim, timeout, controller) do
     deadline = now() + timeout
 
     with true <- RecoveryAnchor.valid?(anchor),
-         {:ok, path} <- bound_artifact(anchor, if(takeover, do: :recover, else: :current)),
+         {:ok, path, dir} <-
+           bound_artifact(anchor, if(claim.mode != "connect", do: :recover, else: :current)),
          [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"],
-         {:ok, conn, key} <- open(path, anchor, [anchor.path, ns, sid, inc], deadline, controller) do
+         {:ok, conn, key} <- open(path, anchor, [dir, ns, sid, inc], deadline, controller) do
       # Key and proof exist only in this handshake stack, not in the connection
       # returned to Effects or the GenServer state/registry/telemetry.
-      result = authenticate(conn, anchor, key, takeover, deadline)
+      result = authenticate(conn, anchor, key, claim, deadline)
 
       case result do
         {:ok, _, _} ->
@@ -256,8 +268,8 @@ defmodule SubInd.Transport.Independent do
   defp refusal_reason("build_mismatch"), do: {:build_mismatch, :never}
   defp refusal_reason(_), do: nil
 
-  defp credential(anchor, record) do
-    path = Path.join([anchor.path, hex(anchor.handle.id), "credential"])
+  defp credential(anchor, record, dir) do
+    path = Path.join([dir, hex(anchor.handle.id), "credential"])
 
     # Native resolve has already verified the namespace, directory, private
     # credential file, and its digest. Recheck bounded regular size and digest.
@@ -295,7 +307,7 @@ defmodule SubInd.Transport.Independent do
         with {:ok, raw} when byte_size(raw) <= 8192 <- Transport.receive_frame(conn, deadline),
              {:ok, report} <- JSON.decode(raw),
              {:ok, record} <- decode_receipt(report, [], anchor),
-             {:ok, key} <- credential(anchor, record) do
+             {:ok, key} <- credential(anchor, record, hd(ids)) do
           {:ok, conn, key}
         else
           result ->
@@ -310,14 +322,14 @@ defmodule SubInd.Transport.Independent do
     else
       with {:ok, record} <-
              command(path, ["independent-resolve" | ids], anchor, deadline, controller),
-           {:ok, key} <- credential(anchor, record),
+           {:ok, key} <- credential(anchor, record, hd(ids)),
            {:ok, left} <- remaining(deadline),
            {:ok, conn} <- Transport.open_socket(record["endpoint"], left, controller),
            do: {:ok, conn, key}
     end
   end
 
-  defp authenticate(conn, anchor, key, takeover, deadline) do
+  defp authenticate(conn, anchor, key, claim, deadline) do
     [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"]
     nonce = hex(:crypto.strong_rand_bytes(32))
 
@@ -328,33 +340,38 @@ defmodule SubInd.Transport.Independent do
       artifact: anchor.artifact,
       minor: 0,
       client_nonce: nonce,
-      takeover: takeover
+      mode: claim.mode,
+      expected_epoch: claim.expected_epoch,
+      attach_id: claim.attach_id
     }
 
-    with :ok <- send_auth(conn, :hello, 1, hello, deadline),
-         {:ok, %{kind: :challenge, request: 1, epoch: 0, payload: challenge}} <-
+    with {:ok, first} <- send_auth(conn, :hello, 1, hello, deadline, claim),
+         {:ok, %{kind: :challenge, request: 1, epoch: 0, context: ^first, payload: challenge}} <-
            recv(conn, deadline),
          %{"server_nonce" => sn, "proof" => proof} <- challenge,
          true <- digest_text?(sn) and digest_text?(proof),
          transcript =
            IO.iodata_to_binary([
-             "sub-local-sp1.0/attach",
-             <<0>>,
-             ns,
-             sid,
-             inc,
-             anchor.artifact,
-             hex(anchor.operation_id),
-             anchor.digest,
-             nonce,
-             sn,
-             if(takeover, do: <<1>>, else: <<0>>)
+             "sub-local-sp2/attach",
+             0,
+             RecoveryAnchor.fields([
+               nonce,
+               sn,
+               RecoveryAnchor.hash(anchor),
+               claim.mode,
+               claim.expected_epoch || "",
+               claim.attach_id || ""
+             ])
            ]),
          true <- :crypto.hash_equals(proof, mac(key, transcript, "server")),
-         :ok <- send_auth(conn, :auth, 2, %{proof: mac(key, transcript, "client")}, deadline),
-         {:ok, %{kind: :attached, request: 2, epoch: epoch, payload: attached}} <-
+         {:ok, second} <-
+           send_auth(conn, :auth, 2, %{proof: mac(key, transcript, "client")}, deadline, claim),
+         {:ok, %{kind: :attached, request: 2, epoch: epoch, context: ^second, payload: attached}} <-
            recv(conn, deadline),
-         true <- epoch > 0 and attached["attachment_epoch"] == Integer.to_string(epoch),
+         true <-
+           attached["attach_id"] == claim.attach_id and
+             epoch == 1 + String.to_integer(claim.expected_epoch || "0") and
+             attached["attachment_epoch"] == Integer.to_string(epoch),
          %{"namespace_id" => ^ns, "session_id" => ^sid, "incarnation" => ^inc} = snapshot <-
            attached["state_summary"] do
       {:ok, snapshot, %{conn | request: 2, epoch: epoch}}
@@ -366,9 +383,12 @@ defmodule SubInd.Transport.Independent do
     _ -> {:error, Error.new(:protocol_mismatch, :attach, :reconcile)}
   end
 
-  defp send_auth(conn, kind, req, payload, deadline) do
-    with {:ok, frame} <- Wire.encode(kind, req, 0, payload),
-         do: Transport.send_frame(conn, frame, deadline)
+  defp send_auth(conn, kind, req, payload, deadline, claim) do
+    ctx = SubCore.NativeCommand.context(claim[:trace])
+
+    with {:ok, frame} <- Wire.encode(kind, req, 0, payload, ctx),
+         :ok <- Transport.send_frame(conn, frame, deadline),
+         do: {:ok, ctx}
   end
 
   defp recv(conn, deadline) do

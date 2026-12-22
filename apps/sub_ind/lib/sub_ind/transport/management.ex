@@ -5,11 +5,12 @@ defmodule SubInd.Transport.Management do
 
   # Same byte ceiling as bootstrap/management.rs, including the response envelope.
   @list_bytes 1024 + 256 * (256 + 1)
-  def manage(<<_::128>> = namespace, action) do
-    deadline = System.monotonic_time(:millisecond) + 30_000
-
+  def manage(host, <<_::128>> = namespace, action, deadline) do
     with {:ok, %{path: exe, sha256: digest, binding: binding}} <-
-           Artifacts.for_namespace(namespace),
+           Artifacts.for_namespace(
+             namespace,
+             if(match?({:reclaim, _, _, _, _}, action), do: :current, else: :recover)
+           ),
          {:ok, args} <- arguments(action, binding),
          ns = hex(namespace),
          left when left > 0 <- deadline - System.monotonic_time(:millisecond),
@@ -19,14 +20,17 @@ defmodule SubInd.Transport.Management do
            ),
          {:ok, %{"namespace" => ^ns, "schema" => 1, "artifact" => ^digest, "body" => body}} <-
            JSON.decode(raw) do
-      decode(action, body)
+      with {:ok, result} <- decode(action, body),
+           {:ok, value} <- project(action, result, exe, binding, host, ns, digest, deadline) do
+        validate(action, Map.merge(value, %{"host_id" => host, "namespace_id" => ns}))
+      end
     else
       {:error, %Error{}} = error -> error
       _ -> failure(action)
     end
   end
 
-  def manage(_, _), do: invalid()
+  def manage(_, _, _, _), do: invalid()
 
   defp arguments(action, _) when action in [:list, :admission],
     do: {:ok, [Atom.to_string(action)]}
@@ -45,54 +49,72 @@ defmodule SubInd.Transport.Management do
 
   defp arguments(_, _), do: invalid()
 
-  defp decode(action, %{
-         "ok" =>
-           %{
-             "generation" => generation,
-             "rows" => rows,
-             "count" => count,
-             "capacity" => %{"records" => total},
-             "deleting" => deleting
-           } = result
-       }) do
-    with true <- is_list(rows) and length(rows) == count and count in 0..256,
-         true <- total in 0..256 and deleting in 0..total,
-         true <- valid_id?(generation) and Enum.all?(rows, &valid_row?/1),
-         true <- Enum.uniq_by(rows, & &1["session"]) == rows do
-      case action do
-        :list when count + deleting == total ->
-          {:ok, result}
+  defp project(
+         {:inspect, id} = action,
+         %{"generation" => gen, "rows" => rows} = inv,
+         exe,
+         binding,
+         host,
+         ns,
+         digest,
+         deadline
+       ) do
+    sid = hex(id)
+    base = %{"generation" => gen, "session_id" => sid, "record" => List.first(rows)}
 
-        :admission when count == 0 ->
-          {:ok, result}
+    case {inventory?(inv), rows} do
+      {true, []} ->
+        {:ok, Map.merge(base, %{"anchor" => nil, "attachment_epoch" => nil, "attach_id" => nil})}
 
-        {:inspect, id} when count == 1 ->
-          if hd(rows)["session"] == hex(id), do: {:ok, result}, else: failure(action)
+      {true, [%{"locked" => true, "session" => ^sid, "incarnation" => inc}]} ->
+        with left when left > 0 <- deadline - System.monotonic_time(:millisecond),
+             {:ok, raw} <-
+               SubCore.NativeCommand.run(exe, ["independent-claim", binding.path, ns, sid], left,
+                 max_bytes: 8192
+               ),
+             {:ok,
+              %{
+                "anchor" =>
+                  %{
+                    "ids" => [^ns, ^sid, ^inc],
+                    "host" => ^host,
+                    "artifact" => ^digest,
+                    "principal" => "local",
+                    "profile_id" => "local-explicit"
+                  } = a
+              } = proof} <- JSON.decode(raw),
+             true <- a["profile_sha256"] == a["digest"] do
+          portable = %{
+            "v" => 2,
+            "host_id" => host,
+            "namespace_id" => ns,
+            "generation" => inc,
+            "session_id" => sid,
+            "operation_id" => a["operation"],
+            "intent_sha256" => a["digest"],
+            "artifact_sha256" => digest,
+            "profile_id" => a["profile_id"],
+            "profile_sha256" => a["profile_sha256"],
+            "retained_bytes" => a["bytes"],
+            "claim_ms" => a["claim_ms"]
+          }
 
-        _ ->
-          failure(action)
-      end
-    else
-      _ -> failure(action)
+          {:ok, Map.merge(base, Map.put(proof, "anchor", portable))}
+        else
+          _ -> failure(action)
+        end
+
+      _ ->
+        failure(action)
     end
   end
 
-  defp decode({:resume, inc} = action, %{"ok" => %{"generation" => gen}}) do
-    if gen == hex(inc), do: {:ok, inc}, else: failure(action)
-  end
+  defp project({:resume, _}, value, _, _, _, _, _, _),
+    do: {:ok, Map.put(value, "disposition", "resumed")}
 
-  defp decode({:reclaim, _, _, _, _}, %{
-         "ok" =>
-           %{
-             "disposition" => d,
-             "resident_held" => held,
-             "record_held" => true,
-             "observed_at" => time
-           } = r
-       })
-       when d in ["settled", "never_started"] and is_boolean(held) and is_integer(time),
-       do: {:ok, r}
+  defp project(_, value, _, _, _, _, _, _), do: {:ok, value}
 
+  defp decode(_, %{"ok" => v}) when is_map(v), do: {:ok, v}
   defp decode(_, %{"error" => "busy"}), do: {:error, Error.new(:namespace_busy, :recover, :safe)}
   defp decode(_, %{"error" => "conflict"}), do: {:error, Error.new(:capacity_conflict, :recover)}
 
@@ -101,23 +123,119 @@ defmodule SubInd.Transport.Management do
 
   defp decode(action, _), do: failure(action)
 
-  defp valid_row?(
-         %{
-           "session" => id,
-           "incarnation" => inc,
-           "scope" => scope,
-           "phase" => phase,
-           "locked" => locked,
-           "bytes" => bytes
-         } = row
-       ),
-       do:
-         map_size(row) == 6 and valid_id?(id) and valid_id?(inc) and
-           scope in ~w(root group strong) and
-           phase in ~w(reserved prepared sealed never_started settled) and is_boolean(locked) and
-           bytes in 0..67_108_864
+  # Local CLI and SA1 have different envelopes but the same evidence.
+  def validate(action, b) do
+    ok =
+      case action do
+        k when k in [:list, :admission] ->
+          map_size(b) == 10 and inventory?(b) and
+            if(k == :list, do: census?(b), else: b["count"] == 0)
 
-  defp valid_row?(_), do: false
+        {:inspect, id} ->
+          map_size(b) == 8 and valid_id?(b["generation"]) and b["session_id"] == hex(id) and
+            inspection?(b)
+
+        {:reclaim, sid, gen, op, _} ->
+          map_size(b) == 9 and b["session_id"] == hex(sid) and b["generation"] == hex(gen) and
+            b["operation_id"] == hex(op) and
+            b["disposition"] in ["settled", "never_started"] and is_boolean(b["resident_held"]) and
+            b["record_held"] == true and decimal?(b["observed_at"], 0)
+
+        {:resume, gen} ->
+          map_size(b) == 4 and b["generation"] == hex(gen) and b["disposition"] == "resumed"
+      end
+
+    if ok, do: {:ok, b}, else: failure(action)
+  rescue
+    _ -> failure(action)
+  end
+
+  defp inspection?(%{
+         "anchor" => nil,
+         "record" => nil,
+         "attachment_epoch" => nil,
+         "attach_id" => nil
+       }),
+       do: true
+
+  defp inspection?(
+         %{"anchor" => a, "record" => row, "attachment_epoch" => epoch, "attach_id" => claim} = b
+       ) do
+    valid_row?(row) and row["locked"] and row["session"] == b["session_id"] and
+      map_size(a) == 12 and a["v"] == 2 and valid_id?(a["operation_id"]) and
+      a["operation_id"] != String.duplicate("0", 32) and
+      Enum.all?(~w(host_id namespace_id session_id), &(a[&1] == b[&1])) and
+      a["generation"] == row["incarnation"] and a["retained_bytes"] == row["bytes"] and
+      a["claim_ms"] in 100..30000 and byte_size(a["profile_id"]) in 1..256 and
+      Enum.all?(
+        ~w(intent_sha256 artifact_sha256 profile_sha256),
+        &Regex.match?(~r/\A[0-9a-f]{64}\z/, a[&1])
+      ) and
+      ((is_nil(epoch) and is_nil(claim)) or
+         (decimal?(epoch, 1) and valid_id?(claim) and claim != String.duplicate("0", 32)))
+  end
+
+  defp inspection?(_), do: false
+
+  defp decimal?(v, min) do
+    is_binary(v) and byte_size(v) in 1..20 and
+      String.to_integer(v) in min..18_446_744_073_709_551_615 and
+      Integer.to_string(String.to_integer(v)) == v
+  end
+
+  @phases ~w(reserved prepared sealed never_started settled)
+  defp inventory?(b) do
+    c = b["capacity"]
+    rows = b["rows"]
+
+    valid_id?(b["generation"]) and Enum.all?(~w(pending retiring maintenance), &is_boolean(b[&1])) and
+      b["count"] in 0..256 and length(rows) == b["count"] and Enum.all?(rows, &valid_row?/1) and
+      Enum.uniq_by(rows, & &1["session"]) == rows and
+      map_size(c) == 12 and
+      Enum.all?(
+        @phases ++ ~w(records locked unlocked_debt reclaimable_prepared tombstones),
+        &(c[&1] in 0..256)
+      ) and
+      c["resident"] in 0..32 and c["bytes"] in 0..2_147_483_648 and b["deleting"] in 0..256 and
+      c["locked"] + c["unlocked_debt"] == c["resident"] and
+      c["reclaimable_prepared"] <= c["unlocked_debt"] and
+      c["resident"] + c["tombstones"] + b["deleting"] == c["records"] and
+      Enum.sum(Enum.map(@phases, &c[&1])) + b["deleting"] == c["records"]
+  end
+
+  defp census?(b) do
+    rows = b["rows"]
+    c = b["capacity"]
+
+    charged =
+      Enum.filter(rows, &(&1["locked"] or &1["phase"] not in ["never_started", "settled"]))
+
+    b["count"] + b["deleting"] == c["records"] and c["locked"] == Enum.count(rows, & &1["locked"]) and
+      length(charged) == c["resident"] and
+      Enum.sum(Enum.map(charged, & &1["bytes"])) == c["bytes"] and
+      c["reclaimable_prepared"] ==
+        Enum.count(rows, &(&1["phase"] == "prepared" and not &1["locked"])) and
+      Enum.all?(@phases, fn p -> c[p] == Enum.count(rows, &(&1["phase"] == p)) end)
+  end
+
+  def valid_row?(
+        %{
+          "session" => id,
+          "incarnation" => inc,
+          "scope" => scope,
+          "phase" => phase,
+          "locked" => locked,
+          "bytes" => bytes
+        } = row
+      ),
+      do:
+        map_size(row) == 6 and valid_id?(id) and id != String.duplicate("0", 32) and
+          valid_id?(inc) and
+          scope in ~w(root group strong) and
+          phase in ~w(reserved prepared sealed never_started settled) and is_boolean(locked) and
+          bytes in 0..67_108_864
+
+  def valid_row?(_), do: false
   defp valid_id?(id), do: is_binary(id) and Regex.match?(~r/\A[0-9a-f]{32}\z/, id)
   defp hex(id), do: Base.encode16(id, case: :lower)
   defp invalid, do: {:error, Error.new(:invalid_spec, :validation)}

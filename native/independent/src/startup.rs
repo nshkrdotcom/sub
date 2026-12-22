@@ -5,13 +5,13 @@ pub use crate::windows::vm_identity;
 use crate::{
     bootstrap::{NEGATIVE_TTL, Reservation, SealOutcome},
     spec::{Route, Spec, Start, Stdout},
-    streaming::{Pipes, packet},
+    streaming::Pipes,
     wire::*,
     workload::*,
 };
 use bytes::Bytes;
 use futures_util::{
-    Sink, Stream,
+    Sink, SinkExt, Stream,
     future::{Either, select},
 };
 use serde_json::{Value, json};
@@ -39,7 +39,7 @@ enum Settlement {
 
 pub fn capabilities() -> Value {
     json!({"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
-        "protocol":[1,0],"transport":if cfg!(windows) {"local_pipe"} else {"local_socket"},"supported":true,
+        "protocol":[2,0],"transport":if cfg!(windows) {"local_pipe"} else {"local_socket"},"supported":true,
         "vm_death_watch":false,
         "containment_available":scopes(),
         "pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,
@@ -60,7 +60,7 @@ fn supported(spec: &Spec) -> bool {
         })
 }
 
-fn independent_policy(spec: &Spec) -> bool {
+pub fn independent_policy(spec: &Spec) -> bool {
     spec.deadline_ms.is_none_or(|ms| ms <= 86_400_000)
         && spec.retention_ms <= 60_000
         && spec.required_capabilities.is_empty()
@@ -74,6 +74,10 @@ fn independent_policy(spec: &Spec) -> bool {
 
 struct Owner {
     work: Workload,
+    claim_id: Option<String>,
+    lease_at: Option<Instant>,
+    lease_expired: bool,
+    renewal: Option<(u64, Value)>,
     #[cfg(test)]
     fenced_flush: Option<Duration>,
     settlement: Option<(Settlement, Instant)>,
@@ -95,6 +99,10 @@ impl Owner {
     fn new(ids: [String; 3]) -> io::Result<Self> {
         Ok(Self {
             work: Workload::new(ids, capabilities)?,
+            claim_id: None,
+            lease_at: None,
+            lease_expired: false,
+            renewal: None,
             settlement: None,
             reservation: None,
             #[cfg(test)]
@@ -195,6 +203,13 @@ impl Owner {
             anchor.operation == start.op_id.as_str()
                 && anchor.digest == start.spec_digest.as_str()
                 && anchor.bytes == start.spec.output_bytes
+                && start.spec.lease_ms == anchor.lease_ms
+                && start.spec.detach_policy.as_deref()
+                    == Some(if anchor.lease_ms.is_some() {
+                        "terminate_on_lease_expiry"
+                    } else {
+                        "retain"
+                    })
                 && independent_policy(&start.spec)
                 && supported(&start.spec)
         })
@@ -219,8 +234,66 @@ impl Owner {
             }
             self.acquisition_at = Some(Instant::now() + ACQUISITION_LIMIT);
         }
-        Ok(self.work.register(start))
+        let ttl = start.spec.lease_ms;
+        let registered = self.work.register(start);
+        if registered {
+            if ttl.is_some() {
+                self.work.lease_state = "active";
+            }
+            self.lease_at = ttl.map(|ms| Instant::now() + Duration::from_millis(ms));
+        }
+        Ok(registered)
     }
+    fn expire_lease(&mut self, now: Instant) {
+        if self.lease_at.is_some_and(|t| t <= now) {
+            self.lease_at = None;
+            self.lease_expired = true;
+            self.work.lease_state = "expired";
+            if self.final_result.is_none() {
+                self.stop(Termination::OwnerDown);
+            }
+        }
+    }
+
+    fn renew(&mut self, f: &Frame, now: Instant) -> io::Result<Bytes> {
+        let rejected = || f.reply_error("stale_attachment", "renew", "lease_or_sequence");
+        let Some(ms) = self.reservation.as_ref().and_then(|r| r.anchor().lease_ms) else {
+            return rejected();
+        };
+        if self.lease_at.is_none()
+            || self.final_result.is_some()
+            || self.cleanup.is_some()
+            || self.grace.is_some()
+        {
+            return rejected();
+        }
+        let v = f.value()?;
+        let Some(seq) = v["renewal_seq"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            return rejected();
+        };
+        if seq == u64::MAX
+            || v != &json!({"renew":true,"renewal_seq":seq.to_string(),"session_id":self.session.as_str()})
+        {
+            return rejected();
+        }
+        if let Some((last, value)) = &self.renewal
+            && *last == seq
+        {
+            return f.respond(PONG, self.epoch, value.clone());
+        }
+        if self.renewal.as_ref().map_or(0, |r| r.0).checked_add(1) != Some(seq) {
+            return rejected();
+        }
+        let result =
+            json!({"renewal_seq":seq.to_string(),"lease_state":"active","remaining_ms":ms});
+        self.lease_at = Some(now + Duration::from_millis(ms));
+        self.renewal = Some((seq, result.clone()));
+        f.respond(PONG, self.epoch, result)
+    }
+
     async fn acquire(&mut self) -> io::Result<()> {
         self.acquire_with(Pipes::prepare).await
     }
@@ -247,6 +320,23 @@ fn dispatch<I, O>(
     attachment: &mut Attachment<I, O>,
     f: &Frame,
 ) -> Result<Option<()>, DriveError> {
+    let now = Instant::now();
+    owner.expire_lease(now);
+    let renew = f.kind == PING && f.value()?.get("renew").is_some();
+    if renew
+        || (owner.lease_expired && matches!(f.kind, WRITE | START | INTERRUPT | CLOSE_STDIN))
+        || (f.kind == START && owner.epoch > 1 && owner.reservation.is_some())
+    {
+        owner.check_order(attachment, f).map_err(DriveError::Peer)?;
+        attachment.last = f.request;
+        let reply = if renew {
+            owner.renew(f, now)?
+        } else {
+            f.reply_error("stale_attachment", "request", "authority_expired")?
+        };
+        attachment.tx.push(reply, None)?;
+        return Ok(None);
+    }
     let unstarted = owner.root.is_none() && owner.failure.is_none();
     if let Some(start) = crate::workload::dispatch(&mut owner.work, attachment, f)? {
         let response = if !owner.admits(&start) {
@@ -258,9 +348,8 @@ fn dispatch<I, O>(
         } else {
             // No seal, no accepted operation, no workload effect.
             // A matching retry is allowed only under the same claim.
-            packet(
+            f.respond(
                 REPLY,
-                f.request,
                 owner.epoch,
                 json!({"status":"error","error":{"code":"busy","stage":"start",
                             "retry":"safe","detail":{"reason":"admission_busy_unaccepted"}}}),
@@ -309,7 +398,10 @@ where
     let claim = owner.claim_at();
     let acquisition = owner.acquisition_at;
     let settlement = owner.settlement.map(|(_, at)| at);
-    let deadline = claim.or(acquisition).or(settlement);
+    let deadline = [claim, acquisition, settlement, owner.lease_at]
+        .into_iter()
+        .flatten()
+        .min();
     if let Some(at) = deadline {
         if Instant::now() < at {
             match select(
@@ -324,7 +416,9 @@ where
         }
         // Apply the due transition before reporting progress. A new peer
         // cannot slip between timer readiness and the admission fence.
-        if claim.is_some() {
+        if deadline == owner.lease_at {
+            owner.expire_lease(Instant::now());
+        } else if claim.is_some() {
             owner.expire_claim()?
         } else if acquisition.is_some() {
             owner.independent_acquisition_failed()?
@@ -370,9 +464,16 @@ async fn independent(
     authority: &crate::local::Authority,
 ) -> io::Result<()> {
     let mut current = None;
+    let mut inspection = None;
     loop {
-        let (input, out, takeover) = {
-            let mut incoming = pin!(listener.authenticated(authority));
+        let (input, mut out, claim) = {
+            let previous = inspection.take();
+            let mut incoming = pin!(async {
+                if let Some(send) = previous {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), send).await;
+                }
+                listener.authenticated(authority).await
+            });
             loop {
                 let turn =
                     match select(incoming.as_mut(), pin!(step(owner, current.as_mut()))).await {
@@ -417,7 +518,16 @@ async fn independent(
         };
         // An authenticated peer needs explicit takeover permission to displace
         // a live writer. Check epoch exhaustion before revoking anyone.
-        if owner.epoch == u64::MAX || (owner.connected && !takeover) {
+        owner.expire_lease(Instant::now());
+        if claim.mode == "inspect" {
+            let packet=authority.inspection(&claim,json!({"attachment_epoch":(owner.epoch>0).then(||owner.epoch.to_string()),"attach_id":owner.claim_id,"state_summary":owner.snapshot(),"lease_expired":owner.lease_expired}))?;
+            inspection = Some(async move {
+                let _input = input;
+                out.send(packet).await
+            });
+            continue;
+        }
+        if owner.epoch == u64::MAX || !claim.accepts(owner.epoch, owner.claim_id.as_deref()) {
             continue;
         }
         if let Some(old) = current.take() {
@@ -427,14 +537,15 @@ async fn independent(
             }
             owner.retire_attachment(old.epoch);
         }
+        owner.claim_id = claim.attach_id;
+        owner.renewal = None;
         let mut a = owner.attach(input, out, 2)?;
         a.tx.push(
-            packet(
+            claim.auth.respond(
                 ATTACHED,
-                2,
                 owner.epoch,
                 json!({
-                    "attachment_epoch":owner.epoch.to_string(),
+                    "attachment_epoch":owner.epoch.to_string(),"attach_id":owner.claim_id,
                     "guardian_build":env!("CARGO_PKG_VERSION"),
                     "capabilities":owner.profile_capabilities(), "state_summary":owner.snapshot()
                 }),

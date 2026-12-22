@@ -24,11 +24,17 @@ defmodule SubInd.IsolatedArtifacts do
     ]
 
     {:ok, a, raw} =
-      SubInd.plan(entry.id, fixture, ["detached-diagnostics", gate, ready], opts)
+      SubInd.plan(
+        SubInd.TestFixture.client(),
+        entry.id,
+        fixture,
+        ["detached-diagnostics", gate, ready],
+        opts
+      )
 
     File.write!(gate <> ".anchor", :erlang.term_to_binary(a), [:exclusive, :sync])
-    {:ok, ^a} = SubInd.prepare(a)
-    {:ok, h} = SubInd.connect(a)
+    {:ok, ^a} = SubInd.prepare(SubInd.TestFixture.client(), a, raw)
+    {:ok, h} = SubInd.TestFixture.connect(a)
     {:ok, %{pid: pid}} = SubInd.start(h, raw)
     {a, pid}
   end
@@ -37,21 +43,31 @@ defmodule SubInd.IsolatedArtifacts do
     {manifest, original, current} = installed()
     {obsolete, receipt, fake} = inert_artifact(current)
     anchor = synthetic_anchor(fake["sha256"])
-    SubInd.TestFixture.bind!(anchor.path)
+    missing = Path.join(System.tmp_dir!(), hex(anchor.handle.namespace))
+    SubInd.TestFixture.bind!(missing)
 
     try do
       for raw <- [nil, JSON.encode!(fake), "{", JSON.encode!(Map.put(fake, "size", 1))] do
         if raw, do: File.write!(receipt, raw), else: File.rm(receipt)
         mismatch!(Independent.prepare(anchor, 5000), anchor)
-        mismatch!(Independent.connect(anchor, false, 5000, self()), anchor)
-        mismatch!(Independent.connect(anchor, true, 5000, self()), anchor)
-        refute File.exists?(anchor.path)
+
+        mismatch!(
+          Independent.connect(anchor, SubInd.TestFixture.claim(false), 5000, self()),
+          anchor
+        )
+
+        mismatch!(
+          Independent.connect(anchor, SubInd.TestFixture.claim(true), 5000, self()),
+          anchor
+        )
+
+        refute File.exists?(missing)
         assert {:ok, %{sha256: digest}} = Artifacts.verified()
         assert digest == current["sha256"]
       end
 
       File.rm!(obsolete)
-      mismatch!(Independent.connect(anchor, true, 5000, self()), anchor)
+      mismatch!(Independent.connect(anchor, SubInd.TestFixture.claim(true), 5000, self()), anchor)
       assert File.read!(manifest) == original
     after
       File.rm(receipt)
@@ -68,7 +84,7 @@ defmodule SubInd.IsolatedArtifacts do
 
     try do
       assert {:ok, anchor, raw} =
-               Runtime.plan_independent(
+               SubInd.TestFixture.plan(
                  ns,
                  fixture,
                  ["dialogue", root],
@@ -85,8 +101,10 @@ defmodule SubInd.IsolatedArtifacts do
                  15_000
                )
 
-      assert {:ok, ^anchor} = Runtime.prepare_independent(anchor, timeout: 10_000)
-      assert {:ok, h} = Runtime.connect_independent(anchor)
+      assert {:ok, ^anchor} =
+               SubInd.prepare(SubInd.TestFixture.client(), anchor, raw, timeout: 10_000)
+
+      assert {:ok, h} = SubInd.TestFixture.connect(anchor)
 
       try do
         assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: epoch}} =
@@ -105,8 +123,16 @@ defmodule SubInd.IsolatedArtifacts do
           File.write!(old_receipt, original)
           File.write!(manifest, JSON.encode!(fake))
           mismatch!(Independent.prepare(anchor, 5000), anchor)
-          mismatch!(Independent.connect(anchor, false, 5000, self()), anchor)
-          mismatch!(Independent.connect(anchor, true, 5000, self()), anchor)
+
+          mismatch!(
+            Independent.connect(anchor, SubInd.TestFixture.claim(false), 5000, self()),
+            anchor
+          )
+
+          mismatch!(
+            Independent.connect(anchor, SubInd.TestFixture.claim(true), 5000, self()),
+            anchor
+          )
         after
           File.write!(manifest, original)
 
@@ -175,10 +201,10 @@ defmodule SubInd.IsolatedArtifacts do
     refute File.exists?(path)
 
     %SubInd.Contract.RecoveryAnchor{
-      path: path,
       handle: %SubInd.Contract.Handle{namespace: ns, id: fresh(), incarnation: fresh()},
       operation_id: fresh(),
       digest: hex(:crypto.hash(:sha256, "not admitted")),
+      profile_sha256: hex(:crypto.hash(:sha256, "not admitted")),
       artifact: digest,
       bytes: 65_536,
       claim_ms: 1000

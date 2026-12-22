@@ -4,10 +4,10 @@ defmodule SubCore.ProtocolTest do
   alias SubCore.Wire.Frame
   alias SubCore.Wire.Codec
 
-  test "SP1 vectors agree across native and BEAM decoders" do
-    path = Path.expand("../../../native/tests/contracts/sp1.json", __DIR__)
+  test "SP2 vectors agree across native and BEAM decoders" do
+    path = Path.expand("../../../native/tests/contracts/sp2.json", __DIR__)
     cases = JSON.decode!(File.read!(path))
-    assert %{"schema" => 1, "generation" => 1, "record" => 1, "header_bytes" => 24} = cases
+    assert %{"schema" => 1, "generation" => 1, "record" => 1, "header_bytes" => 72} = cases
 
     contract = cases["transactions"]
 
@@ -24,8 +24,10 @@ defmodule SubCore.ProtocolTest do
           _ -> %{}
         end
 
-      assert {:ok, <<1, ^id, _::binary>>} = Frame.encode(kind, request, 1, payload)
-      assert {:error, _} = Frame.encode(kind, 1 - request, 1, payload)
+      assert {:ok, <<2, ^id, _::binary>>} =
+               Frame.encode(kind, request, 1, payload, :binary.copy(<<1>>, 48))
+
+      assert {:error, _} = Frame.encode(kind, 1 - request, 1, payload, :binary.copy(<<1>>, 48))
     end
 
     conn = %{epoch: 7, request: 9}
@@ -79,7 +81,7 @@ defmodule SubCore.ProtocolTest do
           ) do
       id = <<0::128>>
       p = <<id::binary, offset::64, payload::binary>>
-      assert {:ok, wire} = Frame.encode(:write, 1, epoch, p)
+      assert {:ok, wire} = Frame.encode(:write, 1, epoch, p, :binary.copy(<<1>>, 48))
       assert {:ok, %{kind: :write, epoch: ^epoch, request: 1, payload: ^p}} = Frame.decode(wire)
     end
   end
@@ -112,13 +114,18 @@ defmodule SubCore.ProtocolTest do
           {:ack, 0x22, <<3, max::64>>, false}
         ] do
       request = 1
-      wire = <<1, code, 0::16, request::64, 9::64, 0::32, payload::binary>>
+
+      wire =
+        <<2, code, 1::16, request::64, 9::64, 0::32, :binary.copy(<<1>>, 48)::binary,
+          payload::binary>>
 
       if valid do
-        assert {:ok, ^wire} = Frame.encode(kind, request, 9, payload)
+        assert {:ok, ^wire} = Frame.encode(kind, request, 9, payload, :binary.copy(<<1>>, 48))
         assert {:ok, %{kind: ^kind, payload: ^payload}} = Frame.decode(wire)
       else
-        assert {:error, :invalid_frame} = Frame.encode(kind, request, 9, payload)
+        assert {:error, :invalid_frame} =
+                 Frame.encode(kind, request, 9, payload, :binary.copy(<<1>>, 48))
+
         assert {:error, :invalid_frame} = Frame.decode(wire)
       end
     end
@@ -127,13 +134,13 @@ defmodule SubCore.ProtocolTest do
   test "raw wire encoding matches the native protocol vectors" do
     for {kind, request, payload, expected} <- [
           {:credit, 7, <<2, 42::64, 65_536::32>>,
-           "01200000000000000000000700000000000000090000000002000000000000002a00010000"},
+           "02200001000000000000000700000000000000090000000001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102000000000000002a00010000"},
           {:output, 7, <<2, 42::64, 0, 255>>,
-           "01210000000000000000000700000000000000090000000002000000000000002a00ff"},
+           "02210001000000000000000700000000000000090000000001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102000000000000002a00ff"},
           {:ack, 7, <<2, 44::64>>,
-           "01220000000000000000000700000000000000090000000002000000000000002c"}
+           "02220001000000000000000700000000000000090000000001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102000000000000002c"}
         ] do
-      assert {:ok, wire} = Frame.encode(kind, request, 9, payload)
+      assert {:ok, wire} = Frame.encode(kind, request, 9, payload, :binary.copy(<<1>>, 48))
       assert Base.encode16(wire, case: :lower) == expected
       assert {:ok, %{kind: ^kind, request: ^request, payload: ^payload}} = Frame.decode(wire)
     end

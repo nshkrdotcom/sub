@@ -86,6 +86,7 @@ defmodule SubCore.Calls do
           caller: caller,
           op: op,
           deadline: deadline,
+          generation: s.connection && s.connection.generation,
           op_id: f.op_id,
           monitor_ref: f.monitor_ref,
           abandoned?: false,

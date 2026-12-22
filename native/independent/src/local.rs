@@ -12,7 +12,7 @@ use tokio::time::timeout;
 
 const AUTH_LIMIT: Duration = Duration::from_secs(1);
 const AUTH_PACKET: usize = 4096;
-const DOMAIN: &[u8] = b"sub-local-sp1.0/attach\0";
+const DOMAIN: &[u8] = b"sub-local-sp2/attach\0";
 
 pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -46,7 +46,32 @@ struct LocalHello {
     artifact: String,
     minor: u8,
     client_nonce: String,
-    takeover: bool,
+    mode: String,
+    expected_epoch: Option<String>,
+    attach_id: Option<String>,
+}
+pub(crate) struct Claim {
+    pub mode: String,
+    pub expected_epoch: Option<String>,
+    pub attach_id: Option<String>,
+    pub auth: Frame,
+    transcript: Vec<u8>,
+}
+impl Claim {
+    pub fn accepts(&self, epoch: u64, last: Option<&str>) -> bool {
+        self.attach_id.as_deref() != last
+            && match self.mode.as_str() {
+                "connect" => epoch == 0 && self.expected_epoch.is_none(),
+                "takeover" => {
+                    epoch > 0 && self.expected_epoch.as_deref() == Some(&epoch.to_string())
+                }
+                _ => false,
+            }
+    }
+}
+fn field(data: &mut Vec<u8>, s: &str) {
+    data.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    data.extend_from_slice(s.as_bytes());
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +79,7 @@ struct Proof {
     proof: String,
 }
 
-pub(crate) struct Authority {
+pub struct Authority {
     anchor: Anchor,
     key: [u8; 32],
 }
@@ -63,31 +88,36 @@ impl Authority {
         Self { anchor, key }
     }
     fn transcript(&self, hello: &LocalHello, nonce: &str) -> Vec<u8> {
-        // All variable fields have a validated fixed ASCII width. Bind the
-        // version, exact owner artifact, identity, admitted operation/digest,
-        // both fresh nonces, and the requested takeover permission.
-        let mut t = Vec::from(DOMAIN);
-        for s in &self.anchor.ids {
-            t.extend_from_slice(s.as_bytes());
-        }
-        for s in [
-            &self.anchor.artifact,
-            &self.anchor.operation,
-            &self.anchor.digest,
-            &hello.client_nonce,
+        let mut t = DOMAIN.to_vec();
+        for v in [
+            &hello.client_nonce[..],
+            nonce,
+            &self.anchor.hash(),
+            &hello.mode,
+            hello.expected_epoch.as_deref().unwrap_or_default(),
+            hello.attach_id.as_deref().unwrap_or_default(),
         ] {
-            t.extend_from_slice(s.as_bytes());
+            field(&mut t, v);
         }
-        t.extend_from_slice(nonce.as_bytes());
-        t.push(u8::from(hello.takeover));
         t
+    }
+    pub(crate) fn inspection(&self, c: &Claim, result: serde_json::Value) -> io::Result<Bytes> {
+        let snapshot = serde_json::to_string(&result)?;
+        let mut t = c.transcript.clone();
+        t.extend_from_slice(b"inspect-result");
+        field(&mut t, &snapshot);
+        c.auth.respond(
+            SNAPSHOT_REPLY,
+            0,
+            json!({"snapshot":snapshot,"proof":hex(mac(&self.key,&t,b""))}),
+        )
     }
     async fn authenticate<I, O>(
         &self,
         input: &mut I,
         out: &mut O,
         nonce: String,
-    ) -> io::Result<bool>
+    ) -> io::Result<Claim>
     where
         I: Stream<Item = io::Result<Bytes>> + Unpin,
         O: Sink<Bytes, Error = io::Error> + Unpin,
@@ -117,13 +147,7 @@ impl Authority {
         let transcript = self.transcript(&hello, &nonce);
         let response =
             json!({"server_nonce":nonce,"proof":hex(mac(&self.key, &transcript, b"server"))});
-        out.send(Frame::encode(
-            CHALLENGE,
-            1,
-            0,
-            &serde_json::to_vec(&response).map_err(io::Error::other)?,
-        )?)
-        .await?;
+        out.send(h.respond(CHALLENGE, 0, response)?).await?;
         let a = Frame::decode(
             input
                 .try_next()
@@ -137,7 +161,24 @@ impl Authority {
         if !matches_proof(&proof.proof, tag(&self.key, &transcript, b"client")) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(hello.takeover)
+        if hello.mode == "inspect" {
+            if hello.expected_epoch.is_some() || hello.attach_id.is_some() {
+                return Err(invalid());
+            }
+        } else if !hello
+            .attach_id
+            .as_ref()
+            .is_some_and(|id| fixed_hex(id, 16) && id != "00000000000000000000000000000000")
+        {
+            return Err(invalid());
+        }
+        Ok(Claim {
+            mode: hello.mode,
+            expected_epoch: hello.expected_epoch,
+            attach_id: hello.attach_id,
+            auth: a,
+            transcript,
+        })
     }
 }
 
@@ -367,7 +408,7 @@ impl Listener {
     ) -> io::Result<(
         impl Stream<Item = io::Result<Bytes>> + Unpin + use<>,
         impl Sink<Bytes, Error = io::Error> + Unpin + use<>,
-        bool,
+        Claim,
     )> {
         loop {
             let peer = self.accept().await?;
@@ -419,7 +460,17 @@ pub(crate) async fn bridge(endpoint: &str, report: Vec<u8>) -> io::Result<()> {
 
 // The management client uses the same authenticated takeover and scoped CANCEL
 // as a replacement controller. It never learns a PID from an untrusted caller.
-pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()> {
+pub async fn handshake(
+    endpoint: &str,
+    auth: &Authority,
+    mode: &str,
+    expected_epoch: Option<String>,
+    attach_id: Option<String>,
+) -> io::Result<(
+    impl Stream<Item = io::Result<Bytes>> + Unpin + use<>,
+    impl Sink<Bytes, Error = io::Error> + Unpin + use<>,
+    serde_json::Value,
+)> {
     use crate::streaming::packet;
     #[cfg(windows)]
     let peer = tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint)?;
@@ -436,13 +487,18 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
         artifact: auth.anchor.artifact.clone(),
         minor: 0,
         client_nonce: hex(random()?),
-        takeover: true,
+        mode: mode.into(),
+        expected_epoch,
+        attach_id,
     };
-    out.send(packet(HELLO, 1, 0, json!(hello))?).await?;
+    let request = Frame::decode(packet(HELLO, 1, 0, json!(hello))?)?;
+    let context = *request.context();
+    out.send(request.into_packet()).await?;
     let challenge = Frame::decode(input.try_next().await?.ok_or_else(invalid)?)?;
     let value = challenge.value()?;
     let nonce = value["server_nonce"].as_str().ok_or_else(invalid)?;
     if (challenge.kind, challenge.request, challenge.epoch) != (CHALLENGE, 1, 0)
+        || challenge.context() != &context
         || !fixed_hex(nonce, 32)
     {
         return Err(invalid());
@@ -454,22 +510,79 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
     ) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    out.send(packet(
+    let request = Frame::decode(packet(
         AUTH,
         2,
         0,
         json!({"proof":hex(mac(&auth.key,&transcript,b"client"))}),
-    )?)
-    .await?;
+    )?)?;
+    let context = *request.context();
+    out.send(request.into_packet()).await?;
     let attached = Frame::decode(input.try_next().await?.ok_or_else(invalid)?)?;
-    let epoch = attached.epoch;
-    if (attached.kind, attached.request) != (ATTACHED, 2) || epoch == 0 {
+    if attached.context() != &context {
         return Err(invalid());
     }
-    let state = &attached.value()?["state_summary"];
-    if state["namespace_id"] != hello.namespace_id
-        || state["session_id"] != hello.session_id
-        || state["incarnation"] != hello.incarnation
+    if mode == "inspect" {
+        if (attached.kind, attached.request, attached.epoch) != (SNAPSHOT_REPLY, 2, 0) {
+            return Err(invalid());
+        }
+        let value = attached.value()?;
+        let raw = value["snapshot"].as_str().ok_or_else(invalid)?;
+        let mut t = transcript;
+        t.extend_from_slice(b"inspect-result");
+        field(&mut t, raw);
+        if !matches_proof(
+            value["proof"].as_str().ok_or_else(invalid)?,
+            tag(&auth.key, &t, b""),
+        ) {
+            return Err(invalid());
+        }
+        return Ok((input, out, serde_json::from_str(raw)?));
+    }
+    let epoch = attached.epoch;
+    let expected = hello
+        .expected_epoch
+        .as_deref()
+        .unwrap_or("0")
+        .parse::<u64>()
+        .map_err(|_| invalid())?;
+    if (attached.kind, attached.request) != (ATTACHED, 2) || expected.checked_add(1) != Some(epoch)
+    {
+        return Err(invalid());
+    }
+    let value = attached.value()?;
+    if value["attachment_epoch"].as_str() != Some(epoch.to_string().as_str())
+        || value["attach_id"] != json!(hello.attach_id)
+    {
+        return Err(invalid());
+    }
+    Ok((input, out, value.clone()))
+}
+pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()> {
+    use crate::streaming::packet;
+    let (_, _, observed) = handshake(endpoint, &auth, "inspect", None, None).await?;
+    let epoch = observed["attachment_epoch"].as_str().map(str::to_owned);
+    let mode = if epoch.is_some() {
+        "takeover"
+    } else {
+        "connect"
+    };
+    let (mut input, mut out, attached) = handshake(
+        endpoint,
+        &auth,
+        mode,
+        epoch,
+        Some(hex(random()?)[..32].into()),
+    )
+    .await?;
+    let epoch = attached["attachment_epoch"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let state = &attached["state_summary"];
+    if state["namespace_id"] != auth.anchor.ids[0]
+        || state["session_id"] != auth.anchor.ids[1]
+        || state["incarnation"] != auth.anchor.ids[2]
     {
         return Err(invalid());
     }
@@ -688,7 +801,7 @@ pub(crate) mod tests {
 
         pub(crate) fn send_partial(&mut self, frame: Frame) -> io::Result<()> {
             let body = frame.into_packet();
-            // Send the actual length and SP1 header, withholding the complete
+            // Send the actual length and SP2 header, withholding the complete
             // control body. It is not an accepted command.
             assert!(body.len() > 24);
             let mut packet = Vec::with_capacity(28);
@@ -697,7 +810,7 @@ pub(crate) mod tests {
             self.exchange(move |mut client| client.write_all(&packet))
         }
 
-        fn hello(&mut self, anchor: &Anchor, takeover: bool) -> io::Result<LocalHello> {
+        fn hello(&mut self, anchor: &Anchor, takeover: u64) -> io::Result<LocalHello> {
             let hello = LocalHello {
                 namespace_id: anchor.ids[0].clone(),
                 session_id: anchor.ids[1].clone(),
@@ -705,14 +818,11 @@ pub(crate) mod tests {
                 artifact: anchor.artifact.clone(),
                 minor: 0,
                 client_nonce: hex(random()?),
-                takeover,
+                mode: if takeover > 0 { "takeover" } else { "connect" }.into(),
+                expected_epoch: (takeover > 0).then(|| takeover.to_string()),
+                attach_id: Some(hex(random()?)[..32].to_owned()),
             };
-            let payload = json!({
-                "namespace_id":hello.namespace_id,"session_id":hello.session_id,
-                "incarnation":hello.incarnation,"artifact":hello.artifact,
-                "minor":hello.minor,"client_nonce":hello.client_nonce,
-                "takeover":hello.takeover
-            });
+            let payload = json!(hello);
             self.send(Frame::decode(crate::streaming::packet(
                 HELLO, 1, 0, payload,
             )?)?)?;
@@ -722,7 +832,7 @@ pub(crate) mod tests {
         pub(crate) fn wrong_identity(&mut self, anchor: &Anchor) -> io::Result<()> {
             let mut wrong = anchor.clone();
             wrong.artifact = "ff".repeat(32);
-            self.hello(&wrong, true)?;
+            self.hello(&wrong, 1)?;
             self.expect_closed(false)
         }
 
@@ -730,7 +840,7 @@ pub(crate) mod tests {
             &mut self,
             anchor: &Anchor,
             key: &[u8; 32],
-            takeover: bool,
+            takeover: u64,
         ) -> io::Result<String> {
             let hello = self.hello(anchor, takeover)?;
             let response = self.receive()?;
@@ -764,7 +874,7 @@ pub(crate) mod tests {
             takeover: bool,
             epoch: u64,
         ) -> io::Result<Frame> {
-            let proof = self.challenge(anchor, key, takeover)?;
+            let proof = self.challenge(anchor, key, if takeover { epoch - 1 } else { 0 })?;
             self.prove(&proof)?;
             let attached = self.receive()?;
             assert_eq!(

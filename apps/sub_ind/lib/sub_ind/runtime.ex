@@ -14,7 +14,7 @@ defmodule SubInd.Runtime do
 
   alias SubCore.Contract.{Error}
   alias SubInd.Contract.{Handle, RecoveryAnchor}
-  alias SubInd.Runtime.{Namespace, Session}
+  alias SubInd.Runtime.{Independent, Namespace, Session}
   alias SubInd.{Core, Transport}
   @registry SubInd.Runtime.Registry
   @supervisor SubInd.Runtime.SessionSupervisor
@@ -70,27 +70,240 @@ defmodule SubInd.Runtime do
     end
   end
 
-  defdelegate manage(namespace, action), to: Transport
-  defdelegate binding_for(namespace, access), to: Transport
+  def bootstrap(client, cmd, opts, mode) do
+    with {:ok, at} <- SubCore.Slots.deadline(opts),
+         :ok <- if(at - System.monotonic_time(:millisecond) > 60_000, do: invalid(), else: :ok),
+         {:ok, _} <- SubCore.Slots.trace(opts[:trace]),
+         :ok <- validate_command(client, cmd, opts),
+         :ok <- route_matches(client, cmd) do
+      run = fn reservation, endpoint ->
+        execute(client, cmd, Keyword.drop(opts, [:deadline, :timeout]), at, reservation, endpoint)
+      end
 
-  defdelegate plan_independent(path, exe, args, opts, operation, claim_ms),
-    to: SubInd.Runtime.Independent,
-    as: :plan
-
-  def retire_independent_namespace(path, incarnation),
-    do: Transport.retire_independent_namespace(path, incarnation)
-
-  def prepare_independent(anchor, opts \\ []) do
-    with true <- RecoveryAnchor.valid?(anchor), {:ok, timeout} <- independent_timeout(opts) do
-      Namespace.with_start(fn _ -> Transport.prepare_independent(anchor, timeout) end)
-    else
-      {:error, _} = e -> e
-      _ -> {:error, Error.new(:invalid_spec, :validation)}
+      if mode == :async,
+        do: Namespace.async(at, run),
+        else: Namespace.wait(at, run)
     end
   end
 
-  def connect_independent(anchor, opts \\ []), do: independent_connect(anchor, :initial, opts)
-  def reconnect_independent(anchor, opts \\ []), do: independent_connect(anchor, :recover, opts)
+  defp route_matches(c, cmd) do
+    case elem(cmd, 1) do
+      %RecoveryAnchor{} = anchor ->
+        valid =
+          if c.route == :local,
+            do: anchor.profile_id == "local-explicit",
+            else: c.route.profiles[anchor.profile_id] == anchor.profile_sha256
+
+        if valid, do: :ok, else: {:error, Error.new(:profile_mismatch, :validation)}
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp validate_command(
+         %{host: host},
+         {:prepare, %RecoveryAnchor{handle: %{host: host}} = a, raw},
+         opts
+       ) do
+    if RecoveryAnchor.matches?(a, raw) and
+         Keyword.keys(opts) -- [:deadline, :timeout, :trace] == [], do: :ok, else: invalid()
+  end
+
+  defp validate_command(%{host: host}, {k, %RecoveryAnchor{handle: %{host: host}} = a}, opts)
+       when k in [:connect, :reconnect] do
+    epoch = opts[:expected_epoch]
+
+    if RecoveryAnchor.valid?(a) and match?(<<_::128>>, opts[:attach_id]) and
+         opts[:attach_id] != <<0::128>> and
+         ((k == :connect and is_nil(epoch)) or
+            (k == :reconnect and epoch in 1..18_446_744_073_709_551_614)) and
+         Keyword.keys(opts) -- [:deadline, :timeout, :trace, :expected_epoch, :attach_id] == [],
+       do: :ok,
+       else: invalid()
+  end
+
+  @common [:timeout, :deadline, :trace]
+  defp validate_command(c, {:plan, ns, launch, args}, opts) do
+    local = c.route == :local
+
+    keys =
+      if local,
+        do: SubCore.Parameters.keys(),
+        else: ~w(session_id deadline_ms drain_timeout_ms stdout stderr output containment)a
+
+    valid_launch =
+      case launch do
+        {:profile, name} when not local ->
+          Map.has_key?(c.route.profiles, name) and is_list(args) and length(args) <= 256 and
+            Enum.all?(
+              args,
+              &(is_binary(&1) and byte_size(&1) <= 65536 and String.valid?(&1) and
+                  not String.contains?(&1, <<0>>))
+            )
+
+        path when local ->
+          is_binary(path)
+
+        _ ->
+          false
+      end
+
+    policy = Keyword.get(opts, :detach_policy, :retain)
+
+    valid =
+      valid_launch and is_list(args) and
+        Enum.all?([ns, opts[:session_id], opts[:operation_id]], &id?/1) and
+        Keyword.get(opts, :claim_ms, 10_000) in 100..30_000 and
+        ((policy == :retain and is_nil(opts[:lease_ms])) or
+           (policy == :terminate_on_lease_expiry and opts[:lease_ms] in 300..300_000)) and
+        (local or remote_options?(opts)) and
+        Keyword.keys(opts) --
+          (@common ++ keys ++ [:operation_id, :claim_ms, :detach_policy, :lease_ms]) == []
+
+    if valid, do: :ok, else: invalid()
+  end
+
+  defp validate_command(_, cmd, opts) do
+    extra = Keyword.keys(opts) -- @common
+
+    valid =
+      case cmd do
+        {k, ns} when k in [:capabilities, :list, :admission] ->
+          id?(ns) and extra == []
+
+        {:inspect, ns, id} ->
+          id?(ns) and id?(id) and extra == []
+
+        {:resume_maintenance, ns, <<_::128>>} ->
+          id?(ns) and extra == []
+
+        {:retire_namespace, ns, <<_::128>>} ->
+          id?(ns) and id?(opts[:operation_id]) and extra == [:operation_id]
+
+        {:reclaim, ns, id, <<_::128>>} ->
+          reason = opts[:reason]
+
+          id?(ns) and id?(id) and id?(opts[:operation_id]) and is_binary(reason) and
+            byte_size(reason) in 1..256 and String.valid?(reason) and
+            not String.contains?(reason, <<0>>) and extra -- [:reason, :operation_id] == []
+
+        _ ->
+          false
+      end
+
+    if valid, do: :ok, else: invalid()
+  end
+
+  defp id?(v), do: match?(<<_::128>>, v) and v != <<0::128>>
+
+  defp remote_options?(opts) do
+    out = opts[:output]
+
+    (opts[:deadline_ms] in 1..86_400_000 or opts[:deadline_ms] == :infinity) and
+      opts[:drain_timeout_ms] in 1..60_000 and
+      opts[:containment] in [:strong, :root, :group] and
+      Keyword.get(opts, :stdout, :capture) in [:capture, :discard] and
+      Keyword.get(opts, :stderr, :capture) in [:capture, :discard] and
+      is_map(out) and map_size(out) == 3 and out[:bytes] in 0..67_108_864 and
+      out[:overflow] in [:drop_oldest, :block] and out[:retention_ms] in 1..60_000
+  end
+
+  defp invalid, do: {:error, Error.new(:invalid_spec, :validation)}
+
+  defp execute(c, {k, a}, opts, at, ticket, endpoint) when k in [:connect, :reconnect] do
+    mode = if k == :connect, do: :initial, else: :recover
+
+    claim = %{
+      mode: if(k == :connect, do: "connect", else: "takeover"),
+      expected_epoch: opts[:expected_epoch] && Integer.to_string(opts[:expected_epoch]),
+      attach_id: Base.encode16(opts[:attach_id], case: :lower),
+      client: c,
+      trace: opts[:trace],
+      endpoint: endpoint
+    }
+
+    independent_connect(a, mode, claim, at, ticket)
+  end
+
+  defp execute(%{route: route} = client, cmd, opts, at, _, _) when route != :local,
+    do: Transport.remote(client, cmd, opts, at)
+
+  defp execute(c, {:plan, ns, exe, args}, opts, at, _, _) do
+    with {:ok, %{path: path}} <- Transport.binding_for(ns, :current) do
+      Independent.plan(
+        path,
+        exe,
+        args,
+        Keyword.drop(opts, [:operation_id, :claim_ms, :trace]),
+        opts[:operation_id],
+        Keyword.get(opts, :claim_ms, 10_000),
+        c.host,
+        at
+      )
+    end
+  end
+
+  defp execute(_, {:prepare, a, raw}, _, at, _, _) do
+    with :ok <- Independent.validate_local(a, raw),
+         do: Transport.prepare_independent(a, at - System.monotonic_time(:millisecond))
+  end
+
+  defp execute(c, {:capabilities, ns}, _, at, _, _) do
+    with {:ok, %{path: dir}} <- Transport.binding_for(ns, :current),
+         {:ok, digest, gen} <- Transport.independent_generation(dir, ns, at) do
+      {:ok,
+       %{
+         "host_id" => c.host,
+         "namespace_id" => hex(ns),
+         "generation" => hex(gen),
+         "sp_major" => 2,
+         "recoverable" => true,
+         "native_artifacts" => [digest],
+         "max_frame_bytes" => 262_144,
+         "containment_available" =>
+           if(match?({:win32, _}, :os.type()), do: ["strong"], else: ["root", "group"]),
+         "limits" => %{
+           "resident" => 32,
+           "records" => 256,
+           "retained_bytes" => 2_147_483_648,
+           "relay_slots" => 0
+         }
+       }}
+    end
+  end
+
+  defp execute(c, {:retire_namespace, ns, gen}, opts, at, _, _) do
+    with {:ok, %{path: dir, audit_dir: audit}} <- Transport.binding_for(ns, :current),
+         {:ok, next} <-
+           Transport.retire_independent_namespace(dir, gen, audit, opts[:operation_id], at) do
+      {:ok,
+       %{
+         "host_id" => c.host,
+         "namespace_id" => hex(ns),
+         "generation" => hex(gen),
+         "operation_id" => hex(opts[:operation_id]),
+         "successor_generation" => hex(next)
+       }}
+    else
+      {:error, _} = e -> e
+      _ -> invalid()
+    end
+  end
+
+  defp execute(c, cmd, opts, at, _, _) do
+    {ns, action} =
+      case cmd do
+        {:reclaim, ns, sid, gen} -> {ns, {:reclaim, sid, gen, opts[:operation_id], opts[:reason]}}
+        {:resume_maintenance, ns, gen} -> {ns, {:resume, gen}}
+        {:inspect, ns, id} -> {ns, {:inspect, id}}
+        {action, ns} -> {ns, action}
+      end
+
+    Transport.manage(c.host, ns, action, at)
+  end
+
+  defp hex(b), do: Base.encode16(b, case: :lower)
 
   def start_independent(handle, raw, opts \\ []) do
     with {:ok, timeout} <- independent_timeout(opts),
@@ -103,7 +316,7 @@ defmodule SubInd.Runtime do
   end
 
   defp independent_operation(%Handle{} = h, op, timeout) do
-    case Registry.lookup(@registry, {h.namespace, h.id}) do
+    case Registry.lookup(@registry, Handle.key(h)) do
       [{_, {^h, _, anchor}}] ->
         case call(h, op, timeout) do
           {:error, %Error{code: code} = e}
@@ -136,46 +349,38 @@ defmodule SubInd.Runtime do
 
   def disconnect_independent(handle), do: call(handle, :disconnect_independent)
 
-  defp independent_connect(anchor, mode, opts) do
-    with true <- RecoveryAnchor.valid?(anchor), {:ok, timeout} <- independent_timeout(opts) do
-      h = anchor.handle
-      deadline = System.monotonic_time(:millisecond) + timeout
+  defp independent_connect(anchor, mode, claim, deadline, ticket) do
+    h = anchor.handle
+    key = Handle.key(h)
+    op = {:claim, mode, claim}
 
-      case Registry.lookup(@registry, {h.namespace, h.id}) do
-        [{pid, {^h, slots, ^anchor}}] when mode == :recover ->
-          Session.submit(pid, slots, {:independent_connect, mode}, timeout)
+    case Registry.lookup(@registry, key) do
+      [{pid, {^h, slots, ^anchor}}] when mode == :recover ->
+        Session.submit(pid, slots, op, {:deadline, deadline})
 
-        [] ->
-          Namespace.with_start(fn ticket ->
-            config = %{
-              handle: h,
-              anchor: anchor,
-              lifetime: :independent,
-              owner_death: :detach,
-              spec_digest: anchor.digest,
-              start_deadline: deadline
-            }
+      [] ->
+        config = %{
+          handle: h,
+          anchor: anchor,
+          lifetime: :independent,
+          owner_death: :detach,
+          spec_digest: anchor.digest,
+          start_deadline: deadline,
+          endpoint: claim.endpoint,
+          remote: claim.client.route != :local
+        }
 
-            with :ok <- Namespace.put_start(ticket, config),
-                 {:ok, pid} <- start_session(ticket) do
-              left = deadline - System.monotonic_time(:millisecond)
+        with :ok <- Namespace.put_start(ticket, config),
+             {:ok, pid} <- start_session(ticket),
+             [{^pid, {^h, slots, ^anchor}}] <- Registry.lookup(@registry, key) do
+          Session.submit(pid, slots, op, {:deadline, deadline})
+        else
+          {:error, _} = e -> e
+          _ -> unavailable()
+        end
 
-              case Registry.lookup(@registry, {h.namespace, h.id}) do
-                [{^pid, {^h, slots, ^anchor}}] when left > 0 ->
-                  Session.submit(pid, slots, {:independent_connect, mode}, left)
-
-                _ ->
-                  {:error, Error.new(:timeout, :attach, :reconcile)}
-              end
-            end
-          end)
-
-        _ ->
-          {:error, Error.new(:session_exists, :attach, :reconcile)}
-      end
-    else
-      {:error, _} = e -> e
-      _ -> {:error, Error.new(:invalid_spec, :validation)}
+      _ ->
+        {:error, Error.new(:session_exists, :attach, :reconcile)}
     end
   rescue
     ArgumentError -> unavailable()
@@ -195,6 +400,43 @@ defmodule SubInd.Runtime do
     :exit, _ -> {:error, Error.new(:guardian_lost, :spawn, :reconcile)}
   end
 
+  def bind(%Handle{} = h) do
+    case Registry.lookup(@registry, Handle.key(h)) do
+      [{pid, {^h, table, anchor}}] ->
+        case :ets.lookup(table, :generation) do
+          [{_, gen}] ->
+            {:ok, {__MODULE__, pid, table, {gen, anchor.operation_id}, Process.monitor(pid)}}
+
+          _ ->
+            unavailable()
+        end
+
+      _ ->
+        {:error, Error.new(:stale_attachment, :request, :safe)}
+    end
+  rescue
+    ArgumentError -> unavailable()
+  end
+
+  def bind(_), do: {:error, Error.new(:invalid_spec, :request)}
+
+  def submit({__MODULE__, pid, table, {_gen, _} = binding, monitor}, command, opts)
+      when is_reference(monitor) do
+    command =
+      case command do
+        {:start, raw} -> {:independent_start, raw}
+        :disconnect -> :disconnect_independent
+        :reconcile_start -> :reconcile_start
+        {:renew, _} = op -> op
+        op -> SubCore.Slots.normalize(op)
+      end
+
+    with {:ok, op} <- Core.operation(command),
+         do: SubCore.Slots.async({pid, table}, {:bound, binding, op}, opts)
+  end
+
+  def submit(_, _, _), do: {:error, Error.new(:invalid_spec, :request)}
+
   def call(handle, op, timeout \\ @timeout)
 
   def call(
@@ -203,7 +445,7 @@ defmodule SubInd.Runtime do
         timeout
       ) do
     with {:ok, op} <- Core.operation(op) do
-      case Registry.lookup(@registry, {h.namespace, h.id}) do
+      case Registry.lookup(@registry, Handle.key(h)) do
         [{pid, {^h, slots, _anchor}}] ->
           Session.submit(pid, slots, op, timeout)
 
@@ -239,6 +481,12 @@ defmodule SubInd.Runtime do
 
   # Only a request budget is meaningful here. Ownership is adopted from
   # the connection caller; none of these operations accepts spawn options.
+  defp independent_timeout([deadline: _] = opts) do
+    with {:ok, at} <- SubCore.Slots.deadline(opts),
+         :ok <- if(at - System.monotonic_time(:millisecond) > 60_000, do: invalid(), else: :ok),
+         do: {:ok, {:deadline, at}}
+  end
+
   defp independent_timeout([]), do: timeout([])
   defp independent_timeout([timeout: _] = opts), do: timeout(opts)
   defp independent_timeout(_), do: {:error, Error.new(:invalid_spec, :validation)}

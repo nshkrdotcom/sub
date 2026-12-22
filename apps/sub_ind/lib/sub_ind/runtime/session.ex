@@ -4,7 +4,7 @@ defmodule SubInd.Runtime.Session do
   alias SubCore.Contract.Error
   alias SubInd.Core
   alias SubInd.Runtime.{Namespace, Ledger}
-  import SubCore.Slots, only: [reap: 1]
+  alias SubCore.Slots
   defdelegate submit(pid, table, op, timeout), to: SubCore.Slots
   @registry SubInd.Runtime.Registry
   @independent_idle_ms 2000
@@ -21,7 +21,7 @@ defmodule SubInd.Runtime.Session do
 
   defp initialize(config) do
     handle = config.handle
-    key = {handle.namespace, handle.id}
+    key = SubInd.Contract.Handle.key(handle)
     admission = :ets.new(:sub_admission, [:set, :public, write_concurrency: true])
 
     with {:ok, _} <- Registry.register(@registry, key, registry_value(config, admission)),
@@ -40,7 +40,9 @@ defmodule SubInd.Runtime.Session do
              Map.put(
                config,
                :platform,
-               if(match?({:win32, _}, :os.type()), do: "windows", else: "linux")
+               if(!config[:remote],
+                 do: if(match?({:win32, _}, :os.type()), do: "windows", else: "linux")
+               )
              )
            ),
          admission: admission,
@@ -73,34 +75,34 @@ defmodule SubInd.Runtime.Session do
     do: Ledger.reserve_independent(self(), Map.drop(config, [:spec]))
 
   @impl true
-  def handle_call(:reap_admission, _from, s) do
-    reap(s.admission)
-    {:reply, :ok, s}
+  def handle_call({:admitted, slot, token}, {caller, _} = from, s) do
+    if map_size(s.calls) == 0, do: Slots.reap_idle(s.admission, 1)
+
+    case Slots.claim(s.admission, slot, token, caller) do
+      {:ok, op, deadline} -> admit(s, from, slot, op, deadline)
+      :expired -> {:reply, {:error, Error.new(:timeout, :request, :safe)}, s}
+    end
   end
 
-  def handle_call({:admitted, slot, token}, {caller, _} = from, s) do
-    reap(s.admission)
+  defp admit(
+         %{client: %{connection: %{generation: gen}}} = s,
+         from,
+         slot,
+         {:bound, {gen, _}, op},
+         at
+       ),
+       do: admit(s, from, slot, op, at)
 
-    case :ets.lookup(s.admission, slot) do
-      [{^slot, ^token, ^caller, deadline, op}] ->
-        if deadline > System.monotonic_time(:millisecond) and Process.alive?(caller) do
-          :ets.insert(s.admission, {slot, token})
-          admit(s, from, slot, op, deadline)
-        else
-          :ets.delete(s.admission, slot)
-          {:reply, {:error, Error.new(:timeout, :request, :safe)}, s}
-        end
-
-      _ ->
-        {:reply, {:error, Error.new(:timeout, :request, :safe)}, s}
-    end
+  defp admit(s, _from, slot, {:bound, _, _}, _) do
+    :ets.delete(s.admission, slot)
+    {:reply, {:error, Error.new(:stale_attachment, :request, :safe)}, s}
   end
 
   defp admit(
          %{client: %{lifetime: :independent}} = s,
          from,
          slot,
-         {:independent_connect, _} = op,
+         {:claim, _, _} = op,
          deadline
        ) do
     {s, deadline} = claim_startup(s, deadline)
@@ -150,10 +152,34 @@ defmodule SubInd.Runtime.Session do
         watchers: Map.put(s.watchers, mon, {:caller, id})
     }
 
-    transition(s, {:command, id, caller, op, deadline})
+    case op do
+      {:claim, mode, claim} ->
+        s = put_in(s.calls[id], Map.put(record, :claim, claim))
+        transition(s, {:command, id, claim.endpoint, {:independent_connect, mode}, deadline})
+
+      _ ->
+        transition(s, {:command, id, caller, op, deadline})
+    end
   end
 
   @impl true
+  def handle_info(
+        {:admitted, slot, {:sub_ticket, caller, pid, {token, _}, _} = ticket, target, ctx},
+        s
+      )
+      when pid == self() do
+    from = {caller, {:async, ticket, target, ctx}}
+
+    case handle_call({:admitted, slot, token}, from, s) do
+      {:reply, result, s} ->
+        Slots.reply(from, result)
+        {:noreply, s}
+
+      response ->
+        response
+    end
+  end
+
   def handle_info({:io_completed, worker, token, result, link}, %{worker: worker} = s),
     do: transition(s, {:completed, token, result, link})
 
@@ -216,6 +242,13 @@ defmodule SubInd.Runtime.Session do
     }
 
     {client, effects} = Core.client_step(s.client, input, facts)
+
+    if client.connection != s.client.connection do
+      if client.connection,
+        do: :ets.insert(s.admission, {:generation, client.connection.generation}),
+        else: :ets.delete(s.admission, :generation)
+    end
+
     s = Enum.reduce(effects, %{s | client: client}, &interpret/2)
 
     if s.stop? or Core.retire_unobserved?(s) do
@@ -245,13 +278,31 @@ defmodule SubInd.Runtime.Session do
     # Normal explicit stop can leave admitted calls queued behind it. They
     # must not receive success or disappear without an operational outcome.
     h = s.client.handle
-    Registry.unregister(@registry, {h.namespace, h.id})
+    Registry.unregister(@registry, SubInd.Contract.Handle.key(h))
     error = {:error, Error.new(:guardian_lost, :request, :reconcile)}
     Enum.reduce(Map.keys(s.calls), s, fn id, acc -> acc |> reply(id, error) |> release(id) end)
   end
 
   defp interpret({:io, token, action, deadline}, s) do
-    send(s.worker, {:run, token, action, deadline})
+    action =
+      case action do
+        {:connect, gen, _} -> {:connect, gen, s.calls[s.client.active.id].claim}
+        other -> other
+      end
+
+    call =
+      case s.client.stop_flight do
+        {stop, %{token: ^token}} -> stop
+        _ -> s.client.active
+      end
+
+    trace =
+      case s.calls[call.id] do
+        %{from: {_, {:async, _, _, ctx}}} -> ctx
+        _ -> nil
+      end
+
+    send(s.worker, {:run, token, action, deadline, trace})
     s
   end
 
@@ -313,7 +364,7 @@ defmodule SubInd.Runtime.Session do
     # A successful forget must not leave a discoverable actor between replying
     # and the asynchronous Registry cleanup on process exit.
     h = s.client.handle
-    Registry.unregister(@registry, {h.namespace, h.id})
+    Registry.unregister(@registry, SubInd.Contract.Handle.key(h))
 
     %{s | stop?: true}
   end
@@ -321,7 +372,7 @@ defmodule SubInd.Runtime.Session do
   defp reply(s, id, result) do
     case s.calls do
       %{^id => %{from: from} = record} when not is_nil(from) ->
-        GenServer.reply(from, result)
+        Slots.reply(from, result)
 
         if record.operation not in [:read, :write, :ack, :op_status, :status] do
           :telemetry.execute(

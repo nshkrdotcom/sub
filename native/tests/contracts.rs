@@ -3,12 +3,12 @@ use sha2::{Digest, Sha256};
 use sub_platform::wire::Frame;
 
 #[test]
-fn sp1_shared_vectors() {
-    let corpus: Value = serde_json::from_str(include_str!("contracts/sp1.json")).unwrap();
+fn sp2_shared_vectors() {
+    let corpus: Value = serde_json::from_str(include_str!("contracts/sp2.json")).unwrap();
     assert_eq!(corpus["schema"], 1);
     assert_eq!(corpus["generation"], 1);
     assert_eq!(corpus["record"], 1);
-    assert_eq!(corpus["header_bytes"], 24);
+    assert_eq!(corpus["header_bytes"], 72);
     let contract = &corpus["transactions"];
     assert_eq!(contract["packet_max"], sub_platform::MAX_PACKET);
     assert_eq!(contract["control_max"], sub_platform::wire::MAX_CONTROL);

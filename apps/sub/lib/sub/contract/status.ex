@@ -14,6 +14,7 @@ defmodule Sub.Contract.Status do
     :attachment_epoch,
     :attached?,
     :freshness,
+    :lease,
     :accepted_input,
     :written_input,
     :stdin_closed?,
@@ -44,6 +45,12 @@ defmodule Sub.Contract.Status do
       event_seq: m["event_seq"],
       attachment_epoch: SubCore.Contract.Cursor.parse(m["attachment_epoch"]),
       attached?: m["attached"],
+      lease:
+        Enum.find(
+          [:not_applicable, :active, :expired],
+          :unknown,
+          &(Atom.to_string(&1) == m["lease"])
+        ),
       freshness: if(m["freshness"] == "authoritative", do: :authoritative, else: :stale),
       accepted_input: SubCore.Contract.Cursor.parse(m["accepted_input"]),
       written_input: SubCore.Contract.Cursor.parse(m["written_input"]),

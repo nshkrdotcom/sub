@@ -3,6 +3,17 @@ defmodule SubCore.NativeCommand do
   use Boundary, top_level?: true, type: :strict, deps: [SubCore], exports: []
   alias SubCore.Contract.Error
 
+  def context(nil), do: context()
+
+  def context(%{trace_id: t, span_id: s, parent_span_id: p}),
+    do: context(t <> s <> (p || <<0::64>>))
+
+  def context(<<_::256>> = trace), do: trace <> :crypto.strong_rand_bytes(16)
+
+  def context do
+    <<:crypto.strong_rand_bytes(24)::binary, 0::64, :crypto.strong_rand_bytes(16)::binary>>
+  end
+
   # Keep the Port.open link: controller -> executor -> port is the custody
   # chain. The executor traps exits to distinguish port failure from controller
   # death; a hard-killed executor must still close its linked port.

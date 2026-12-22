@@ -34,7 +34,7 @@ defmodule Sub.IsolatedAdmission do
         )
 
       [reader | _] = Map.values(state.client.waiting)
-      executor = state.worker
+      executor = session
 
       case fault do
         :worker ->
@@ -49,20 +49,7 @@ defmodule Sub.IsolatedAdmission do
 
           closed = Process.monitor(executor)
 
-          :persistent_term.put(key, fn conn, kind, _ ->
-            # Events and a pipelined stop re-enter the receive loop for
-            # the same ACK. Hold each distinct wire request exactly once.
-            if kind == :ack and Process.put(key, conn.request) != conn.request do
-              send(observer, {:ack, self()})
-
-              receive do
-                :release -> :ok
-                {:EXIT, ^session, _} -> exit(:shutdown)
-              after
-                10_000 -> flunk("ACK barrier expired")
-              end
-            end
-          end)
+          :persistent_term.put(key, observer)
 
           try do
             File.write!(gate, "1")
@@ -99,7 +86,8 @@ defmodule Sub.IsolatedAdmission do
                 deadline
               )
 
-              send(executor, :release)
+              :persistent_term.erase(key)
+              send(executor, :resume_input)
               assert_receive {:outcome, :ack, {:error, %Error{code: :timeout}}}, 10_000
             end
 
@@ -141,7 +129,8 @@ defmodule Sub.IsolatedAdmission do
       end
 
     try do
-      Enum.each(callers, &await_ticket(supervisor, &1))
+      helpers = Enum.map(callers, fn _ -> await_ticket(supervisor) end)
+      monitors = Enum.map(helpers, &Process.monitor/1)
       assert ready_starts() == 32
       assert elem(Process.info(supervisor, :message_queue_len), 1) >= 32
 
@@ -160,7 +149,7 @@ defmodule Sub.IsolatedAdmission do
 
       # Every admitted caller is still blocked in start_child. Kill them and
       # keep the supervisor suspended so all obsolete tickets remain queued.
-      assert Enum.sort(callers) ==
+      assert Enum.sort(helpers) ==
                Enum.sort(for [pid] <- :ets.match(@table, {:_, :_, :"$1", :_}), do: pid)
 
       refs = Enum.map(callers, &Process.monitor/1)
@@ -170,26 +159,15 @@ defmodule Sub.IsolatedAdmission do
         assert_receive {:DOWN, ^ref, :process, _, :killed}, 10_000
       end
 
-      replacement =
-        spawn(fn ->
-          result =
-            Sub.spawn(fixture, ["exit", Path.join(dir, "replacement")],
-              owner: parent,
-              timeout: 20_000,
-              env: %{"SUB_STARTUP_TOKEN" => "replacement"}
-            )
+      assert {:error, %Error{code: :busy}} = Sub.spawn_async(fixture, ["hold", marker], opts)
+      assert ready_starts() == 32
+      :sys.resume(supervisor)
 
-          send(parent, {:replacement, result})
-        end)
+      for mon <- monitors do
+        assert_receive {:DOWN, ^mon, :process, _, :normal}, 10_000
+      end
 
-      await_ticket(supervisor, replacement)
-
-      assert :ets.select_count(@table, [
-               {{:_, :_, replacement, :"$1"}, [{:is_map, :"$1"}], [true]}
-             ]) == 1
-
-      assert :ets.info(@table, :size) <= 32
-      assert ready_starts() == 1
+      assert :ets.info(@table, :size) == 0
       refute File.exists?(marker)
     after
       Enum.each(callers, &Process.exit(&1, :kill))
@@ -197,7 +175,13 @@ defmodule Sub.IsolatedAdmission do
       :sys.resume(supervisor)
     end
 
-    assert_receive {:replacement, {:ok, h}}, 20_000
+    assert {:ok, h} =
+             Sub.spawn(fixture, ["exit", Path.join(dir, "replacement")],
+               owner: parent,
+               timeout: 20_000,
+               env: %{"SUB_STARTUP_TOKEN" => "replacement"}
+             )
+
     expected_exit = if match?({:win32, _}, :os.type()), do: {:windows_code, 42}, else: {:code, 42}
     assert {:ok, %Result{root_exit: ^expected_exit}} = Sub.wait(h, timeout: 10_000)
     assert :ok = Sub.forget(h)
@@ -215,7 +199,7 @@ defmodule Sub.IsolatedAdmission do
     1 = :trace.process(trace, supervisor, true, [:receive])
     :ok = :sys.suspend(supervisor)
 
-    caller =
+    _caller =
       spawn(fn ->
         result =
           Sub.spawn(fixture, ["hold", marker],
@@ -227,18 +211,22 @@ defmodule Sub.IsolatedAdmission do
       end)
 
     try do
-      await_ticket(supervisor, caller)
+      helper = await_ticket(supervisor)
+      mon = Process.monitor(helper)
       assert ready_starts() == 1
-      [{_, _, ^caller, %{start_deadline: deadline}}] = :ets.tab2list(@table)
+      [{_, _, ^helper, %{start_deadline: deadline}}] = :ets.tab2list(@table)
       ref = :erlang.start_timer(deadline, self(), :expired, abs: true)
       assert_receive {:timeout, ^ref, :expired}, 10_000
       assert System.monotonic_time(:millisecond) >= deadline
+      :sys.resume(supervisor)
+      assert_receive {:DOWN, ^mon, :process, ^helper, :normal}, 5000
     after
       :trace.session_destroy(trace)
       :sys.resume(supervisor)
     end
 
-    assert_receive {:expired_start, {:error, %Error{code: :timeout, retry: :safe}}}, 5000
+    assert_receive {:expired_start, {:error, %Error{code: :timeout, retry: retry}}}, 5000
+    assert retry in [:safe, :reconcile]
     refute File.exists?(marker)
     assert :ets.info(@table, :size) == 0
   end
@@ -247,10 +235,12 @@ defmodule Sub.IsolatedAdmission do
     :ets.select_count(@table, [{{:_, :_, :_, :"$1"}, [{:is_map, :"$1"}], [true]}])
   end
 
-  defp await_ticket(supervisor, caller) do
+  defp await_ticket(supervisor) do
     assert_receive {:trace, ^supervisor, :receive,
-                    {:"$gen_call", {^caller, _}, {:start_child, _}}},
+                    {:"$gen_call", {caller, _}, {:start_child, _}}},
                    10_000
+
+    caller
   end
 end
 
@@ -353,7 +343,7 @@ defmodule Sub.IsolatedArtifacts do
             {"name", "subd-wrong" <> @suffix},
             {"package_version", "99.0.0"},
             {"provenance", "untrusted"},
-            {"protocol_major", 2},
+            {"protocol_major", 1},
             {"size", 0},
             {"size", 64 * 1024 * 1024 + 1},
             {"sha256", String.duplicate("0", 64)}

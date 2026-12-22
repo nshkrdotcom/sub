@@ -323,6 +323,32 @@ defmodule Sub.DirectTest do
     :sys.get_state(pid)
     assert :ets.info(table, :size) == 0
 
+    # A sender can also die *after* notification. A suspended owner must
+    # not accumulate an unbounded history of cancelled notifications.
+    {:ok, bound} = Sub.bind(h)
+    :ok = :sys.suspend(pid)
+
+    try do
+      for n <- 1..120 do
+        {child, mon} =
+          spawn_monitor(fn ->
+            case Sub.submit(bound, :status, timeout: 5000) do
+              {:ok, _} when n <= 60 -> :ok
+              {:error, %Error{code: :busy}} when n > 60 -> :ok
+            end
+          end)
+
+        assert_receive {:DOWN, ^mon, :process, ^child, :normal}, 5000
+      end
+
+      assert {:message_queue_len, 60} = Process.info(pid, :message_queue_len)
+    after
+      :sys.resume(pid)
+    end
+
+    :sys.get_state(pid)
+    assert :ets.info(table, :size) == 0
+
     # A delayed notification for a reaped slot may not acquire its replacement.
     token = make_ref()
     true = :ets.insert_new(table, {1, token, self(), now() + 5000, :status})
@@ -444,7 +470,17 @@ defmodule Sub.DirectTest do
       timeout: 10_000
     ]
 
-    {:ok, h} = Sub.spawn(fixture, [mode, Path.join(dir, marker)], Keyword.merge(defaults, opts))
+    opts = Keyword.merge(defaults, opts)
+    args = [mode, Path.join(dir, marker)]
+
+    {:ok, h} =
+      if mode == "echo" do
+        {:ok, ticket} = Sub.spawn_async(fixture, args, opts)
+        Sub.await(ticket, opts[:timeout])
+      else
+        Sub.spawn(fixture, args, opts)
+      end
+
     h
   end
 
@@ -459,7 +495,9 @@ defmodule Sub.DirectTest do
       assert {:error, %Error{code: :unsupported_capability, stage: :interrupt}} = Sub.interrupt(h)
     end
 
-    {:ok, monitor} = Sub.monitor(h)
+    {:ok, ref} = Sub.bind(h)
+    {:ok, ticket} = Sub.submit(ref, :monitor, timeout: 5000)
+    assert_receive {:sub_reply, ^ticket, {:ok, monitor}}, 5000
 
     receive do
       {:sub, ^monitor, id, seq, %Event{tag: :snapshot}} when id == h.id ->

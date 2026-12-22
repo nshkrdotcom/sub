@@ -42,13 +42,7 @@ defmodule SubInd.MixProject do
   def application do
     [
       mod: {SubInd.Application, []},
-      extra_applications: [
-        :logger,
-        :crypto,
-        {:public_key, :optional},
-        {:ssl, :optional},
-        {:inets, :optional}
-      ]
+      extra_applications: [:logger, :crypto]
     ]
   end
 

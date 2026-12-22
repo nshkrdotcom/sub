@@ -22,6 +22,38 @@ defmodule SubCore.Tickets do
     end
   end
 
+  # A transient resolver consumes one of the same 32 slots as synchronous
+  # startup. Transfer before doing work so a dead endpoint cannot free a live helper.
+  def async(name, at, fun, target \\ self()) do
+    caller = self()
+
+    with {:ok, {table, slot, token} = reservation} <- reserve_start(name) do
+      pid =
+        spawn(fn ->
+          ticket = {:sub_ticket, caller, self(), token, at}
+
+          result =
+            try do
+              if :ets.select_replace(table, [
+                   {{slot, token, caller, nil}, [], [{{slot, token, self(), nil}}]}
+                 ]) == 1 and Process.alive?(caller) and at > System.monotonic_time(:millisecond) do
+                fun.(reservation, caller)
+              else
+                {:error, Error.new(:timeout, :spawn, :safe)}
+              end
+            rescue
+              ArgumentError -> {:error, Error.new(:guardian_lost, :bootstrap, :reconcile)}
+            after
+              release_start(reservation)
+            end
+
+          send(target, {:sub_reply, ticket, result})
+        end)
+
+      {:ok, {:sub_ticket, caller, pid, token, at}}
+    end
+  end
+
   defp reserve_start(name) do
     table = :ets.whereis(name)
     token = make_ref()
@@ -79,9 +111,10 @@ defmodule SubCore.Tickets do
   def start_config({table, slot, token}) do
     case :ets.lookup(table, slot) do
       [{^slot, ^token, caller, %{start_deadline: deadline} = config}] ->
-        if Process.alive?(caller) and deadline > System.monotonic_time(:millisecond),
-          do: {:ok, config},
-          else: :error
+        if Process.alive?(caller) and Process.alive?(Map.get(config, :endpoint, caller)) and
+             deadline > System.monotonic_time(:millisecond),
+           do: {:ok, config},
+           else: :error
 
       _ ->
         :error

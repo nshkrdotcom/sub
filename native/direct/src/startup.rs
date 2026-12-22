@@ -6,12 +6,7 @@ use crate::linux::{VmWatch, vm_watch_available};
 pub use crate::windows::vm_identity;
 #[cfg(windows)]
 use crate::windows::{VmWatch, vm_watch_available};
-use crate::{
-    spec::Spec,
-    streaming::{packet, reply},
-    wire::*,
-    workload::*,
-};
+use crate::{spec::Spec, streaming::reply, wire::*, workload::*};
 use bytes::Bytes;
 use futures_util::{
     Sink, SinkExt, Stream, TryStreamExt,
@@ -25,7 +20,7 @@ use tokio::time::timeout;
 const IO_LIMIT: Duration = Duration::from_secs(10);
 pub fn capabilities() -> Value {
     json!({"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
-        "protocol":[1,0],"transport":"port","supported":true,
+        "protocol":[2,0],"transport":"port","supported":true,
         "vm_death_watch":vm_watch_available(),
         "containment_available":scopes(),
         "pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,
@@ -39,6 +34,8 @@ fn supported(spec: &Spec) -> bool {
     cap["containment_actual"] = json!(spec.containment);
     let containment = scopes().contains(&spec.containment.as_str());
     containment
+        && spec.detach_policy.is_none()
+        && spec.lease_ms.is_none()
         && spec.required_capabilities.iter().all(|(key, want)| {
             cap.get(key).is_some_and(|got| {
                 got == want || got.as_array().is_some_and(|items| items.contains(want))
@@ -136,13 +133,15 @@ async fn serve(owner: &mut Workload, vm: &VmWatch, vm_digest: &str) -> io::Resul
         return Err(invalid());
     }
     let mut attachment = owner.attach(1, input, out, hello.request)?;
-    send(&mut attachment.out,packet(ATTACHED,hello.request,1,json!({"attachment_epoch":1.to_string(),"guardian_build":env!("CARGO_PKG_VERSION"),"capabilities":capabilities(),"state_summary":owner.snapshot()}))?).await?;
+    send(&mut attachment.out,hello.respond(ATTACHED, 1,json!({"attachment_epoch":1.to_string(),"guardian_build":env!("CARGO_PKG_VERSION"),"capabilities":capabilities(),"state_summary":owner.snapshot()}))?).await?;
     loop {
         match step(owner, Some(&mut attachment)).await? {
             Step::Progress => {}
             Step::Closed | Step::Expired => return Ok(()),
             Step::Command(f) => {
                 if let Some(start) = dispatch(owner, &mut attachment, &f)?
+                    && start.spec.detach_policy.is_none()
+                    && start.spec.lease_ms.is_none()
                     && owner.register(start)
                     && !acquire_direct(owner, vm, &mut attachment, &f).await?
                 {

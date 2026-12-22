@@ -1,0 +1,4 @@
+[workspace]
+resolver = "3"
+members = ["core", "platform", "direct", "independent", "agent"]
+default-members = ["core", "platform", "direct", "independent"]

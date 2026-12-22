@@ -2,29 +2,29 @@
 
 ## Independent services
 
-Provision a trusted namespace as described in the maintenance guide. The caller
-supplies `persist_anchor`, which returns `:ok` only after a durable write.
+Configure a [private namespace](../../docs/maintenance.md) first. Use fresh 16-byte
+IDs. The caller supplies `persist`, which durably stores the anchor, exact
+sensitive launch bytes and claim ID together before any reservation.
 
 ```elixir
 alias SubInd, as: I
+{:ok, client} = I.Client.new(route: :local)
+claim = :crypto.strong_rand_bytes(16)
 opts = [session_id: :crypto.strong_rand_bytes(16), operation_id: :crypto.strong_rand_bytes(16),
-        deadline_ms: :infinity, drain_timeout_ms: 5000, stdout: :discard, stderr: :capture,
-        output: %{bytes: 65_536, overflow: :drop_oldest, retention_ms: 30_000}]
-with {:ok, anchor, raw} <- I.plan(namespace_id, executable, args, opts),
-     :ok <- persist_anchor.(anchor),
-     {:ok, ^anchor} <- I.prepare(anchor),
-     {:ok, handle} <- I.connect(anchor) do
+        deadline_ms: 60_000, drain_timeout_ms: 5000, stdout: :capture, stderr: :capture,
+        output: %{bytes: 262_144, overflow: :block, retention_ms: 30_000}]
+with {:ok, anchor, raw} <- I.plan(client, namespace_id, executable, args, opts),
+     :ok <- persist.(anchor, raw, claim),
+     {:ok, ^anchor} <- I.prepare(client, anchor, raw),
+     {:ok, handle} <- I.connect(client, anchor, attach_id: claim) do
   I.start(handle, raw)
 end
 ```
 
-After controller loss, load the anchor, call `I.reconnect(anchor)` and
-`I.reconcile_start(handle)` on the returned handle. Never retry an uncertain
-START. Keep raw launch bytes private. Takeover fences the prior attachment.
-It cannot undo an accepted operation or reconstruct a dead owner.
+Never replay an uncertain START. Keep the original artifact and identity.
 
 Finite workloads allow blocking capture up to a 24-hour runtime. Indefinite
-operation requires explicit infinity and either the stderr tail above or full
+operation requires explicit infinity and either a bounded drop-oldest stderr tail with discarded stdout or full
 discard with blocking overflow. Loss is reported through gaps. Final retention
 is 1-60,000 ms. Full discard reserves zero output bytes for either lifetime,
 while every live session still occupies a slot.
@@ -37,3 +37,57 @@ for configuration, audit and capacity limits.
 From apps/sub_ind run mix deps.get --only test and mix test. The application
 builds subd_ind from source. For a combined deployment use the release steps
 in integration/combined/mix.exs.
+
+## Attach and recover
+
+The first claim is a connect. Persist every new claim ID before sending it.
+When a receipt goes missing, use a read-only inspection and compare the whole
+anchor and the claim. The following example takes over a known accepted claim
+after an explicit authorization decision.
+
+```elixir
+h = anchor.handle
+{:ok, facts} = I.inspect(client, h.namespace, h.id)
+true = facts["anchor"] == I.Contract.RecoveryAnchor.portable(anchor)
+true = facts["attach_id"] == Base.encode16(last_claim, case: :lower)
+epoch = String.to_integer(facts["attachment_epoch"])
+next = :crypto.strong_rand_bytes(16)
+:ok = persist_claim.(next, epoch)
+{:ok, handle} = I.reconnect(client, anchor, attach_id: next, expected_epoch: epoch)
+I.reconcile_start(handle)
+```
+
+Missing authority evidence leaves the outcome unknown. Only verified prepared
+state with both claim fields null permits a first connect. Recovery fences the
+old connection and cannot launch. Keep native capacity charged through loss.
+Use `I.disconnect(handle)` to leave deliberately. Default retain never renews.
+For a lease, add `detach_policy: :terminate_on_lease_expiry, lease_ms: 15000`
+at plan. Call `I.renew(handle, sequence)` starting at 1 on each epoch before
+expiry. An exact last duplicate returns the same receipt without extending.
+Expiry stops input and initiates termination. Verify cleanup independently.
+
+For asynchronous bootstrap use e.g. `I.submit(client, {:plan, namespace_id,
+executable, args}, opts)`, then `I.await(ticket, 5000)` or consume
+`{:sub_reply, ticket, result}`. The same rule covers prepare, connect,
+reconnect and management. Bind the returned handle once per attachment with
+`I.bind(handle)`. Attached commands include `{:start, raw}`, `:reconcile_start`,
+`{:renew, sequence}`, `:disconnect` and the shared commands in the root guide.
+
+## Remote client
+
+Include and start OTP SSL in the controller application for remote use.
+Configure the [native service](../../docs/maintenance.md#native-agent) separately.
+
+```elixir
+{:ok, _} = Application.ensure_all_started(:ssl)
+host = "exec.example.org"
+route = %{address: "192.0.2.10", port: 9443, certfile: client_cert, keyfile: client_key,
+          cacertfile: server_ca, profiles: %{"worker" => profile_sha256}}
+{:ok, client} = I.Client.new(route: {:agent, host}, routes: %{host => route})
+I.plan(client, namespace_id, {:profile, "worker"}, args, Keyword.put(opts, :containment, :root))
+```
+
+Match the profile's exact literal argument list and containment. Use `:strong`
+for a Windows Job, and `:root` or `:group` on Linux. Pass the remote client
+through the same persistence, preparation and claim steps. The verified TLS
+name is the stable host ID. Each attachment has a dedicated TLS stream.

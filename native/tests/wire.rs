@@ -9,10 +9,10 @@ fn frame(kind: u8, request: u64, epoch: u64, value: &Value) -> Frame {
 
 #[test]
 fn frozen_ping_and_raw_vectors() {
-    let ping = Frame::encode(PING, 1, 9, b"{}").unwrap();
+    let ping = Frame::encode_context(PING, 1, 9, b"{}", &[1; 48]).unwrap();
     assert_eq!(
-        &ping[..],
-        b"\x01\x30\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x09\0\0\0\0{}"
+        &ping[..24],
+        b"\x02\x30\0\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x09\0\0\0\0"
     );
     let last = (u64::MAX - 1).to_be_bytes();
     let max = u64::MAX.to_be_bytes();
@@ -48,12 +48,12 @@ fn frozen_ping_and_raw_vectors() {
 #[test]
 fn invalid_headers_and_request_domains() {
     let good = Frame::encode(PING, 1, 9, b"{}").unwrap();
-    for (at, bad) in [(0, 2), (1, 7), (2, 1), (3, 1), (20, 1), (23, 1)] {
+    for (at, bad) in [(0, 1), (1, 7), (2, 1), (3, 0), (20, 1), (23, 1)] {
         let mut packet = good.to_vec();
         packet[at] = bad;
         assert!(Frame::decode(Bytes::from(packet)).is_err());
     }
-    for n in 0..24 {
+    for n in 0..72 {
         assert!(Frame::decode(good.slice(..n)).is_err());
     }
     assert!(Frame::encode(PING, 0, 0, b"{}").is_err());

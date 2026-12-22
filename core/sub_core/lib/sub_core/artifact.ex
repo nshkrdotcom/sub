@@ -56,7 +56,7 @@ defmodule SubCore.Artifact do
            "name" => name,
            "size" => size,
            "sha256" => hash,
-           "protocol_major" => 1,
+           "protocol_major" => 2,
            "package_version" => ^version,
            "provenance" => provenance
          }

@@ -1,0 +1,19 @@
+[package]
+name = "sub-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[dependencies]
+sub-independent = { path = "../independent" }
+sub-platform = { path = "../platform" }
+tokio = { version = "1.54.2", features = ["net", "rt-multi-thread", "time", "io-util", "sync"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
+sha2 = "0.10.9"
+hex = "0.4.3"
+base64 = "0.22"
+futures-util = {version="0.3",default-features=false,features=["sink"]}
+bytes="1"

@@ -420,20 +420,14 @@ impl Pipes {
                 b.put_u8(p[0]);
                 b.put_u64(from);
                 b.extend_from_slice(&self.scratch[..(to - from) as usize]);
-                Frame::encode(OUTPUT, f.request, f.epoch, &b)?
+                Frame::encode_context(OUTPUT, f.request, f.epoch, &b,f.context())?
             }
-            Read::Gap { from, to, reason } => packet(
-                GAP,
-                f.request,
-                f.epoch,
+            Read::Gap { from, to, reason } => f.respond(GAP, f.epoch,
                 json!({"channel":name(ch),"from":from.to_string(),"to":to.to_string(),"reason":gap_value(reason)}),
             )?,
             Read::End { at, status } => {
                 let (status, reason) = end_value(status);
-                packet(
-                    STREAM_END,
-                    f.request,
-                    f.epoch,
+                f.respond(STREAM_END, f.epoch,
                     json!({"channel":name(ch),"next_offset":at.to_string(),"status":status,"reason":reason}),
                 )?
             }
@@ -469,17 +463,11 @@ pub fn packet(kind: u8, req: u64, epoch: u64, value: Value) -> io::Result<Bytes>
     )
 }
 pub fn reply(f: &Frame, value: Value) -> io::Result<Bytes> {
-    packet(
-        REPLY,
-        f.request,
-        f.epoch,
-        json!({"status":"ok","result":value}),
-    )
+    f.respond(REPLY, f.epoch, json!({"status":"ok","result":value}))
 }
 fn busy(f: &Frame, stage: &str) -> io::Result<Bytes> {
-    packet(
+    f.respond(
         REPLY,
-        f.request,
         f.epoch,
         json!({"status":"error","error":{"code":"busy","stage":stage,"retry":"safe","detail":{}}}),
     )
@@ -590,6 +578,8 @@ mod tests {
             .build()?
             .block_on(async {
                 let spec = Spec {
+                    detach_policy: None,
+                    lease_ms: None,
                     executable: String::new(),
                     args: Vec::new(),
                     cwd: String::new(),

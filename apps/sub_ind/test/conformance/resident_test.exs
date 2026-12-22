@@ -22,7 +22,14 @@ defmodule SubInd.ResidentTest do
       output: %{bytes: 0, overflow: :block, retention_ms: 1000}
     ]
 
-    assert {:ok, anchor, raw} = Independent.plan(id, TestFixture.path(), ["run-wait"], opts)
+    assert {:ok, anchor, raw} =
+             Independent.plan(
+               SubInd.TestFixture.client(),
+               id,
+               TestFixture.path(),
+               ["run-wait"],
+               opts
+             )
 
     File.write!(
       Path.join(TestFixture.private_dir!(:installation), "anchor"),
@@ -36,21 +43,28 @@ defmodule SubInd.ResidentTest do
           "SUB_CURRENT namespace=#{Base.encode16(id, case: :lower)} artifact=#{anchor.artifact} version=#{Application.spec(:sub_ind, :vsn)}"
         )
 
-    assert {:ok, ^anchor} = Independent.prepare(anchor)
-    assert {:ok, h} = Independent.connect(anchor)
+    assert {:ok, ^anchor} = Independent.prepare(SubInd.TestFixture.client(), anchor, raw)
+    assert {:ok, h} = SubInd.TestFixture.connect(anchor)
     assert {:ok, _} = Independent.start(h, raw)
-    assert {:ok, %{"capacity" => %{"resident" => 1, "bytes" => 0}}} = Independent.admission(id)
-    assert {:ok, %{"rows" => [%{"locked" => true, "bytes" => 0}]}} = Independent.inspect(id, sid)
+
+    assert {:ok, %{"capacity" => %{"resident" => 1, "bytes" => 0}}} =
+             Independent.admission(SubInd.TestFixture.client(), id)
+
+    assert {:ok, %{"record" => %{"locked" => true, "bytes" => 0}}} =
+             Independent.inspect(SubInd.TestFixture.client(), id, sid)
+
     assert :ok = Independent.disconnect(h)
     operation = [operation_id: :crypto.strong_rand_bytes(16), reason: "lost application store"]
 
     assert {:ok, %{"disposition" => "settled", "record_held" => true} = receipt} =
-             Independent.reclaim(id, sid, h.incarnation, operation)
+             Independent.reclaim(SubInd.TestFixture.client(), id, sid, h.incarnation, operation)
 
-    assert {:ok, ^receipt} = Independent.reclaim(id, sid, h.incarnation, operation)
+    assert {:ok, ^receipt} =
+             Independent.reclaim(SubInd.TestFixture.client(), id, sid, h.incarnation, operation)
 
     assert {:error, %{code: :capacity_conflict}} =
              Independent.reclaim(
+               SubInd.TestFixture.client(),
                id,
                sid,
                h.incarnation,
@@ -94,8 +108,8 @@ defmodule SubInd.ResidentTest do
               )
 
           assert binding.sha256 == a.artifact
-          assert {:error, _} = Independent.prepare(a)
-          assert {:error, _} = Independent.connect(a)
+          assert {:error, _} = Independent.prepare(SubInd.TestFixture.client(), a, "corrupt")
+          assert {:error, _} = SubInd.TestFixture.connect(a)
         end
 
         File.write!(gate, "1")
@@ -110,8 +124,11 @@ defmodule SubInd.ResidentTest do
 
     for {a, pid, ready} <- runs do
       SubInd.TestMarker.expect!(TestFixture.path(), ready, "ready", 10_000)
-      assert {:ok, %{"rows" => [%{"phase" => "sealed"}]}} = Independent.list(a.handle.namespace)
-      assert {:ok, h} = Independent.reconnect(a)
+
+      assert {:ok, %{"rows" => [%{"phase" => "sealed"}]}} =
+               Independent.list(SubInd.TestFixture.client(), a.handle.namespace)
+
+      assert {:ok, h} = SubInd.TestFixture.recover(a)
       assert {:ok, %{pid: ^pid, attachment_epoch: epoch}} = Independent.reconcile_start(h)
       assert epoch > 1
       assert {:ok, ref} = SubInd.monitor(h)

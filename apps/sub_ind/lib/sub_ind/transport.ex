@@ -1,5 +1,7 @@
 defmodule SubInd.Transport do
   @moduledoc false
+  # SSL is explicitly started by the remote host application.
+  @compile {:no_warn_undefined, :ssl}
   use Boundary,
     type: :strict,
     deps: [SubCore.Artifact, SubCore, SubInd.Contract, SubCore.NativeCommand],
@@ -9,21 +11,25 @@ defmodule SubInd.Transport do
   alias SubInd.Transport.Artifacts
   alias SubCore.Wire
   defdelegate artifact(), to: Artifacts, as: :executable
+  defdelegate remote(client, cmd, opts, at), to: SubInd.Transport.Agent, as: :call
   defdelegate target(), to: Artifacts
   defdelegate channel(c), to: Wire
 
   defdelegate binding_for(namespace, access), to: Artifacts
-  defdelegate manage(namespace, action), to: SubInd.Transport.Management
+  defdelegate manage(host, namespace, action, at), to: SubInd.Transport.Management
 
-  defdelegate independent_generation(path, namespace),
+  defdelegate independent_generation(path, namespace, at),
     to: SubInd.Transport.Independent,
     as: :generation
 
-  defdelegate retire_independent_namespace(path, incarnation),
+  defdelegate retire_independent_namespace(path, incarnation, audit, op, at),
     to: SubInd.Transport.Independent,
     as: :retire
 
   defdelegate prepare_independent(anchor, timeout), to: SubInd.Transport.Independent, as: :prepare
+
+  def connect_independent(anchor, %{client: %{route: route}} = claim, timeout, controller)
+      when route != :local, do: SubInd.Transport.Agent.attach(anchor, claim, timeout, controller)
 
   defdelegate connect_independent(anchor, takeover, timeout, controller),
     to: SubInd.Transport.Independent,
@@ -67,6 +73,7 @@ defmodule SubInd.Transport do
     end
   end
 
+  def close(%{adapter: :tls, port: s}), do: :ssl.close(s, 0)
   def close(nil), do: :ok
 
   def close(%{adapter: :socket, port: socket}), do: :gen_tcp.close(socket)
@@ -94,26 +101,36 @@ defmodule SubInd.Transport do
 
   def event(_, _), do: :error
 
-  def request(conn, kind, payload, timeout, event_target \\ nil) do
+  def request(conn, kind, payload, timeout, event_target \\ nil, trace \\ nil, send_until \\ nil) do
     deadline = System.monotonic_time(:millisecond) + timeout
     req = conn.request + 1
-    conn = %{conn | request: req}
+    original = conn
+    conn = Map.merge(conn, %{request: req, context: SubCore.NativeCommand.context(trace)})
 
-    with {:ok, frame} <- Wire.encode(kind, req, conn.epoch, payload),
+    with {:ok, frame} <- Wire.encode(kind, req, conn.epoch, payload, conn.context),
          true <-
            kind != :event_ack or
              (is_integer(conn.event_pending) and payload[:event_seq] == conn.event_pending),
-         {:ok, _} <- remaining(deadline),
-         :ok <- send_frame(conn, frame, deadline) do
+         until = min(send_until || deadline, deadline),
+         {:ok, _} <- remaining(until),
+         :ok <- send_frame(conn, frame, until) do
       conn = if kind == :event_ack, do: %{conn | event_pending: nil}, else: conn
       receive_response(conn, kind, deadline, event_target)
     else
       false -> mismatch(conn)
-      {:error, :busy} -> {:error, Error.new(:busy, :transport, :safe), conn}
+      {:error, :busy} -> {:error, Error.new(:busy, :transport, :safe), original}
       {:error, :closed} -> down(conn, :closed)
       {:error, %Error{} = e} -> {:error, e, conn}
-      _ -> {:error, Error.new(:invalid_spec, :transport), conn}
+      _ -> {:error, Error.new(:invalid_spec, :transport), original}
     end
+  end
+
+  def send_frame(%{adapter: :tls, port: s}, frame, deadline) do
+    with {:ok, left} <- remaining(deadline),
+         :ok <- :ssl.setopts(s, send_timeout: left),
+         :ok <- :ssl.send(s, frame),
+         do: :ok,
+         else: (_ -> {:error, :closed})
   end
 
   def send_frame(%{adapter: :socket, port: socket}, frame, deadline) do
@@ -134,6 +151,7 @@ defmodule SubInd.Transport do
     ArgumentError -> {:error, :closed}
   end
 
+  def rearm(%{adapter: :tls, port: s}), do: :ssl.setopts(s, active: :once)
   def rearm(%{adapter: :socket, port: socket}), do: :inet.setopts(socket, active: :once)
   def rearm(_), do: :ok
 
@@ -144,23 +162,23 @@ defmodule SubInd.Transport do
 
     with {:ok, left} <- remaining(deadline) do
       receive do
-        {:run, token, {:request, ^generation, kind, payload}, until}
+        {:run, token, {:request, ^generation, kind, payload}, until, trace}
         when not is_nil(generation) and kind in [:cancel, :kill] ->
-          {:stop, token, kind, payload, until}
+          {:stop, token, kind, payload, until, trace}
 
         {^port, {:data, frame}} when adapter == :port ->
           {:ok, frame}
 
-        {:tcp, ^port, frame} when adapter == :socket ->
+        {tag, ^port, frame} when {tag, adapter} in [{:tcp, :socket}, {:ssl, :tls}] ->
           case rearm(conn) do
             :ok -> {:ok, frame}
             _ -> {:error, :closed}
           end
 
-        {:tcp_closed, ^port} when adapter == :socket ->
+        {tag, ^port} when tag in [:tcp_closed, :ssl_closed] ->
           {:error, :closed}
 
-        {:tcp_error, ^port, _} when adapter == :socket ->
+        {tag, ^port, _} when tag in [:tcp_error, :ssl_error] ->
           {:error, :closed}
 
         {^port, {:exit_status, status}} ->
@@ -199,15 +217,23 @@ defmodule SubInd.Transport do
     generation = if target && not Map.has_key?(conn, :stop), do: elem(target, 1)
 
     case receive_frame(conn, deadline, generation) do
-      {:stop, token, control, payload, until} ->
+      {:stop, token, control, payload, until, trace} ->
         # The earlier request retains its number until its full response has
         # been validated. The next frame uses a distinct monotonically increasing ID.
+        stop_context = SubCore.NativeCommand.context(trace)
+
         result =
-          with {:ok, frame} <- Wire.encode(control, conn.request + 1, conn.epoch, payload),
+          with {:ok, frame} <-
+                 Wire.encode(control, conn.request + 1, conn.epoch, payload, stop_context),
                {:ok, _} <- remaining(until),
                do: send_frame(conn, frame, min(until, deadline))
 
-        conn = Map.put(conn, :stop, {token, control, result, deadline})
+        conn =
+          Map.put(
+            conn,
+            :stop,
+            {token, control, if(result == :ok, do: {:sent, stop_context}, else: result), deadline}
+          )
 
         if result == {:error, :closed},
           do: down(conn, :closed),
@@ -239,8 +265,13 @@ defmodule SubInd.Transport do
     end
   end
 
-  def stop_response(conn, kind, :ok, deadline, target) do
-    receive_response(%{conn | request: conn.request + 1}, kind, deadline, target)
+  def stop_response(conn, kind, {:sent, context}, deadline, target) do
+    receive_response(
+      %{conn | request: conn.request + 1, context: context},
+      kind,
+      deadline,
+      target
+    )
   end
 
   def stop_response(conn, _, {:error, :busy}, _, _),

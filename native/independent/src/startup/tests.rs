@@ -5,6 +5,7 @@ mod workload;
 use super::*;
 use crate::bootstrap::DEFAULT_SCOPE;
 use crate::lifecycle::Grace;
+use crate::streaming::packet;
 use crate::workload::{apply_next, digest};
 use futures_util::stream::{self, Pending};
 use std::future::poll_fn;
@@ -74,7 +75,7 @@ fn spec(mode: &str, deadline: Option<u64>) -> io::Result<Value> {
         "containment":DEFAULT_SCOPE,"stdin":"pipe","stdout":"capture","stderr":"capture",
         "deadline_ms":deadline,"idle_timeout_ms":null,"drain_timeout_ms":3000,
         "required_capabilities":[],"overflow":"block","output_bytes":65536,
-        "retention_ms":60000,"cancel_plan":[["kill",0]]
+        "detach_policy":"retain","lease_ms":null,"retention_ms":60000,"cancel_plan":[["kill",0]]
     }))
 }
 fn control(kind: u8, req: u64, epoch: u64, value: Value) -> io::Result<Frame> {
@@ -922,11 +923,9 @@ fn independent_busy_start_and_negative_settlement() -> io::Result<()> {
         let mut a = attach(&mut owner)?;
         let duplicate = start(2, a.epoch, &value, START_OP)?;
         let frames = command(&mut owner, &mut a, &duplicate).await?;
-        error(&frames, "spawn_failed");
-        assert_eq!(
-            frames.last().unwrap().value()?["error"]["detail"]["reason"],
-            "claim_expired"
-        );
+        // A new epoch has read-only recovery of the START outcome.
+        error(&frames, "stale_attachment");
+        assert_eq!(owner.failure, Some(("spawn_failed", "claim_expired")));
         assert!(owner.root.is_none() && owner.admitted_spec.is_none());
         owner.retire_attachment(a.epoch);
         drop(a);
@@ -1072,7 +1071,7 @@ fn adverse_peer_trial(
     RawPeer::open(endpoint)?.wrong_identity(anchor)?;
     eprintln!("adverse peer wave {wave}: refusing wrong proof");
     let mut rejected = RawPeer::open(endpoint)?;
-    let proof = rejected.challenge(anchor, &key, true)?;
+    let proof = rejected.challenge(anchor, &key, 1)?;
     let wrong = if proof.starts_with('0') { "1" } else { "0" };
     rejected.prove(&format!("{wrong}{}", &proof[1..]))?;
     rejected.expect_closed(false)?;
@@ -1082,7 +1081,7 @@ fn adverse_peer_trial(
     // takeover permission. The original writer still receives its reply.
     eprintln!("adverse peer wave {wave}: authenticating without takeover");
     let mut candidate = RawPeer::open(endpoint)?;
-    let proof = candidate.challenge(anchor, &key, false)?;
+    let proof = candidate.challenge(anchor, &key, 0)?;
     #[cfg(windows)]
     {
         eprintln!("adverse peer wave {wave}: occupying third pipe instance");
@@ -1117,7 +1116,7 @@ fn adverse_peer_trial(
         .recv_timeout(Duration::from_secs(5))
         .map_err(io::Error::other)?;
     let mut silent = RawPeer::open(endpoint)?;
-    silent.challenge(anchor, &key, true)?;
+    silent.challenge(anchor, &key, 1)?;
     let expected = control(PONG, 6, 1, payload)?.into_packet();
     let initial = active.unread_pong(&expected)?;
     let unread = std::time::Instant::now();

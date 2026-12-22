@@ -361,6 +361,11 @@ pub(super) fn controller(helper: &str, root: &str) -> io::Result<()> {
         &digest,
         "65536",
         CLAIM_MS,
+        "local",
+        "local",
+        &digest,
+        "local",
+        "retain",
     ];
     // An internal owner invocation is not a placement escape hatch. No proof
     // is supplied; the actual placement check must reject it first.

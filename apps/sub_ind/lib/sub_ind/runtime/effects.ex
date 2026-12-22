@@ -22,12 +22,14 @@ defmodule SubInd.Runtime.Effects do
       {:EXIT, ^owner, _} ->
         exit(:shutdown)
 
-      {:run, token, {:connect, gen, takeover}, deadline} ->
+      {:run, token, {:connect, gen, takeover}, deadline, _} ->
         Transport.close(conn)
 
         result =
           before_deadline(deadline, config.lifetime, fn timeout ->
-            connect(owner, config, takeover, timeout)
+            if Process.alive?(takeover.endpoint),
+              do: connect(owner, config, takeover, timeout),
+              else: {:error, Error.new(:timeout, :attach, :safe)}
           end)
 
         case result do
@@ -44,14 +46,15 @@ defmodule SubInd.Runtime.Effects do
             loop(owner, config, nil, nil)
         end
 
-      {:run, token, {:request, ^generation, kind, payload}, deadline} when not is_nil(conn) ->
+      {:run, token, {:request, ^generation, kind, payload}, deadline, trace}
+      when not is_nil(conn) ->
         target = {owner, generation}
 
         result =
           if expired?(deadline) do
             {:error, Error.new(:timeout, :request, :safe), conn}
           else
-            Transport.request(conn, kind, payload, transport_timeout(deadline), target)
+            Transport.request(conn, kind, payload, 5000, target, trace, deadline)
           end
 
         pending =
@@ -85,7 +88,7 @@ defmodule SubInd.Runtime.Effects do
 
         loop(owner, config, conn, if(conn, do: generation))
 
-      {:run, token, {:request, _, _, _}, _} ->
+      {:run, token, {:request, _, _, _}, _, _} ->
         error = Error.new(:guardian_lost, :transport, :reconcile)
         send(owner, {:io_completed, self(), token, {:error, error}, :disconnected})
         loop(owner, config, conn, generation)
@@ -97,8 +100,9 @@ defmodule SubInd.Runtime.Effects do
       {:close, _} ->
         loop(owner, config, conn, generation)
 
-      {:tcp, socket, frame}
-      when not is_nil(conn) and conn.adapter == :socket and socket == conn.port ->
+      {tag, socket, frame}
+      when not is_nil(conn) and {tag, conn.adapter} in [{:ssl, :tls}, {:tcp, :socket}] and
+             socket == conn.port ->
         case {Transport.event(conn, frame), Transport.rearm(conn)} do
           {{:ok, value, conn}, :ok} ->
             send(owner, {:io_event, self(), generation, conn.epoch, value})
@@ -108,11 +112,19 @@ defmodule SubInd.Runtime.Effects do
             lost(owner, config, conn, generation)
         end
 
-      {:tcp_closed, socket} when not is_nil(conn) and socket == conn.port ->
+      {tag, socket}
+      when tag in [:ssl_closed, :tcp_closed] and not is_nil(conn) and socket == conn.port ->
         lost(owner, config, conn, generation)
 
-      {:tcp_error, socket, _} when not is_nil(conn) and socket == conn.port ->
+      {tag, socket, _}
+      when tag in [:ssl_error, :tcp_error] and not is_nil(conn) and socket == conn.port ->
         lost(owner, config, conn, generation)
+
+      {tag, _, _} when tag in [:ssl, :ssl_error] ->
+        loop(owner, config, conn, generation)
+
+      {:ssl_closed, _} ->
+        loop(owner, config, conn, generation)
 
       {:tcp, _, _} ->
         loop(owner, config, conn, generation)
@@ -159,7 +171,6 @@ defmodule SubInd.Runtime.Effects do
   # The transport deadline is separate from the caller's wait deadline. A
   # short application timeout cannot interrupt the reply/credit sequence, but a
   # failed transport is closed when its own deadline expires.
-  defp transport_timeout(_deadline), do: 5000
   defp expired?(deadline), do: deadline <= System.monotonic_time(:millisecond)
 
   defp before_deadline(deadline, _lifetime, fun) do

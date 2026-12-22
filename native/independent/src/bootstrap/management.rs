@@ -2,7 +2,7 @@
 use super::*;
 use serde_json::{Value, json};
 
-mod audit;
+pub(super) mod audit;
 
 const ROW_LIMIT: usize = 256;
 const LIST_LIMIT: usize = 1024 + MAX_RECORDS * (ROW_LIMIT + 1);
@@ -105,8 +105,13 @@ fn inventory(ns: &Namespace, cmd: &str, filter: Option<&String>) -> io::Result<V
             return Err(invalid("missing survivor"));
         }
     }
-    if filter.is_some() && rows.is_empty() {
-        return Err(io::ErrorKind::NotFound.into());
+    if let Some(id) = filter
+        && rows.is_empty()
+        && (pending
+            || state.retiring.is_some()
+            || state.records.iter().any(|r| &r.anchor.ids[1] == id))
+    {
+        return Err(invalid("inspection unresolved"));
     }
     rows.sort_unstable_by(|a, b| a["session"].as_str().cmp(&b["session"].as_str()));
     Ok(

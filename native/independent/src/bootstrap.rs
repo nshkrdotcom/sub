@@ -124,13 +124,46 @@ pub(crate) struct Anchor {
     pub(crate) bytes: u64,
     pub(crate) claim_ms: u64,
     pub(crate) artifact: String,
+    pub(crate) host: String,
+    pub(crate) profile_id: String,
+    pub(crate) profile_sha256: String,
+    pub(crate) principal: String,
+    pub(crate) lease_ms: Option<u64>,
 }
 impl Anchor {
+    pub(crate) fn hash(&self) -> String {
+        let mut data = b"sub-anchor-v2\0".to_vec();
+        for field in [
+            "2",
+            &self.host,
+            &self.ids[0],
+            &self.ids[2],
+            &self.ids[1],
+            &self.operation,
+            &self.digest,
+            &self.artifact,
+            &self.profile_id,
+            &self.profile_sha256,
+            &self.bytes.to_string(),
+            &self.claim_ms.to_string(),
+        ] {
+            data.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            data.extend_from_slice(field.as_bytes());
+        }
+        local::digest(&data)
+    }
     fn validate(&self) -> io::Result<()> {
         if !self.ids.iter().all(|s| fixed_hex(s, 16))
             || !fixed_hex(&self.operation, 16)
             || !fixed_hex(&self.digest, 32)
             || !fixed_hex(&self.artifact, 32)
+            || !fixed_hex(&self.profile_sha256, 32)
+            || [&self.host, &self.profile_id, &self.principal]
+                .iter()
+                .any(|s| s.is_empty() || s.len() > 256 || s.contains('\0'))
+            || self
+                .lease_ms
+                .is_some_and(|ms| !(300..=300_000).contains(&ms))
             || self.bytes > 64 * 1024 * 1024
             || !(100..=30_000).contains(&self.claim_ms)
         {
@@ -139,7 +172,21 @@ impl Anchor {
         Ok(())
     }
     fn parse(args: &[String], artifact: String) -> io::Result<Self> {
-        let [ns, session, inc, operation, digest, bytes, claim_ms] = args else {
+        let [
+            ns,
+            session,
+            inc,
+            operation,
+            digest,
+            bytes,
+            claim_ms,
+            host,
+            profile_id,
+            profile_sha256,
+            principal,
+            ttl,
+        ] = args
+        else {
             return Err(invalid(
                 "expected namespace session incarnation operation digest bytes claim_ms",
             ));
@@ -155,6 +202,15 @@ impl Anchor {
                 .parse()
                 .map_err(|_| invalid("invalid claim budget"))?,
             artifact,
+            host: host.clone(),
+            profile_id: profile_id.clone(),
+            profile_sha256: profile_sha256.clone(),
+            principal: principal.clone(),
+            lease_ms: if ttl == "retain" {
+                None
+            } else {
+                Some(ttl.parse().map_err(|_| invalid("invalid lease"))?)
+            },
         };
         value.validate()?;
         Ok(value)
@@ -1351,6 +1407,38 @@ fn launch_proof() -> io::Result<[u8; 32]> {
 
 /// Private engineering CLI, not an Elixir capability or public interface.
 #[doc(hidden)]
+/// Resolve a private endpoint under the native lifetime and credential checks.
+/// An agent may present only the exact host-pinned principal and portable intent.
+pub fn check_installation(path: &Path, audit: &Path, ns: &str, artifact: &str) -> io::Result<()> {
+    Namespace::open(path, ns, artifact)?;
+    if !audit.is_absolute() || audit.starts_with(path) || path.starts_with(audit) {
+        return Err(invalid("audit location"));
+    }
+    platform::check_namespace(audit)
+}
+
+pub fn resolve(
+    path: &Path,
+    artifact: &str,
+    ns: &str,
+    sid: &str,
+    principal: &str,
+) -> io::Result<(String, local::Authority, serde_json::Value)> {
+    let ns = Namespace::open(path, ns, artifact)?;
+    let obs = ns.observe(sid, true, None)?;
+    let r = obs.record;
+    if r.anchor.principal != principal || r.anchor.artifact != artifact {
+        return Err(denied("binding mismatch"));
+    }
+    let key = credential(&ns.dir(sid)?, &r)?;
+    let facts = serde_json::to_value(&r.anchor)?;
+    Ok((
+        r.endpoint.ok_or_else(|| denied("no endpoint"))?,
+        local::Authority::new(r.anchor, key),
+        facts,
+    ))
+}
+
 pub fn command(args: &[String]) -> io::Result<()> {
     let await_receipt = args.last().is_some_and(|arg| arg == "--await-receipt");
     let args = if await_receipt {
@@ -1363,6 +1451,7 @@ pub fn command(args: &[String]) -> io::Result<()> {
             matches!(
                 mode.as_str(),
                 "independent-prepare"
+                    | "independent-claim"
                     | "independent-inspect"
                     | "independent-resolve"
                     | "independent-generation"
@@ -1396,15 +1485,20 @@ pub fn command(args: &[String]) -> io::Result<()> {
             };
             receipt(&report, await_receipt)
         }
-        [mode, path, ns, incarnation] if mode == "independent-retire" => {
+        [mode, path, ns, incarnation, audit, op] if mode == "independent-retire" => {
             if !fixed_hex(incarnation, 16) {
                 return Err(invalid("invalid incarnation"));
             }
             let namespace =
                 Namespace::open(Path::new(path), ns, &artifact(&std::env::current_exe()?)?)?;
-            let report = match namespace.retire(incarnation) {
+            let report = match management::audit::retire(
+                &namespace,
+                incarnation,
+                Path::new(audit),
+                op,
+            ) {
                 Ok(current) => {
-                    serde_json::json!({"schema": 1, "namespace": ns, "artifact": namespace.artifact, "retired": incarnation, "incarnation": current})
+                    serde_json::json!({"schema": 1, "namespace": ns, "artifact": namespace.artifact, "retired": current["retired"], "incarnation": current["incarnation"], "operation_id":current["operation_id"]})
                 }
                 Err(error) => match ReserveRefusal::from_error(&error) {
                     Some(reason) => {
@@ -1430,6 +1524,29 @@ pub fn command(args: &[String]) -> io::Result<()> {
             let mut out = io::stdout().lock();
             writeln!(out, "{}", report)?;
             out.flush()
+        }
+        [mode, path, ns, sid] if mode == "independent-claim" => {
+            let (endpoint, auth, anchor) = resolve(
+                Path::new(path),
+                &artifact(&std::env::current_exe()?)?,
+                ns,
+                sid,
+                "local",
+            )?;
+            let (_, _, info) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        local::handshake(&endpoint, &auth, "inspect", None, None),
+                    )
+                    .await?
+                })?;
+            receipt(
+                &serde_json::json!({"anchor":anchor,"attachment_epoch":info["attachment_epoch"],"attach_id":info["attach_id"]}),
+                await_receipt,
+            )
         }
         [mode, path, ns, sid] if mode == "independent-inspect" => {
             let namespace =

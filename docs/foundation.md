@@ -6,7 +6,7 @@ The adapter supplies time. The application can run many independent sessions.
 
 ## Protocol and evidence
 
-SP1 uses a 24-byte header with major 1, kind, zero flags, 64-bit request and
+SP2 uses a 24-byte header with major 1, kind, zero flags, 64-bit request and
 epoch and zero reserved bytes in network order. Check the handshake at attach,
 then correlate connection, epoch, kind and request. Direct HELLO uses request 1
 at epoch 0 and binds the original VM and session identities. Direct stays on

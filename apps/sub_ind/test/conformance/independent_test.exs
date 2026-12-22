@@ -8,10 +8,10 @@ defmodule SubIndTest do
   @op <<4::128>>
   @raw ~s({"test":true})
   @anchor %RecoveryAnchor{
-    path: "/private/00000000000000000000000000000001",
     handle: @h,
     operation_id: @op,
     digest: Base.encode16(:crypto.hash(:sha256, @raw), case: :lower),
+    profile_sha256: Base.encode16(:crypto.hash(:sha256, @raw), case: :lower),
     artifact: String.duplicate("a", 64),
     bytes: 65536,
     claim_ms: 10000

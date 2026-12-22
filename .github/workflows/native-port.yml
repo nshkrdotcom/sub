@@ -31,8 +31,8 @@ jobs:
           for root in core platform direct independent; do
             (cd "$root" && cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
           done
-          cargo build --manifest-path direct/Cargo.toml --release --locked --lib --bin subd --example beam --example startup_fixture
-          cargo build --manifest-path independent/Cargo.toml --release --locked --bin subd_ind
+          cargo build -p sub-native --release --locked --lib --bin subd --example beam --example startup_fixture
+          cargo build -p sub-independent --release --locked --bin subd_ind
       - name: Exercise protocol and process custody
         shell: bash
         run: |

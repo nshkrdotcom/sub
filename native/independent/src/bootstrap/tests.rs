@@ -83,6 +83,11 @@ impl Fixture {
                 digest: digest.into(),
                 bytes: 65536,
                 claim_ms,
+                host: "local".into(),
+                profile_id: "local".into(),
+                profile_sha256: "aa".repeat(32),
+                principal: "local".into(),
+                lease_ms: None,
                 artifact: "dd".repeat(32),
             };
             Ok(Self {

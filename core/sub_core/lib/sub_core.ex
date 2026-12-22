@@ -1,5 +1,5 @@
 defmodule SubCore do
-  @moduledoc "Shared process observations, contracts and bounded SP1 transactions."
+  @moduledoc "Shared process observations, contracts and bounded SP2 transactions."
   use Boundary,
     type: :strict,
     deps: [],

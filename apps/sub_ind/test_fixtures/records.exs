@@ -14,12 +14,12 @@ defmodule SubInd.TestRecords do
     :ok
   end
 
-  def anchor({path, ns, digest, incarnation}) do
+  def anchor({_path, ns, digest, incarnation}) do
     %RecoveryAnchor{
-      path: path,
       handle: %Handle{namespace: ns, id: fresh(), incarnation: incarnation},
       operation_id: fresh(),
       digest: String.duplicate("a", 64),
+      profile_sha256: String.duplicate("a", 64),
       artifact: digest,
       bytes: 65_536,
       claim_ms: 1000
@@ -31,11 +31,15 @@ defmodule SubInd.TestRecords do
       ids = Enum.map(anchors, &hex(&1.handle.id))
 
       {_, 0} =
-        System.cmd(SubInd.TestFixture.path(), ["owned-records", hd(anchors).path, phase | ids])
+        System.cmd(SubInd.TestFixture.path(), [
+          "owned-records",
+          SubInd.TestFixture.dir(hd(anchors)),
+          phase | ids
+        ])
     end
 
     rows = Enum.map(anchors, &record(&1, phase))
-    path = Path.join(hd(anchors).path, "generation")
+    path = Path.join(SubInd.TestFixture.dir(hd(anchors)), "generation")
     catalog = path |> File.read!() |> JSON.decode!()
     File.write!(path, JSON.encode!(Map.update!(catalog, "records", &(&1 ++ rows))))
   end
@@ -70,7 +74,7 @@ defmodule SubInd.TestRecords do
     unless @windows, do: File.chmod!(path, 0o600)
   end
 
-  def directory(anchor), do: Path.join(anchor.path, hex(anchor.handle.id))
+  def directory(anchor), do: Path.join(SubInd.TestFixture.dir(anchor), hex(anchor.handle.id))
   def fresh, do: :crypto.strong_rand_bytes(16)
   defp hex(bytes), do: Base.encode16(bytes, case: :lower)
 end

@@ -54,6 +54,7 @@ defmodule SubInd.Core.Validate do
   def operation({:independent_connect, mode} = op) when mode in [:initial, :recover],
     do: {:ok, op}
 
+  def operation({:renew, n} = op) when n in 1..18_446_744_073_709_551_614, do: {:ok, op}
   def operation(:reconcile_start), do: {:ok, :reconcile_start}
 
   def operation({:independent_start, raw})

@@ -1,10 +1,12 @@
 defmodule SubCore.Wire do
   @moduledoc false
-  defdelegate encode(kind, request, epoch, payload), to: SubCore.Wire.Frame
+  defdelegate encode(kind, request, epoch, payload, ctx), to: SubCore.Wire.Frame
   defdelegate decode(frame), to: SubCore.Wire.Frame
   defdelegate channel(channel), to: SubCore.Wire.Frame
   alias SubCore.Contract.Error
   # Never skip an unexpected kind, epoch or request ID to reach a later reply.
+  def response(%{context: a} = conn, _, %{context: b}) when a != b, do: mismatch(conn)
+
   def response(conn, kind, %{request: req, epoch: epoch} = f)
       when req == conn.request do
     case {kind, f.kind, f.payload} do

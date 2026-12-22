@@ -1,4 +1,4 @@
-//! One executable. Direct startup uses the production SP1 transport.
+//! One executable. Direct startup uses the production SP2 transport.
 use futures_util::{SinkExt, TryStreamExt};
 use std::{
     io::{self, Read, Write},
@@ -69,7 +69,7 @@ fn main() -> io::Result<()> {
         .as_slice()
     {
         ["version"] | ["version", "--await-receipt"] => line(
-            &format!("subd {} protocol 1.0", env!("CARGO_PKG_VERSION")),
+            &format!("subd {} protocol 2.0", env!("CARGO_PKG_VERSION")),
             args.len() == 2,
         ),
         ["vm-identity", pid] | ["vm-identity", pid, "--await-receipt"] => line(

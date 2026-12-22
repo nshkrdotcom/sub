@@ -38,6 +38,8 @@ where
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
+    pub detach_policy: Option<String>,
+    pub lease_ms: Option<u64>,
     pub executable: String,
     pub args: Vec<String>,
     pub cwd: String,

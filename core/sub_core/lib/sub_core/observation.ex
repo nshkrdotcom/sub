@@ -6,6 +6,52 @@ defmodule SubCore.Observation do
   @channels ~w(stdout stderr)
   @max 18_446_744_073_709_551_615
 
+  @doc "Project a validated status. Proof identifies the exact native cleanup observation."
+  def custody(handle, status) do
+    scope =
+      case status.containment_actual do
+        :strong -> :tree
+        s when s in [:root, :group] -> s
+        _ -> :unknown
+      end
+
+    phase =
+      case status.phase do
+        :prepared -> :planned
+        :starting -> :starting
+        :running when status.control_request == :none -> :running
+        p when p in [:running, :finalizing] -> :stopping
+        :finalized -> :exited
+        _ -> :unknown
+      end
+
+    cleanup =
+      case status.cleanup do
+        {:confirmed, _} when phase == :exited and scope != :unknown -> :confirmed
+        nil -> :not_requested
+        {:pending, _} -> :pending
+        _ -> :unresolved
+      end
+
+    %{
+      v: 1,
+      source: :custody,
+      subject_id: hex(handle.id),
+      source_epoch: hex(handle.incarnation),
+      host_id: Map.get(handle, :host, "local"),
+      namespace_id: hex(handle.namespace),
+      session_id: hex(handle.id),
+      attachment_epoch: Integer.to_string(status.attachment_epoch),
+      revision: Integer.to_string(status.event_seq),
+      phase: phase,
+      freshness: status.freshness,
+      lease: status.lease,
+      scope: scope,
+      cleanup: cleanup,
+      proof_id: if(cleanup == :confirmed, do: hex(handle.id))
+    }
+  end
+
   def decode(%{connection: %{epoch: epoch}, expected: e} = s, m, transport) when is_map(m) do
     cap = m["capabilities"]
     platform = cap["platform"]
@@ -15,7 +61,8 @@ defmodule SubCore.Observation do
     phase = m["phase"]
     streams = m["streams"]
 
-    with true <-
+    with true <- Map.get(m, "lease", "not_applicable") in ~w(not_applicable active expired),
+         true <-
            Enum.all?(
              ~w(pid containment_actual startup_operation startup_failure cleanup root_exit stop_reason),
              &Map.has_key?(m, &1)

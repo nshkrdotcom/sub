@@ -14,42 +14,31 @@ defmodule Sub.Transport do
   defdelegate target(), to: Artifacts
   defdelegate channel(c), to: Wire
 
-  def open(hello, timeout, controller) do
-    deadline = System.monotonic_time(:millisecond) + timeout
+  defdelegate direct(controller, deadline), to: Artifacts
 
-    with {:ok, path, identity} <- Artifacts.direct(controller, deadline),
-         {:ok, _} <- remaining(deadline),
-         :ok <- alive(controller),
-         args = [
-           "direct",
-           hello.namespace_id,
-           hello.session_id,
-           hello.incarnation,
-           System.pid(),
-           identity
-         ],
-         {:ok, conn} <- SubCore.NativeCommand.open_port(path, args, controller) do
-      case handshake(conn, hello, deadline) do
-        {:ok, snapshot, attached} ->
-          {:ok, snapshot, attached}
+  def open({path, identity}, h) do
+    hello = %{
+      namespace_id: hex(h.namespace),
+      session_id: hex(h.id),
+      incarnation: hex(h.incarnation),
+      vm_identity: hex(:crypto.hash(:sha256, System.pid())),
+      minor: 0
+    }
 
-        {:error, error, conn} ->
-          close(conn)
-          {:error, error}
-      end
-    end
+    args = [
+      "direct",
+      hello.namespace_id,
+      hello.session_id,
+      hello.incarnation,
+      System.pid(),
+      identity
+    ]
+
+    with {:ok, conn} <- SubCore.NativeCommand.open_port(path, args, self()),
+         do: {:ok, conn, hello}
   end
 
-  defp alive(controller) do
-    if Process.alive?(controller), do: :ok, else: exit(:shutdown)
-  end
-
-  defp remaining(deadline) do
-    case deadline - System.monotonic_time(:millisecond) do
-      n when n > 0 -> {:ok, n}
-      _ -> {:error, Error.new(:timeout, :transport, :reconcile)}
-    end
-  end
+  defp hex(b), do: Base.encode16(b, case: :lower)
 
   def close(nil), do: :ok
 
@@ -58,19 +47,6 @@ defmodule Sub.Transport do
     :ok
   rescue
     ArgumentError -> :ok
-  end
-
-  defp handshake(conn, hello, deadline) do
-    with :ok <- alive(conn.controller),
-         {:ok, timeout} <- remaining(deadline),
-         {:ok, value, [%{kind: :attached, epoch: 1}], conn} <-
-           request(conn, :hello, hello, timeout, nil) do
-      {:ok, value["state_summary"], %{conn | epoch: 1}}
-    else
-      {:error, error} -> {:error, error, conn}
-      {:error, _, _} = error -> error
-      _ -> mismatch(conn)
-    end
   end
 
   # Exactly one unsolicited event is permitted until its ACK is sent. A
@@ -89,138 +65,30 @@ defmodule Sub.Transport do
 
   def event(_, _), do: :error
 
-  def request(conn, kind, payload, timeout, event_target \\ nil) do
-    deadline = System.monotonic_time(:millisecond) + timeout
+  def enqueue(conn, kind, payload, deadline, trace) do
+    ctx = SubCore.NativeCommand.context(trace)
     req = conn.request + 1
-    conn = %{conn | request: req}
 
-    with {:ok, frame} <- Wire.encode(kind, req, conn.epoch, payload),
-         true <-
+    with true <-
            kind != :event_ack or
              (is_integer(conn.event_pending) and payload[:event_seq] == conn.event_pending),
-         {:ok, _} <- remaining(deadline),
+         {:ok, frame} <- Wire.encode(kind, req, conn.epoch, payload, ctx),
          :ok <- send_frame(conn, frame, deadline) do
-      conn = if kind == :event_ack, do: %{conn | event_pending: nil}, else: conn
-      receive_response(conn, kind, deadline, event_target)
+      sent = Map.merge(conn, %{request: req, context: ctx})
+      {:ok, if(kind == :event_ack, do: %{sent | event_pending: nil}, else: sent)}
     else
-      false -> mismatch(conn)
-      {:error, :busy} -> {:error, Error.new(:busy, :transport, :safe), conn}
-      {:error, :closed} -> down(conn, :closed)
-      {:error, %Error{} = e} -> {:error, e, conn}
-      _ -> {:error, Error.new(:invalid_spec, :transport), conn}
+      {:error, code} -> {:error, Error.new(code, :transport, :safe)}
+      _ -> {:error, Error.new(:protocol_mismatch, :transport, :reconcile)}
     end
   end
 
-  def send_frame(%{port: port}, frame, _deadline) do
-    if Port.command(port, frame, [:nosuspend]), do: :ok, else: {:error, :busy}
+  defp send_frame(%{port: port}, frame, deadline) do
+    cond do
+      deadline <= System.monotonic_time(:millisecond) -> {:error, :timeout}
+      Port.command(port, frame, [:nosuspend]) -> :ok
+      true -> {:error, :busy}
+    end
   rescue
-    ArgumentError -> {:error, :closed}
-  end
-
-  def receive_frame(conn, deadline), do: receive_frame(conn, deadline, nil)
-
-  defp receive_frame(conn, deadline, generation) do
-    %{port: port, controller: controller, adapter: adapter} = conn
-
-    with {:ok, left} <- remaining(deadline) do
-      receive do
-        {:run, token, {:request, ^generation, kind, payload}, until}
-        when not is_nil(generation) and kind in [:cancel, :kill] ->
-          {:stop, token, kind, payload, until}
-
-        {^port, {:data, frame}} when adapter == :port ->
-          {:ok, frame}
-
-        {^port, {:exit_status, status}} ->
-          {:error, status}
-
-        {^port, :eof} ->
-          {:error, :stdout_eof}
-
-        {:EXIT, ^port, _} ->
-          {:error, :closed}
-
-        {:EXIT, ^controller, _} ->
-          exit(:shutdown)
-      after
-        left -> {:error, Error.new(:timeout, :transport, :reconcile)}
-      end
-    end
-  end
-
-  # Qualification can park the actual executor before it receives a native
-  # reply. The hook is process-scoped and is compiled out of non-test builds.
-  if Application.compile_env(:sub, :transport_reply_loss_test_hook, false) do
-    defp before_receive(conn, kind, deadline) do
-      case :persistent_term.get({__MODULE__, self()}, nil) do
-        nil -> :ok
-        observer -> observer.(conn, kind, deadline)
-      end
-    end
-  else
-    defp before_receive(_, _, _), do: :ok
-  end
-
-  defp receive_response(conn, kind, deadline, target) do
-    before_receive(conn, kind, deadline)
-    # Test absolute deadline before every receive, including queued events.
-    generation = if target && not Map.has_key?(conn, :stop), do: elem(target, 1)
-
-    case receive_frame(conn, deadline, generation) do
-      {:stop, token, control, payload, until} ->
-        # The earlier request retains its number until its full response has
-        # been validated. The next frame uses a distinct monotonically increasing ID.
-        result =
-          with {:ok, frame} <- Wire.encode(control, conn.request + 1, conn.epoch, payload),
-               {:ok, _} <- remaining(until),
-               do: send_frame(conn, frame, min(until, deadline))
-
-        conn = Map.put(conn, :stop, {token, control, result, deadline})
-
-        if result == {:error, :closed},
-          do: down(conn, :closed),
-          else: receive_response(conn, kind, deadline, target)
-
-      {:ok, frame} ->
-        case Wire.decode(frame) do
-          {:ok, %{kind: :event} = decoded} ->
-            with {owner, generation} <- target,
-                 {:ok, value, conn} <- event(conn, decoded) do
-              send(owner, {:io_event, self(), generation, conn.epoch, value})
-              receive_response(conn, kind, deadline, target)
-            else
-              _ -> mismatch(conn)
-            end
-
-          {:ok, f} ->
-            Wire.response(conn, kind, f)
-
-          _ ->
-            mismatch(conn)
-        end
-
-      {:error, %Error{} = error} ->
-        {:error, error, conn}
-
-      {:error, reason} ->
-        down(conn, reason)
-    end
-  end
-
-  def stop_response(conn, kind, :ok, deadline, target) do
-    receive_response(%{conn | request: conn.request + 1}, kind, deadline, target)
-  end
-
-  def stop_response(conn, _, {:error, :busy}, _, _),
-    do: {:error, Error.new(:busy, :transport, :safe), conn}
-
-  def stop_response(conn, _, _, _, _),
-    do: {:error, Error.new(:timeout, :request, :safe), conn}
-
-  defp mismatch(conn), do: {:error, Error.new(:protocol_mismatch, :transport, :reconcile), conn}
-
-  defp down(conn, reason) do
-    detail = if is_integer(reason), do: %{exit_status: reason}, else: %{reason: reason}
-    {:error, Error.new(:guardian_lost, :transport, :reconcile, detail), conn}
+    ArgumentError -> {:error, :guardian_lost}
   end
 end

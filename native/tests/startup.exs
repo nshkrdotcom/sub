@@ -1,4 +1,4 @@
-# Native registered startup, using the current production SP1 codec and OTP
+# Native registered startup, using the current production SP2 codec and OTP
 # overlapped executable ports. No Mix dependencies or test-only helper mode.
 root = Path.expand("../..", __DIR__)
 
@@ -776,7 +776,7 @@ defmodule NativeStartupTest do
     snapshot
   end
 
-  # SP1 permits one unacknowledged event. A change can precede the reply
+  # SP2 permits one unacknowledged event. A change can precede the reply
   # we're reading, so retain its sequence and acknowledge before retrying.
   defp acknowledge_change(p, req, deadline) do
     seq =
@@ -914,7 +914,7 @@ defmodule NativeStartupTest do
   end
 
   defp send_frame(p, k, r, e, v) do
-    {:ok, bytes} = Frame.encode(k, r, e, v)
+    {:ok, bytes} = Frame.encode(k, r, e, v, :binary.copy(<<1>>, 48))
     true = Port.command(p, bytes)
   end
 

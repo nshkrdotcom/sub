@@ -617,49 +617,56 @@ fn transport(fault: &str) -> io::Result<()> {
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            packet(&Frame::encode(
+            packet(&Frame::encode_context(
                 PONG,
                 request.request(),
                 request.epoch(),
                 b"{}",
+                request.context(),
             )?)?;
-            packet(&Frame::encode(
+            packet(&Frame::encode_context(
                 REPLY,
                 stop.request(),
                 stop.epoch(),
                 br#"{"status":"ok","result":{"control_request":"cancel"}}"#,
+                stop.context(),
             )?)?;
         }
-        "valid" => packet(&Frame::encode(
+        "valid" => packet(&Frame::encode_context(
             PONG,
             request.request(),
             request.epoch(),
             b"{}",
+            request.context(),
         )?)?,
-        "wrong_kind" => packet(&Frame::encode(
+        "wrong_kind" => packet(&Frame::encode_context(
             SNAPSHOT_REPLY,
             request.request(),
             request.epoch(),
             b"{}",
+            request.context(),
         )?)?,
-        "wrong_epoch" => packet(&Frame::encode(
+        "wrong_epoch" => packet(&Frame::encode_context(
             PONG,
             request.request(),
             request.epoch() + 1,
             b"{}",
+            request.context(),
         )?)?,
-        "stale" => packet(&Frame::encode(
+        "stale" => packet(&Frame::encode_context(
             PONG,
             request.request() - 1,
             request.epoch(),
             b"{}",
+            request.context(),
         )?)?,
-        "malformed" => packet(b"not SP1")?,
-        "bad_error" => packet(&Frame::encode(
+        "malformed" => packet(b"not SP2")?,
+        "bad_error" => packet(&Frame::encode_context(
             REPLY,
             request.request(),
             request.epoch(),
             br#"{"status":"error","error":7}"#,
+            request.context(),
         )?)?,
         "double_event" => {
             let event = Frame::encode(EVENT, 0, request.epoch(), br#"{"event_seq":1}"#)?;

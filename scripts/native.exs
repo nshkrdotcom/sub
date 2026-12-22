@@ -58,7 +58,7 @@ defmodule SubBuild.Native do
           Path.join(report.workspace, if(product() == :sub, do: "direct", else: "independent"))
 
         report = %{report | workspace: workspace}
-        lock = Path.join(workspace, "Cargo.lock")
+        lock = Path.expand("../Cargo.lock", workspace)
         cargo = fn args -> cargo!(report, args) end
 
         for path <- [
@@ -79,12 +79,15 @@ defmodule SubBuild.Native do
         target_dir =
           if signing,
             do: signing.target_dir,
-            else: Path.expand(System.get_env("CARGO_TARGET_DIR", "target"), workspace)
+            else:
+              Path.expand(System.get_env("CARGO_TARGET_DIR", "target"), Path.dirname(workspace))
 
         build = [
           "build",
           "--release",
           "--locked",
+          "-p",
+          if(product() == :sub, do: "sub-native", else: "sub-independent"),
           "--target-dir",
           target_dir
         ]
@@ -207,7 +210,7 @@ defmodule SubBuild.Native do
 
     case SubCore.NativeCommand.run(path, ["version"], 5000) do
       {:ok, output} ->
-        unless String.trim(output) == "#{binary_name()} #{label} protocol 1.0",
+        unless String.trim(output) == "#{binary_name()} #{label} protocol 2.0",
           do: Mix.raise("native executable version mismatch")
 
       {:error, detail} ->
@@ -220,7 +223,7 @@ defmodule SubBuild.Native do
         "product" => binary_name(),
         "name" => name,
         "target" => target,
-        "protocol_major" => 1,
+        "protocol_major" => 2,
         "provenance" => provenance,
         "package_version" => label
       })

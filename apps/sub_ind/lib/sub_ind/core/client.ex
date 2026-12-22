@@ -6,7 +6,7 @@ defmodule SubInd.Core.Client do
   alias SubCore.{Delivery, Monitors, Observation}
   import SubCore.Calls
   @max_cursor 18_446_744_073_709_551_615
-  @control_fields ~w(namespace_id session_id incarnation phase pid containment_actual root_exit final startup_operation startup_failure cleanup accepted_input written_input stdin_closed event_seq stdin_close_requested control_request stop_reason attachment_epoch attached freshness streams retained_bytes capabilities)
+  @control_fields ~w(lease namespace_id session_id incarnation phase pid containment_actual root_exit final startup_operation startup_failure cleanup accepted_input written_input stdin_closed event_seq stdin_close_requested control_request stop_reason attachment_epoch attached freshness streams retained_bytes capabilities)
   @event_tags ~w(snapshot finalized monitor_overrun)a
 
   # Only client coordination is kept here. Process phase, final result, stream
@@ -203,7 +203,7 @@ defmodule SubInd.Core.Client do
          f
        )
        when kind in [:cancel, :kill] and current not in [:start, :cancel, :kill] and
-              active.op != :forget and stop.deadline > f.now do
+              active.op != :forget and stop.deadline > f.now and stop.generation == gen do
     if current == :snapshot and match?({:write, _, _}, active.op) do
       {s, []}
     else
@@ -226,7 +226,16 @@ defmodule SubInd.Core.Client do
     s = %{s | active: call, queue: rest}
 
     {s, effects} =
-      if expired?(s, f), do: finish(s, timeout_result(s), f), else: command(s, call.op, f)
+      cond do
+        expired?(s, f) ->
+          finish(s, timeout_result(s), f)
+
+        s.connection && call.generation != s.connection.generation ->
+          finish(s, error(:stale_attachment, :request, :safe), f)
+
+        true ->
+          command(s, call.op, f)
+      end
 
     prepend(pump(s, f), effects)
   end
@@ -271,6 +280,17 @@ defmodule SubInd.Core.Client do
         )
     end
   end
+
+  defp command(s, {:renew, n}, f),
+    do:
+      request(
+        s,
+        :ping,
+        %{renew: true, renewal_seq: Integer.to_string(n), session_id: hex(s.handle.id)},
+        {:renew, n},
+        :mutate,
+        f
+      )
 
   defp command(s, :reconcile_start, f) do
     request(s, :op_status, %{op_id: hex(s.anchor.operation_id)}, :reconciled_start, :observe, f)
@@ -377,6 +397,13 @@ defmodule SubInd.Core.Client do
   end
 
   defp continue(s, {:requested, _, _, next, _}, result, f), do: continue(s, next, result, f)
+
+  defp continue(s, {:renew, n}, {:ok, value, _}, f) do
+    if value["renewal_seq"] == Integer.to_string(n) and value["lease_state"] == "active" and
+         value["remaining_ms"] in 0..300_000,
+       do: finish(s, {:ok, value}, f),
+       else: finish(s, error(:protocol_mismatch, :renew, :reconcile), f)
+  end
 
   defp continue(s, {:independent_connected, :initial}, {:ok, _}, f) do
     if s.connection.epoch == 1 and s.snapshot.phase == :prepared do

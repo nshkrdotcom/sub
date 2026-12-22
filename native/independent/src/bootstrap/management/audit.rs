@@ -11,6 +11,7 @@ const LIMIT: u64 = 4096;
 #[serde(deny_unknown_fields)]
 struct Target {
     operator: String,
+    action: String,
     ids: [String; 3],
     artifact: String,
     reason: String,
@@ -84,7 +85,7 @@ impl<'a> Store<'a> {
                 || entry.outcome.as_ref().is_some_and(|v| {
                     !matches!(
                         v["disposition"].as_str(),
-                        Some("settled" | "never_started" | "refused")
+                        Some("settled" | "never_started" | "refused" | "retired")
                     )
                 })
             {
@@ -205,6 +206,7 @@ pub(super) fn reclaim(
     }
     let target = Target {
         operator: platform::principal()?,
+        action: "reclaim".into(),
         ids: [ns.id.clone(), sid.into(), inc.into()],
         artifact: ns.artifact.clone(),
         reason: reason.into(),
@@ -231,7 +233,13 @@ pub(super) fn reclaim(
     }
     entry.time = now()?;
     match result {
-        Ok(value) => entry.outcome = Some(value),
+        Ok(mut value) => {
+            value["session_id"] = json!(sid);
+            value["generation"] = json!(inc);
+            value["operation_id"] = json!(op);
+            value["observed_at"] = json!(value["observed_at"].to_string());
+            entry.outcome = Some(value);
+        }
         Err(e) if entry.observed == "unverified" && e.kind() != io::ErrorKind::WouldBlock => {
             entry.outcome = Some(json!({"disposition":"refused","observed_at":entry.time}));
         }
@@ -239,4 +247,52 @@ pub(super) fn reclaim(
     }
     store.publish(&entry)?;
     entry.outcome.ok_or_else(|| invalid("missing outcome"))
+}
+
+// Use the same bounded operator journal for the generation fence. The native
+// guard, never a successor observed after an interruption, authorizes deletion.
+pub(in crate::bootstrap) fn retire(
+    ns: &Namespace,
+    inc: &str,
+    root: &Path,
+    op: &str,
+) -> io::Result<Value> {
+    if !fixed_hex(inc, 16)
+        || !fixed_hex(op, 16)
+        || !root.is_absolute()
+        || root.starts_with(&ns.root)
+        || ns.root.starts_with(root)
+    {
+        return Err(invalid("invalid retirement"));
+    }
+    let target = Target {
+        operator: platform::principal()?,
+        action: "retire".into(),
+        ids: [ns.id.clone(), ns.id.clone(), inc.into()],
+        artifact: ns.artifact.clone(),
+        reason: "retire".into(),
+    };
+    let mut store = Store::open(root)?;
+    let mut entry = match store.load(op)? {
+        Some(e) if e.target != target => return Err(io::ErrorKind::AlreadyExists.into()),
+        Some(e) => e,
+        None => Entry {
+            operation: op.into(),
+            target,
+            observed: "requested".into(),
+            time: now()?,
+            outcome: None,
+        },
+    };
+    if let Some(receipt) = entry.outcome {
+        return Ok(receipt);
+    }
+    store.publish(&entry)?;
+    let successor = ns.retire(inc)?;
+    let receipt =
+        json!({"disposition":"retired","operation_id":op,"retired":inc,"incarnation":successor});
+    entry.time = now()?;
+    entry.outcome = Some(receipt.clone());
+    store.publish(&entry)?;
+    Ok(receipt)
 }

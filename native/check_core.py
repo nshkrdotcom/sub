@@ -10,6 +10,15 @@ metadata = json.loads(subprocess.check_output(
 core, = [p for p in metadata["packages"] if p["name"] == "sub-core"]
 if core["dependencies"] or core["id"] not in metadata["workspace_default_members"]:
     raise SystemExit("sub-core must be a dependency-free default member")
+for product, excluded in [('sub-native','sub-independent'), ('sub-independent','sub-native')]:
+    graph = subprocess.check_output(
+        ['cargo','tree','--locked','-p',product,'--edges','normal,build','--prefix','none'],
+        text=True).splitlines()
+    names = {line.split()[0] for line in graph}
+    if names & {excluded, 'sub-agent','tokio-rustls','rustls','ring'}:
+        raise SystemExit(f"unexpected product dependency in {product}")
+    print(product, sorted(names))
+
 forbidden = re.compile(
     r"\b(?:fs|net|process|thread|os|io|env|sync|Instant|SystemTime|RandomState|"
     r"HashMap|HashSet|include|include_bytes|include_str|println|eprintln|dbg|"

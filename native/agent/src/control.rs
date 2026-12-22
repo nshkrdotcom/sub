@@ -1,0 +1,346 @@
+use super::*;
+use std::process::Command;
+use sub_independent::{Authority, startup};
+type Dispatch = (Value, Option<(String, Authority)>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Profile {
+    executable: String,
+    executable_sha256: String,
+    cwd: String,
+    env: Vec<(String, String)>,
+    allowed_argv: Vec<Vec<String>>,
+    containment: String,
+}
+fn anchor(a: &Value) -> Value {
+    json!({"v":2,"host_id":a["host"],"namespace_id":a["ids"][0],"generation":a["ids"][2],"session_id":a["ids"][1],"operation_id":a["operation"],"intent_sha256":a["digest"],"artifact_sha256":a["artifact"],"profile_id":a["profile_id"],"profile_sha256":a["profile_sha256"],"retained_bytes":a["bytes"],"claim_ms":a["claim_ms"]})
+}
+pub(crate) fn check_spec(p: &Profile, v: &Value) -> io::Result<()> {
+    keys(
+        v,
+        "executable args cwd env containment stdin stdout stderr deadline_ms idle_timeout_ms drain_timeout_ms required_capabilities overflow output_bytes retention_ms cancel_plan detach_policy lease_ms",
+    )?;
+    let spec: sub_platform::spec::Spec = serde_json::from_value(v.clone())?;
+    spec.validate()?;
+    if !matches!(v["stderr"].as_str(), Some("capture" | "discard"))
+        || !sub_platform::workload::scopes().contains(&p.containment.as_str())
+        || !startup::independent_policy(&spec)
+        || spec.executable != p.executable
+        || spec.cwd != p.cwd
+        || v["env"] != json!(p.env)
+        || !p.allowed_argv.contains(&spec.args)
+        || spec.args.len() > 256
+        || spec.args.iter().any(|a| a.len() > 65536)
+        || v["containment"] != p.containment
+        || v["stdin"] != "pipe"
+        || !v["idle_timeout_ms"].is_null()
+        || v["cancel_plan"] != json!([["kill", 0]])
+        || !matches!(
+            (spec.detach_policy.as_deref(), spec.lease_ms),
+            (Some("retain"), None) | (Some("terminate_on_lease_expiry"), Some(300..=300000))
+        )
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+impl Agent {
+    pub(crate) fn profile(&self, access: &Access, v: &Value) -> io::Result<Profile> {
+        let name = text(&v["profile_id"])?;
+        let entry = self.host.profiles.get(name).ok_or_else(denied)?;
+        if !access.profiles.iter().any(|s| s == name) || v["profile_sha256"] != entry.sha256 {
+            return Err(denied());
+        }
+        let bytes = verified(&entry.path, &entry.sha256)?;
+        let p: Profile = serde_json::from_value(parse_control(&bytes, LIMIT, 32)?)?;
+        verified(&PathBuf::from(&p.executable), &p.executable_sha256)?;
+        Ok(p)
+    }
+    pub(crate) fn control(
+        &self,
+        access: &Access,
+        method: &str,
+        b: &Value,
+        deadline: Instant,
+    ) -> io::Result<Dispatch> {
+        let ns = id(&b["namespace_id"])?;
+        let installation = self.host.namespaces.get(ns).ok_or_else(denied)?;
+        if b["host_id"] != self.host.host_id
+            || !access.namespaces.iter().any(|n| n == ns)
+            || access.principal != installation.principal
+        {
+            return Err(denied());
+        }
+        let can = |right: &str| access.rights.iter().any(|s| s == right);
+        let (right, names) = match method {
+            "plan" => (
+                "launch",
+                "session_id operation_id profile_id args spawn_options claim_ms profile_sha256",
+            ),
+            "prepare" => ("launch", "anchor raw_start_b64"),
+            "attach" => ("attach", "anchor mode expected_epoch attach_id"),
+            "list" | "admission" | "capabilities" => ("observe", ""),
+            "inspect" => ("observe", "session_id"),
+            "reclaim" => ("reclaim", "session_id generation operation_id reason"),
+            "resume_maintenance" => ("maintain", "generation"),
+            "retire_namespace" => ("maintain", "generation operation_id"),
+            _ => return Err(denied()),
+        };
+        keys(b, &format!("host_id namespace_id {names}"))?;
+        if !can(right)
+            || (installation.retired && matches!(right, "launch" | "reclaim"))
+            || (installation.retired && method == "retire_namespace")
+        {
+            return Err(denied());
+        }
+        let guardian = &installation.guardian;
+        let run = |cmd: &str, args: &[&str]| -> io::Result<Value> {
+            verified(&guardian.path, &guardian.sha256)?;
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let report = Command::new(&guardian.path)
+                .arg(cmd)
+                .arg(&installation.dir)
+                .arg(ns)
+                .args(args)
+                .output()?;
+            if !report.status.success() || report.stdout.len() > LIMIT {
+                return Err(invalid());
+            }
+            let v: Value = serde_json::from_slice(&report.stdout)?;
+            if v["namespace"].is_string()
+                && (v["schema"] != 1 || v["namespace"] != ns || v["artifact"] != guardian.sha256)
+            {
+                return Err(invalid());
+            }
+            Ok(v)
+        };
+        let manage = |args: &[&str]| -> io::Result<Value> {
+            let mut report = run("independent-manage", args)?;
+            if report["namespace"] != ns
+                || report["artifact"] != guardian.sha256
+                || !report["body"]["ok"].is_object()
+            {
+                return Err(invalid());
+            }
+            Ok(report["body"]["ok"].take())
+        };
+        let generation = || -> io::Result<Value> {
+            let v = run("independent-generation", &[])?;
+            if !fixed_hex(text(&v["incarnation"])?, 16) {
+                return Err(invalid());
+            }
+            Ok(v["incarnation"].clone())
+        };
+        let mut attach = None;
+        let mut result = match method {
+            "capabilities" => {
+                let inventory = manage(&["admission"])?;
+                json!({"generation":inventory["generation"],"agent_instance_id":self.id,"sp_major":2,"containment_available":startup::capabilities()["containment_available"],"recoverable":true,"max_frame_bytes":262144,"native_artifacts":[guardian.sha256],"limits":{"resident":32,"records":256,"retained_bytes":2147483648u64,"relay_slots":64}})
+            }
+            "plan" => {
+                id(&b["session_id"])?;
+                id(&b["operation_id"])?;
+                let p = self.profile(access, b)?;
+                let o = &b["spawn_options"];
+                keys(
+                    o,
+                    "deadline_ms drain_timeout_ms stdout stderr output containment detach_policy lease_ms",
+                )?;
+                let limits = &o["output"];
+                keys(limits, "bytes overflow retention_ms")?;
+                let claim = b["claim_ms"].as_u64().ok_or_else(invalid)?;
+                if !(100..=30000).contains(&claim) || o["deadline_ms"].is_null() {
+                    return Err(invalid());
+                }
+                let finite = o["deadline_ms"] != "infinity";
+                let spec = json!({"executable":p.executable,"args":b["args"],"cwd":p.cwd,"env":p.env,"containment":o["containment"],"stdin":"pipe","stdout":o["stdout"],"stderr":o["stderr"],"deadline_ms":finite.then_some(&o["deadline_ms"]),"idle_timeout_ms":null,"drain_timeout_ms":o["drain_timeout_ms"],"required_capabilities":[],"overflow":limits["overflow"],"output_bytes":limits["bytes"],"retention_ms":limits["retention_ms"],"cancel_plan":[["kill",0]],"detach_policy":o["detach_policy"],"lease_ms":o["lease_ms"]});
+                check_spec(&p, &spec)?;
+                let raw = serde_json::to_vec(&spec)?;
+                if raw.len() > 245504 {
+                    return Err(invalid());
+                }
+                let a = json!({"v":2,"host_id":b["host_id"],"namespace_id":ns,"generation":generation()?,"session_id":id(&b["session_id"])?,"operation_id":id(&b["operation_id"])?,"intent_sha256":hash(&raw),"artifact_sha256":guardian.sha256,"profile_id":b["profile_id"],"profile_sha256":b["profile_sha256"],"retained_bytes":limits["bytes"],"claim_ms":claim});
+                json!({"anchor":a,"raw_start_b64":STANDARD.encode(raw),"profile_id":b["profile_id"],"profile_sha256":b["profile_sha256"]})
+            }
+            "prepare" => {
+                let a = &b["anchor"];
+                keys(
+                    a,
+                    "v host_id namespace_id generation session_id operation_id intent_sha256 artifact_sha256 profile_id profile_sha256 retained_bytes claim_ms",
+                )?;
+                let profile = self.profile(access, a)?;
+                let encoded = text(&b["raw_start_b64"])?;
+                let raw = STANDARD.decode(encoded).map_err(io::Error::other)?;
+                if raw.len() > 245504
+                    || STANDARD.encode(&raw) != encoded
+                    || hash(&raw) != a["intent_sha256"]
+                    || a["artifact_sha256"] != guardian.sha256
+                    || a["v"] != 2
+                    || a["host_id"] != b["host_id"]
+                    || a["namespace_id"] != ns
+                {
+                    return Err(denied());
+                }
+                let v = parse_json(&raw)?;
+                check_spec(&profile, &v)?;
+                if v["output_bytes"] != a["retained_bytes"]
+                    || !fixed_hex(text(&a["generation"])?, 16)
+                    || !a["claim_ms"]
+                        .as_u64()
+                        .is_some_and(|n| (100..=30000).contains(&n))
+                {
+                    return Err(denied());
+                }
+                let lease = v["lease_ms"]
+                    .as_u64()
+                    .map_or_else(|| "retain".to_owned(), |n| n.to_string());
+                let report = run(
+                    "independent-prepare",
+                    &[
+                        id(&a["session_id"])?,
+                        text(&a["generation"])?,
+                        id(&a["operation_id"])?,
+                        text(&a["intent_sha256"])?,
+                        &a["retained_bytes"].to_string(),
+                        &a["claim_ms"].to_string(),
+                        &self.host.host_id,
+                        text(&a["profile_id"])?,
+                        text(&a["profile_sha256"])?,
+                        &access.principal,
+                        &lease,
+                    ],
+                )?;
+                if report["record"]["phase"] != "prepared"
+                    || report["lifetime_locked"] != true
+                    || report["record"]["anchor"]["principal"] != access.principal
+                    || report["record"]["anchor"]["lease_ms"] != v["lease_ms"]
+                    || anchor(&report["record"]["anchor"]) != *a
+                {
+                    return Err(invalid());
+                }
+                json!({"anchor":a,"phase":"prepared"})
+            }
+            "list" | "admission" => manage(&[method])?,
+            "inspect" | "attach" => {
+                let sid = id(if method == "inspect" {
+                    &b["session_id"]
+                } else {
+                    &b["anchor"]["session_id"]
+                })?;
+                let report = manage(&["inspect", sid])?;
+                if method == "inspect" && report["count"] == 0 && report["rows"] == json!([]) {
+                    return Ok((
+                        json!({"host_id":self.host.host_id,"namespace_id":ns,"generation":report["generation"],"session_id":sid,"record":null,"anchor":null,"attach_id":null,"attachment_epoch":null}),
+                        None,
+                    ));
+                }
+                let row = &report["rows"][0];
+                let (endpoint, auth, facts) = bootstrap::resolve(
+                    &installation.dir,
+                    &guardian.sha256,
+                    ns,
+                    sid,
+                    &access.principal,
+                )?;
+                let a = anchor(&facts);
+                if a["host_id"] != self.host.host_id
+                    || row["locked"] != true
+                    || row["session"] != sid
+                    || row["incarnation"] != a["generation"]
+                    || row["bytes"] != a["retained_bytes"]
+                {
+                    return Err(denied());
+                }
+                if method == "inspect" {
+                    let (_, _, proof) = tokio::runtime::Handle::current().block_on(
+                        timeout_at(deadline, handshake(&endpoint, &auth, "inspect", None, None)),
+                    )??;
+                    json!({"generation":report["generation"],"session_id":sid,"anchor":a,"record":row,"attachment_epoch":proof["attachment_epoch"],"attach_id":proof["attach_id"]})
+                } else {
+                    id(&b["attach_id"])?;
+                    if !can("control")
+                        || !can("observe")
+                        || b["anchor"] != a
+                        || !access.profiles.iter().any(|p| a["profile_id"] == *p)
+                        || !self
+                            .host
+                            .profiles
+                            .get(text(&a["profile_id"])?)
+                            .is_some_and(|p| a["profile_sha256"] == p.sha256)
+                    {
+                        return Err(denied());
+                    }
+                    match text(&b["mode"])? {
+                        "connect"
+                            if !installation.retired
+                                && b["expected_epoch"].is_null()
+                                && can("launch") =>
+                        {
+                            self.profile(access, &a)?;
+                        }
+                        "takeover"
+                            if can("takeover")
+                                && text(&b["expected_epoch"])?.parse::<u64>().is_ok_and(|e| {
+                                    e > 0
+                                        && b["expected_epoch"].as_str()
+                                            == Some(e.to_string().as_str())
+                                }) => {}
+                        _ => return Err(denied()),
+                    }
+                    attach = Some((endpoint, auth));
+                    json!({"anchor":a,"snapshot":row,"sp_major":2,"attach_id":b["attach_id"],"lease_ms":facts["lease_ms"],"detach_policy":if facts["lease_ms"].is_null(){"retain"}else{"terminate_on_lease_expiry"}})
+                }
+            }
+            "reclaim" => {
+                let sid = id(&b["session_id"])?;
+                let op = id(&b["operation_id"])?;
+                let reason = text(&b["reason"])?;
+                if !(1..=256).contains(&reason.len()) {
+                    return Err(denied());
+                }
+                let v = manage(&[
+                    "reclaim",
+                    sid,
+                    text(&b["generation"])?,
+                    installation.audit_dir.to_str().ok_or_else(invalid)?,
+                    op,
+                    reason,
+                ])?;
+                if v["operation_id"] != op
+                    || v["session_id"] != sid
+                    || v["generation"] != b["generation"]
+                    || !matches!(v["disposition"].as_str(), Some("settled" | "never_started"))
+                {
+                    return Err(invalid());
+                }
+                v
+            }
+            "resume_maintenance" => {
+                let v = manage(&["resume", text(&b["generation"])?])?;
+                json!({"generation":v["generation"],"disposition":"resumed"})
+            }
+            "retire_namespace" => {
+                let op = id(&b["operation_id"])?;
+                let v = run(
+                    "independent-retire",
+                    &[
+                        text(&b["generation"])?,
+                        installation.audit_dir.to_str().ok_or_else(invalid)?,
+                        op,
+                    ],
+                )?;
+                if v["operation_id"] != op || v["retired"] != b["generation"] {
+                    return Err(invalid());
+                }
+                json!({"operation_id":op,"generation":v["retired"],"successor_generation":v["incarnation"]})
+            }
+            _ => return Err(denied()),
+        };
+        result["host_id"] = b["host_id"].clone();
+        result["namespace_id"] = json!(ns);
+        Ok((result, attach))
+    }
+}

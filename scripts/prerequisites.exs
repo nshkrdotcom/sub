@@ -18,7 +18,12 @@ defmodule SubBuild.Prerequisites do
 
   def workspace do
     root = Path.expand("../native", __DIR__)
-    if File.regular?(Path.join(root, "rust-toolchain.toml")), do: root
+
+    if Enum.all?(
+         ~w(rust-toolchain.toml Cargo.toml Cargo.lock),
+         &File.regular?(Path.join(root, &1))
+       ),
+       do: root
   end
 
   def check(profile, context) when profile in [:developer, :source_build] do

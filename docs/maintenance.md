@@ -4,7 +4,8 @@
 
 This workspace supports source builds on x86-64 Linux GNU and Windows MSVC.
 Keep the relative paths of core/sub_core, scripts, native/core, native/platform,
-native/rust-toolchain.toml and your chosen app and native crate. Tests additionally
+native/{Cargo.toml,Cargo.lock,rust-toolchain.toml} and your chosen app and native crate.
+See scripts/isolated.py to select the exported workspace members and prune unused pins. Tests additionally
 use the repository fixtures and vector corpus. Build each Mix root separately.
 The compilers install content-addressed helpers with schema 1 manifests.
 Verify the product, target, package version, protocol, size and digest.
@@ -49,16 +50,16 @@ package version available for inspection, takeover, control and retirement.
 Never mix writers or start new work through that binding. Account for each
 namespace separately. Direct always uses the bundled installation.
 
-Use `SubInd.list/1`, `inspect/2` and `admission/1` for read-only
+Use `SubInd.list(client, ns)`, `SubInd.inspect(client, ns, id)` and `SubInd.admission(client, ns)` for read-only
 observations. The generation is the current admission fence. Survivor rows
 keep their original incarnation. An observation cannot authorize control.
-`resume_maintenance/2` finishes only a published deletion list and works
+`SubInd.resume_maintenance(client, ns, generation)` finishes only a published deletion list and works
 on retained installations. Full retirement requires positive quiescence.
 
 ### Operator recovery after loss of application data
 
-Use `SubInd.reclaim(namespace_id, session_id, incarnation, operation_id: id, reason: reason)`
-only as the trusted local principal. Use a fresh 16-byte ID per action and a
+Use `SubInd.reclaim(client, namespace_id, session_id, incarnation, operation_id: id, reason: reason)`
+only as the trusted local or authorized agent principal. Use a fresh 16-byte ID per action and a
 non-sensitive reason of 1-256 UTF-8 bytes. The audit store serializes operators
 across processes. Flush and atomic publication of intent precede takeover.
 Retries must pass the same target, reason and ID. A missing receipt requires
@@ -120,8 +121,8 @@ as independently accepted without the independent review.
 One guarded schema 1 catalog called generation holds all record rows and turnover inventories. A replacement is flushed before atomic rename. The lifetime lock, credential and IPC endpoint are separate physical resources.
 Readers reject any other schema. Provision one stable private namespace
 directory on the local filesystem. Keep the directory, generation fence and
-admission lock in place while any issued anchor can exist. The public SubInd.plan/4
-operation takes namespace ID, executable, arguments and options.
+admission lock in place while any issued anchor can exist. The public SubInd.plan/5
+operation takes a client, namespace ID, executable, arguments and options.
 It obtains the current verified helper's native generation and uses
 that 128-bit value as the private handle's incarnation. It may initialize an
 empty never-issued namespace but does not reserve or START a workload. The
@@ -130,15 +131,15 @@ admissible only during that generation; a session ID can be reserved at most
 once in it. Public direct handles and selection are unchanged.
 
 Independent planning accepts only the workload specification, not a local owner,
-owner-death policy, transport selection or request timeout. Local ownership is
+owner-death policy, or transport selection. Local ownership is
 adopted from the connection or reconnection caller; private owner death detaches.
 The reservation records the platform default until START seals the verified
 specification. Sealing publishes the requested containment in the same record
 transition. The record alone cannot establish that launch succeeded.
-A plan and its recovery anchor do not carry a BEAM PID. Independent prepare,
-connect, reconnect, START and START reconciliation accept only an optional
-`timeout` keyword (1 through 60,000 ms). Unknown or duplicate keywords are
-rejected as `invalid_spec` at validation before native or local session effects.
+A plan and its recovery anchor do not carry a BEAM PID. Supply a fresh attach_id on
+connect and both a fresh attach_id and expected_epoch on takeover. Bootstrap
+accepts trace and a timeout or deadline up to 60 seconds. Unknown or duplicate
+options fail validation. See the [client guide](../apps/sub_ind/README.md).
 Direct spawn keeps its owner, owner-death, transport and timeout options, but
 duplicate spawn keywords are invalid rather than silently selecting one value.
 
@@ -161,7 +162,7 @@ current incarnation. Survivors retain their original anchor and lifetime lock.
 After interruption the next planner resumes only the published deletion list.
 Admissions wait while deletion is pending. Exact survivors can attach and
 settle. Unknown entries, changed identities and missing survivors fail closed.
-Explicit `SubInd.retire_namespace(namespace_id, incarnation)` requires
+Explicit `SubInd.retire_namespace(client, namespace_id, incarnation, operation_id: id)` requires
 positive quiescence. Resume interrupted full retirement with its original
 incarnation. Keep the guard and fence in place. Same-principal tampering, disk
 rollback, owner loss, host reboot and power-loss durability are outside scope.
@@ -214,3 +215,56 @@ adapter (`port` or `socket`), wire operation, lifetime, error stage and outcome;
 it contains no payload, credential, endpoint or raw native error details.
 Stale snapshots do not establish acceptance. Obsolete token-bearing state requests are explicitly
 rejected; there is no dual wire contract. Final results remain immutable.
+
+## Native agent
+
+From native/ build the needed artifacts with the pinned Rust 1.98.0 toolchain.
+
+```text
+cargo build --locked --release -p sub-native --bin subd
+cargo build --locked --release -p sub-independent --bin subd_ind
+cargo build --locked --release -p sub-agent --bin sub-agent
+```
+
+Use the installed development signing environment on Windows. Verify the
+resulting executable hashes and signatures before staging. The last two
+binaries from the Cargo target's release directory suffice on an agent host.
+Use the .exe suffix on Windows. Keep subd local to the original VM. The
+product compilers stage their own selected helper only. The service runs as
+`sub-agent /secure/host.json` or `sub-agent.exe C:\secure\host.json`.
+Use a dedicated service identity with exclusive access to its namespace,
+audit directory, sibling lock and private key. Do not register its namespace
+for local callers. Protect configuration and all pinned files from replacement
+including by workloads. Admit only trusted executables and literal arguments.
+The service is not a sandbox. Independent placement must be available.
+
+Example JSON templates use lowercase hex SHA-256 placeholders and absolute paths.
+Install an immutable profile, pin its exact file bytes, and replace the client
+map key with SHA-256 of the allowed DER leaf certificate. Issue the server
+certificate for the configured DNS host ID. Provide PEM chains, private key
+and trusted client CA locally. Require mutually verified TLS 1.3 with ALPN
+`sub-agent/1`. Never send a private IPC credential to a client.
+
+```json
+{"executable":"/opt/worker","executable_sha256":"EXECUTABLE_HASH","cwd":"/srv/work",
+ "env":[],"allowed_argv":[["--pipe"]],"containment":"root"}
+```
+
+```json
+{"listen":"192.0.2.10:9443","host_id":"exec.example.org",
+ "ca":"/secure/clients.pem","cert":"/secure/server.pem","key":"/secure/server.key",
+ "profiles":{"worker":{"path":"/secure/worker.json","sha256":"PROFILE_HASH"}},
+ "clients":{"LEAF_HASH":{"principal":"operator","rights":["observe","launch","attach","takeover","control","reclaim","maintain"],
+   "profiles":["worker"],"namespaces":["1234567890abcdef1234567890abcdef"]}},
+ "namespaces":{"1234567890abcdef1234567890abcdef":{
+   "dir":"/secure/1234567890abcdef1234567890abcdef","audit_dir":"/secure/audit",
+   "guardian":{"path":"/opt/subd_ind","sha256":"GUARDIAN_HASH"},
+   "principal":"operator","retired":false}}}
+```
+
+Grant only required rights. Attach needs observe and control, with launch
+for a first claim or takeover for recovery. Use retired bindings for recovery
+and maintenance completion. Each service admits at most 128 connections,
+24 ordinary and 8 progress control operations, 64 relays and 64 MiB of
+frame credit. These ceilings are independent of native namespace limits.
+A restart drops streams. Inspect the original guardian before any new claim.
