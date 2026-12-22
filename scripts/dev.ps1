@@ -41,24 +41,26 @@ try {
     $subDevTarget = Join-Path $subDevCacheRoot $subDevKey.Substring(0,32)
     New-Item -ItemType Directory -Path $subDevTarget -Force | Out-Null
     $subDevWrapper = Join-Path $subDevTarget 'rustc-sign-wrapper.exe'
-    if (Test-Path -LiteralPath $subDevWrapper -PathType Leaf) {
+    $subDevCached = Test-Path -LiteralPath $subDevWrapper -PathType Leaf
+    if ($subDevCached) {
         try { & $subDevSign -Path $subDevWrapper -Thumbprint $subDevThumb -VerifyOnly }
         catch {
             Write-Host '[sub development signing] Rebuilding invalid cached compiler wrapper.'
             Remove-Item -LiteralPath $subDevWrapper -Force
+            $subDevCached = $false
         }
     }
-    if (-not (Test-Path -LiteralPath $subDevWrapper -PathType Leaf)) {
+    if (-not $subDevCached) {
         $subDevTemp = Join-Path $subDevTarget ('wrapper-' + [Guid]::NewGuid().ToString('N') + '.exe')
         try {
             & $subDevRustup run $subDevToolchain rustc --edition=2024 -D warnings $subDevSource -o $subDevTemp
             if ($LASTEXITCODE -ne 0) { throw 'Compiler wrapper bootstrap failed.' }
             & $subDevSign -Path $subDevTemp -Thumbprint $subDevThumb
             Move-Item -LiteralPath $subDevTemp -Destination $subDevWrapper
+            & $subDevSign -Path $subDevWrapper -Thumbprint $subDevThumb -VerifyOnly
         }
         finally { if (Test-Path -LiteralPath $subDevTemp) { Remove-Item -LiteralPath $subDevTemp -Force } }
     }
-    & $subDevSign -Path $subDevWrapper -Thumbprint $subDevThumb -VerifyOnly
     $env:SUB_DEV_SIGN_THUMBPRINT = $subDevThumb
     $env:SUB_DEV_SIGN_SCRIPT = $subDevSign
     $env:RUSTC_WRAPPER = $subDevWrapper
