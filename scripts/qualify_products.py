@@ -31,6 +31,8 @@ for consumer, name, apps in [('ind_only', 'Independent', ['sub_ind']),
     with tempfile.TemporaryDirectory(prefix='sub-release-') as tmp:
         output = Path(tmp) / 'release'
         env = dict(os.environ, MIX_ENV='prod', MIX_BUILD_PATH=str(Path(tmp) / 'build'))
+        subprocess.run([mix, 'deps.get', '--check-locked'], check=True, env=env,
+                       cwd=ROOT / 'integration' / consumer)
         subprocess.run([mix, 'release', '--path', output], check=True, env=env,
                        cwd=ROOT / 'integration' / consumer)
         assert len(list((output/'lib').glob('sub_core-*'))) == 1

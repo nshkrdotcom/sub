@@ -696,6 +696,9 @@ fn acquisition_evidence_seal_and_failed_start_accounting() -> io::Result<()> {
         let guard = f.hold_admission()?;
         assert_eq!(owner.policy.acquisition(), Acquisition::Admitted);
         owner.independent_acquisition_failed()?;
+        // Observe the guard conflict before releasing the guard. Scheduling the
+        // blocking publication alone does not prove that it saw contention.
+        owner.publication().await?;
         assert!(owner.settlement.is_some());
         assert!(owner.root.is_none());
         let expiry = owner.expires;
