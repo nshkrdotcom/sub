@@ -192,6 +192,9 @@ defmodule Sub.IsolatedAdmission do
   end
 
   def expiry(fixture, dir) do
+    # This history starts at supervisor admission. Complete the one-time native
+    # VM identity probe before placing the short deadline on the queued START.
+    {:ok, _} = Sub.Transport.vm_identity(self())
     marker = Path.join(dir, "expired")
     parent = self()
     supervisor = Process.whereis(@supervisor)

@@ -356,6 +356,7 @@ async fn dispatch<I, O>(
     attachment: &mut Attachment<I, O>,
     f: &Frame,
 ) -> Result<Option<()>, DriveError> {
+    owner.publication().await?;
     let now = Instant::now();
     owner.expire_lease(now);
     let renew = f.kind == PING && f.value()?.get("renew").is_some();
@@ -408,7 +409,10 @@ where
     I: Stream<Item = io::Result<Bytes>> + Unpin,
     O: Sink<Bytes, Error = io::Error> + Unpin,
 {
-    owner.publication().await?;
+    if owner.publishing.is_some() {
+        owner.publication().await?;
+        return Ok(Step::Progress);
+    }
     let was_final = owner.final_result.is_some();
     owner.finalize();
     let cleanup_state = owner.cleanup_state();
