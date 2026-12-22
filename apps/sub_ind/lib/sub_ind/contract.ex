@@ -6,8 +6,6 @@ defmodule SubInd.Contract do
     exports: [
       Handle,
       RecoveryAnchor,
-      SpawnSpec,
-      Capabilities,
-      Status
+      SpawnSpec
     ]
 end

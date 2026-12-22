@@ -558,9 +558,9 @@ impl Outbox {
                 result?;
                 let (n, ticket) = self.flight.take().unwrap();
                 self.bytes -= n;
-                if self.queue.is_empty() {
-                    self.timer = None;
-                }
+                // Measure absence of flush progress, even under continuous load.
+                self.timer =
+                    (!self.queue.is_empty()).then(|| Box::pin(sleep(Duration::from_secs(10))));
                 Poll::Ready(Ok(ticket))
             }
         }

@@ -9,6 +9,6 @@ defmodule Sub.Core do
   defdelegate capacity(config), to: Validate
   defdelegate options(kind, opts), to: Validate
   defdelegate operation(op), to: Validate
-  defdelegate client(config), to: Sub.Core.Client, as: :new
-  defdelegate client_step(state, input, facts), to: Sub.Core.Client, as: :step
+  defdelegate client(config), to: SubCore.Exchange, as: :new
+  defdelegate client_step(state, input, facts), to: SubCore.Exchange, as: :step
 end

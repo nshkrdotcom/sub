@@ -2,7 +2,7 @@ defmodule SubInd.TestMutationRecovery do
   @moduledoc false
   import ExUnit.Assertions
   alias SubCore.Contract.{Error, ReadResult, Result, WriteReceipt, WriteStatus}
-  alias SubInd.Contract.{Status}
+  alias SubCore.Contract.{Status}
   alias SubInd.{Runtime, Transport}
   alias SubCore.Wire
   alias SubInd.Runtime.Ledger, as: Namespace
@@ -989,7 +989,7 @@ defmodule SubInd.TestMutationRecovery do
     assert {:ok, direct} =
              Sub.spawn(fixture, ["dialogue", direct_marker], ledger_options(direct_id, dir))
 
-    assert {:ok, %Sub.Contract.Status{phase: :running, pid: direct_pid}} = Sub.status(direct)
+    assert {:ok, %SubCore.Contract.Status{phase: :running, pid: direct_pid}} = Sub.status(direct)
     await_marker(direct_marker, "#{direct_pid} #{hex(direct_id)}\n")
     assert {:ok, ^direct} = Sub.lookup(direct_id)
     assert {:ok, _} = Sub.kill(direct)
@@ -1394,7 +1394,7 @@ defmodule SubInd.TestMutationRecovery do
                cancel_plan: [kill: 0]
              )
 
-    assert {:ok, %Sub.Contract.Status{phase: :running, pid: direct_pid}} = Sub.status(direct)
+    assert {:ok, %SubCore.Contract.Status{phase: :running, pid: direct_pid}} = Sub.status(direct)
     assert direct_pid != pid
     await_marker(direct_marker, "#{direct_pid} #{hex(direct_id)}\n")
     direct_root = identity(direct_pid)

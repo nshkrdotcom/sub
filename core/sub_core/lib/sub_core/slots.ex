@@ -165,19 +165,23 @@ defmodule SubCore.Slots do
   defp progress?(:forget), do: true
   defp progress?(_), do: false
 
-  # A dead sender might already have notified the session. Observe death
-  # before sampling its local receiver. Only an empty queue proves that no
-  # notification from those senders remains queued. In the claim race either
-  # the exact deletion wins or the actor owns the row. No reap messages.
+  # A dead local caller can no longer notify us. Keep only rows whose
+  # exact token still occupies the mailbox, even under unrelated traffic.
+  # The conditional delete cannot free a claimed or reused slot.
   defp reap_dead(pid, table) do
     dead =
       for [slot, token, caller] <- :ets.match(table, {:"$1", :"$2", :"$3", :_, :_}),
           not Process.alive?(caller),
           do: {slot, token, caller}
 
-    if dead != [] and Process.info(pid, :message_queue_len) == {:message_queue_len, 0} do
-      for {slot, token, pid} <- dead do
-        :ets.select_delete(table, [{{slot, token, pid, :_, :_}, [], [true]}])
+    with [_ | _] <- dead, {:messages, messages} <- Process.info(pid, :messages) do
+      pending =
+        for {:admitted, slot, {:sub_ticket, caller, ^pid, {token, _}, _}, _, _} <- messages,
+            into: MapSet.new(),
+            do: {slot, token, caller}
+
+      for {slot, token, caller} = row <- dead, not MapSet.member?(pending, row) do
+        :ets.select_delete(table, [{{slot, token, caller, :_, :_}, [], [true]}])
       end
     end
   end

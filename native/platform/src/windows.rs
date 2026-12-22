@@ -7,6 +7,7 @@ use std::{
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     process::ExitStatus,
     ptr::{null, null_mut},
+    sync::Arc,
 };
 use tokio::sync::Notify;
 use windows_spawn::{Child, Command, CreationFlags, Job, SpawnOptions};
@@ -20,18 +21,15 @@ use windows_sys::Win32::System::{
 
 struct Watch {
     wait: PTP_WAIT,
-    ready: Box<Notify>,
+    ready: Arc<Notify>,
 }
 impl Watch {
     fn new() -> io::Result<Self> {
-        let ready = Box::new(Notify::new());
-        // SAFETY: stable callback context until Watch disarms and drains the wait.
+        let ready = Arc::new(Notify::new());
+        // SAFETY: Watch retains a strong reference through disarm and drain.
+        // The callback borrows the shared Notify and never takes ownership.
         let wait = unsafe {
-            CreateThreadpoolWait(
-                Some(exited),
-                std::ptr::from_ref(&*ready).cast_mut().cast(),
-                null(),
-            )
+            CreateThreadpoolWait(Some(exited), Arc::as_ptr(&ready).cast_mut().cast(), null())
         };
         if wait == 0 {
             return Err(io::Error::last_os_error());

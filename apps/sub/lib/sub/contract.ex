@@ -5,8 +5,6 @@ defmodule Sub.Contract do
     deps: [SubCore],
     exports: [
       Handle,
-      SpawnSpec,
-      Capabilities,
-      Status
+      SpawnSpec
     ]
 end

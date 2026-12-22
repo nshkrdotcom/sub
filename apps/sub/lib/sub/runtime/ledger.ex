@@ -46,6 +46,19 @@ defmodule Sub.Runtime.Ledger do
   end
 
   @impl true
+  def handle_call(:admission, _, s) do
+    rows = Map.values(s.slots)
+
+    {:reply,
+     %{
+       capacity: s.capacity,
+       fenced?: s.poisoned?,
+       outstanding: :atomics.get(s.count, 1),
+       phases: Enum.frequencies_by(rows, &elem(&1, 2)),
+       bytes: if(not s.poisoned?, do: Enum.sum_by(rows, &elem(&1, 1)))
+     }, s}
+  end
+
   def handle_call({:reserve, _, _}, _from, %{poisoned?: true} = s) do
     {:reply,
      {:error,

@@ -1,4 +1,4 @@
-defmodule SubInd.Contract.Capabilities do
+defmodule SubCore.Contract.Capabilities do
   @moduledoc "Typed runtime probe and negotiated process capabilities."
   defstruct [
     :platform,

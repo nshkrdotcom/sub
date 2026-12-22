@@ -87,7 +87,7 @@ defmodule Sub.Core.Validate do
            Map.merge(@default_capacity, m),
          true <- is_integer(active) and is_integer(records) and is_integer(bytes),
          true <- active >= 1 and active <= records and records <= 1024,
-         true <- bytes >= active * @reservation and bytes <= records * @reservation do
+         true <- bytes > 0 and bytes <= records * @reservation do
       {:ok, policy}
     else
       _ -> {:error, Error.new(:invalid_spec, :validation, :never, %{field: :namespace_capacity})}

@@ -1,6 +1,7 @@
 use super::*;
-use std::process::Command;
+use std::process::Stdio;
 use sub_independent::{Authority, startup};
+use tokio::process::Command;
 type Dispatch = (Value, Option<(String, Authority)>);
 
 #[derive(Deserialize)]
@@ -100,18 +101,42 @@ impl Agent {
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            let report = Command::new(&guardian.path)
-                .arg(cmd)
-                .arg(&installation.dir)
-                .arg(ns)
-                .args(args)
-                .output()
-                // Once spawned, generic I/O errors cannot prove refusal.
+            // The blocking job owns the permit until its CLI has actually exited.
+            // Expiry is ambiguous for a command which may have prepared an owner.
+            let v: Value = tokio::runtime::Handle::current()
+                .block_on(async {
+                    let mut child = Command::new(&guardian.path)
+                        .arg(cmd)
+                        .arg(&installation.dir)
+                        .arg(ns)
+                        .args(args)
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .kill_on_drop(true)
+                        .spawn()?;
+                    let mut stdout = child
+                        .stdout
+                        .take()
+                        .ok_or_else(invalid)?
+                        .take(LIMIT as u64 + 1);
+                    let result = timeout_at(deadline, async {
+                        let mut bytes = Vec::new();
+                        stdout.read_to_end(&mut bytes).await?;
+                        if bytes.len() > LIMIT || !child.wait().await?.success() {
+                            return Err(invalid());
+                        }
+                        serde_json::from_slice(&bytes).map_err(|_| invalid())
+                    })
+                    .await;
+                    let result = result.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+                    if result.is_err() {
+                        let _ = child.start_kill();
+                        child.wait().await?;
+                    }
+                    result
+                })
                 .map_err(io::Error::other)?;
-            if !report.status.success() || report.stdout.len() > LIMIT {
-                return Err(invalid());
-            }
-            let v: Value = serde_json::from_slice(&report.stdout)?;
             if v["namespace"].is_string()
                 && (v["schema"] != 1 || v["namespace"] != ns || v["artifact"] != guardian.sha256)
             {

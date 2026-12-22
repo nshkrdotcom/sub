@@ -1,7 +1,7 @@
-defmodule Sub.Contract.Status do
+defmodule SubCore.Contract.Status do
   @moduledoc "An observed native snapshot. A stale observation is never evidence of liveness."
   alias SubCore.Contract.{Result}
-  alias Sub.Contract.{Capabilities}
+  alias SubCore.Contract.{Capabilities}
 
   defstruct [
     :id,

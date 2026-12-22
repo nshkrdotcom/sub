@@ -2,7 +2,8 @@ defmodule Sub.ClientTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
   alias SubCore.Contract.{Error}
-  alias Sub.Contract.{Handle, Status}
+  alias SubCore.Contract.{Status}
+  alias Sub.Contract.{Handle}
   alias Sub.Core
 
   @handle %Handle{namespace: <<1::128>>, id: <<2::128>>, incarnation: <<3::128>>}

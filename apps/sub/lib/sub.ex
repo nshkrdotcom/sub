@@ -10,23 +10,36 @@ defmodule Sub do
 
   use Boundary,
     type: :strict,
-    deps: [SubCore, SubCore.NativeCommand, SubCore.Artifact, SubCore.Slots, SubCore.Tickets],
+    deps: [
+      SubCore,
+      SubCore.NativeCommand,
+      SubCore.Artifact,
+      SubCore.Session,
+      SubCore.Slots,
+      SubCore.Tickets
+    ],
     exports: [
       Contract.Handle,
-      Contract.SpawnSpec,
-      Contract.Capabilities,
-      Contract.Status
+      Contract.SpawnSpec
     ]
 
   alias SubCore.Contract.{Error, ReadResult, Result, WriteReceipt, WriteStatus}
-  alias Sub.Contract.{Capabilities, Handle, Status}
+  alias SubCore.Contract.{Capabilities, Status}
+  alias Sub.Contract.{Handle}
 
   alias Sub.{Core, Runtime}
+  @doc "Current local admission charges. Lost evidence fences only this product."
+  defdelegate local_admission(), to: Runtime
+
   @opaque binding_ref :: tuple()
   @opaque ticket :: {:sub_ticket, pid(), pid(), term(), integer()}
   @spec bind(handle()) :: outcome(binding_ref())
   @doc "Resolve the current session once. The opaque reference is local to this VM."
   defdelegate bind(handle), to: Runtime
+
+  @doc "Stop monitoring this local binding. Does not stop or release the process."
+  @spec unbind(binding_ref()) :: :ok
+  defdelegate unbind(binding), to: Runtime
   @spec submit(binding_ref(), atom() | tuple(), keyword()) :: outcome(ticket())
   @doc "Submit without waiting for I/O. Receive {:sub_reply, ticket, result} in this process."
   defdelegate submit(ref, command, opts), to: Runtime

@@ -35,6 +35,11 @@ defmodule SubInd.Runtime.Ledger do
   end
 
   @impl true
+  def handle_call(:admission, _, s) do
+    {:reply,
+     %{fenced?: s.independent_poisoned?, outstanding: :atomics.get(s.independent_count, 1)}, s}
+  end
+
   def handle_call({:reserve_independent, _, _}, _from, %{independent_poisoned?: true} = s) do
     {:reply,
      {:error,

@@ -71,11 +71,11 @@ defmodule Sub.PurityTest do
         Path.wildcard(Path.join(@root, "lib/sub/{core,contract}/**/*.ex")) ++
         Path.wildcard(Path.join(shared, "{wire,contract}/**/*.ex")) ++
         Enum.map(
-          ~w(wire observation monitors delivery parameters calls),
+          ~w(wire exchange observation monitors delivery parameters calls),
           &Path.join(shared, &1 <> ".ex")
         )
 
-    assert Path.join(@root, "lib/sub/core/client.ex") in files
+    assert Path.join(shared, "exchange.ex") in files
     assert Path.join(shared, "wire/codec.ex") in files
 
     for path <- files do
@@ -90,7 +90,7 @@ defmodule Sub.PurityTest do
     modules = Application.spec(:sub, :modules) ++ Application.spec(:sub_core, :modules)
     roots = Enum.filter(modules, &pure_module?/1)
 
-    assert Sub.Contract.Status in roots and Sub.Core.Client in roots and
+    assert SubCore.Contract.Status in roots and SubCore.Exchange in roots and
              SubCore.Wire.Codec in roots
 
     for mod <- roots do
@@ -113,6 +113,7 @@ defmodule Sub.PurityTest do
         SubCore.Wire,
         Sub.Contract,
         SubCore.Contract,
+        SubCore.Exchange,
         SubCore.Observation,
         SubCore.Monitors,
         SubCore.Delivery,

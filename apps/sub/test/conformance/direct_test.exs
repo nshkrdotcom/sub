@@ -2,7 +2,7 @@ defmodule Sub.DirectTest do
   use ExUnit.Case, async: true
   @moduletag :conformance
   alias SubCore.Contract.{Error, Event, ReadResult, Result, WriteReceipt, WriteStatus}
-  alias Sub.Contract.{Status}
+  alias SubCore.Contract.{Status}
   @windows match?({:win32, _}, :os.type())
   @exit if(@windows, do: {:windows_code, 42}, else: {:code, 42})
 

@@ -4,6 +4,7 @@ defmodule SubInd.Runtime do
     type: :strict,
     deps: [
       SubCore.Tickets,
+      SubCore.Session,
       SubCore.Slots,
       SubCore,
       SubInd.Contract,
@@ -402,6 +403,13 @@ defmodule SubInd.Runtime do
     end
   catch
     :exit, _ -> {:error, Error.new(:guardian_lost, :spawn, :reconcile)}
+  end
+
+  def local_admission, do: GenServer.call(SubInd.Runtime.Ledger, :admission)
+
+  def unbind({__MODULE__, _, _, _binding, ref}) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    :ok
   end
 
   def bind(%Handle{} = h) do

@@ -9,6 +9,7 @@ defmodule SubCore.MixProject do
       compilers: [:boundary] ++ Mix.compilers(),
       boundary: [default: [type: :strict]],
       deps: [
+        {:telemetry, "~> 1.0"},
         {:boundary, "~> 0.12", runtime: false},
         {:stream_data, "~> 1.0", only: [:dev, :test], runtime: false}
       ]

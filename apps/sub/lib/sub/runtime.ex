@@ -3,11 +3,20 @@ defmodule Sub.Runtime do
   @moduledoc false
   use Boundary,
     type: :strict,
-    deps: [SubCore.Tickets, SubCore.Slots, SubCore, Sub.Contract, Sub.Core, Sub.Transport],
+    deps: [
+      SubCore.Tickets,
+      SubCore.Session,
+      SubCore.Slots,
+      SubCore,
+      Sub.Contract,
+      Sub.Core,
+      Sub.Transport
+    ],
     exports: []
 
   alias SubCore.Contract.{Error}
-  alias Sub.Contract.{Capabilities, Handle}
+  alias SubCore.Contract.{Capabilities}
+  alias Sub.Contract.{Handle}
   alias Sub.Runtime.{Namespace, Session}
   alias Sub.{Core, Transport}
   @registry Sub.Runtime.Registry
@@ -175,6 +184,13 @@ defmodule Sub.Runtime do
     end
   catch
     :exit, _ -> {:error, Error.new(:guardian_lost, :spawn, :reconcile)}
+  end
+
+  def local_admission, do: GenServer.call(Sub.Runtime.Ledger, :admission)
+
+  def unbind({__MODULE__, _, _, ref}) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    :ok
   end
 
   def bind(%Handle{} = h) do

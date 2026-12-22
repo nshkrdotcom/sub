@@ -4,6 +4,9 @@ defmodule SubCore do
     type: :strict,
     deps: [],
     exports: [
+      Exchange,
+      Contract.Status,
+      Contract.Capabilities,
       Wire,
       Wire.Frame,
       Wire.Codec,

@@ -1,7 +1,7 @@
 defmodule SubInd.LookupIdentityTest do
   use ExUnit.Case, async: true
   alias SubCore.Contract.{Error, Result, WriteStatus}
-  alias SubInd.Contract.{Status}
+  alias SubCore.Contract.{Status}
   alias SubInd.Runtime
   @registry SubInd.Runtime.Registry
 

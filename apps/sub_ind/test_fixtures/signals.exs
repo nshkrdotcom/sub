@@ -50,7 +50,7 @@ defmodule SubInd.TestSignals do
 
   defp snapshot(ref, id, check, deadline) do
     receive do
-      {:sub_ind, ^ref, ^id, seq, %{snapshot: status}} ->
+      {:sub, ^ref, ^id, seq, %{snapshot: status}} ->
         :ok = SubInd.ack_monitor(ref, seq)
         if check.(status), do: status, else: snapshot(ref, id, check, deadline)
     after

@@ -1,7 +1,7 @@
 defmodule SubInd.IsolatedArtifacts do
   import ExUnit.Assertions
   alias SubCore.Contract.{Error, Result}
-  alias SubInd.Contract.{Status}
+  alias SubCore.Contract.{Status}
   alias SubInd.Runtime
   alias SubInd.Transport.Artifacts
   alias SubInd.Transport.Independent

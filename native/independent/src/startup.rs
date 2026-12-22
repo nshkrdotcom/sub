@@ -72,6 +72,8 @@ pub fn independent_policy(spec: &Spec) -> bool {
         }
 }
 
+type Publication = tokio::task::JoinHandle<(Box<Reservation>, io::Result<bool>)>;
+
 struct Owner {
     work: Workload,
     claim_id: Option<String>,
@@ -80,6 +82,7 @@ struct Owner {
     renewal: Option<(u64, Value)>,
     #[cfg(test)]
     fenced_flush: Option<Duration>,
+    publishing: Option<Publication>,
     settlement: Option<(Settlement, Instant)>,
     // Drop the lifetime guard last, after all handles and retained data.
     reservation: Option<Box<Reservation>>,
@@ -103,6 +106,7 @@ impl Owner {
             lease_at: None,
             lease_expired: false,
             renewal: None,
+            publishing: None,
             settlement: None,
             reservation: None,
             #[cfg(test)]
@@ -125,7 +129,9 @@ impl Owner {
     }
     // Expiry and START admission share one owner and its immutable clock.
     fn expire_claim(&mut self) -> io::Result<()> {
-        let at = self.claim_at().ok_or_else(invalid)?;
+        self.expire_at(self.claim_at().ok_or_else(invalid)?)
+    }
+    fn expire_at(&mut self, at: Instant) -> io::Result<()> {
         let anchor = self.reservation.as_ref().ok_or_else(invalid)?.anchor();
         self.intent = Some((
             anchor.operation.clone().try_into()?,
@@ -144,16 +150,31 @@ impl Owner {
             return Err(invalid());
         }
         self.settlement = Some((kind, Instant::now()));
-        self.try_settlement()
+        self.queue_settlement()
     }
-    fn try_settlement(&mut self) -> io::Result<()> {
+    // One job owns the lifetime guard. Keep the handle in Owner across
+    // cancellation of the step future by a new authenticated attachment.
+    fn queue_settlement(&mut self) -> io::Result<()> {
+        let mut reservation = self.reservation.take().ok_or_else(invalid)?;
         let (kind, _) = self.settlement.ok_or_else(invalid)?;
-        let reservation = self.reservation.as_mut().ok_or_else(invalid)?;
-        let published = match kind {
-            Settlement::NeverStarted => reservation.never_started()?,
-            Settlement::Settled => reservation.settled()?,
+        self.publishing = Some(tokio::task::spawn_blocking(move || {
+            let result = match kind {
+                Settlement::NeverStarted => reservation.never_started(),
+                Settlement::Settled => reservation.settled(),
+            };
+            (reservation, result)
+        }));
+        Ok(())
+    }
+    async fn publication(&mut self) -> io::Result<()> {
+        let Some(job) = &mut self.publishing else {
+            return Ok(());
         };
-        self.settlement = if published {
+        let (reservation, result) = job.await.map_err(io::Error::other)?;
+        self.publishing = None;
+        self.reservation = Some(reservation);
+        let (kind, _) = self.settlement.ok_or_else(invalid)?;
+        self.settlement = if result? {
             None
         } else {
             Some((kind, Instant::now() + SETTLEMENT_RETRY))
@@ -214,17 +235,31 @@ impl Owner {
                 && supported(&start.spec)
         })
     }
-    fn register(&mut self, start: Start) -> io::Result<bool> {
+    async fn register(&mut self, start: Start) -> io::Result<bool> {
+        self.publication().await?;
         if self.policy.sealed() {
             return Ok(false);
         }
         if !self.admits(&start) {
             return Err(invalid());
         }
-        if let Some(reservation) = &mut self.reservation {
-            // Seal before acquisition. If a future is abandoned after seal,
-            // the same reactor has an absolute reconciliation wake source.
-            match reservation.seal(start.spec.containment.as_str())? {
+        if let Some(mut reservation) = self.reservation.take() {
+            let scope = start.spec.containment;
+            let claim = reservation.claim_at().ok_or_else(invalid)?;
+            let (reservation, result) = tokio::task::spawn_blocking(move || {
+                let result = reservation.seal(scope.as_str());
+                (reservation, result)
+            })
+            .await
+            .map_err(io::Error::other)?;
+            self.reservation = Some(reservation);
+            match result? {
+                SealOutcome::Sealed if Instant::now() >= claim => {
+                    // The sync crossed the claim deadline. No root was acquired.
+                    self.expire_at(claim)?;
+                    self.publication().await?;
+                    return Ok(false);
+                }
                 SealOutcome::Sealed => {}
                 SealOutcome::Busy => return Ok(false),
                 SealOutcome::ClaimExpired => {
@@ -310,12 +345,13 @@ impl Owner {
         if result.is_err() && self.reservation.is_some() {
             // A recorded acquisition failure is a normal START outcome; a
             // failed reservation transition is fatal, not a peer disconnect.
-            return self.independent_acquisition_failed();
+            self.independent_acquisition_failed()?;
+            return self.publication().await;
         }
         result
     }
 }
-fn dispatch<I, O>(
+async fn dispatch<I, O>(
     owner: &mut Owner,
     attachment: &mut Attachment<I, O>,
     f: &Frame,
@@ -341,7 +377,7 @@ fn dispatch<I, O>(
     if let Some(start) = crate::workload::dispatch(&mut owner.work, attachment, f)? {
         let response = if !owner.admits(&start) {
             f.reply_error("invalid_spec", "start", "admission_binding")?
-        } else if owner.register(start)? {
+        } else if owner.register(start).await? {
             return Ok(Some(()));
         } else if owner.policy.sealed() {
             start_reply(owner, f)?
@@ -372,6 +408,7 @@ where
     I: Stream<Item = io::Result<Bytes>> + Unpin,
     O: Sink<Bytes, Error = io::Error> + Unpin,
 {
+    owner.publication().await?;
     let was_final = owner.final_result.is_some();
     owner.finalize();
     let cleanup_state = owner.cleanup_state();
@@ -381,6 +418,7 @@ where
         if cleanup_state == CleanupState::Confirmed && owner.final_result.is_some() {
             if reservation.is_sealed() && owner.settlement.is_none() {
                 owner.begin_settlement(Settlement::Settled)?;
+                owner.publication().await?;
             }
         } else if owner.expires.is_none() && owner.pipes.as_ref().is_none_or(Pipes::drained) {
             owner.expires = Some(Instant::now() + NEGATIVE_TTL);
@@ -418,12 +456,12 @@ where
         // cannot slip between timer readiness and the admission fence.
         if deadline == owner.lease_at {
             owner.expire_lease(Instant::now());
-        } else if claim.is_some() {
+        } else if deadline == claim {
             owner.expire_claim()?
-        } else if acquisition.is_some() {
+        } else if deadline == acquisition {
             owner.independent_acquisition_failed()?
         } else {
-            owner.try_settlement()?
+            owner.queue_settlement()?
         }
         Ok(Step::Progress)
     } else {
@@ -444,6 +482,7 @@ pub(crate) async fn prepared(mut reservation: Reservation) -> io::Result<()> {
     drop(listener);
     finish_owner(&mut owner, Termination::SpawnError).await;
     result?;
+    owner.publication().await?;
     if owner.settlement.is_some() {
         eprintln!("owner retention expired with metadata settlement pending; debt retained");
     }
@@ -486,7 +525,7 @@ async fn independent(
                         let outcome = match result {
                             Ok(Step::Command(f)) => {
                                 let a = current.as_mut().ok_or_else(invalid)?;
-                                match dispatch(owner, a, &f) {
+                                match dispatch(owner, a, &f).await {
                                     Ok(Some(())) => {
                                         // Accepted acquisition belongs to the owner. A
                                         // peer loss here affects its receipt, not launch.

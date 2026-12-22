@@ -10,6 +10,6 @@ defmodule SubInd.Core do
   defdelegate validate(executable, args, opts, context), to: Validate
   defdelegate options(kind, opts), to: Validate
   defdelegate operation(op), to: Validate
-  defdelegate client(config), to: SubInd.Core.Client, as: :new
-  defdelegate client_step(state, input, facts), to: SubInd.Core.Client, as: :step
+  defdelegate client(config), to: SubCore.Exchange, as: :new
+  defdelegate client_step(state, input, facts), to: SubCore.Exchange, as: :step
 end

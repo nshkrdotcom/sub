@@ -49,6 +49,8 @@ defmodule SubInd.Runtime.Session do
          worker: worker,
          start_deadline: config.start_deadline,
          startup_timer: startup_timer,
+         registry: @registry,
+         product: :sub_ind,
          calls: %{},
          watchers: %{},
          owner_ref: nil,
@@ -127,34 +129,11 @@ defmodule SubInd.Runtime.Session do
   end
 
   defp admit_command(s, {caller, _} = from, slot, op, deadline) do
-    id = make_ref()
-    mon = Process.monitor(caller)
-
-    timer =
-      Process.send_after(
-        self(),
-        {:call_expired, id},
-        max(0, deadline - System.monotonic_time(:millisecond))
-      )
-
-    record = %{
-      from: from,
-      slot: slot,
-      mon: mon,
-      timer: timer,
-      operation: operation_name(op),
-      started: System.monotonic_time()
-    }
-
-    s = %{
-      s
-      | calls: Map.put(s.calls, id, record),
-        watchers: Map.put(s.watchers, mon, {:caller, id})
-    }
+    {s, id} = SubCore.Session.admit(s, from, slot, op, deadline)
 
     case op do
       {:claim, mode, claim} ->
-        s = put_in(s.calls[id], Map.put(record, :claim, claim))
+        s = put_in(s.calls[id][:claim], claim)
         transition(s, {:command, id, claim.endpoint, {:independent_connect, mode}, deadline})
 
       _ ->
@@ -280,7 +259,10 @@ defmodule SubInd.Runtime.Session do
     h = s.client.handle
     Registry.unregister(@registry, SubInd.Contract.Handle.key(h))
     error = {:error, Error.new(:guardian_lost, :request, :reconcile)}
-    Enum.reduce(Map.keys(s.calls), s, fn id, acc -> acc |> reply(id, error) |> release(id) end)
+
+    Enum.reduce(Map.keys(s.calls), s, fn id, acc ->
+      SubCore.Session.interpret({:finish, id, error}, acc)
+    end)
   end
 
   defp interpret({:io, token, action, deadline}, s) do
@@ -311,55 +293,6 @@ defmodule SubInd.Runtime.Session do
     s
   end
 
-  defp interpret({:reply, id, result}, s), do: reply(s, id, result)
-  defp interpret({:finish, id, result}, s), do: s |> reply(id, result) |> release(id)
-  defp interpret({:release, id}, s), do: release(s, id)
-
-  defp interpret({:schedule, input, delay}, s) do
-    ref = Process.send_after(self(), {:client_timer, input}, delay)
-    %{s | timers: Map.put(s.timers, input, ref)}
-  end
-
-  defp interpret({:cancel_timer, input}, s) do
-    {ref, timers} = Map.pop(s.timers, input)
-    if ref, do: Process.cancel_timer(ref)
-    %{s | timers: timers}
-  end
-
-  defp interpret({:watch_owner, owner, token}, s) do
-    s = unwatch(s, s.owner_ref)
-    ref = if owner, do: Process.monitor(owner)
-    watchers = if ref, do: Map.put(s.watchers, ref, {:owner, token}), else: s.watchers
-    %{s | owner_ref: ref, watchers: watchers}
-  end
-
-  defp interpret({:watch_monitor, ref, pid}, s) do
-    {:ok, _} = Registry.register(@registry, {:monitor, ref}, s.client.handle)
-    mon = Process.monitor(pid)
-
-    %{
-      s
-      | subscribers: Map.put(s.subscribers, ref, mon),
-        watchers: Map.put(s.watchers, mon, {:subscriber, ref})
-    }
-  end
-
-  defp interpret({:unwatch_monitor, ref}, s) do
-    Registry.unregister(@registry, {:monitor, ref})
-    {mon, subscribers} = Map.pop(s.subscribers, ref)
-    unwatch(%{s | subscribers: subscribers}, mon)
-  end
-
-  defp interpret({:notify, ref, pid, seq, event}, s) do
-    send(pid, {:sub_ind, ref, s.client.handle.id, seq, event})
-    s
-  end
-
-  defp interpret({:telemetry, event, measurements, metadata}, s) do
-    :telemetry.execute(event, measurements, metadata)
-    s
-  end
-
   defp interpret(:stop, s) do
     # A successful forget must not leave a discoverable actor between replying
     # and the asynchronous Registry cleanup on process exit.
@@ -369,58 +302,12 @@ defmodule SubInd.Runtime.Session do
     %{s | stop?: true}
   end
 
-  defp reply(s, id, result) do
-    case s.calls do
-      %{^id => %{from: from} = record} when not is_nil(from) ->
-        Slots.reply(from, result)
-
-        if record.operation not in [:read, :write, :ack, :op_status, :status] do
-          :telemetry.execute(
-            [:sub_ind, :operation, :stop],
-            %{duration: System.monotonic_time() - record.started},
-            %{
-              operation: record.operation,
-              status: if(match?({:error, _}, result), do: :error, else: :ok),
-              lifetime: s.client.lifetime
-            }
-          )
-        end
-
-        s = unwatch(s, record.mon)
-        Process.cancel_timer(record.timer)
-        put_in(s.calls[id].from, nil)
-
-      _ ->
-        s
-    end
-  end
-
-  defp release(s, id) do
-    case Map.pop(s.calls, id) do
-      {nil, _} ->
-        s
-
-      {record, calls} ->
-        Process.cancel_timer(record.timer)
-        :ets.delete(s.admission, record.slot)
-        unwatch(%{s | calls: calls}, record.mon)
-    end
-  end
-
-  defp unwatch(s, nil), do: s
-
-  defp unwatch(s, ref) do
-    Process.demonitor(ref, [:flush])
-    %{s | watchers: Map.delete(s.watchers, ref)}
-  end
+  defp interpret(effect, s), do: SubCore.Session.interpret(effect, s)
 
   defp operation_id({:command, _, _, {:write, _, opts}, _}), do: opts[:op_id]
   defp operation_id(_), do: nil
   defp monitor_ref({:command, _, _, :monitor, _}), do: make_ref()
   defp monitor_ref(_), do: nil
-
-  defp operation_name(t) when is_tuple(t), do: elem(t, 0)
-  defp operation_name(a), do: a
 
   @impl true
   def format_status(status),
