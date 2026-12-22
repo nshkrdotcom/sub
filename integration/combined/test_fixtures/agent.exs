@@ -109,7 +109,13 @@ defmodule RemoteWitness do
     end
 
     for t <- tasks, do: send(t.pid, :go)
-    [winner] = List.flatten(Task.await_many(tasks, 15000))
+    receipts = List.flatten(Task.await_many(tasks, 15000))
+
+    {:ok, %{"attachment_epoch" => observed, "attach_id" => winner}} =
+      I.inspect(c, a.handle.namespace, a.handle.id)
+
+    true = observed == Integer.to_string(epoch + 1)
+    [^winner] = receipts
     winner
   end
 

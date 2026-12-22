@@ -95,6 +95,7 @@ struct Agent {
     ordinary: Arc<Semaphore>,
     control: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
+    progress_bytes: Arc<Semaphore>,
 }
 type Tls = TlsStream<TcpStream>;
 fn main() -> io::Result<()> {
@@ -172,7 +173,8 @@ fn main() -> io::Result<()> {
         relay: Arc::new(Semaphore::new(64)),
         ordinary: Arc::new(Semaphore::new(24)),
         control: Arc::new(Semaphore::new(8)),
-        bytes: Arc::new(Semaphore::new(64 * 1024 * 1024)),
+        bytes: Arc::new(Semaphore::new(56 * 1024 * 1024)),
+        progress_bytes: Arc::new(Semaphore::new(8 * 2 * LIMIT)),
     });
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -181,6 +183,7 @@ fn main() -> io::Result<()> {
         .block_on(async move {
             let listener = TcpListener::bind(&agent.host.listen).await?;
             let connections = Arc::new(Semaphore::new(128));
+            let general = Arc::new(Semaphore::new(120));
             println!("sub-agent ready {}", listener.local_addr()?);
             loop {
                 let (socket, _) = listener.accept().await?;
@@ -188,10 +191,12 @@ fn main() -> io::Result<()> {
                     continue;
                 };
                 let (accept, agent) = (accept.clone(), agent.clone());
+                let regular = general.clone().try_acquire_owned().ok();
                 tokio::spawn(async move {
                     let _slot = slot;
                     if let Ok(Ok(tls)) = timeout(IO, accept.accept(socket)).await {
-                        let _ = agent.serve(tls).await;
+                        let _ = agent.serve(tls, regular.is_none()).await;
+                        drop(regular);
                     }
                 });
             }
@@ -252,7 +257,7 @@ async fn send(tls: &mut Tls, reply: &Value) -> io::Result<()> {
     .await?
 }
 impl Agent {
-    async fn serve(self: Arc<Self>, mut tls: Tls) -> io::Result<()> {
+    async fn serve(self: Arc<Self>, mut tls: Tls, mut reserved: bool) -> io::Result<()> {
         let session = tls.get_ref().1;
         if session.alpn_protocol() != Some(ALPN) {
             return Err(denied());
@@ -270,11 +275,18 @@ impl Agent {
         if len == 0 || len as usize > LIMIT {
             return Err(invalid());
         }
-        let memory = self
-            .bytes
-            .clone()
-            .try_acquire_many_owned(len)
-            .map_err(|_| denied())?;
+        // The method is visible only after the bounded TLS request. Under
+        // pressure only progress calls may keep the last eight frame pairs.
+        let memory = match self.bytes.clone().try_acquire_many_owned(len) {
+            Ok(credit) if !reserved => credit,
+            _ => {
+                reserved = true;
+                self.progress_bytes
+                    .clone()
+                    .try_acquire_many_owned(len)
+                    .map_err(|_| denied())?
+            }
+        };
         let r: Request = {
             let mut bytes = vec![0; len as usize];
             timeout(IO, tls.read_exact(&mut bytes)).await??;
@@ -316,8 +328,15 @@ impl Agent {
             &self.ordinary
         };
         let result = async {
-            let response_credit = self
-                .bytes
+            if reserved && !progress {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let pool = if progress {
+                &self.progress_bytes
+            } else {
+                &self.bytes
+            };
+            let response_credit = pool
                 .clone()
                 .try_acquire_many_owned(LIMIT as u32)
                 .map_err(|_| io::ErrorKind::WouldBlock)?;
@@ -391,6 +410,7 @@ impl Agent {
                 let (status, code, retry) = match e.kind() {
                     io::ErrorKind::PermissionDenied => ("rejected", "unauthorized", "never"),
                     io::ErrorKind::WouldBlock => ("rejected", "busy", "safe"),
+                    io::ErrorKind::QuotaExceeded => ("rejected", "quota_exceeded", "safe"),
                     _ => ("unknown", "outcome_unknown", "reconcile"),
                 };
                 response["status"] = json!(status);
@@ -428,6 +448,9 @@ impl Agent {
             } else {
                 timeout(Duration::from_secs(300), receive).await??
             };
+            let until = pending
+                .front()
+                .map_or(Instant::now() + IO, |(_, _, at)| *at);
             let f = Frame::decode(bytes.ok_or_else(invalid)?)?;
             if f.epoch != epoch {
                 return Err(invalid());
@@ -476,9 +499,12 @@ impl Agent {
                     | CLOSE_STDIN | KILL | CANCEL | INTERRUPT => {}
                     _ => return Err(denied()),
                 }
+                if Instant::now() >= until {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 next = next.checked_add(1).ok_or_else(invalid)?;
-                pending.push_back((f.request, *f.context(), Instant::now() + IO));
-                timeout(IO, output.send(f.into_packet())).await??;
+                pending.push_back((f.request, *f.context(), until));
+                timeout_at(until, output.send(f.into_packet())).await??;
             } else {
                 if f.kind != EVENT {
                     let (request, ctx, _) = pending.pop_front().ok_or_else(invalid)?;
@@ -490,6 +516,10 @@ impl Agent {
                             || v["namespace_id"] != a["namespace_id"]
                             || v["incarnation"] != a["generation"]
                             || v["attachment_epoch"] != epoch_text
+                            || v["attached"] != true
+                            || v["freshness"] != "authoritative"
+                            || (!v["startup_operation"].is_null()
+                                && v["startup_operation"] != a["operation_id"])
                         {
                             return Err(invalid());
                         }
@@ -499,7 +529,7 @@ impl Agent {
                         return Err(invalid());
                     }
                 }
-                timeout(IO, write.send(f.into_packet())).await??;
+                timeout_at(until, write.send(f.into_packet())).await??;
             }
         }
     }

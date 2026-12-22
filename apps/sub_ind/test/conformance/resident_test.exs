@@ -4,6 +4,42 @@ defmodule SubInd.ResidentTest do
   alias SubInd.TestFixture
   @moduletag :requires_independent_placement
 
+  test "the guardian expires a disconnected lease and never renews a recovered final" do
+    TestFixture.require_live_placement!()
+    %{id: ns} = TestFixture.bind!(TestFixture.private_dir!())
+    c = TestFixture.client()
+    id = :crypto.strong_rand_bytes(16)
+
+    opts = [
+      session_id: id,
+      operation_id: :crypto.strong_rand_bytes(16),
+      deadline_ms: 30_000,
+      stdout: :discard,
+      stderr: :discard,
+      drain_timeout_ms: 2000,
+      cancel_plan: [kill: 0],
+      detach_policy: :terminate_on_lease_expiry,
+      lease_ms: 2000,
+      output: %{bytes: 0, overflow: :block, retention_ms: 5000}
+    ]
+
+    assert {:ok, a, raw} = Independent.plan(c, ns, TestFixture.path(), ["run-wait"], opts)
+    assert {:ok, ^a} = Independent.prepare(c, a, raw)
+    assert {:ok, h} = TestFixture.connect(a)
+    assert {:ok, %{lease: :active}} = Independent.start(h, raw)
+    assert {:ok, receipt} = Independent.renew(h, 1)
+    assert {:ok, ^receipt} = Independent.renew(h, 1)
+    assert :ok = Independent.disconnect(h)
+    assert {:ok, %{"attachment_epoch" => "1"}} = Independent.inspect(c, ns, id)
+    assert {:ok, ^h} = TestFixture.recover(a)
+
+    assert {:ok, %{cleanup: {:confirmed, _}, termination_reason: :owner_down}} =
+             Independent.wait(h, timeout: 10000)
+
+    assert {:ok, %{lease: :expired, cleanup: :confirmed}} = Independent.observation(h)
+    assert {:error, %{code: :stale_attachment}} = Independent.renew(h, 1)
+  end
+
   test "full discard retains custody but reserves no output bytes" do
     TestFixture.require_live_placement!()
     ns = TestFixture.private_dir!()

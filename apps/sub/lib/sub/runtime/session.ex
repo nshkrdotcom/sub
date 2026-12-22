@@ -517,8 +517,10 @@ defmodule Sub.Runtime.Session do
     %{s | watchers: Map.delete(s.watchers, ref)}
   end
 
+  defp operation_id({:command, _, _, {:write, _, opts}, _}), do: opts[:op_id]
+
   defp operation_id({:command, _, _, op, _}) do
-    if operation_name(op) in [:start, :write],
+    if operation_name(op) == :start,
       do: :crypto.strong_rand_bytes(16)
   end
 

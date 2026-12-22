@@ -250,8 +250,8 @@ defmodule SubInd.Runtime do
   end
 
   defp execute(c, {:capabilities, ns}, _, at, _, _) do
-    with {:ok, %{path: dir}} <- Transport.binding_for(ns, :current),
-         {:ok, digest, gen} <- Transport.independent_generation(dir, ns, at) do
+    with {:ok, %{sha256: digest}} <- Transport.binding_for(ns, :recover),
+         {:ok, %{"generation" => gen}} <- Transport.manage(c.host, ns, :admission, at) do
       {:ok,
        %{
          "host_id" => c.host,
@@ -346,6 +346,10 @@ defmodule SubInd.Runtime do
   end
 
   defp independent_operation(_, _, _), do: {:error, Error.new(:invalid_spec, :validation)}
+
+  def renew(handle, n, opts) do
+    with {:ok, timeout} <- independent_timeout(opts), do: call(handle, {:renew, n}, timeout)
+  end
 
   def disconnect_independent(handle), do: call(handle, :disconnect_independent)
 

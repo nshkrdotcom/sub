@@ -21,11 +21,18 @@ defmodule SubInd do
   alias SubInd.Contract.{Handle, Status}
 
   alias SubInd.{Core, Runtime}
+  @opaque binding_ref :: tuple()
+  @opaque ticket :: {:sub_ticket, pid(), pid(), term(), integer()}
+  @spec bind(handle()) :: outcome(binding_ref())
   @doc "Resolve the current session once. The opaque reference is local to this VM."
   defdelegate bind(handle), to: Runtime
+
+  @spec submit(binding_ref() | SubInd.Client.t(), atom() | tuple(), keyword()) ::
+          outcome(ticket())
   @doc "Submit without waiting for I/O. Receive {:sub_reply, ticket, result} in this process."
   def submit(%SubInd.Client{} = c, cmd, opts), do: Runtime.bootstrap(c, cmd, opts, :async)
   def submit(ref, cmd, opts), do: Runtime.submit(ref, cmd, opts)
+  @spec await(ticket(), non_neg_integer()) :: term()
   @doc "Wait for a ticket within its original budget."
   defdelegate await(ticket, timeout_ms), to: SubCore.Slots
 
@@ -38,20 +45,34 @@ defmodule SubInd do
   @type cursor :: non_neg_integer()
   @type outcome(t) :: {:ok, t} | {:error, error()}
   @type id :: <<_::128>>
+  @type client :: SubInd.Client.t()
+  @type anchor :: SubInd.Contract.RecoveryAnchor.t()
 
+  @spec plan(client(), id(), binary() | {:profile, binary()}, [binary()], keyword()) ::
+          {:ok, anchor(), binary()} | {:error, error()}
   def plan(c, ns, exe, args, opts), do: bootstrap(c, {:plan, ns, exe, args}, opts)
+  @spec prepare(client(), anchor(), binary(), keyword()) :: outcome(anchor())
   def prepare(c, a, raw, opts \\ []), do: bootstrap(c, {:prepare, a, raw}, opts)
+  @spec connect(client(), anchor(), keyword()) :: outcome(handle())
   def connect(c, a, opts), do: bootstrap(c, {:connect, a}, opts)
+  @spec reconnect(client(), anchor(), keyword()) :: outcome(handle())
   def reconnect(c, a, opts), do: bootstrap(c, {:reconnect, a}, opts)
+  @spec capabilities(client(), id(), keyword()) :: outcome(map())
   def capabilities(c, ns, opts \\ []), do: bootstrap(c, {:capabilities, ns}, opts)
+  @spec list(client(), id(), keyword()) :: outcome(map())
   def list(c, ns, opts \\ []), do: bootstrap(c, {:list, ns}, opts)
+  @spec admission(client(), id(), keyword()) :: outcome(map())
   def admission(c, ns, opts \\ []), do: bootstrap(c, {:admission, ns}, opts)
+  @spec inspect(client(), id(), id(), keyword()) :: outcome(map())
   def inspect(c, ns, id, opts \\ []), do: bootstrap(c, {:inspect, ns, id}, opts)
 
+  @spec resume_maintenance(client(), id(), id(), keyword()) :: outcome(map())
   def resume_maintenance(c, ns, gen, opts \\ []),
     do: bootstrap(c, {:resume_maintenance, ns, gen}, opts)
 
+  @spec retire_namespace(client(), id(), id(), keyword()) :: outcome(map())
   def retire_namespace(c, ns, gen, opts), do: bootstrap(c, {:retire_namespace, ns, gen}, opts)
+  @spec reclaim(client(), id(), id(), id(), keyword()) :: outcome(map())
   def reclaim(c, ns, id, gen, opts), do: bootstrap(c, {:reclaim, ns, id, gen}, opts)
 
   defp bootstrap(%SubInd.Client{} = client, cmd, opts),
@@ -59,19 +80,23 @@ defmodule SubInd do
 
   defp bootstrap(_, _, _), do: {:error, Error.new(:invalid_spec, :route)}
 
+  @spec start(handle(), binary(), keyword()) :: outcome(Status.t())
   def start(handle, raw, opts \\ []), do: Runtime.start_independent(handle, raw, opts)
+  @spec reconcile_start(handle(), keyword()) :: outcome(Status.t())
   def reconcile_start(handle, opts \\ []), do: Runtime.reconcile_start(handle, opts)
+  @spec disconnect(handle()) :: :ok | {:error, error()}
   def disconnect(handle), do: Runtime.disconnect_independent(handle)
 
+  @spec renew(handle(), pos_integer(), keyword()) :: outcome(map())
   def renew(handle, n, opts \\ []) do
-    with {:ok, at} <- SubCore.Slots.deadline(opts),
-         do: Runtime.call(handle, {:renew, n}, {:deadline, at})
+    Runtime.renew(handle, n, opts)
   end
 
   @doc "Observe native lifecycle, stream cursors and attachment."
   @spec status(handle()) :: outcome(Status.t())
   def status(handle), do: Runtime.call(handle, :status)
   @doc "Read native custody facts with lease, revision and cleanup scope separated."
+  @spec observation(handle()) :: outcome(map())
   def observation(handle) do
     with {:ok, s} <- status(handle), do: {:ok, SubCore.Observation.custody(handle, s)}
   end

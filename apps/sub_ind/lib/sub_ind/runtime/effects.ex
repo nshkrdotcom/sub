@@ -39,6 +39,8 @@ defmodule SubInd.Runtime.Effects do
               {:io_completed, self(), token, {:ok, snapshot, new_conn.epoch}, :connected}
             )
 
+            {initial, new_conn} = Map.pop(new_conn, :initial_event)
+            if initial, do: send(owner, {:io_event, self(), gen, new_conn.epoch, initial})
             loop(owner, config, new_conn, gen)
 
           {:error, _} = error ->

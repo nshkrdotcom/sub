@@ -105,7 +105,9 @@ impl Agent {
                 .arg(&installation.dir)
                 .arg(ns)
                 .args(args)
-                .output()?;
+                .output()
+                // Once spawned, generic I/O errors cannot prove refusal.
+                .map_err(io::Error::other)?;
             if !report.status.success() || report.stdout.len() > LIMIT {
                 return Err(invalid());
             }
@@ -213,6 +215,22 @@ impl Agent {
                         &lease,
                     ],
                 )?;
+                if report["kind"] == "prepare_refusal"
+                    && report["schema"] == 1
+                    && report["effect"] == "not_reserved_by_attempt"
+                    && report["stage"] == "bootstrap"
+                    && anchor(&report["anchor"]) == *a
+                    && report["anchor"]["principal"] == access.principal
+                    && report["anchor"]["lease_ms"] == v["lease_ms"]
+                {
+                    return Err(match report["reason"].as_str() {
+                        Some("guard_busy") => io::ErrorKind::WouldBlock.into(),
+                        Some("record_limit" | "resource_limit") => {
+                            io::ErrorKind::QuotaExceeded.into()
+                        }
+                        _ => invalid(),
+                    });
+                }
                 if report["record"]["phase"] != "prepared"
                     || report["lifetime_locked"] != true
                     || report["record"]["anchor"]["principal"] != access.principal

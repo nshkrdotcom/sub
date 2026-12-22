@@ -4,6 +4,8 @@ defmodule SubInd.Client do
   @derive {Inspect, only: [:host]}
   defstruct @enforce_keys
 
+  @type t :: %__MODULE__{host: binary(), route: :local | map()}
+  @spec new(keyword()) :: {:ok, t()} | {:error, SubCore.Contract.Error.t()}
   def new(opts) do
     with true <- Keyword.keyword?(opts) and Keyword.keys(opts) == Enum.uniq(Keyword.keys(opts)) do
       case Keyword.get(opts, :route, :local) do

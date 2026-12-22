@@ -205,6 +205,16 @@ defmodule Sub.Runtime do
     with {:ok, op} <- Core.operation(op) do
       case Registry.lookup(@registry, {h.namespace, h.id}) do
         [{pid, {^h, slots}}] ->
+          op =
+            case op do
+              {:write, bytes, opts} ->
+                {:write, bytes,
+                 Keyword.put_new_lazy(opts, :op_id, fn -> :crypto.strong_rand_bytes(16) end)}
+
+              other ->
+                other
+            end
+
           Session.submit(pid, slots, op, timeout)
 
         [{_, _}] ->

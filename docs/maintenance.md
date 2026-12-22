@@ -266,5 +266,7 @@ Grant only required rights. Attach needs observe and control, with launch
 for a first claim or takeover for recovery. Use retired bindings for recovery
 and maintenance completion. Each service admits at most 128 connections,
 24 ordinary and 8 progress control operations, 64 relays and 64 MiB of
-frame credit. These ceilings are independent of native namespace limits.
+frame credit. Reserve eight connections and 8 MiB for progress. A full
+relay reservation charges four maximum frames plus 8192 bytes against
+the remaining 56 MiB, so the byte ceiling can bind first. These ceilings are independent of native namespace limits.
 A restart drops streams. Inspect the original guardian before any new claim.

@@ -241,6 +241,19 @@ defmodule SubInd.Transport do
 
       {:ok, frame} ->
         case Wire.decode(frame) do
+          # On a recovered TLS stream the guardian can publish its one
+          # outstanding event before SNAPSHOT 3. Deliver after installing
+          # the new generation. Only the session may acknowledge it.
+          {:ok, %{kind: :event} = decoded}
+          when is_nil(target) and conn.adapter == :tls and conn.request == 3 and kind == :snapshot ->
+            case event(conn, decoded) do
+              {:ok, value, next} ->
+                receive_response(Map.put(next, :initial_event, value), kind, deadline, target)
+
+              _ ->
+                mismatch(conn)
+            end
+
           {:ok, %{kind: :event} = decoded} ->
             with {owner, generation} <- target,
                  {:ok, value, conn} <- event(conn, decoded) do

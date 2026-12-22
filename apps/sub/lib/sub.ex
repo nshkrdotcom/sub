@@ -22,10 +22,15 @@ defmodule Sub do
   alias Sub.Contract.{Capabilities, Handle, Status}
 
   alias Sub.{Core, Runtime}
+  @opaque binding_ref :: tuple()
+  @opaque ticket :: {:sub_ticket, pid(), pid(), term(), integer()}
+  @spec bind(handle()) :: outcome(binding_ref())
   @doc "Resolve the current session once. The opaque reference is local to this VM."
   defdelegate bind(handle), to: Runtime
+  @spec submit(binding_ref(), atom() | tuple(), keyword()) :: outcome(ticket())
   @doc "Submit without waiting for I/O. Receive {:sub_reply, ticket, result} in this process."
   defdelegate submit(ref, command, opts), to: Runtime
+  @spec await(ticket(), non_neg_integer()) :: term()
   @doc "Wait for a ticket within its original budget."
   defdelegate await(ticket, timeout_ms), to: SubCore.Slots
 
@@ -53,9 +58,12 @@ defmodule Sub do
           outcome(%{result: Result.t(), stdout: binary(), stderr: binary()})
   defdelegate run(executable, args, opts), to: Runtime
 
+  @doc "Admit startup and deliver the spawn result to the submitting process."
+  @spec spawn_async(binary(), [binary()], keyword()) :: outcome(ticket())
+  defdelegate spawn_async(executable, args, opts), to: Runtime
+
   @doc "Launch an executable with an argument vector, without an implicit shell."
   @spec spawn(binary(), [binary()], keyword()) :: outcome(handle())
-  defdelegate spawn_async(executable, args, opts), to: Runtime
   def spawn(executable, args, opts \\ []), do: Runtime.spawn(executable, args, opts)
 
   @doc "Resolve a direct session identity in this VM."
@@ -65,6 +73,7 @@ defmodule Sub do
   @spec status(handle()) :: outcome(Status.t())
   def status(handle), do: Runtime.call(handle, :status)
   @doc "Read native custody facts with lease, revision and cleanup scope separated."
+  @spec observation(handle()) :: outcome(map())
   def observation(handle) do
     with {:ok, s} <- status(handle), do: {:ok, SubCore.Observation.custody(handle, s)}
   end
