@@ -105,10 +105,12 @@ defmodule SubCore.Exchange do
         connected(s, generation, result, next, f)
 
       :connect ->
-        result = case result do
-          {:ok, snapshot} -> {:ok, snapshot, 1}
-          error -> error
-        end
+        result =
+          case result do
+            {:ok, snapshot} -> {:ok, snapshot, 1}
+            error -> error
+          end
+
         connected(s, token, result, next, f)
 
       {:request, generation, _, _} ->
@@ -196,18 +198,20 @@ defmodule SubCore.Exchange do
     {%{s | monitors: monitors}, effects}
   end
 
-  defp connected(s, generation, {:ok, snapshot, epoch}, next, f) when is_integer(epoch) and epoch > 0 do
+  defp connected(s, generation, {:ok, snapshot, epoch}, next, f)
+       when is_integer(epoch) and epoch > 0 do
     s = %{s | connection: %{generation: generation, epoch: epoch}, event_ack: nil}
-            case accept_snapshot(s, snapshot) do
-              {:ok, s, effects} ->
-                prepend(continue(s, next, {:ok, s.snapshot}, f), effects)
 
-              _ ->
-                {s, effects} = disconnect(s)
-                prepend(continue(s, next, error(:protocol_mismatch, :attach), f), effects)
-            end
+    case accept_snapshot(s, snapshot) do
+      {:ok, s, effects} ->
+        prepend(continue(s, next, {:ok, s.snapshot}, f), effects)
 
+      _ ->
+        {s, effects} = disconnect(s)
+        prepend(continue(s, next, error(:protocol_mismatch, :attach), f), effects)
+    end
   end
+
   defp connected(s, _, {:error, _} = e, next, f), do: continue(stale(s), next, e, f)
 
   defp pump(%{stopping?: true} = s, _), do: {s, []}
@@ -786,11 +790,13 @@ defmodule SubCore.Exchange do
   end
 
   defp accept_snapshot(s, v, required \\ :none) do
-    transport = cond do
-      s.lifetime != :independent -> "port"
-      v["capabilities"]["platform"] == "windows" -> "local_pipe"
-      true -> "local_socket"
-    end
+    transport =
+      cond do
+        s.lifetime != :independent -> "port"
+        v["capabilities"]["platform"] == "windows" -> "local_pipe"
+        true -> "local_socket"
+      end
+
     case Observation.decode(s, v, transport) do
       {:ok, raw} ->
         snap = Status.from_wire(raw)
@@ -830,7 +836,11 @@ defmodule SubCore.Exchange do
               if s.lifetime != :independent and snap.phase == :finalized and
                    cleanup_confirmed?(snap), do: [{:shrink, snap.retained_bytes}], else: []
 
-            {s, expiry} = if s.lifetime != :independent and snap.phase == :finalized, do: direct_retention(s), else: {s, []}
+            {s, expiry} =
+              if s.lifetime != :independent and snap.phase == :finalized,
+                do: direct_retention(s),
+                else: {s, []}
+
             {:ok, s, telemetry ++ notices ++ shrink ++ expiry}
         end
 
@@ -853,8 +863,8 @@ defmodule SubCore.Exchange do
 
     {%{s | cleanup_reported?: true},
      [
-       {:telemetry, [if(s.lifetime == :independent, do: :sub_ind, else: :sub), :cleanup, :stop], measurements,
-        %{confirmation: confirmation, reason: reason, lifetime: s.lifetime}}
+       {:telemetry, [if(s.lifetime == :independent, do: :sub_ind, else: :sub), :cleanup, :stop],
+        measurements, %{confirmation: confirmation, reason: reason, lifetime: s.lifetime}}
      ]}
   end
 
@@ -949,10 +959,13 @@ defmodule SubCore.Exchange do
 
   defp start_unknown(%{lifetime: :independent} = s),
     do: {:error, bind_start(s, Error.new(:outcome_unknown, :start, :reconcile))}
+
   defp start_unknown(s),
     do: {:error, %{Error.new(:outcome_unknown, :start, :reconcile) | session_id: s.handle.id}}
 
-  defp connection_error(%{lifetime: :independent}), do: error(:unreachable, :transport, :reconcile)
+  defp connection_error(%{lifetime: :independent}),
+    do: error(:unreachable, :transport, :reconcile)
+
   defp connection_error(_), do: error(:guardian_lost, :transport, :reconcile)
 
   defp cursor?(n), do: is_integer(n) and n >= 0 and n <= @max_cursor
