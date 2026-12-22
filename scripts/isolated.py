@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
+from source_bundle import project_lock
 
 root = Path(__file__).resolve().parents[1]
 project, = sys.argv[1:]
@@ -25,20 +25,8 @@ with tempfile.TemporaryDirectory(prefix='sub-source-') as tmp:
         dest.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(root/f,dest)
     if project != 'core/sub_core':
-        # Project the one workspace onto the exported sources. Cargo can
-        # prune unused lock entries, but cannot change a selected pin.
-        native = Path(tmp) / 'native'
-        manifest = native / 'Cargo.toml'
-        other = 'independent' if project == 'apps/sub' else 'direct'
-        manifest.write_text(manifest.read_text().replace(', "agent"', '').replace(', "'+other+'"', ''))
-        def packages():
-            return {(p['name'], p['version'], p.get('checksum')) for p in
-                    tomllib.loads((native / 'Cargo.lock').read_text())['package']}
-        pinned = packages()
-        subprocess.run(['cargo','metadata','--offline','--format-version','1','--filter-platform',
-                        'x86_64-pc-windows-msvc' if os.name == 'nt' else 'x86_64-unknown-linux-gnu'],
-                       cwd=native, check=True, stdout=subprocess.DEVNULL)
-        assert packages() <= pinned
+        native = Path(tmp) / "native"
+        project_lock(native, project)
         subprocess.run(['cargo', 'tree', '--locked', '--depth', '1'], cwd=native, check=True)
     if os.getenv('SUB_OFFLINE'):
         # The installed driver runs each Mix suite at the signed source root.

@@ -2,7 +2,7 @@ defmodule Mix.Tasks.Compile.SubNative do
   @moduledoc false
   use Mix.Task.Compiler
   use Boundary, classify_to: Sub.Mix
-  @source Path.expand("../../../../../scripts/native.exs", __DIR__)
+  @source Path.join(Map.fetch!(Mix.Project.deps_paths(), :sub_core), "build/native.exs")
   @external_resource @source
   @impl true
   def run(_args) do

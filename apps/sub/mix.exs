@@ -6,6 +6,7 @@ defmodule Sub.MixProject do
       app: :sub,
       version: "0.1.0",
       elixir: ">= 1.20.0",
+      sub_source_root: Path.expand("../..", __DIR__),
       compilers: [:boundary] ++ Mix.compilers() ++ [:sub_native],
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -73,7 +74,7 @@ defmodule Sub.MixProject do
   end
 
   defp check_prerequisites(_args) do
-    Code.require_file("../../scripts/prerequisites.exs", __DIR__)
+    Code.require_file("../../core/sub_core/build/prerequisites.exs", __DIR__)
     SubBuild.Prerequisites.check!()
   end
 end

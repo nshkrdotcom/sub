@@ -17,7 +17,7 @@ defmodule SubBuild.Prerequisites do
   end
 
   def workspace do
-    root = Path.expand("../native", __DIR__)
+    root = Path.join(Keyword.fetch!(Mix.Project.config(), :sub_source_root), "native")
 
     if Enum.all?(
          ~w(rust-toolchain.toml Cargo.toml Cargo.lock),
@@ -173,7 +173,8 @@ defmodule SubBuild.Prerequisites do
         {:ok, nil}
 
       "required" ->
-        script = Path.expand("../scripts/sign.ps1", root)
+        script = System.get_env("SUB_DEV_SIGN_SCRIPT")
+        expected = Path.expand("../scripts/sign.ps1", root)
         signed_root = System.get_env("SUB_DEV_CACHE_ROOT") || Path.join(root, "target/dev-signed")
         target = System.get_env("CARGO_TARGET_DIR")
         wrapper = System.get_env("RUSTC_WRAPPER")
@@ -185,10 +186,10 @@ defmodule SubBuild.Prerequisites do
             "System32/WindowsPowerShell/v1.0/powershell.exe"
           )
 
-        if File.regular?(Path.join(root, "examples/startup_fixture.rs")) and
-             File.regular?(script) and Path.type(powershell) == :absolute and
+        if is_binary(script) and Path.type(script) == :absolute and File.regular?(script) and
+             File.regular?(expected) and File.read!(script) == File.read!(expected) and
+             Path.type(powershell) == :absolute and
              File.regular?(powershell) and
-             same_path?(System.get_env("SUB_DEV_SIGN_SCRIPT"), script) and
              is_binary(target) and Path.type(target) == :absolute and
              same_path?(Path.dirname(target), signed_root) and
              Regex.match?(~r/^[a-f0-9]{32}$/, Path.basename(target)) and
