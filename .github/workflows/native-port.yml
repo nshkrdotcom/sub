@@ -28,9 +28,9 @@ jobs:
       - name: Qualify Rust roots
         shell: bash
         run: |
-          for root in core platform direct independent; do
-            (cd "$root" && cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
-          done
+          cargo fmt --all --check
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked -- --include-ignored
           cargo build -p sub-native --release --locked --lib --bin subd --example beam --example startup_fixture
           cargo build -p sub-independent --release --locked --bin subd_ind
       - name: Exercise protocol and process custody
@@ -38,7 +38,7 @@ jobs:
         run: |
           ext=''
           if [[ "$RUNNER_OS" == Windows ]]; then ext=.exe; fi
-          mix format --check-formatted examples/beam.exs tests/wire.exs tests/startup.exs ../scripts/*.exs
+          mix format --check-formatted examples/beam.exs tests/wire.exs tests/startup.exs ../scripts/*.exs ../core/sub_core/build/*.exs
           elixir examples/beam.exs target/release/examples/beam$ext
           elixir tests/wire.exs target/release/subd$ext
           elixir tests/startup.exs target/release/subd$ext target/release/examples/startup_fixture$ext target/release/subd_ind$ext

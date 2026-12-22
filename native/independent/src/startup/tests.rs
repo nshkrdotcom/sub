@@ -543,6 +543,7 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "real-time Independent deadline and retention qualification"]
 fn attachment_unattached_deadline_cleans_real_root() -> io::Result<()> {
     run(async {
         let mut owner = Owner::new(ids())?;
@@ -643,6 +644,7 @@ fn independent_fixture(value: &Value, claim_ms: u64) -> io::Result<BootstrapFixt
 }
 
 #[test]
+#[ignore = "real-time Independent deadline and retention qualification"]
 fn independent_claim_deadline_and_negative_retention() -> io::Result<()> {
     isolated_namespace!();
     run(async {
@@ -676,6 +678,7 @@ fn independent_claim_deadline_and_negative_retention() -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "real-time Independent deadline and retention qualification"]
 fn acquisition_evidence_seal_and_failed_start_accounting() -> io::Result<()> {
     isolated_namespace!();
     run(async {
@@ -919,6 +922,7 @@ fn independent_late_retirement_and_error_origin() -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "real-time Independent deadline and retention qualification"]
 fn independent_busy_start_and_negative_settlement() -> io::Result<()> {
     isolated_namespace!();
     run(async {
@@ -1013,6 +1017,7 @@ fn independent_final_retained_while_settlement_pending() -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "real-time Independent deadline and retention qualification"]
 fn independent_authenticated_adverse_peers() -> io::Result<()> {
     isolated_namespace!();
     for wave in 0..2 {
@@ -1206,6 +1211,7 @@ fn adverse_peer_trial(
 }
 
 #[test]
+#[ignore = "real-time Independent deadline and retention qualification"]
 fn independent_final_expiry_preserves_unsettled_debt() -> io::Result<()> {
     isolated_namespace!();
     for wave in 0..2 {

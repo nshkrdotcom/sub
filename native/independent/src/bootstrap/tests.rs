@@ -22,7 +22,7 @@ pub(crate) fn namespace_worker() -> io::Result<bool> {
     }
     let output = child::run(
         std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", name])
+            .args(["--include-ignored", "--nocapture", "--exact", name])
             .env(WORKER, name)
             .stdin(std::process::Stdio::null()),
         Duration::from_secs(60),
@@ -34,6 +34,12 @@ pub(crate) fn namespace_worker() -> io::Result<bool> {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
+    for line in stdout
+        .lines()
+        .filter(|line| line.starts_with("catalog_us "))
+    {
+        println!("{line}");
+    }
     Ok(false)
 }
 
@@ -705,6 +711,44 @@ fn terminal_records(f: &Fixture, range: std::ops::Range<usize>) -> io::Result<()
 }
 
 #[test]
+#[ignore = "full catalog publication and recovery qualification"]
+fn catalog_publication_at_capacity() -> io::Result<()> {
+    use std::time::Instant;
+    isolated_namespace!();
+    for count in [1, MAX_RESIDENT, MAX_RECORDS] {
+        let f = fixture()?;
+        terminal_records(&f, 0..count - 1)?;
+        let start = Instant::now();
+        let mut owner = f.reserve_and_claim()?;
+        let claimed = Instant::now();
+        let guard = f.hold_admission()?;
+        assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Busy);
+        drop(guard);
+        let ready = Instant::now();
+        assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Sealed);
+        let sealed = Instant::now();
+        assert!(owner.settled()?);
+        drop(owner);
+        let settled = Instant::now();
+        let census = f.namespace.capacity()?;
+        let recovered = Instant::now();
+        assert_eq!(
+            (census.records, census.tombstones, census.resident),
+            (count, count, 0)
+        );
+        println!(
+            "catalog_us n={count} reserve_claim={} contend={} seal={} settle={} census={}",
+            (claimed - start).as_micros(),
+            (ready - claimed).as_micros(),
+            (sealed - ready).as_micros(),
+            (settled - sealed).as_micros(),
+            (recovered - settled).as_micros()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn bootstrap_retirement_fences_full_generation() -> io::Result<()> {
     isolated_namespace!();
     let f = fixture()?;
@@ -1040,7 +1084,7 @@ fn foundation_turnover_process_interruption() -> io::Result<()> {
     ] {
         let output = child::run(
             std::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", name])
+                .args(["--include-ignored", "--nocapture", "--exact", name])
                 .env(POINT, point)
                 .env(DIR, &f.namespace.root)
                 .stdin(std::process::Stdio::null()),
