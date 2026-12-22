@@ -8,36 +8,7 @@ defmodule Sub.Transport.Artifacts do
     with {:ok, %{path: path}} <- verified(), do: {:ok, path}
   end
 
-  # Return the selected path and its digest from the same bounded verification.
-  def verified do
-    started = System.monotonic_time()
-    result = verified_executable(:code.priv_dir(:sub))
-
-    outcome =
-      case result do
-        {:ok, _} -> :ok
-        {:error, %Error{code: code}} -> code
-      end
-
-    target_name =
-      case target() do
-        {:ok, name} -> name
-        _ -> :unsupported
-      end
-
-    :telemetry.execute(
-      [:sub, :artifact, :verify],
-      %{duration: System.monotonic_time() - started},
-      %{target: target_name, outcome: outcome}
-    )
-
-    result
-  end
-
-  defp verified_executable(priv),
-    do: verified_executable(to_string(priv), to_string(Application.spec(:sub, :vsn)))
-
-  defp verified_executable(dir, version), do: Artifact.verify(dir, version, "subd")
+  def verified, do: Artifact.installed(:sub, "subd")
 
   def direct(controller, deadline) do
     with {:ok, _} <- budget(controller, deadline),

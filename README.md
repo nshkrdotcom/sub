@@ -254,3 +254,9 @@ These proposals describe future proof work. No formal verification is claimed.
 ## License
 
 MIT - Copyright (c) 2026 nshkrdotcom. See [LICENSE](LICENSE).
+
+## Qualification
+
+Run fast parallel checks with `cargo test --workspace --locked` in native and `mix test` in each Mix application. Include the external process witness with `cargo test --locked -p sub-native --features qualification --test custody` and run each product with `mix test --include slow` for restart, saturation and lease histories. Independent placement requires a host where the native placement probe succeeds. Run integration/combined for abrupt VM loss and cross-product recovery.
+
+Both products use SubCore.Exchange for SP2 state transitions, SubCore.Session for call ownership, and SubCore.Channel for a bound subscription. Pair bind with unbind in the binding process. Installed helper verification runs at selection because development paths are mutable. A confirmed terminal is distinct from a lost caller or a disconnected attachment.

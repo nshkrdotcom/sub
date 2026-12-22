@@ -1,11 +1,13 @@
 defmodule SubInd.ArtifactBoundaryTest do
   use ExUnit.Case, async: true
 
+  @tag :slow
   test "obsolete files and receipts cannot select a helper for any bootstrap operation" do
     SubInd.Isolated.run(SubInd.IsolatedArtifacts, :obsolete, [])
   end
 
   @tag :requires_independent_placement
+  @tag :slow
   test "changed current digest refuses an original live owner without takeover" do
     SubInd.TestFixture.require_live_placement!()
 

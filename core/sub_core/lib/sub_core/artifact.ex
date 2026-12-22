@@ -4,6 +4,33 @@ defmodule SubCore.Artifact do
   @max_manifest 8192
   @max_bytes 64 * 1024 * 1024
 
+  def installed(app, product) do
+    started = System.monotonic_time()
+
+    result =
+      verify(to_string(:code.priv_dir(app)), to_string(Application.spec(app, :vsn)), product)
+
+    outcome =
+      case result do
+        {:ok, _} -> :ok
+        {:error, %Error{code: code}} -> code
+      end
+
+    platform =
+      case target() do
+        {:ok, name} -> name
+        _ -> :unsupported
+      end
+
+    :telemetry.execute(
+      [app, :artifact, :verify],
+      %{duration: System.monotonic_time() - started},
+      %{target: platform, outcome: outcome}
+    )
+
+    result
+  end
+
   def target do
     arch = :erlang.system_info(:system_architecture) |> List.to_string()
 

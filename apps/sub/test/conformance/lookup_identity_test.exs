@@ -34,6 +34,7 @@ defmodule Sub.LookupIdentityTest do
     assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
   end
 
+  @tag :slow
   test "namespace restart invalidates bare IDs from the old direct generation" do
     Sub.Isolated.run(Sub.IsolatedNamespace, :restart, [])
   end

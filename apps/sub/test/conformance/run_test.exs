@@ -23,6 +23,7 @@ defmodule Sub.RunTest do
   end
 
   @tag timeout: 90_000
+  @tag :slow
   test "worker and caller loss cancel and retire, stalled ACK observes the original deadline" do
     dir = TestFixture.private_dir!(:installation)
     assert :ok = Sub.Isolated.run(Sub.IsolatedAdmission, :run_failures, [TestFixture.path(), dir])

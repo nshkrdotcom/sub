@@ -1,5 +1,6 @@
 defmodule SubInd.ResidentTest do
   use ExUnit.Case, async: true
+  @moduletag :slow
   alias SubInd, as: Independent
   alias SubInd.TestFixture
   @moduletag :requires_independent_placement

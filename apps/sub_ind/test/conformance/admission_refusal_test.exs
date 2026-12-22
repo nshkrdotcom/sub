@@ -1,5 +1,6 @@
 defmodule SubInd.AdmissionRefusalTest do
   use ExUnit.Case, async: true
+  @moduletag :slow
   alias SubCore.Contract.Error
   import SubInd.TestRecords
   alias SubInd.Transport.Artifacts

@@ -1,6 +1,5 @@
 defmodule SubInd.Transport.Artifacts do
   @moduledoc false
-  alias SubCore.Contract.Error
   alias SubCore.Artifact
   defdelegate target(), to: Artifact
 
@@ -8,31 +7,7 @@ defmodule SubInd.Transport.Artifacts do
     with {:ok, %{path: path}} <- verified(), do: {:ok, path}
   end
 
-  # Return the selected path and its digest from the same bounded verification.
-  def verified do
-    started = System.monotonic_time()
-    result = verified_executable(:code.priv_dir(:sub_ind))
-
-    outcome =
-      case result do
-        {:ok, _} -> :ok
-        {:error, %Error{code: code}} -> code
-      end
-
-    target_name =
-      case target() do
-        {:ok, name} -> name
-        _ -> :unsupported
-      end
-
-    :telemetry.execute(
-      [:sub_ind, :artifact, :verify],
-      %{duration: System.monotonic_time() - started},
-      %{target: target_name, outcome: outcome}
-    )
-
-    result
-  end
+  def verified, do: Artifact.installed(:sub_ind, "subd_ind")
 
   import SubCore.Artifact, only: [integrity: 1]
   # No path supplied by an anchor or a public call can select an installation.
@@ -88,7 +63,7 @@ defmodule SubInd.Transport.Artifacts do
 
   def for_namespace(namespace, access \\ :recover) do
     with {:ok, entry} <- binding_for(namespace, access),
-         {:ok, selected} <- verified_executable(entry.priv, entry.package_version) do
+         {:ok, selected} <- Artifact.verify(entry.priv, entry.package_version, "subd_ind") do
       if selected.sha256 == entry.sha256 do
         {:ok, Map.put(selected, :binding, entry)}
       else
@@ -96,9 +71,4 @@ defmodule SubInd.Transport.Artifacts do
       end
     end
   end
-
-  defp verified_executable(priv),
-    do: verified_executable(to_string(priv), to_string(Application.spec(:sub_ind, :vsn)))
-
-  defp verified_executable(dir, version), do: Artifact.verify(dir, version, "subd_ind")
 end

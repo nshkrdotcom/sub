@@ -24,8 +24,12 @@ tokio = { version = "1.54.2", features = ["sync"] }
 libc = "=0.2.191"
 rustix = { version = "1.1", features = ["process", "fs", "event", "net"] }
 
+[features]
+qualification = []
+
 [[test]]
 name = "custody"
+required-features = ["qualification"]
 path = "../tests/custody/main.rs"
 harness = false
 
