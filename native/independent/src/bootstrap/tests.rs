@@ -420,6 +420,20 @@ fn bootstrap_seal_guard_contention_and_clock() -> io::Result<()> {
     assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Busy);
     assert!(!owner.never_started()?);
     assert!(!owner.retire_credentials()?);
+
+    let inspect = ["inspect".into(), f.anchor.ids[1].clone()];
+    // Release the real lock only after this reader observes contention.
+    let mut reader = f.namespace.clone();
+    reader.release_on_contention = Some(Arc::new(guard));
+    let report = management::execute(&reader, &inspect)?;
+    assert_eq!(
+        report["body"]["ok"]["rows"][0]["incarnation"],
+        f.anchor.ids[2]
+    );
+
+    let guard = f.namespace.try_guard()?.expect("reader released the guard");
+    let refused = management::execute(&f.namespace, &inspect)?;
+    assert_eq!(refused["body"]["error"], "busy");
     drop(guard);
     f.assert_state("prepared", true)?;
     // A deterministic boundary: first comparison is before expiry; the
@@ -1108,15 +1122,21 @@ fn foundation_turnover_process_interruption() -> io::Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
         let pending = f.namespace.root.join("generation.next");
-        let existed = pending.exists();
+        let staged = pending
+            .try_exists()?
+            .then(|| fs::read(&pending))
+            .transpose()?;
         let inventory =
             management::execute(&f.namespace, &["inspect".into(), f.anchor.ids[1].clone()])?;
         assert_eq!(
             inventory["body"]["ok"]["rows"][0]["incarnation"],
             f.anchor.ids[2]
         );
-        assert_eq!(pending.exists(), existed);
         f.assert_state("sealed", true)?;
+        match staged {
+            Some(bytes) => assert_eq!(fs::read(&pending)?, bytes),
+            None => assert!(!pending.try_exists()?),
+        }
         assert!(f.namespace.reserve(&f.anchor, &[0; 32], &[1; 32]).is_err());
     }
     assert_eq!(

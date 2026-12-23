@@ -544,6 +544,8 @@ fn next_generation(incarnation: &str) -> io::Result<String> {
 
 #[derive(Clone)]
 struct Namespace {
+    #[cfg(test)]
+    release_on_contention: Option<std::sync::Arc<File>>,
     root: PathBuf,
     id: String,
     artifact: String,
@@ -561,6 +563,8 @@ impl Namespace {
         }
         platform::check_namespace(path)?;
         Ok(Self {
+            #[cfg(test)]
+            release_on_contention: None,
             root: path.to_path_buf(),
             id: id.into(),
             artifact: artifact.into(),
@@ -577,14 +581,18 @@ impl Namespace {
         Ok(lock(&file)?.then_some(file))
     }
     fn guard(&self) -> io::Result<File> {
-        Self::acquire(self.guard_file(true)?)
+        self.acquire(self.guard_file(true)?)
     }
     fn read_guard(&self) -> io::Result<File> {
-        Self::acquire(self.guard_file(false)?)
+        self.acquire(self.guard_file(false)?)
     }
-    fn acquire(file: File) -> io::Result<File> {
+    fn acquire(&self, file: File) -> io::Result<File> {
         if lock(&file)? {
             return Ok(file);
+        }
+        #[cfg(test)]
+        if let Some(holder) = &self.release_on_contention {
+            holder.unlock()?;
         }
         // Only contend on the cold path. The worker owns the file so even a
         // lock acquired after the caller timed out is immediately released.
