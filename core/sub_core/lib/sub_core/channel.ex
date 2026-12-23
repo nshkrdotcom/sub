@@ -80,6 +80,8 @@ defmodule SubCore.Channel do
     :ok
   end
 
+  def unbind(%__MODULE__{}), do: {:error, :unavailable}
+
   def handle_down(%__MODULE__{owner: owner, ref: ref} = state, {:DOWN, monitor, :process, pid, _})
       when owner == self() and is_tuple(ref) and elem(ref, 1) == pid and
              elem(ref, tuple_size(ref) - 1) == {owner, monitor},

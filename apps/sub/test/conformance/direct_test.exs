@@ -315,26 +315,33 @@ defmodule Sub.DirectTest do
     # A sender can also die *after* notification. A suspended owner must
     # not accumulate an unbounded history of cancelled notifications.
     {:ok, bound} = Sub.bind(h)
+
+    assert {:error, %Error{code: :invalid_spec}} =
+             Task.async(fn -> Sub.submit(bound, :status, []) end) |> Task.await()
+
     :ok = :sys.suspend(pid)
 
-    try do
-      for _ <- 1..120 do
-        {child, mon} =
-          spawn_monitor(fn ->
-            {:ok, _} = Sub.submit(bound, :status, timeout: 5000)
-          end)
+    live =
+      try do
+        for _ <- 1..120 do
+          {child, mon} =
+            spawn_monitor(fn ->
+              {:ok, own} = Sub.bind(h)
+              {:ok, _} = Sub.submit(own, :status, timeout: 5000)
+            end)
 
-        assert_receive {:DOWN, ^mon, :process, ^child, :normal}, 5000
+          assert_receive {:DOWN, ^mon, :process, ^child, :normal}, 5000
+        end
+
+        {:ok, live} = Sub.submit(bound, :status, timeout: 5000)
+        assert {:message_queue_len, count} = Process.info(pid, :message_queue_len)
+        assert count in 1..60
+        live
+      after
+        :sys.resume(pid)
       end
 
-      assert {:message_queue_len, count} = Process.info(pid, :message_queue_len)
-      assert count in 1..60
-    after
-      :sys.resume(pid)
-    end
-
-    :sys.get_state(pid)
-    assert {:ok, %Status{}} = Sub.status(h)
+    assert_receive {:sub_reply, ^live, {:ok, %Status{}}}, 5000
     Sub.unbind(bound)
 
     assert {:ok, _} = Sub.kill(h)

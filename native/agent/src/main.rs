@@ -41,9 +41,12 @@ fn hash(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 fn bounded_file(path: &PathBuf, limit: u64) -> io::Result<io::Take<fs::File>> {
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
     let file = fs::File::open(path)?;
     let meta = file.metadata()?;
-    if !path.is_absolute() || !meta.is_file() || meta.len() > limit {
+    if !meta.is_file() || meta.len() > limit {
         return Err(invalid());
     }
     Ok(io::Read::take(file, limit + 1))

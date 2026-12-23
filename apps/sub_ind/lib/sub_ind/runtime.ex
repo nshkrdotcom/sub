@@ -436,8 +436,8 @@ defmodule SubInd.Runtime do
 
   def bind(_), do: {:error, Error.new(:invalid_spec, :request)}
 
-  def submit({__MODULE__, pid, table, {_gen, _} = binding, {_, monitor}}, command, opts)
-      when is_reference(monitor) do
+  def submit({__MODULE__, pid, table, {_gen, _} = binding, {owner, monitor}}, command, opts)
+      when owner == self() and is_reference(monitor) do
     command =
       case command do
         {:start, raw} -> {:independent_start, raw}

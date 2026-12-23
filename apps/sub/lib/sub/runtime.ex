@@ -206,7 +206,8 @@ defmodule Sub.Runtime do
 
   def bind(_), do: {:error, Error.new(:invalid_spec, :request)}
 
-  def submit({__MODULE__, pid, table, {_, monitor}}, command, opts) when is_reference(monitor) do
+  def submit({__MODULE__, pid, table, {owner, monitor}}, command, opts)
+      when owner == self() and is_reference(monitor) do
     with {:ok, op} <- Core.operation(SubCore.Slots.normalize(command)),
          do: SubCore.Slots.async({pid, table}, op, opts)
   end

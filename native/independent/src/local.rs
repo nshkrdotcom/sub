@@ -5,7 +5,7 @@ use crate::{bootstrap::Anchor, wire::*};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{io, path::Path, time::Duration};
 use tokio::time::timeout;
@@ -558,6 +558,15 @@ pub async fn handshake(
     }
     Ok((input, out, value.clone()))
 }
+// An unstarted cancellation has no root exit to produce a final event.
+// A prepared owner also has no PID, but must still be cancelled first.
+fn ready_for_settlement(state: &Value) -> bool {
+    state["phase"] == "finalized"
+        || (state["phase"] == "finalizing"
+            && state["pid"] == Value::Null
+            && matches!(state["control_request"].as_str(), Some("cancel" | "kill")))
+}
+
 pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()> {
     use crate::streaming::packet;
     let (_, _, observed) = handshake(endpoint, &auth, "inspect", None, None).await?;
@@ -587,7 +596,7 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
         return Err(invalid());
     }
     let mut request = 2;
-    let mut final_seen = state["phase"] == "finalized";
+    let mut final_seen = ready_for_settlement(state);
     if !final_seen && state["control_request"] == "none" {
         request += 1;
         out.send(packet(
@@ -615,7 +624,7 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
         match frame.kind {
             PONG if pending == Some(frame.request) && value == &barrier => return Ok(()),
             EVENT if frame.request == 0 => {
-                if value["snapshot"]["phase"] == "finalized" {
+                if ready_for_settlement(&value["snapshot"]) {
                     final_seen = true;
                 } else if !final_seen {
                     request += 1;
@@ -629,9 +638,7 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
                 }
             }
             REPLY if value["status"] == "ok" => {
-                let snapshot = &value["result"];
-                final_seen |= snapshot["phase"] == "finalized"
-                    || snapshot["pid"].is_null() && snapshot["phase"].is_string();
+                final_seen |= ready_for_settlement(&value["result"]);
             }
             _ => return Err(invalid()),
         }
@@ -641,6 +648,20 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn settlement_requires_final_or_cancelled_without_root() {
+        let mut snapshot = json!({"phase":"prepared","pid":null,"control_request":"none"});
+        assert!(!ready_for_settlement(&snapshot));
+        snapshot["phase"] = json!("finalizing");
+        snapshot["control_request"] = json!("cancel");
+        assert!(ready_for_settlement(&snapshot));
+        snapshot["pid"] = json!(42);
+        assert!(!ready_for_settlement(&snapshot));
+        snapshot["phase"] = json!("finalized");
+        assert!(ready_for_settlement(&snapshot));
+    }
+
     use std::io::{Read, Write};
     #[cfg(windows)]
     use std::time::Instant;

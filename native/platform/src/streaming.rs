@@ -581,6 +581,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flushing_one_frame_preserves_the_next_deadline() -> io::Result<()> {
+        use futures_util::SinkExt;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(async {
+                let mut outbox = Outbox::new();
+                outbox.push(Bytes::from_static(b"a"), None)?;
+                outbox.push(Bytes::from_static(b"b"), None)?;
+                // Give the queued frame a distinct deadline without a wall clock delay.
+                let next = outbox.queue[1].deadline - Duration::from_secs(2);
+                outbox.queue[1].deadline = next;
+                let mut sink = futures_util::sink::drain().sink_map_err(|never| match never {});
+                std::future::poll_fn(|cx| outbox.poll(cx, &mut sink)).await?;
+                assert_eq!(outbox.timer.unwrap().deadline(), next);
+                Ok(())
+            })
+    }
+
+    #[test]
     fn retirement_preserves_operation_history_and_expired_offset() -> io::Result<()> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

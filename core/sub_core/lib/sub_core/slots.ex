@@ -156,7 +156,7 @@ defmodule SubCore.Slots do
   def consume(s, slot, wake, admit) do
     table = s.admission
 
-    with {^wake, _} <- :ets.lookup_element(table, slot, 2, nil),
+    with {^wake, owner} when is_pid(owner) <- :ets.lookup_element(table, slot, 2, nil),
          [{^slot, {^wake, caller}, {from, op, at}}] <- :ets.take(table, slot) do
       result =
         if at > now() and Process.alive?(caller) do
@@ -198,6 +198,7 @@ defmodule SubCore.Slots do
   defp progress?({:demonitor, _}), do: true
   defp progress?({:close_stdin, _}), do: true
   defp progress?({:renew, _}), do: true
+  defp progress?(:disconnect_independent), do: true
   defp progress?(:forget), do: true
   defp progress?(_), do: false
 end

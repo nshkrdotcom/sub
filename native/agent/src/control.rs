@@ -14,6 +14,53 @@ pub(crate) struct Profile {
     allowed_argv: Vec<Vec<String>>,
     containment: String,
 }
+fn check_report(cmd: &str, args: &[&str], v: &Value, ns: &str, artifact: &str) -> io::Result<()> {
+    if v["schema"] != 1 || v["namespace"] != ns || v["artifact"] != artifact {
+        return Err(invalid());
+    }
+    // Reclaim can encounter contention after publishing an intent.
+    let busy = match cmd {
+        "independent-manage" => {
+            matches!(args.first(), Some(&("list" | "inspect" | "admission")))
+                && v["body"] == json!({"error":"busy"})
+        }
+        "independent-generation" => v["reason"] == "guard_busy" && v.get("incarnation").is_none(),
+        _ => false,
+    };
+    if busy {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn safe_busy_requires_a_matching_pre_effect_refusal() {
+    let mut report = json!({"schema":1,"namespace":"ns","artifact":"pin","body":{"error":"busy"}});
+    let check = |cmd, op, v: &Value| check_report(cmd, &[op], v, "ns", "pin");
+    let busy = io::ErrorKind::WouldBlock;
+    assert_eq!(
+        check("independent-manage", "inspect", &report)
+            .unwrap_err()
+            .kind(),
+        busy
+    );
+    assert!(check("independent-manage", "reclaim", &report).is_ok());
+    report["artifact"] = json!("other");
+    assert_eq!(
+        check("independent-manage", "list", &report)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    let refusal = json!({"schema":1,"namespace":"ns","artifact":"pin","reason":"guard_busy"});
+    assert_eq!(
+        check("independent-generation", "", &refusal)
+            .unwrap_err()
+            .kind(),
+        busy
+    );
+}
+
 fn anchor(a: &Value) -> Value {
     json!({"v":2,"host_id":a["host"],"namespace_id":a["ids"][0],"generation":a["ids"][2],"session_id":a["ids"][1],"operation_id":a["operation"],"intent_sha256":a["digest"],"artifact_sha256":a["artifact"],"profile_id":a["profile_id"],"profile_sha256":a["profile_sha256"],"retained_bytes":a["bytes"],"claim_ms":a["claim_ms"]})
 }
@@ -97,6 +144,8 @@ impl Agent {
         }
         let guardian = &installation.guardian;
         let run = |cmd: &str, args: &[&str]| -> io::Result<Value> {
+            // The installation directory must be operator-controlled. Verification
+            // and OS process creation resolve this path separately.
             verified(&guardian.path, &guardian.sha256)?;
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -143,19 +192,16 @@ impl Agent {
                     result
                 })
                 .map_err(io::Error::other)?;
-            if v["namespace"].is_string()
-                && (v["schema"] != 1 || v["namespace"] != ns || v["artifact"] != guardian.sha256)
+            if matches!(cmd, "independent-manage" | "independent-generation")
+                || v["namespace"].is_string()
             {
-                return Err(invalid());
+                check_report(cmd, args, &v, ns, &guardian.sha256)?;
             }
             Ok(v)
         };
         let manage = |args: &[&str]| -> io::Result<Value> {
             let mut report = run("independent-manage", args)?;
-            if report["namespace"] != ns
-                || report["artifact"] != guardian.sha256
-                || !report["body"]["ok"].is_object()
-            {
+            if !report["body"]["ok"].is_object() {
                 return Err(invalid());
             }
             Ok(report["body"]["ok"].take())
