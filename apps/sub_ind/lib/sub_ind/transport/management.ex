@@ -101,6 +101,7 @@ defmodule SubInd.Transport.Management do
 
           {:ok, Map.merge(base, Map.put(proof, "anchor", portable))}
         else
+          {:ok, %{"error" => "busy"} = error} -> decode(action, error)
           _ -> failure(action)
         end
 

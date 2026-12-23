@@ -566,18 +566,23 @@ impl Namespace {
             artifact: artifact.into(),
         })
     }
-    fn guard_file(&self) -> io::Result<File> {
+    fn guard_file(&self, create: bool) -> io::Result<File> {
         platform::check_namespace(&self.root)?;
-        open_file(&self.root.join("admission.lock"), true, false, true)
+        open_file(&self.root.join("admission.lock"), create, false, true)
     }
     // Only an observed lock conflict is a retryable outcome. Open, ACL,
     // validation and publication errors must retain their original origin.
     fn try_guard(&self) -> io::Result<Option<File>> {
-        let file = self.guard_file()?;
+        let file = self.guard_file(false)?;
         Ok(lock(&file)?.then_some(file))
     }
     fn guard(&self) -> io::Result<File> {
-        let file = self.guard_file()?;
+        Self::acquire(self.guard_file(true)?)
+    }
+    fn read_guard(&self) -> io::Result<File> {
+        Self::acquire(self.guard_file(false)?)
+    }
+    fn acquire(file: File) -> io::Result<File> {
         if lock(&file)? {
             return Ok(file);
         }
@@ -742,7 +747,14 @@ impl Namespace {
         Ok(state)
     }
     fn existing(&self, sid: &str, expected: Option<&str>) -> io::Result<(PathBuf, Record)> {
-        let state = self.generation_state(false)?;
+        self.lookup(&self.generation_state(false)?, sid, expected)
+    }
+    fn lookup(
+        &self,
+        state: &Generation,
+        sid: &str,
+        expected: Option<&str>,
+    ) -> io::Result<(PathBuf, Record)> {
         if state.retiring.is_some() && !state.maintenance {
             return Err(ReserveRefusal::GenerationRetiring.error());
         }
@@ -1037,23 +1049,26 @@ impl Namespace {
         self.observe(sid, false, None)
     }
     fn observe(&self, sid: &str, resolve: bool, expected: Option<&str>) -> io::Result<Observation> {
-        // Agent resolution runs in a long-lived process. Never abandon a lock waiter there.
-        let _guard = if resolve && expected.is_none() {
-            self.try_guard()?
-                .ok_or_else(|| ReserveRefusal::GuardBusy.error())?
-        } else {
-            self.guard()?
-        };
-        let (dir, record) = self.existing(sid, expected)?;
+        let _guard = self.read_guard()?;
+        let obs = self.observe_locked(sid, resolve, expected)?;
+        if resolve {
+            // Local discovery checks the private credential but never emits it.
+            credential(&self.dir(sid)?, &obs.record)?;
+        }
+        Ok(obs)
+    }
+    fn observe_locked(
+        &self,
+        sid: &str,
+        resolve: bool,
+        expected: Option<&str>,
+    ) -> io::Result<Observation> {
+        // Discovery must leave interrupted publications for a writer to reconcile.
+        let (dir, record) = self.lookup(&self.read_generation(false)?, sid, expected)?;
         let life = open_file(&dir.join("life"), false, false, true)?;
         let lifetime_locked = !lock(&life)?;
-        if resolve {
-            if !lifetime_locked || record.endpoint.is_none() {
-                return Err(denied("owner unavailable or build mismatch"));
-            }
-            // Validate the actual private file before returning discovery facts.
-            // The trusted-principal client reads it separately, never via stdout.
-            credential(&dir, &record)?;
+        if resolve && (!lifetime_locked || record.endpoint.is_none()) {
+            return Err(denied("owner unavailable or build mismatch"));
         }
         Ok(Observation {
             record,
@@ -1431,9 +1446,20 @@ pub fn resolve(
     principal: &str,
 ) -> io::Result<(String, local::Authority, serde_json::Value)> {
     let ns = Namespace::open(path, ns, artifact)?;
-    let obs = ns.observe(sid, true, None)?;
-    let r = obs.record;
-    if r.anchor.principal != principal || r.anchor.artifact != artifact {
+    // The long-lived agent must never leave a lock waiter behind.
+    let _guard = ns
+        .try_guard()?
+        .ok_or_else(|| ReserveRefusal::GuardBusy.error())?;
+    resolve_locked(&ns, sid, principal)
+}
+
+fn resolve_locked(
+    ns: &Namespace,
+    sid: &str,
+    principal: &str,
+) -> io::Result<(String, local::Authority, serde_json::Value)> {
+    let r = ns.observe_locked(sid, true, None)?.record;
+    if r.anchor.principal != principal || r.anchor.artifact != ns.artifact {
         return Err(denied("binding mismatch"));
     }
     let key = credential(&ns.dir(sid)?, &r)?;
@@ -1532,13 +1558,18 @@ pub fn command(args: &[String]) -> io::Result<()> {
             out.flush()
         }
         [mode, path, ns, sid] if mode == "independent-claim" => {
-            let (endpoint, auth, anchor) = resolve(
-                Path::new(path),
-                &artifact(&std::env::current_exe()?)?,
-                ns,
-                sid,
-                "local",
-            )?;
+            let namespace =
+                Namespace::open(Path::new(path), ns, &artifact(&std::env::current_exe()?)?)?;
+            let (endpoint, auth, anchor) = {
+                let _guard = match namespace.read_guard() {
+                    Ok(guard) => guard,
+                    Err(e) if ReserveRefusal::from_error(&e) == Some(ReserveRefusal::GuardBusy) => {
+                        return receipt(&serde_json::json!({"error":"busy"}), await_receipt);
+                    }
+                    Err(e) => return Err(e),
+                };
+                resolve_locked(&namespace, sid, "local")?
+            };
             let (_, _, info) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?

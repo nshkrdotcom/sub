@@ -51,7 +51,12 @@ Never mix writers or start new work through that binding. Account for each
 namespace separately. Direct always uses the bundled installation.
 
 Use `SubInd.list(client, ns)`, `SubInd.inspect(client, ns, id)` and `SubInd.admission(client, ns)` for read-only
-observations. The generation is the current admission fence. Survivor rows
+observations. A final workload result may precede durable publication. Short-lived
+inventory and local claim commands wait up to 250 ms per contended admission
+lock within the caller's deadline. A lock timeout returns local `namespace_busy`
+with `retry: :safe`. Inspection leaves pending publication files untouched.
+The in-process agent lookup remains nonblocking. The generation is the current
+admission fence. Survivor rows
 keep their original incarnation. An observation cannot authorize control.
 `SubInd.resume_maintenance(client, ns, generation)` finishes only a published deletion list and works
 on retained installations. Full retirement requires positive quiescence.

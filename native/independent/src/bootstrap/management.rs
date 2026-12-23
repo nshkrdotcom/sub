@@ -47,11 +47,7 @@ fn resume(ns: &Namespace, expected: &str) -> io::Result<Value> {
 
 fn inventory(ns: &Namespace, cmd: &str, filter: Option<&String>) -> io::Result<Value> {
     // Never create a lock, initialize a generation or remove a pending write.
-    platform::check_namespace(&ns.root)?;
-    let guard = open_file(&ns.root.join("admission.lock"), false, false, true)?;
-    if !lock(&guard)? {
-        return Err(busy("inventory in use"));
-    }
+    let _guard = ns.read_guard()?;
     let state = ns.read_generation(false)?;
     let deleting = state.retiring.as_deref().unwrap_or_default();
     let mut rows = Vec::new();
