@@ -994,6 +994,16 @@ fn independent_final_retained_while_settlement_pending() -> io::Result<()> {
         assert!(owner.settlement.is_some());
         let frozen = owner.final_result.clone();
         let expiry = owner.expires;
+        // Freeze the real lifetime guard in the publication worker. A
+        // snapshot must still flush, but the operator barrier must wait.
+        owner.publication().await?;
+        let mut reservation = owner.reservation.take().unwrap();
+        let (release, gate) = std::sync::mpsc::channel();
+        owner.publishing = Some(tokio::task::spawn_blocking(move || {
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            let result = reservation.settled();
+            (reservation, result)
+        }));
         let mut a = attach(&mut owner)?;
         let request = control(SNAPSHOT, 2, a.epoch, json!({}))?;
         let frames = command(&mut owner, &mut a, &request).await?;
@@ -1002,12 +1012,16 @@ fn independent_final_retained_while_settlement_pending() -> io::Result<()> {
             *frozen.as_ref().unwrap()
         );
         assert_eq!(owner.expires, expiry);
+        let barrier = control(PING, 3, a.epoch, json!({"await_settlement":true}))?;
+        assert!(dispatch(&mut owner, &mut a, &barrier).await?.is_none());
+        assert!(owner.settlement_reply.is_some());
+        drop(guard);
+        release.send(()).unwrap();
+        let reply = receive(&mut owner, &mut a, 3).await?;
+        assert_eq!(reply.last().unwrap().kind, PONG);
+        assert!(owner.settlement.is_none());
         owner.retire_attachment(a.epoch);
         drop(a);
-        drop(guard);
-        while owner.settlement.is_some() {
-            detached(&mut owner).await?;
-        }
         assert_eq!(owner.final_result, frozen);
         assert_eq!(owner.expires, expiry);
         f.assert_state("settled", true)?;
@@ -1251,6 +1265,7 @@ fn independent_final_expiry_preserves_unsettled_debt() -> io::Result<()> {
             assert!(owner.settlement.is_some());
             drop(listener);
             finish_owner(&mut owner, Termination::SpawnError).await;
+            owner.publication().await?;
             assert!(!owner.reservation.as_ref().unwrap().retire_credentials()?);
             drop(owner);
             drop(guard);
