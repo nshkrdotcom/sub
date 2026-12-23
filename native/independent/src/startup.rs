@@ -84,6 +84,7 @@ struct Owner {
     #[cfg(test)]
     fenced_flush: Option<Duration>,
     publishing: Option<Publication>,
+    settlement_reply: Option<Bytes>,
     settlement: Option<(Settlement, Instant)>,
     // Drop the lifetime guard last, after all handles and retained data.
     reservation: Option<Box<Reservation>>,
@@ -108,6 +109,7 @@ impl Owner {
             lease_expired: false,
             renewal: None,
             publishing: None,
+            settlement_reply: None,
             settlement: None,
             reservation: None,
             #[cfg(test)]
@@ -364,6 +366,20 @@ async fn dispatch<I, O>(
 ) -> Result<Option<()>, DriveError> {
     let now = Instant::now();
     owner.expire_lease(now);
+    // A final snapshot can precede its durable phase transition. Fence
+    // just the operator's correlated reply, without blocking the owner.
+    if f.kind == PING
+        && owner.settlement.is_some()
+        && f.value()? == &json!({"await_settlement":true})
+    {
+        owner.check_order(attachment, f).map_err(DriveError::Peer)?;
+        if owner.settlement_reply.is_some() {
+            return Err(DriveError::Peer(invalid()));
+        }
+        attachment.last = f.request;
+        owner.settlement_reply = Some(f.respond(PONG, owner.epoch, f.value()?.clone())?);
+        return Ok(None);
+    }
     let renew = f.kind == PING && f.value()?.get("renew").is_some();
     if renew
         || (owner.lease_expired && matches!(f.kind, WRITE | START | INTERRUPT | CLOSE_STDIN))
@@ -450,6 +466,13 @@ where
             Either::Right((result, _)) => return result,
         };
         owner.finish_publication(joined)?;
+        return Ok(Step::Progress);
+    }
+    if owner.settlement.is_none()
+        && let Some(reply) = owner.settlement_reply.take()
+        && let Some(peer) = attachment
+    {
+        peer.tx.push(reply, None)?;
         return Ok(Step::Progress);
     }
     let claim = owner.claim_at();
@@ -603,6 +626,7 @@ async fn independent(
             }
             owner.retire_attachment(old.epoch);
         }
+        owner.settlement_reply = None;
         owner.claim_id = claim.attach_id;
         owner.renewal = None;
         let mut a = owner.attach(input, out, 2)?;

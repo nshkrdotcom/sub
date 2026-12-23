@@ -586,11 +586,9 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
     {
         return Err(invalid());
     }
-    if state["phase"] == "finalized" {
-        return Ok(());
-    }
     let mut request = 2;
-    if state["control_request"] == "none" {
+    let mut final_seen = state["phase"] == "finalized";
+    if !final_seen && state["control_request"] == "none" {
         request += 1;
         out.send(packet(
             CANCEL,
@@ -600,33 +598,40 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
         )?)
         .await?;
     }
+    let barrier = json!({"await_settlement":true});
+    let mut pending = None;
     loop {
+        if final_seen && pending.is_none() {
+            request += 1;
+            out.send(packet(PING, request, epoch, barrier.clone())?)
+                .await?;
+            pending = Some(request);
+        }
         let frame = Frame::decode(input.try_next().await?.ok_or_else(invalid)?)?;
         if frame.epoch != epoch {
             return Err(invalid());
         }
         let value = frame.value()?;
         match frame.kind {
+            PONG if pending == Some(frame.request) && value == &barrier => return Ok(()),
             EVENT if frame.request == 0 => {
                 if value["snapshot"]["phase"] == "finalized" {
-                    return Ok(());
+                    final_seen = true;
+                } else if !final_seen {
+                    request += 1;
+                    out.send(packet(
+                        EVENT_ACK,
+                        request,
+                        epoch,
+                        json!({"event_seq":value["event_seq"]}),
+                    )?)
+                    .await?;
                 }
-                request += 1;
-                out.send(packet(
-                    EVENT_ACK,
-                    request,
-                    epoch,
-                    json!({"event_seq":value["event_seq"]}),
-                )?)
-                .await?;
             }
             REPLY if value["status"] == "ok" => {
                 let snapshot = &value["result"];
-                if snapshot["phase"] == "finalized"
-                    || snapshot["pid"].is_null() && snapshot["phase"].is_string()
-                {
-                    return Ok(());
-                }
+                final_seen |= snapshot["phase"] == "finalized"
+                    || snapshot["pid"].is_null() && snapshot["phase"].is_string();
             }
             _ => return Err(invalid()),
         }
