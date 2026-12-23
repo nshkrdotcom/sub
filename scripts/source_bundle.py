@@ -1,6 +1,7 @@
 """Project a product-specific locked native workspace from tracked sources."""
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -11,17 +12,27 @@ def project_lock(native, project):
     # Project the one workspace onto the exported sources. Cargo can
     # prune unused lock entries, but cannot change a selected pin.
     manifest = native / 'Cargo.toml'
-    other = 'independent' if project == 'apps/sub' else 'direct'
-    manifest.write_text(manifest.read_text().replace(', "agent"', '').replace(', "'+other+'"', ''))
+    member = {"apps/sub": "direct", "apps/sub_ind": "independent"}[project]
+    workspace = tomllib.loads(manifest.read_text())
+    if set(workspace) != {"workspace"} or set(workspace["workspace"]) != {"resolver","members","default-members"}:
+        raise ValueError("unexpected workspace structure")
+    members = ["core","platform",member]
+    if not set(members) <= set(workspace["workspace"]["members"]):
+        raise ValueError("missing workspace member")
+    resolver = workspace["workspace"]["resolver"]
+    if resolver != "3":
+        raise ValueError("unreviewed Cargo resolver")
+    manifest.write_text(f'[workspace]\nresolver = "3"\nmembers = {members!r}\n')
     def packages():
-        return {(p['name'], p['version'], p.get('checksum')) for p in
+        return {(p['name'], p['version'], p.get('source'), p.get('checksum')) for p in
                 tomllib.loads((native / 'Cargo.lock').read_text())['package']}
     pinned = packages()
-    subprocess.run(['cargo','metadata','--offline','--format-version','1','--filter-platform',
-                    'x86_64-pc-windows-msvc' if os.name == 'nt' else 'x86_64-unknown-linux-gnu'],
-                   cwd=native, check=True, stdout=subprocess.DEVNULL)
+    metadata = ['cargo','metadata','--offline','--format-version','1','--filter-platform',
+                'x86_64-pc-windows-msvc' if os.name == 'nt' else 'x86_64-unknown-linux-gnu']
+    subprocess.run(metadata, cwd=native, check=True, stdout=subprocess.DEVNULL)
     if not packages() <= pinned:
         raise ValueError("projection changed locked dependencies")
+    subprocess.run([*metadata, "--locked"], cwd=native, check=True, stdout=subprocess.DEVNULL)
 
 
 def bundle(product, output):
@@ -40,8 +51,14 @@ def bundle(product, output):
     for name in ("platform", crate):
         manifest = native / name / "Cargo.toml"
         text = manifest.read_text()
-        for section in ("[[example]]", "[[test]]", "[dev-dependencies]"):
-            text = text.partition(section)[0]
+        expected = tomllib.loads(text)
+        for key in ("example", "test", "dev-dependencies"):
+            expected.pop(key, None)
+        sections = re.split(r"(?m)(?=^\[)", text)
+        text = "".join(part for part in sections if not part.startswith(
+            ("[[example]]", "[[test]]", "[dev-dependencies]")))
+        if tomllib.loads(text) != expected:
+            raise ValueError(f"unsafe product projection for {name}")
         manifest.write_text(text.rstrip() + "\n")
     project_lock(native, "apps/" + product)
 

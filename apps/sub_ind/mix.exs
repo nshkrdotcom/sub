@@ -72,7 +72,8 @@ defmodule SubInd.MixProject do
   end
 
   defp check_prerequisites(_args) do
-    Code.require_file("../../core/sub_core/build/prerequisites.exs", __DIR__)
+    root = Map.fetch!(Mix.Project.deps_paths(), :sub_core)
+    Code.require_file("build/prerequisites.exs", root)
     SubBuild.Prerequisites.check!()
   end
 end
