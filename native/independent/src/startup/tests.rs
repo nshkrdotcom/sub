@@ -746,6 +746,7 @@ fn acquisition_evidence_seal_and_failed_start_accounting() -> io::Result<()> {
         assert!(!owner.register(intent).await?);
         assert_eq!(owner.policy.acquisition(), Acquisition::NoExecution);
         owner.abort();
+        owner.publication().await?;
         f.assert_state("never_started", true)?;
         assert!(matches!(
             step::<Pending<io::Result<Bytes>>, TestSink>(&mut owner, None).await?,
