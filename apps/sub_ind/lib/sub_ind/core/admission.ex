@@ -1,6 +1,7 @@
 defmodule SubInd.Core.Admission do
   @moduledoc false
-  def independent?(slots, pid), do: map_size(slots) < 64 and not Map.has_key?(slots, pid)
+  def capacity, do: 64
+  def independent?(slots, pid), do: map_size(slots) < capacity() and not Map.has_key?(slots, pid)
 
   def down(slots, ref) when is_reference(ref) do
     Enum.find_value(slots, :unrelated, fn {actor, refs} ->

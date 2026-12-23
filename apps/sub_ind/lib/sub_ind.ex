@@ -37,7 +37,7 @@ defmodule SubInd do
   defdelegate bind(handle), to: Runtime
 
   @doc "Stop monitoring this local binding. Does not stop or release the process."
-  @spec unbind(binding_ref()) :: :ok
+  @spec unbind(binding_ref()) :: :ok | {:error, term()}
   defdelegate unbind(binding), to: Runtime
 
   @spec submit(binding_ref() | SubInd.Client.t(), atom() | tuple(), keyword()) ::

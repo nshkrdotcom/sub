@@ -23,6 +23,7 @@ defmodule Sub.Runtime.Ledger do
         {:ok,
          %{
            slots: %{},
+           uncertain: %{},
            capacity: capacity,
            count: count,
            poisoned?: :atomics.get(count, 1) != 0
@@ -52,6 +53,21 @@ defmodule Sub.Runtime.Ledger do
     {:reply,
      %{
        capacity: s.capacity,
+       remaining:
+         if(s.poisoned?,
+           do: %{active: 0, records: 0, bytes: 0},
+           else: Core.remaining(s.slots, s.capacity)
+         ),
+       oldest_unresolved_ms:
+         if(map_size(s.uncertain) > 0,
+           do: System.monotonic_time(:millisecond) - Enum.min(Map.values(s.uncertain))
+         ),
+       safe_action:
+         cond do
+           s.poisoned? -> :verify_custody_before_restart
+           map_size(s.uncertain) > 0 -> :inspect_unresolved
+           true -> :none
+         end,
        fenced?: s.poisoned?,
        outstanding: :atomics.get(s.count, 1),
        phases: Enum.frequencies_by(rows, &elem(&1, 2)),
@@ -122,7 +138,9 @@ defmodule Sub.Runtime.Ledger do
   def handle_info({:DOWN, ref, :process, pid, _}, s) do
     case s.slots do
       %{^pid => {^ref, n, :engaged}} ->
-        {:noreply, put_in(s.slots[pid], {nil, n, :uncertain})}
+        {:noreply,
+         put_in(s.slots[pid], {nil, n, :uncertain})
+         |> put_in([:uncertain, pid], System.monotonic_time(:millisecond))}
 
       %{^pid => {^ref, _, _}} ->
         {:noreply, retire(s, pid)}

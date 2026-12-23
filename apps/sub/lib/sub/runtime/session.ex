@@ -24,7 +24,7 @@ defmodule Sub.Runtime.Session do
     Process.flag(:trap_exit, true)
     handle = config.handle
     key = {handle.namespace, handle.id}
-    admission = :ets.new(:sub_admission, [:set, :public, write_concurrency: true])
+    admission = Slots.new()
 
     with {:ok, _} <- Registry.register(@registry, key, registry_value(config, admission)),
          :ok <- Ledger.reserve(self(), config.spec.native.output_bytes) do
@@ -78,24 +78,14 @@ defmodule Sub.Runtime.Session do
 
   defp registry_value(%{handle: h}, slots), do: {h, slots}
 
-  @impl true
-  def handle_call({:admitted, slot, token}, {caller, _} = from, s) do
-    if map_size(s.calls) == 0, do: Slots.reap_idle(s.admission, 0)
-
-    case Slots.claim(s.admission, slot, token, caller) do
-      {:ok, op, deadline} -> admit(s, from, slot, op, deadline)
-      :expired -> {:reply, {:error, Error.new(:timeout, :request, :safe)}, s}
-    end
-  end
-
   defp admit(%{startup_timer: nil} = s, _from, slot, :start, _deadline) do
-    :ets.delete(s.admission, slot)
+    Slots.release(s.admission, slot)
     {:reply, {:error, Error.new(:session_exists, :start)}, s}
   end
 
   defp admit(%{startup_timer: timer} = s, _from, slot, op, _deadline)
        when op != :start and not is_nil(timer) do
-    :ets.delete(s.admission, slot)
+    Slots.release(s.admission, slot)
     {:reply, {:error, Error.new(:busy, :start, :safe)}, s}
   end
 
@@ -117,22 +107,8 @@ defmodule Sub.Runtime.Session do
   end
 
   @impl true
-  def handle_info(
-        {:admitted, slot, {:sub_ticket, caller, pid, {token, _}, _} = ticket, target, ctx},
-        s
-      )
-      when pid == self() do
-    from = {caller, {:async, ticket, target, ctx}}
-
-    case handle_call({:admitted, slot, token}, from, s) do
-      {:reply, result, s} ->
-        Slots.reply(from, result)
-        {:noreply, s}
-
-      response ->
-        response
-    end
-  end
+  def handle_info({:admitted, slot, wake}, s),
+    do: Slots.consume(s, slot, wake, &admit/5)
 
   if Application.compile_env(:sub, :transport_reply_loss_test_hook, false) do
     # Delay the entire ordered input stream from the ACK reply onward.
@@ -184,8 +160,8 @@ defmodule Sub.Runtime.Session do
 
   def handle_info({:call_expired, id}, s), do: transition(s, {:expire, id, :timeout})
 
-  def handle_info({:client_timer, input}, s) do
-    if Map.has_key?(s.timers, input) do
+  def handle_info({:timeout, timer, {:client_timer, input}}, s) do
+    if s.timers[input] == timer do
       transition(%{s | timers: Map.delete(s.timers, input)}, input)
     else
       {:noreply, s}

@@ -188,14 +188,16 @@ defmodule Sub.Runtime do
 
   def local_admission, do: GenServer.call(Sub.Runtime.Ledger, :admission)
 
-  def unbind({__MODULE__, _, _, ref}) when is_reference(ref) do
+  def unbind({__MODULE__, _, _, {owner, ref}}) when owner == self() and is_reference(ref) do
     Process.demonitor(ref, [:flush])
     :ok
   end
 
+  def unbind(_), do: {:error, Error.new(:invalid_spec, :request)}
+
   def bind(%Handle{} = h) do
     case Registry.lookup(@registry, {h.namespace, h.id}) do
-      [{pid, {^h, table}}] -> {:ok, {__MODULE__, pid, table, Process.monitor(pid)}}
+      [{pid, {^h, table}}] -> {:ok, {__MODULE__, pid, table, {self(), Process.monitor(pid)}}}
       _ -> {:error, Error.new(:stale_attachment, :request, :safe)}
     end
   rescue
@@ -204,7 +206,7 @@ defmodule Sub.Runtime do
 
   def bind(_), do: {:error, Error.new(:invalid_spec, :request)}
 
-  def submit({__MODULE__, pid, table, monitor}, command, opts) when is_reference(monitor) do
+  def submit({__MODULE__, pid, table, {_, monitor}}, command, opts) when is_reference(monitor) do
     with {:ok, op} <- Core.operation(SubCore.Slots.normalize(command)),
          do: SubCore.Slots.async({pid, table}, op, opts)
   end

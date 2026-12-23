@@ -296,33 +296,21 @@ defmodule Sub.DirectTest do
   } do
     h = spawn!(fixture, dir, "hold", "lost-credit")
     {pid, table} = admission(h)
-    stale = make_ref()
     parent = self()
 
-    # Deterministically stop the submitter after the atomic insert, before
-    # notification. This is the formerly unrecoverable counter increment gap.
     {caller, ref} =
       spawn_monitor(fn ->
         for slot <- 1..60 do
-          true = :ets.insert_new(table, {slot, stale, self(), now() + 15_000, :status})
+          {wake, nil} = :ets.lookup_element(table, slot, 2)
+          :ets.insert(table, {slot, {wake, self()}, nil})
         end
 
-        send(parent, :reserved)
-
-        receive do
-          :never -> :ok
-        after
-          18_000 -> :ok
-        end
+        send(parent, :posted)
       end)
 
-    assert_receive :reserved, 5000
-    Process.exit(caller, :kill)
-    assert_receive {:DOWN, ^ref, :process, ^caller, :killed}, 5000
-    assert :ets.info(table, :size) == 60
+    assert_receive :posted, 5000
+    assert_receive {:DOWN, ^ref, :process, ^caller, :normal}, 5000
     assert {:ok, %Status{}} = Sub.status(h)
-    :sys.get_state(pid)
-    assert :ets.info(table, :size) == 0
 
     # A sender can also die *after* notification. A suspended owner must
     # not accumulate an unbounded history of cancelled notifications.
@@ -330,37 +318,24 @@ defmodule Sub.DirectTest do
     :ok = :sys.suspend(pid)
 
     try do
-      for n <- 1..120 do
+      for _ <- 1..120 do
         {child, mon} =
           spawn_monitor(fn ->
-            case Sub.submit(bound, :status, timeout: 5000) do
-              {:ok, _} when n <= 60 -> :ok
-              {:error, %Error{code: :busy}} when n > 60 -> :ok
-            end
+            {:ok, _} = Sub.submit(bound, :status, timeout: 5000)
           end)
 
         assert_receive {:DOWN, ^mon, :process, ^child, :normal}, 5000
       end
 
-      assert {:message_queue_len, 60} = Process.info(pid, :message_queue_len)
+      assert {:message_queue_len, count} = Process.info(pid, :message_queue_len)
+      assert count in 1..60
     after
       :sys.resume(pid)
     end
 
     :sys.get_state(pid)
-    assert :ets.info(table, :size) == 0
-
-    # A delayed notification for a reaped slot may not acquire its replacement.
-    token = make_ref()
-    true = :ets.insert_new(table, {1, token, self(), now() + 5000, :status})
-
-    assert {:error, %Error{code: :timeout, retry: :safe}} =
-             GenServer.call(pid, {:admitted, 1, stale})
-
-    assert [{1, ^token, _, _, :status}] = :ets.lookup(table, 1)
-    assert {:ok, %Status{}} = GenServer.call(pid, {:admitted, 1, token})
-    :sys.get_state(pid)
-    assert :ets.info(table, :size) == 0
+    assert {:ok, %Status{}} = Sub.status(h)
+    Sub.unbind(bound)
 
     assert {:ok, _} = Sub.kill(h)
     assert {:ok, %Result{}} = Sub.wait(h, timeout: 10_000)
@@ -376,7 +351,7 @@ defmodule Sub.DirectTest do
     {pid, table} = admission(h)
     tasks = for _ <- 1..60, do: Task.async(fn -> Sub.wait(h, timeout: 15_000) end)
     parked(pid, 60, now() + 5000)
-    assert :ets.info(table, :size) == 60
+    assert :ets.info(table, :size) == 4
     assert {:error, %Error{code: :busy, retry: :safe}} = Sub.status(h)
 
     # Kill a caller after actor admission, not just before the notification.
@@ -388,7 +363,7 @@ defmodule Sub.DirectTest do
     parked(pid, 59, now() + 5000)
     replacement = Task.async(fn -> Sub.wait(h, timeout: 15_000) end)
     parked(pid, 60, now() + 5000)
-    assert :ets.info(table, :size) == 60
+    assert :ets.info(table, :size) == 4
 
     # Fill the three progress slots without delivering notifications. Even
     # under that pressure the stop-only slot remains available.
@@ -397,7 +372,8 @@ defmodule Sub.DirectTest do
     {blocked, ref} =
       spawn_monitor(fn ->
         for slot <- 61..63 do
-          true = :ets.insert_new(table, {slot, make_ref(), self(), now() + 15_000, :forget})
+          {wake, nil} = :ets.lookup_element(table, slot, 2)
+          true = :ets.insert(table, {slot, {wake, self()}, nil})
         end
 
         send(parent, :progress_slots_full)
@@ -411,7 +387,7 @@ defmodule Sub.DirectTest do
 
     try do
       assert_receive :progress_slots_full, 5000
-      assert :ets.info(table, :size) == 63
+      assert :ets.info(table, :size) == 4
       assert {:error, %Error{code: :busy}} = Sub.forget(h)
       assert {:ok, _} = Sub.cancel(h, timeout: 5000)
 
@@ -425,7 +401,7 @@ defmodule Sub.DirectTest do
 
     assert {:ok, %Status{final: %Result{}}} = Sub.status(h)
     :sys.get_state(pid)
-    assert :ets.info(table, :size) == 0
+    assert :ets.info(table, :size) == 64
     forget(h)
   end
 
@@ -437,7 +413,7 @@ defmodule Sub.DirectTest do
     # START replies before the actor finishes releasing its admission row.
     # Cross that actor boundary before injecting a full-capacity fixture.
     :sys.get_state(pid)
-    assert :ets.info(table, :size) == 0
+    assert :ets.info(table, :size) == 64
     {pid, table}
   end
 

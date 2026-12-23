@@ -37,7 +37,14 @@ defmodule SubInd.Runtime.Ledger do
   @impl true
   def handle_call(:admission, _, s) do
     {:reply,
-     %{fenced?: s.independent_poisoned?, outstanding: :atomics.get(s.independent_count, 1)}, s}
+     %{
+       fenced?: s.independent_poisoned?,
+       capacity: Core.capacity(),
+       remaining:
+         if(s.independent_poisoned?, do: 0, else: Core.capacity() - map_size(s.independent)),
+       safe_action: if(s.independent_poisoned?, do: :reconcile_original_domains, else: :none),
+       outstanding: :atomics.get(s.independent_count, 1)
+     }, s}
   end
 
   def handle_call({:reserve_independent, _, _}, _from, %{independent_poisoned?: true} = s) do

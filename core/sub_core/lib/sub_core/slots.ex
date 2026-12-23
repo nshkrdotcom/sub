@@ -4,10 +4,16 @@ defmodule SubCore.Slots do
   @ordinary_slots 1..60
   @progress_slots 61..63
   @stop_slot 64
-  # Each slot is either an unclaimed request {slot, token, caller, deadline, op}
-  # or an actor-owned reservation {slot, token}. Only the session removes rows.
-  # The mailbox carries tokens, not request payloads. A dead submitter cannot
-  # strand an anonymous credit: the next demand can reap its unclaimed row.
+  # The alias accepts one wake for the lifetime of the cell. Replacement
+  # after sender death preserves it, including an already delivered wake.
+  def new do
+    table = :ets.new(:sub_admission, [:set, :public, write_concurrency: true])
+    for slot <- 1..@stop_slot, do: release(table, slot)
+    table
+  end
+
+  def release(table, slot), do: :ets.insert(table, {slot, {:erlang.alias([:reply]), nil}, nil})
+
   def submit(pid, table, op, timeout) do
     at =
       case timeout do
@@ -64,18 +70,10 @@ defmodule SubCore.Slots do
   defp offer(pid, table, op, at, target, ctx) do
     true = is_pid(pid) and node(pid) == node() and :ets.info(table, :owner) == pid
     token = make_ref()
-    slots = slots_for(op)
+    ticket = {:sub_ticket, self(), pid, {token, mutation(op)}, at}
+    from = {self(), {:async, ticket, target, ctx}}
 
-    slot =
-      reserve_slot(table, slots, token, at, op) ||
-        (
-          reap_dead(pid, table)
-          reserve_slot(table, slots, token, at, op)
-        )
-
-    if slot do
-      ticket = {:sub_ticket, self(), pid, {token, mutation(op)}, at}
-      send(pid, {:admitted, slot, ticket, target, ctx})
+    if Enum.any?(slots_for(op), &post(table, &1, {from, op, at})) do
       {:ok, ticket}
     else
       {:error, Error.new(:busy, :request, :safe)}
@@ -137,10 +135,48 @@ defmodule SubCore.Slots do
 
   def normalize(_), do: :invalid
 
-  defp reserve_slot(table, slots, token, deadline, op) do
-    Enum.find(slots, fn slot ->
-      :ets.insert_new(table, {slot, token, self(), deadline, op})
-    end)
+  defp post(table, slot, envelope) do
+    case :ets.lookup_element(table, slot, 2, nil) do
+      {wake, owner} = prior ->
+        row = {slot, {wake, self()}, envelope}
+
+        if (is_nil(owner) or not Process.alive?(owner)) and
+             :ets.select_replace(table, [{{slot, prior, :_}, [], [{:const, row}]}]) == 1 do
+          send(wake, {:admitted, slot, wake})
+          true
+        else
+          false
+        end
+
+      nil ->
+        false
+    end
+  end
+
+  def consume(s, slot, wake, admit) do
+    table = s.admission
+
+    with {^wake, _} <- :ets.lookup_element(table, slot, 2, nil),
+         [{^slot, {^wake, caller}, {from, op, at}}] <- :ets.take(table, slot) do
+      result =
+        if at > now() and Process.alive?(caller) do
+          admit.(s, from, slot, op, at)
+        else
+          release(table, slot)
+          {:reply, {:error, Error.new(:timeout, :request, :safe)}, s}
+        end
+
+      case result do
+        {:reply, value, next} ->
+          reply(from, value)
+          {:noreply, next}
+
+        response ->
+          response
+      end
+    else
+      _ -> {:noreply, s}
+    end
   end
 
   # Keep one stop-only slot even if both ordinary and progress calls fill up.
@@ -164,51 +200,4 @@ defmodule SubCore.Slots do
   defp progress?({:renew, _}), do: true
   defp progress?(:forget), do: true
   defp progress?(_), do: false
-
-  # A dead local caller can no longer notify us. Keep only rows whose
-  # exact token still occupies the mailbox, even under unrelated traffic.
-  # The conditional delete cannot free a claimed or reused slot.
-  defp reap_dead(pid, table) do
-    dead =
-      for [slot, token, caller] <- :ets.match(table, {:"$1", :"$2", :"$3", :_, :_}),
-          not Process.alive?(caller),
-          do: {slot, token, caller}
-
-    with [_ | _] <- dead, {:messages, messages} <- Process.info(pid, :messages) do
-      pending =
-        for {:admitted, slot, {:sub_ticket, caller, ^pid, {token, _}, _}, _, _} <- messages,
-            into: MapSet.new(),
-            do: {slot, token, caller}
-
-      for {slot, token, caller} = row <- dead, not MapSet.member?(pending, row) do
-        :ets.select_delete(table, [{{slot, token, caller, :_, :_}, [], [true]}])
-      end
-    end
-  end
-
-  # At the start of a new burst the owner can also return abandoned
-  # credits in another lane. Skip the census on the single-call path.
-  def reap_idle(table, metadata) do
-    if :ets.info(table, :size) > 1 + metadata, do: reap_dead(self(), table)
-  end
-
-  def claim(table, slot, token, caller) do
-    case :ets.lookup(table, slot) do
-      [{^slot, ^token, ^caller, at, op}] ->
-        if :ets.select_replace(table, [{{slot, token, caller, :_, :_}, [], [{{slot, token}}]}]) ==
-             1 do
-          if at > now() and Process.alive?(caller) do
-            {:ok, op, at}
-          else
-            :ets.delete(table, slot)
-            :expired
-          end
-        else
-          :expired
-        end
-
-      _ ->
-        :expired
-    end
-  end
 end

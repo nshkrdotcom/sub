@@ -44,10 +44,7 @@ defmodule SubCore.Channel do
             {:ok, %{state | pending: Map.put(pending, lane, {ticket, tag(command)})}}
 
           {:error, %{code: :stale_attachment}} ->
-            state.provider.unbind(ref)
-
-            {:lost, Map.new(pending, fn {k, {_, value}} -> {k, value} end),
-             %{state | ref: nil, pending: %{}}}
+            lost(state)
 
           {:error, reason} ->
             {:error, reason}
@@ -66,6 +63,11 @@ defmodule SubCore.Channel do
       nil ->
         :unmatched
 
+      _
+      when is_tuple(result) and tuple_size(result) == 2 and elem(result, 0) == :error and
+             elem(result, 1).code == :stale_attachment ->
+        lost(state)
+
       {lane, {_, tag}} ->
         {:ok, tag, result, %{state | pending: Map.delete(pending, lane)}}
     end
@@ -76,6 +78,19 @@ defmodule SubCore.Channel do
   def unbind(%__MODULE__{owner: owner, ref: ref, provider: provider}) when owner == self() do
     if ref, do: provider.unbind(ref)
     :ok
+  end
+
+  def handle_down(%__MODULE__{owner: owner, ref: ref} = state, {:DOWN, monitor, :process, pid, _})
+      when owner == self() and is_tuple(ref) and elem(ref, 1) == pid and
+             elem(ref, tuple_size(ref) - 1) == {owner, monitor}, do: lost(state)
+
+  def handle_down(_, _), do: :unmatched
+
+  defp lost(state) do
+    unbind(state)
+
+    {:lost, Map.new(state.pending, fn {k, {_, tag}} -> {k, tag} end),
+     %{state | ref: nil, pending: %{}}}
   end
 
   defp tag({:write, bytes, opts}),

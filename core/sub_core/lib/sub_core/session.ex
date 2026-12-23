@@ -37,7 +37,8 @@ defmodule SubCore.Session do
   def interpret({:release, id}, s), do: release(s, id)
 
   def interpret({:schedule, input, delay}, s) do
-    ref = Process.send_after(self(), {:client_timer, input}, delay)
+    s = interpret({:cancel_timer, input}, s)
+    ref = :erlang.start_timer(delay, self(), {:client_timer, input})
     %{s | timers: Map.put(s.timers, input, ref)}
   end
 
@@ -114,7 +115,7 @@ defmodule SubCore.Session do
 
       {record, calls} ->
         Process.cancel_timer(record.timer)
-        :ets.delete(s.admission, record.slot)
+        Slots.release(s.admission, record.slot)
         unwatch(%{s | calls: calls}, record.mon)
     end
   end

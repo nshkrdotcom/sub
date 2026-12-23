@@ -407,17 +407,21 @@ defmodule SubInd.Runtime do
 
   def local_admission, do: GenServer.call(SubInd.Runtime.Ledger, :admission)
 
-  def unbind({__MODULE__, _, _, _binding, ref}) when is_reference(ref) do
+  def unbind({__MODULE__, _, _, _binding, {owner, ref}})
+      when owner == self() and is_reference(ref) do
     Process.demonitor(ref, [:flush])
     :ok
   end
+
+  def unbind(_), do: {:error, Error.new(:invalid_spec, :request)}
 
   def bind(%Handle{} = h) do
     case Registry.lookup(@registry, Handle.key(h)) do
       [{pid, {^h, table, anchor}}] ->
         case :ets.lookup(table, :generation) do
           [{_, gen}] ->
-            {:ok, {__MODULE__, pid, table, {gen, anchor.operation_id}, Process.monitor(pid)}}
+            {:ok,
+             {__MODULE__, pid, table, {gen, anchor.operation_id}, {self(), Process.monitor(pid)}}}
 
           _ ->
             unavailable()
@@ -432,7 +436,7 @@ defmodule SubInd.Runtime do
 
   def bind(_), do: {:error, Error.new(:invalid_spec, :request)}
 
-  def submit({__MODULE__, pid, table, {_gen, _} = binding, monitor}, command, opts)
+  def submit({__MODULE__, pid, table, {_gen, _} = binding, {_, monitor}}, command, opts)
       when is_reference(monitor) do
     command =
       case command do

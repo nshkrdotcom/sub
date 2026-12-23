@@ -38,7 +38,7 @@ defmodule Sub do
   defdelegate bind(handle), to: Runtime
 
   @doc "Stop monitoring this local binding. Does not stop or release the process."
-  @spec unbind(binding_ref()) :: :ok
+  @spec unbind(binding_ref()) :: :ok | {:error, term()}
   defdelegate unbind(binding), to: Runtime
   @spec submit(binding_ref(), atom() | tuple(), keyword()) :: outcome(ticket())
   @doc "Submit without waiting for I/O. Receive {:sub_reply, ticket, result} in this process."
