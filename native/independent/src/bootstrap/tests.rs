@@ -715,34 +715,45 @@ fn terminal_records(f: &Fixture, range: std::ops::Range<usize>) -> io::Result<()
 fn catalog_publication_at_capacity() -> io::Result<()> {
     use std::time::Instant;
     isolated_namespace!();
-    for count in [1, MAX_RESIDENT, MAX_RECORDS] {
+    for count in [64, 128, MAX_RECORDS] {
         let f = fixture()?;
         terminal_records(&f, 0..count - 1)?;
-        let start = Instant::now();
-        let mut owner = f.reserve_and_claim()?;
-        let claimed = Instant::now();
-        let guard = f.hold_admission()?;
+        let ns = &f.namespace;
+        let launch = local::random()?;
+        let mut mark = Instant::now();
+        let mut elapsed = || {
+            let now = Instant::now();
+            let us = (now - mark).as_micros();
+            mark = now;
+            us
+        };
+        ns.reserve(&f.anchor, &launch, &[2; 32])?;
+        let reserve = elapsed();
+        let mut owner = ns.claim(&f.anchor, &launch)?;
+        let claim = elapsed();
+        let guard = ns.guard()?;
+        let acquire = elapsed();
         assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Busy);
         drop(guard);
-        let ready = Instant::now();
+        let contend = elapsed();
         assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Sealed);
-        let sealed = Instant::now();
+        let seal = elapsed();
         assert!(owner.settled()?);
+        let settle = elapsed();
+        assert!(ns.inspect(&f.anchor.ids[1])?.lifetime_locked);
+        let inspect = elapsed();
+        assert!(owner.retire_credentials()?);
+        let retire = elapsed();
         drop(owner);
-        let settled = Instant::now();
-        let census = f.namespace.capacity()?;
-        let recovered = Instant::now();
+        let unlock = elapsed();
+        let census = ns.capacity()?;
+        let scan = elapsed();
         assert_eq!(
             (census.records, census.tombstones, census.resident),
             (count, count, 0)
         );
         println!(
-            "catalog_us n={count} reserve_claim={} contend={} seal={} settle={} census={}",
-            (claimed - start).as_micros(),
-            (ready - claimed).as_micros(),
-            (sealed - ready).as_micros(),
-            (settled - sealed).as_micros(),
-            (recovered - settled).as_micros()
+            "catalog_us n={count} reserve={reserve} claim={claim} acquire={acquire} contend={contend} seal={seal} settle={settle} inspect={inspect} retire={retire} unlock={unlock} census={scan}"
         );
     }
     Ok(())
