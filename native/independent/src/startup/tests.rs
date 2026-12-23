@@ -1447,6 +1447,39 @@ fn independent_layout_and_deadline_are_bound_before_acquisition() -> io::Result<
 }
 
 #[test]
+fn repeated_operator_stop_settles_an_unstarted_owner() -> io::Result<()> {
+    isolated_namespace!();
+    run(async {
+        let f = independent_fixture(&spec("hold", Some(3000))?, 30_000)?;
+        let mut reservation = f.reserve_and_claim()?;
+        let (mut listener, authority) = reservation.listen()?;
+        let endpoint = f.endpoint()?;
+        let mut owner = Owner::independent(reservation)?;
+        let operator = async {
+            // First stop must cancel. The second takes over a negative
+            // receipt with no root exit event left to wait for.
+            for _ in 0..2 {
+                let auth = crate::local::Authority::new(f.anchor.clone(), [2; 32]);
+                crate::local::stop_owner(&endpoint, auth).await?;
+            }
+            f.assert_state("never_started", true)
+        };
+        match select(
+            pin!(independent(&mut owner, &mut listener, &authority)),
+            pin!(operator),
+        )
+        .await
+        {
+            Either::Left((result, _)) => panic!("owner expired before settlement: {result:?}"),
+            Either::Right((result, _)) => result?,
+        }
+        assert!(owner.pid.is_none());
+        assert_eq!(owner.epoch, 2);
+        Ok(())
+    })
+}
+
+#[test]
 fn operator_interrupted_after_live_stop_preserves_intent_and_retention() -> io::Result<()> {
     isolated_namespace!();
     run(async {

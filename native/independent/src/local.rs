@@ -649,19 +649,6 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
 pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn settlement_requires_final_or_cancelled_without_root() {
-        let mut snapshot = json!({"phase":"prepared","pid":null,"control_request":"none"});
-        assert!(!ready_for_settlement(&snapshot));
-        snapshot["phase"] = json!("finalizing");
-        snapshot["control_request"] = json!("cancel");
-        assert!(ready_for_settlement(&snapshot));
-        snapshot["pid"] = json!(42);
-        assert!(!ready_for_settlement(&snapshot));
-        snapshot["phase"] = json!("finalized");
-        assert!(ready_for_settlement(&snapshot));
-    }
-
     use std::io::{Read, Write};
     #[cfg(windows)]
     use std::time::Instant;
