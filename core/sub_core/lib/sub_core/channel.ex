@@ -82,7 +82,8 @@ defmodule SubCore.Channel do
 
   def handle_down(%__MODULE__{owner: owner, ref: ref} = state, {:DOWN, monitor, :process, pid, _})
       when owner == self() and is_tuple(ref) and elem(ref, 1) == pid and
-             elem(ref, tuple_size(ref) - 1) == {owner, monitor}, do: lost(state)
+             elem(ref, tuple_size(ref) - 1) == {owner, monitor},
+      do: lost(state)
 
   def handle_down(_, _), do: :unmatched
 
