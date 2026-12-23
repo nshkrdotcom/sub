@@ -53,7 +53,7 @@ impl Agent {
         if !access.profiles.iter().any(|s| s == name) || v["profile_sha256"] != entry.sha256 {
             return Err(denied());
         }
-        let bytes = verified(&entry.path, &entry.sha256)?;
+        let bytes = verified_profile(&entry.path, &entry.sha256)?;
         let p: Profile = serde_json::from_value(parse_control(&bytes, LIMIT, 32)?)?;
         verified(&PathBuf::from(&p.executable), &p.executable_sha256)?;
         Ok(p)
@@ -132,7 +132,13 @@ impl Agent {
                     let result = result.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
                     if result.is_err() {
                         let _ = child.start_kill();
-                        child.wait().await?;
+                        match timeout(IO, child.wait()).await {
+                            Ok(status) => { status?; }
+                            Err(_) => {
+                                eprintln!("guardian command cleanup overdue; retaining admission until reaped");
+                                child.wait().await?;
+                            }
+                        }
                     }
                     result
                 })

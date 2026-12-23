@@ -40,18 +40,32 @@ const ALPN: &[u8] = b"sub-agent/1";
 fn hash(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
-fn verified(path: &PathBuf, digest: &str) -> io::Result<Vec<u8>> {
-    if !path.is_absolute()
-        || !fixed_hex(digest, 32)
-        || fs::metadata(path)?.len() > 128 * 1024 * 1024
-    {
+fn bounded_file(path: &PathBuf, limit: u64) -> io::Result<io::Take<fs::File>> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !path.is_absolute() || !meta.is_file() || meta.len() > limit {
         return Err(invalid());
     }
-    let bytes = fs::read(path)?;
-    if hash(&bytes) != digest {
+    Ok(io::Read::take(file, limit + 1))
+}
+
+fn verified_profile(path: &PathBuf, digest: &str) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut bounded_file(path, LIMIT as u64)?, &mut bytes)?;
+    if bytes.len() > LIMIT || hash(&bytes) != digest {
         return Err(invalid());
     }
     Ok(bytes)
+}
+
+fn verified(path: &PathBuf, digest: &str) -> io::Result<()> {
+    let mut file = bounded_file(path, 128 * 1024 * 1024)?;
+    let mut sha = Sha256::new();
+    io::copy(&mut file, &mut sha)?;
+    if file.limit() == 0 || hex::encode(sha.finalize()) != digest {
+        return Err(invalid());
+    }
+    Ok(())
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,10 +149,10 @@ fn main() -> io::Result<()> {
         locks.push(lock);
     }
     for (name, file) in &host.profiles {
-        if name.is_empty() || name.len() > 256 || fs::metadata(&file.path)?.len() > LIMIT as u64 {
+        if name.is_empty() || name.len() > 256 {
             return Err(invalid());
         }
-        verified(&file.path, &file.sha256)?;
+        verified_profile(&file.path, &file.sha256)?;
     }
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(&host.ca).map_err(io::Error::other)? {

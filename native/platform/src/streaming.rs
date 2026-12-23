@@ -480,6 +480,7 @@ use futures_util::Sink;
 const OUT_LIMIT: usize = 512 * 1024;
 const OUT_FRAMES: usize = 32;
 struct Queued {
+    deadline: tokio::time::Instant,
     bytes: Bytes,
     ticket: Option<Delivery>,
 }
@@ -512,9 +513,14 @@ impl Outbox {
             return Err(io::Error::other(OutboxFull));
         }
         self.bytes += bytes.len();
-        self.queue.push_back(Queued { bytes, ticket });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        self.queue.push_back(Queued {
+            bytes,
+            ticket,
+            deadline,
+        });
         if self.timer.is_none() {
-            self.timer = Some(Box::pin(sleep(Duration::from_secs(10))));
+            self.timer = Some(Box::pin(tokio::time::sleep_until(deadline)));
         }
         Ok(())
     }
@@ -558,9 +564,12 @@ impl Outbox {
                 result?;
                 let (n, ticket) = self.flight.take().unwrap();
                 self.bytes -= n;
-                // Measure absence of flush progress, even under continuous load.
-                self.timer =
-                    (!self.queue.is_empty()).then(|| Box::pin(sleep(Duration::from_secs(10))));
+                // Flushing earlier frames never extends an accepted obligation.
+                if let Some(next) = self.queue.front() {
+                    self.timer.as_mut().unwrap().as_mut().reset(next.deadline);
+                } else {
+                    self.timer = None;
+                }
                 Poll::Ready(Ok(ticket))
             }
         }

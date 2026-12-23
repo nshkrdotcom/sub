@@ -72,7 +72,8 @@ pub fn independent_policy(spec: &Spec) -> bool {
         }
 }
 
-type Publication = tokio::task::JoinHandle<(Box<Reservation>, io::Result<bool>)>;
+type Published = (Box<Reservation>, io::Result<bool>);
+type Publication = tokio::task::JoinHandle<Published>;
 
 struct Owner {
     work: Workload,
@@ -170,8 +171,15 @@ impl Owner {
         let Some(job) = &mut self.publishing else {
             return Ok(());
         };
-        let (reservation, result) = job.await.map_err(io::Error::other)?;
+        let joined = job.await;
+        self.finish_publication(joined)
+    }
+    fn finish_publication(
+        &mut self,
+        joined: Result<Published, tokio::task::JoinError>,
+    ) -> io::Result<()> {
         self.publishing = None;
+        let (reservation, result) = joined.map_err(io::Error::other)?;
         self.reservation = Some(reservation);
         let (kind, _) = self.settlement.ok_or_else(invalid)?;
         self.settlement = if result? {
@@ -236,8 +244,7 @@ impl Owner {
         })
     }
     async fn register(&mut self, start: Start) -> io::Result<bool> {
-        self.publication().await?;
-        if self.policy.sealed() {
+        if self.publishing.is_some() || self.policy.sealed() {
             return Ok(false);
         }
         if !self.admits(&start) {
@@ -257,7 +264,6 @@ impl Owner {
                 SealOutcome::Sealed if Instant::now() >= claim => {
                     // The sync crossed the claim deadline. No root was acquired.
                     self.expire_at(claim)?;
-                    self.publication().await?;
                     return Ok(false);
                 }
                 SealOutcome::Sealed => {}
@@ -346,7 +352,7 @@ impl Owner {
             // A recorded acquisition failure is a normal START outcome; a
             // failed reservation transition is fatal, not a peer disconnect.
             self.independent_acquisition_failed()?;
-            return self.publication().await;
+            return Ok(());
         }
         result
     }
@@ -356,13 +362,13 @@ async fn dispatch<I, O>(
     attachment: &mut Attachment<I, O>,
     f: &Frame,
 ) -> Result<Option<()>, DriveError> {
-    owner.publication().await?;
     let now = Instant::now();
     owner.expire_lease(now);
     let renew = f.kind == PING && f.value()?.get("renew").is_some();
     if renew
         || (owner.lease_expired && matches!(f.kind, WRITE | START | INTERRUPT | CLOSE_STDIN))
-        || (f.kind == START && owner.epoch > 1 && owner.reservation.is_some())
+        || (f.kind == START
+            && (owner.publishing.is_some() || (owner.epoch > 1 && owner.reservation.is_some())))
     {
         owner.check_order(attachment, f).map_err(DriveError::Peer)?;
         attachment.last = f.request;
@@ -409,10 +415,6 @@ where
     I: Stream<Item = io::Result<Bytes>> + Unpin,
     O: Sink<Bytes, Error = io::Error> + Unpin,
 {
-    if owner.publishing.is_some() {
-        owner.publication().await?;
-        return Ok(Step::Progress);
-    }
     let was_final = owner.final_result.is_some();
     owner.finalize();
     let cleanup_state = owner.cleanup_state();
@@ -422,7 +424,6 @@ where
         if cleanup_state == CleanupState::Confirmed && owner.final_result.is_some() {
             if reservation.is_sealed() && owner.settlement.is_none() {
                 owner.begin_settlement(Settlement::Settled)?;
-                owner.publication().await?;
             }
         } else if owner.expires.is_none() && owner.pipes.as_ref().is_none_or(Pipes::drained) {
             owner.expires = Some(Instant::now() + NEGATIVE_TTL);
@@ -430,13 +431,27 @@ where
     }
     // A pending transition is not a reason to keep the owner beyond its
     // deadline, even when a peer has a held command or an event to deliver.
-    if owner.reservation.is_some() && owner.expires.is_some_and(|at| Instant::now() >= at) {
+    if owner.expires.is_some_and(|at| Instant::now() >= at) {
         return Ok(Step::Expired);
     }
     if attachment.is_none() && !was_final && owner.final_result.is_some() {
         return Ok(Step::Progress);
     }
 
+    // Never detach the lifetime guard when the peer race cancels this turn.
+    if let Some(job) = owner.publishing.as_mut() {
+        let joined = match select(
+            job,
+            pin!(crate::workload::step(&mut owner.work, attachment)),
+        )
+        .await
+        {
+            Either::Left((joined, _)) => joined,
+            Either::Right((result, _)) => return result,
+        };
+        owner.finish_publication(joined)?;
+        return Ok(Step::Progress);
+    }
     let claim = owner.claim_at();
     let acquisition = owner.acquisition_at;
     let settlement = owner.settlement.map(|(_, at)| at);
@@ -485,8 +500,16 @@ pub(crate) async fn prepared(mut reservation: Reservation) -> io::Result<()> {
     // or failed metadata publication remains charged in the reservation.
     drop(listener);
     finish_owner(&mut owner, Termination::SpawnError).await;
-    result?;
-    owner.publication().await?;
+    match (result, owner.publication().await) {
+        (Err(primary), Err(cleanup)) => {
+            return Err(io::Error::new(
+                primary.kind(),
+                format!("{primary}; publication failed: {cleanup}"),
+            ));
+        }
+        (Err(e), _) | (_, Err(e)) => return Err(e),
+        _ => {}
+    }
     if owner.settlement.is_some() {
         eprintln!("owner retention expired with metadata settlement pending; debt retained");
     }

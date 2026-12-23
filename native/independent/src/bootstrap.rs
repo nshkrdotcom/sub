@@ -1037,7 +1037,13 @@ impl Namespace {
         self.observe(sid, false, None)
     }
     fn observe(&self, sid: &str, resolve: bool, expected: Option<&str>) -> io::Result<Observation> {
-        let _guard = self.guard()?;
+        // Agent resolution runs in a long-lived process. Never abandon a lock waiter there.
+        let _guard = if resolve && expected.is_none() {
+            self.try_guard()?
+                .ok_or_else(|| ReserveRefusal::GuardBusy.error())?
+        } else {
+            self.guard()?
+        };
         let (dir, record) = self.existing(sid, expected)?;
         let life = open_file(&dir.join("life"), false, false, true)?;
         let lifetime_locked = !lock(&life)?;
