@@ -962,6 +962,16 @@ defmodule SubInd.TestMutationRecovery do
     assert lost == if(class == "ledger", do: 3, else: 0)
     assert poisoned? == lost > 0
 
+    if poisoned? do
+      assert %{
+               fenced?: true,
+               outstanding: ^lost,
+               remaining: 0,
+               safe_action: :reconcile_original_domains
+             } =
+               SubInd.local_admission()
+    end
+
     for record <- records do
       h = record.anchor.handle
       assert Registry.lookup(@registry, SubInd.Contract.Handle.key(h)) == []

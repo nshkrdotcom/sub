@@ -164,32 +164,7 @@ impl Agent {
                         .stdout(Stdio::piped())
                         .kill_on_drop(true)
                         .spawn()?;
-                    let mut stdout = child
-                        .stdout
-                        .take()
-                        .ok_or_else(invalid)?
-                        .take(LIMIT as u64 + 1);
-                    let result = timeout_at(deadline, async {
-                        let mut bytes = Vec::new();
-                        stdout.read_to_end(&mut bytes).await?;
-                        if bytes.len() > LIMIT || !child.wait().await?.success() {
-                            return Err(invalid());
-                        }
-                        serde_json::from_slice(&bytes).map_err(|_| invalid())
-                    })
-                    .await;
-                    let result = result.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-                    if result.is_err() {
-                        let _ = child.start_kill();
-                        match timeout(IO, child.wait()).await {
-                            Ok(status) => { status?; }
-                            Err(_) => {
-                                eprintln!("guardian command cleanup overdue; retaining admission until reaped");
-                                child.wait().await?;
-                            }
-                        }
-                    }
-                    result
+                    command_result(&mut child, deadline).await
                 })
                 .map_err(io::Error::other)?;
             if matches!(cmd, "independent-manage" | "independent-generation")
@@ -438,4 +413,61 @@ impl Agent {
         result["namespace_id"] = json!(ns);
         Ok((result, attach))
     }
+}
+
+async fn command_result(child: &mut tokio::process::Child, deadline: Instant) -> io::Result<Value> {
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(invalid)?
+        .take(LIMIT as u64 + 1);
+    let result = timeout_at(deadline, async {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).await?;
+        if bytes.len() > LIMIT || !child.wait().await?.success() {
+            return Err(invalid());
+        }
+        serde_json::from_slice(&bytes).map_err(|_| invalid())
+    })
+    .await;
+    let result = result.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    if result.is_err() {
+        let _ = child.start_kill();
+        match timeout(IO, child.wait()).await {
+            Ok(status) => {
+                status?;
+            }
+            Err(_) => {
+                eprintln!("guardian command cleanup overdue; retaining admission until reaped");
+                child.wait().await?;
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn expired_command_is_reaped() -> io::Result<()> {
+    if std::env::var_os("SUB_TEST_WAIT_ON_INPUT").is_some() {
+        return io::Read::read_exact(&mut io::stdin(), &mut [0]);
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut child = Command::new(std::env::current_exe()?)
+                .args(["--exact", "control::expired_command_is_reaped"])
+                .env("SUB_TEST_WAIT_ON_INPUT", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let _input = child.stdin.take();
+            let err = command_result(&mut child, Instant::now())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(child.try_wait()?.is_some());
+            Ok(())
+        })
 }

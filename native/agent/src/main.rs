@@ -62,7 +62,10 @@ fn verified_profile(path: &PathBuf, digest: &str) -> io::Result<Vec<u8>> {
 }
 
 fn verified(path: &PathBuf, digest: &str) -> io::Result<()> {
-    let mut file = bounded_file(path, 128 * 1024 * 1024)?;
+    verify_contents(bounded_file(path, 128 * 1024 * 1024)?, digest)
+}
+
+fn verify_contents(mut file: io::Take<fs::File>, digest: &str) -> io::Result<()> {
     let mut sha = Sha256::new();
     io::copy(&mut file, &mut sha)?;
     if file.limit() == 0 || hex::encode(sha.finalize()) != digest {
@@ -564,4 +567,17 @@ mod tests {
         assert!(id(&json!("AB".repeat(16))).is_err());
         assert!(id(&json!("ab".repeat(16))).is_ok());
     }
+}
+
+#[test]
+fn growth_after_open_fails_even_with_matching_prefix_digest() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("sub-agent-growth-{}", std::process::id()));
+    let mut writer = fs::File::create_new(&path)?;
+    let reader = bounded_file(&path, 2)?;
+    io::Write::write_all(&mut writer, b"abcd")?;
+    drop(writer);
+    let result = verify_contents(reader, &hash(b"abc"));
+    fs::remove_file(path)?;
+    assert!(result.is_err());
+    Ok(())
 }
