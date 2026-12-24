@@ -197,7 +197,9 @@ defmodule SubInd.TestFixture do
              SubCore.NativeCommand.run(
                fixture,
                ["independent-placement"],
-               System.monotonic_time(:millisecond) + 20_000, max_bytes: 1024),
+               System.monotonic_time(:millisecond) + 20_000,
+               max_bytes: 1024
+             ),
            {:ok, obs} <- decode_observation(raw, platform) do
         obs
       else

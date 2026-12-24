@@ -35,7 +35,7 @@ defmodule Sub.DirectTest do
   @tag :tmp_dir
   @tag :slow
   test "artifact integrity", %{dir: dir} do
-    Sub.Isolated.run(Sub.IsolatedArtifacts, :artifact_rejection, [dir])
+    Sub.Isolated.run(Sub.IsolatedArtifacts, :artifact_rejection, [dir], :private)
   end
 
   @tag :tmp_dir

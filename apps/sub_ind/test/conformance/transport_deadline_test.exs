@@ -1,5 +1,5 @@
 defmodule SubInd.TransportDeadlineTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias SubCore.Contract.Error
   alias SubInd.Transport.{Agent, Management}
 

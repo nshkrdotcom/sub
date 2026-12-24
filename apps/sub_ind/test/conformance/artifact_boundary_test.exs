@@ -3,7 +3,7 @@ defmodule SubInd.ArtifactBoundaryTest do
 
   @tag :slow
   test "obsolete files and receipts cannot select a helper for any bootstrap operation" do
-    SubInd.Isolated.run(SubInd.IsolatedArtifacts, :obsolete, [])
+    SubInd.Isolated.run(SubInd.IsolatedArtifacts, :obsolete, [], :private)
   end
 
   @tag :requires_independent_placement
@@ -17,6 +17,6 @@ defmodule SubInd.ArtifactBoundaryTest do
       SubInd.TestFixture.private_dir!()
     ]
 
-    SubInd.Isolated.run(SubInd.IsolatedArtifacts, :live, args)
+    SubInd.Isolated.run(SubInd.IsolatedArtifacts, :live, args, :private)
   end
 end

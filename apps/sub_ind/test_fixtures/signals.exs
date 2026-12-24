@@ -74,7 +74,11 @@ defmodule SubInd.TestSignals do
       assert_receive {:DOWN, ^monitor, :process, ^old, :killed}, 5000
       assert_receive {:trace, ^supervisor, :receive, {:EXIT, ^old, :killed}}, 5000
       # This call queues behind the exit that starts the one-for-all restart.
-      if ledger?, do: Supervisor.which_children(supervisor)
+      if ledger? do
+        Supervisor.which_children(supervisor)
+        assert is_pid(Process.whereis(SubInd.Runtime.Ledger))
+        assert Process.whereis(SubInd.Runtime.Ledger) != old
+      end
       children = Supervisor.which_children(SubInd.Runtime.Supervisor)
 
       assert {SubInd.Runtime.Namespace, pid, _, _} =

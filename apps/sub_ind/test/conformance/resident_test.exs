@@ -105,6 +105,8 @@ defmodule SubInd.ResidentTest do
     assert {:ok, ^receipt} =
              Independent.reclaim(SubInd.TestFixture.client(), id, sid, h.incarnation, operation)
 
+    assert {_, 0} = System.cmd(TestFixture.path(), ["wait-retired", ns])
+
     assert {:ok,
             %{
               "record" => %{"phase" => "settled", "locked" => false},
@@ -147,7 +149,7 @@ defmodule SubInd.ResidentTest do
             SubInd.IsolatedArtifacts,
             :start_resident,
             [ns, TestFixture.path(), gate, ready, deadline],
-            root
+            root || :checkout
           )
 
         if root do

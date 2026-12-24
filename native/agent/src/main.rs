@@ -286,7 +286,7 @@ fn management_budget(ms: u64) -> bool {
 
 #[cfg(test)]
 struct AuthorizationBarrier {
-    entered: std::sync::mpsc::SyncSender<()>,
+    entered: tokio::sync::mpsc::Sender<()>,
     resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
@@ -590,7 +590,7 @@ impl Agent {
                             let _slot = slot;
                             #[cfg(test)]
                             if let Some(barrier) = &this.authorization_barrier {
-                                barrier.entered.send(()).map_err(io::Error::other)?;
+                                barrier.entered.blocking_send(()).map_err(io::Error::other)?;
                                 barrier
                                     .resume
                                     .lock()

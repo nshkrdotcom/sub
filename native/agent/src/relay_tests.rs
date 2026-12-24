@@ -83,10 +83,10 @@ impl Fixture {
     fn block_authorization(
         &mut self,
     ) -> (
-        std::sync::mpsc::Receiver<()>,
+        tokio::sync::mpsc::Receiver<()>,
         std::sync::mpsc::SyncSender<()>,
     ) {
-        let (entered, seen) = std::sync::mpsc::sync_channel(1);
+        let (entered, seen) = tokio::sync::mpsc::channel(1);
         let (resume, waiting) = std::sync::mpsc::sync_channel(1);
         Arc::get_mut(&mut self.agent).unwrap().authorization_barrier =
             Some(Arc::new(AuthorizationBarrier {
@@ -168,17 +168,8 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
 }
-async fn authorization_entered(seen: &std::sync::mpsc::Receiver<()>) -> io::Result<()> {
-    timeout(IO, async {
-        loop {
-            match seen.try_recv() {
-                Ok(()) => return Ok(()),
-                Err(std::sync::mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
-                Err(e) => return Err(io::Error::other(e)),
-            }
-        }
-    })
-    .await?
+async fn authorization_entered(seen: &mut tokio::sync::mpsc::Receiver<()>) -> io::Result<()> {
+    timeout(IO, seen.recv()).await?.ok_or_else(invalid)
 }
 
 #[test]
@@ -195,20 +186,23 @@ fn management_budget_is_not_the_relay_lifetime() {
 fn queued_stop_has_its_own_send_end_but_never_replaces_front_evidence() -> io::Result<()> {
     runtime()?.block_on(async {
         let fixture = Fixture::new()?;
-        // A PING fits, but the later stop cannot flush until the native reader
-        // resumes. This exercises the send deadline, not just a stored timer.
         let mut h = fixture.start(96);
         h.ready(&fixture.claim).await?;
+        tokio::time::pause();
         put(&mut h.peer, Frame::encode(PING, 4, 1, b"{}")?).await?;
-        tokio::time::sleep(Duration::from_millis(4500)).await;
-        put(
-            &mut h.peer,
-            Frame::encode(CANCEL, 5, 1, br#"{"scope":"containment"}"#)?,
-        )
-        .await?;
-        tokio::time::sleep(Duration::from_millis(800)).await;
         assert_eq!(get(&mut h.native).await?.request, 4);
-        assert_eq!(get(&mut h.native).await?.request, 5);
+        tokio::time::advance(IO - Duration::from_millis(500)).await;
+        // A valid oversized stop cannot flush into the bounded carrier. Its
+        // length prefix proves the send started before advancing the clock.
+        let mut payload = br#"{"scope":"containment"}"#.to_vec();
+        payload.extend([b' '; 256]);
+        put(&mut h.peer, Frame::encode(CANCEL, 5, 1, &payload)?).await?;
+        let n = timeout(IO, h.native.read_u32()).await?? as usize;
+        assert!(n > 96);
+        tokio::time::advance(Duration::from_millis(800)).await;
+        let mut bytes = vec![0; n];
+        timeout(IO, h.native.read_exact(&mut bytes)).await??;
+        assert_eq!(Frame::decode(Bytes::from(bytes))?.request, 5);
         assert_eq!(
             timeout(IO, h.job)
                 .await?
@@ -255,11 +249,11 @@ fn later_stop_reply_cannot_skip_an_unobserved_front() -> io::Result<()> {
 fn blocked_authorization_observes_peer_eof_and_retains_its_real_permit() -> io::Result<()> {
     runtime()?.block_on(async {
         let mut fixture = Fixture::new()?;
-        let (seen, resume) = fixture.block_authorization();
+        let (mut seen, resume) = fixture.block_authorization();
         let mut h = fixture.start(1 << 20);
         h.ready(&fixture.claim).await?;
         put(&mut h.peer, fixture.start_packet()?).await?;
-        authorization_entered(&seen).await?;
+        authorization_entered(&mut seen).await?;
         assert_eq!(fixture.agent.ordinary.available_permits(), 0);
         put(&mut h.peer, Frame::encode(CANCEL, 5, 1, b"{}")?).await?;
         h.peer.shutdown().await?;
@@ -272,12 +266,10 @@ fn blocked_authorization_observes_peer_eof_and_retains_its_real_permit() -> io::
         assert_eq!(fixture.agent.ordinary.available_permits(), 0);
         assert!(get(&mut h.native).await.is_err());
         resume.send(()).map_err(io::Error::other)?;
-        timeout(IO, async {
-            while fixture.agent.ordinary.available_permits() != 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
+        let permit = timeout(IO, fixture.agent.ordinary.acquire())
+            .await?
+            .map_err(io::Error::other)?;
+        drop(permit);
         Ok(())
     })
 }
@@ -286,14 +278,12 @@ fn blocked_authorization_observes_peer_eof_and_retains_its_real_permit() -> io::
 fn authorization_success_forwards_start_then_its_one_stop() -> io::Result<()> {
     runtime()?.block_on(async {
         let mut fixture = Fixture::new()?;
-        let (seen, resume) = fixture.block_authorization();
+        let (mut seen, resume) = fixture.block_authorization();
         let mut h = fixture.start(1 << 20);
         h.ready(&fixture.claim).await?;
         put(&mut h.peer, fixture.start_packet()?).await?;
-        authorization_entered(&seen).await?;
+        authorization_entered(&mut seen).await?;
         put(&mut h.peer, Frame::encode(CANCEL, 5, 1, b"{}")?).await?;
-        // Yield lets the owner record the stop while authorization remains held.
-        tokio::task::yield_now().await;
         resume.send(()).map_err(io::Error::other)?;
         let start = get(&mut h.native).await?;
         let stop = get(&mut h.native).await?;
@@ -327,11 +317,11 @@ fn authorization_success_forwards_start_then_its_one_stop() -> io::Result<()> {
 fn failed_authorization_never_sends_start_or_skips_its_id_for_stop() -> io::Result<()> {
     runtime()?.block_on(async {
         let mut fixture = Fixture::new()?;
-        let (seen, resume) = fixture.block_authorization();
+        let (mut seen, resume) = fixture.block_authorization();
         let mut h = fixture.start(1 << 20);
         h.ready(&fixture.claim).await?;
         put(&mut h.peer, fixture.start_packet()?).await?;
-        authorization_entered(&seen).await?;
+        authorization_entered(&mut seen).await?;
         put(&mut h.peer, Frame::encode(KILL, 5, 1, b"{}")?).await?;
         fs::write(fixture.directory.join("profile.json"), b"changed")?;
         resume.send(()).map_err(io::Error::other)?;

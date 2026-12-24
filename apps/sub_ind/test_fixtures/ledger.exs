@@ -4,7 +4,7 @@ defmodule SubInd.TestLedger do
   alias SubInd.Runtime.Connection
   alias SubCore.Contract.Error
 
-  def cuts do
+  def dormant do
     observer = self()
 
     actor =
@@ -29,42 +29,47 @@ defmodule SubInd.TestLedger do
     assert_receive {:DOWN, ^worker, :process, ^dormant, _}, 5000
     empty!()
 
-    for phase <- [:reserved, :dormant, :active] do
-      observer = self()
-      actor = spawn(fn -> actor(observer) end)
-      assert_receive {:actor, ^actor, grant}, 5000
+    :ok
+  end
 
-      :persistent_term.put({Ledger, :cut}, fn rows ->
-        if match?(%{phase: ^phase}, rows[grant]) do
-          send(observer, {:persisted, self()})
+  def cut_history(phase) do
+    observer = self()
+    actor = spawn(fn -> actor(observer) end)
+    assert_receive {:actor, ^actor, grant}, 5000
 
-          receive do
-            :continue -> :ok
-          end
+    :persistent_term.put({Ledger, :cut}, fn rows ->
+      if match?(%{phase: ^phase}, rows[grant]) do
+        send(observer, {:persisted, self()})
+
+        receive do
+          :continue -> :ok
         end
-      end)
-
-      send(actor, :initialize)
-      assert_receive {:persisted, ledger}, 5000
-      :persistent_term.erase({Ledger, :cut})
-      restart(ledger)
-      assert_receive {:initialized, ^actor, {:error, %Error{code: :guardian_lost}}, owner}, 5000
-      assert %{phase: ^phase} = :sys.get_state(Ledger).records[grant]
-
-      if owner do
-        assert :sys.get_state(owner).conn == nil
-        refute :sys.get_state(owner).active?
-        assert GenServer.call(owner, {:activate, grant}) == {:error, :invalid_activation}
       end
+    end)
 
-      down = Process.monitor(actor)
-      worker = if owner, do: Process.monitor(owner)
-      Process.exit(actor, :kill)
-      assert_receive {:DOWN, ^down, :process, ^actor, _}, 5000
-      if owner, do: assert_receive({:DOWN, ^worker, :process, ^owner, _}, 5000)
-      empty!()
+    send(actor, :initialize)
+    assert_receive {:persisted, ledger}, 5000
+    :persistent_term.erase({Ledger, :cut})
+    restart(ledger)
+    assert_receive {:initialized, ^actor, {:error, %Error{code: :guardian_lost}}, owner}, 5000
+    assert %{phase: ^phase} = :sys.get_state(Ledger).records[grant]
+
+    if owner do
+      assert :sys.get_state(owner).conn == nil
+      refute :sys.get_state(owner).active?
+      assert GenServer.call(owner, {:activate, grant}) == {:error, :invalid_activation}
     end
 
+    down = Process.monitor(actor)
+    worker = if owner, do: Process.monitor(owner)
+    Process.exit(actor, :kill)
+    assert_receive {:DOWN, ^down, :process, ^actor, _}, 5000
+    if owner, do: assert_receive({:DOWN, ^worker, :process, ^owner, _}, 5000)
+    empty!()
+    :ok
+  end
+
+  def live do
     actors =
       for _ <- 1..2 do
         observer = self()
@@ -172,6 +177,5 @@ defmodule SubInd.TestLedger do
 
   defp restart(pid) do
     SubInd.TestSignals.restart_child!(pid)
-    Process.sleep(1700)
   end
 end

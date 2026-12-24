@@ -100,7 +100,7 @@ defmodule Sub.PurityTest do
 
     # Real compiled shell code exercises the same rule as a negative control.
     assert Enum.any?(forbidden_imports(Sub.Runtime.Ledger, modules), fn {mod, _, _} ->
-             mod == :atomics
+             mod == :persistent_term
            end)
   end
 
@@ -163,17 +163,15 @@ defmodule Sub.PurityTest do
              ])
   end
 
-  @tag :tmp_dir
-  test "Boundary compilation rejects a dependency from core to shell", %{tmp_dir: dir} do
-    fixture = Path.join(dir, "boundary")
-    File.cp_r!(Path.join(@root, "test_fixtures/boundary"), fixture)
+  @tag :slow
+  test "Boundary compilation rejects a dependency from core to shell" do
+    fixture = Path.join(@root, "test_fixtures/boundary")
     erl = System.find_executable("erl") || raise "erl missing"
     paths = Enum.flat_map(:code.get_path(), fn path -> ["-pa", List.to_string(path)] end)
 
     script = """
     Mix.start()
     Mix.Project.in_project(:sub_boundary_fixture, ".", fn _ ->
-      Mix.Task.run("deps.get")
       case Mix.Task.run("compile", ["--warnings-as-errors"]) do
         {:error, _} -> System.halt(1)
         _ -> :ok

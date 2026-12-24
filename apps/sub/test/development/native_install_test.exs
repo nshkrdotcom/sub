@@ -1,11 +1,9 @@
 defmodule Sub.NativeInstallTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   @moduletag :slow
 
-  @tag :tmp_dir
-  test "unchanged verified install is noop but missing or corrupt evidence is observed", %{
-    tmp_dir: dir
-  } do
+  test "unchanged verified install is noop but missing or corrupt evidence is observed" do
+    dir = Sub.TestFixture.private_dir!(:installation)
     Code.require_file("build/native.exs", Mix.Project.deps_paths()[:sub_core])
     assert {:ok, %{path: source}} = Sub.Transport.Artifacts.verified()
     bytes = File.read!(source)

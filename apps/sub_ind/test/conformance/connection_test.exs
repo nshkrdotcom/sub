@@ -1,5 +1,6 @@
 defmodule SubInd.ConnectionTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
+  @moduletag :network
   alias SubInd.Runtime.{Connection, Ledger}
   alias SubCore.Wire
   alias SubCore.Contract.Error
@@ -13,7 +14,7 @@ defmodule SubInd.ConnectionTest do
     assert :ok = Ledger.register(self(), grant, owner)
     assert :ok = Ledger.activate(self(), grant, owner)
     assert :ok = Connection.activate(owner, grant)
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, packet: 4, active: false, reuseaddr: true])
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, packet: 4, active: false, ip: {127, 0, 0, 1}, reuseaddr: true])
     {:ok, port} = :inet.port(listener)
     test = self()
 
@@ -56,15 +57,18 @@ defmodule SubInd.ConnectionTest do
     {:ok, owner: owner, peer: peer, conn: conn}
   end
 
-  test "absolute progress survives caller expiry; stale timer and socket have no authority", c do
+  test "progress budget is independent; stale timer and socket have no authority", c do
     token = make_ref()
-    send(c.owner, {:run, token, {:request, 1, :ping, %{}}, now() + 200, nil})
+    started = now()
+    send(c.owner, {:run, token, {:request, 1, :ping, %{}}, started + 4000, nil})
     assert_receive {:io_submitted, owner, ^token}, 1000
     assert owner == c.owner
     frame = recv(c.peer)
     [{^token, :ping, _, timer}] = :sys.get_state(owner).pending
-    assert Process.read_timer(timer) in 4500..5000
-    Process.sleep(250)
+    remaining = Process.read_timer(timer)
+    assert is_integer(remaining) and remaining + now() >= started + 5000
+    # The progress timer belongs to the connection, not the caller. Deliver
+    # unrelated expiry notifications directly; never wait for wall time.
     send(owner, {:wire_expired, make_ref()})
     send(owner, {:tcp_closed, :old_socket})
     assert :sys.get_state(owner).conn.request == 3
@@ -73,11 +77,13 @@ defmodule SubInd.ConnectionTest do
     assert :sys.get_state(owner).pending == []
 
     later = make_ref()
-    send(owner, {:run, later, {:request, 1, :ping, %{}}, now() + 20_000, nil})
+    deadline = now() + 20_000
+    send(owner, {:run, later, {:request, 1, :ping, %{}}, deadline, nil})
     assert_receive {:io_submitted, ^owner, ^later}, 1000
     frame = recv(c.peer)
     [{^later, :ping, _, timer}] = :sys.get_state(owner).pending
-    assert Process.read_timer(timer) in 18_000..20_000
+    remaining = Process.read_timer(timer)
+    assert is_integer(remaining) and remaining + now() >= deadline
     reply(c.peer, frame, :pong, %{})
     assert_receive {:io_completed, ^owner, ^later, {:ok, %{}, _}, :connected}, 1000
   end

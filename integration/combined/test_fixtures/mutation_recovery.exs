@@ -1593,6 +1593,7 @@ defmodule SubInd.TestMutationRecovery do
     case Transport.receive_frame(conn, deadline) do
       {:ok, bytes} ->
         assert {:ok, %{kind: :event, request: 0, epoch: 2}} = Wire.decode(bytes)
+        assert :ok = Transport.rearm(conn)
         stale_peer_retired!(conn, deadline)
 
       {:error, reason} when reason in [:closed, :stdout_eof] or is_integer(reason) ->

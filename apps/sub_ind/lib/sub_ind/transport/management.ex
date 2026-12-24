@@ -19,7 +19,9 @@ defmodule SubInd.Transport.Management do
            SubCore.NativeCommand.run(
              exe,
              ["independent-manage", binding.path, ns | args],
-             deadline, max_bytes: if(action == :list, do: @list_bytes, else: 8192)),
+             deadline,
+             max_bytes: if(action == :list, do: @list_bytes, else: 8192)
+           ),
          {:ok, %{"namespace" => ^ns, "schema" => 1, "artifact" => ^digest, "body" => body}} <-
            JSON.decode(raw) do
       with {:ok, result} <- decode(action, body),
@@ -89,7 +91,9 @@ defmodule SubInd.Transport.Management do
                SubCore.NativeCommand.run(
                  exe,
                  ["independent-claim", binding.path, ns, sid],
-                 deadline, max_bytes: 8192),
+                 deadline,
+                 max_bytes: 8192
+               ),
              {:ok,
               %{
                 "anchor" =>

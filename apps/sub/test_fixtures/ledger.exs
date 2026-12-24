@@ -3,7 +3,7 @@ defmodule Sub.TestLedger do
   alias Sub.Runtime.Ledger
   alias SubCore.Contract.{Error, Status, Result}
 
-  def cuts(fixture, directory) do
+  def live(fixture, directory) do
     id = :crypto.strong_rand_bytes(16)
 
     {:ok, handle} =
@@ -27,25 +27,31 @@ defmodule Sub.TestLedger do
     assert {:ok, %Result{cleanup: {:confirmed, _}}} = Sub.wait(handle, timeout: 10_000)
     assert :ok = Sub.forget(handle)
 
-    first = actor()
-    second = actor()
-    cut(first, :reserve, :reserved)
-    assert :ok = ask(first, :reserve)
-    restart(Process.whereis(Ledger))
-    assert :ok = ask(second, :reserve)
-    cut(first, :engage, :engaged)
-    assert :ok = ask(first, :engage)
+    :ok
+  end
 
-    for invalid <- [:forged_final, :forged_scope, :forged_operation, :increasing_bytes] do
-      assert {:error, %Error{code: :invalid_spec}} = ask(first, invalid)
+  def cut_history(action, phase) do
+    first = actor()
+    preceding = Enum.take_while([:reserve, :engage, :final, :forget], &(&1 != action))
+    Enum.each(preceding, fn prior -> assert :ok = ask(first, prior) end)
+
+    if action == :final do
+      for invalid <- [:forged_final, :forged_scope, :forged_operation, :increasing_bytes] do
+        assert {:error, %Error{code: :invalid_spec}} = ask(first, invalid)
+      end
     end
 
-    cut(first, :final, :inactive)
-    assert :ok = ask(first, :final)
-    cut(first, :forget, :retired)
-    assert :ok = ask(first, :forget)
-    assert :ok = ask(second, :engage)
-    Process.exit(second, :kill)
+    cut(first, action, phase)
+    assert :ok = ask(first, action)
+    Process.exit(first, :kill)
+    :ok
+  end
+
+  def unresolved do
+    actor = actor()
+    assert :ok = ask(actor, :reserve)
+    assert :ok = ask(actor, :engage)
+    Process.exit(actor, :kill)
 
     Sub.TestSignals.await(
       Process.whereis(Ledger),
@@ -68,7 +74,7 @@ defmodule Sub.TestLedger do
     assert Sub.reconcile().remaining.active == 0
     third = actor()
     assert {:error, %Error{code: :quota_exceeded}} = ask(third, :reserve)
-    for pid <- [first, third], do: Process.exit(pid, :kill)
+    Process.exit(third, :kill)
     :ok
   end
 
@@ -237,8 +243,6 @@ defmodule Sub.TestLedger do
 
   defp restart(pid) do
     Sub.TestSignals.restart_child!(pid)
-    # Separate failure histories without changing production supervision.
-    Process.sleep(1700)
   end
 
   defp now, do: System.monotonic_time(:millisecond)
