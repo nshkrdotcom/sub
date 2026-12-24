@@ -5,8 +5,9 @@
 This workspace supports source builds on x86-64 Linux GNU and Windows MSVC.
 Keep the relative paths of core/sub_core, scripts, native/core, native/platform,
 native/{Cargo.toml,Cargo.lock,rust-toolchain.toml} and your chosen app and native crate.
-Run `python scripts/isolated.py PRODUCT_ROOT` after preparing the product's
-locked dependencies to compile it without the other product's source tree.
+Run `elixir scripts/qualify.exs sources` from a clean committed checkout after
+preparing the products' locked dependencies. Each source projection compiles
+without the other product's source tree.
 The projection prunes unused Cargo pins, reuses the downloaded dependencies and
 native target cache, and compiles into an isolated BEAM build directory even in
 offline mode. Run normal tests once in each checkout project; the isolated
@@ -20,7 +21,7 @@ Use the release steps in integration/port_only, integration/ind_only or
 integration/combined. Build from source with MIX_ENV=prod into a fresh release
 path. The assembly steps discard build-cache residue in that new output and
 keep one verified executable per product. Retain old installations while
-their live owners need them. Run `python scripts/qualify_products.py` after
+their live owners need them. Run `elixir scripts/qualify.exs releases` after
 fetching the consumer dependencies to verify Independent and combined releases.
 It reuses their production build directories and assembles only the release
 outputs in fresh directories. Qualify the separate native agent with the

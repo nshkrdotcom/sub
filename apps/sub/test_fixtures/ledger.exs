@@ -69,6 +69,20 @@ defmodule Sub.TestLedger do
     assert after_restart.remaining == before.remaining
     assert after_restart.remaining.active > 0
     assert after_restart.oldest_unresolved_ms >= before.oldest_unresolved_ms
+    unrelated = actor()
+    assert :ok = ask(unrelated, :reserve)
+    assert Sub.reconcile().outstanding == 2
+    Process.exit(unrelated, :kill)
+
+    Sub.TestSignals.await(
+      Process.whereis(Ledger),
+      fn ->
+        report = Sub.reconcile()
+        if report.outstanding == 1, do: {:ok, report}, else: false
+      end,
+      now() + 5000
+    )
+
     Application.put_env(:sub, :direct_capacity, %{max_active: 1, max_records: 2, bytes: 2})
     restart(Process.whereis(Ledger))
     assert Sub.reconcile().remaining.active == 0

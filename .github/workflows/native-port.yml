@@ -75,7 +75,7 @@ jobs:
         shell: bash
         run: |
           (cd integration/ind_only && MIX_ENV=prod mix deps.get --only prod)
-          python scripts/qualify_products.py
+          elixir scripts/qualify.exs releases
       - name: Check standalone release qualification formatting
         run: mix format --check-formatted qualify.exs lib/sub_port_consumer.ex lib/sub_port_consumer/witness.ex
         working-directory: integration/port_only
@@ -86,6 +86,4 @@ jobs:
         working-directory: .
         shell: bash
         run: |
-          for root in core/sub_core apps/sub apps/sub_ind; do
-            python scripts/isolated.py "$root"
-          done
+          elixir scripts/qualify.exs sources
