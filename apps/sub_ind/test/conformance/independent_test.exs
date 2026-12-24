@@ -218,6 +218,7 @@ defmodule SubIndTest do
   test "forget requires durable settlement before releasing the attachment" do
     s = connected(:recover, 6)
     gen = s.connection.generation
+
     final = %{
       "id" => hex(@h.id),
       "incarnation" => hex(@h.incarnation),
@@ -246,13 +247,21 @@ defmodule SubIndTest do
     {s, [{:io, token, {:request, ^gen, :snapshot, %{}}, _}]} = cmd(s, :forget)
 
     {s, effects} = step(s, {:completed, token, {:ok, snapshot, []}, :connected})
-    assert {:io, barrier, {:request, ^gen, :ping, %{await_settlement: true}}, _} = List.last(effects)
+
+    assert {:io, barrier, {:request, ^gen, :ping, %{await_settlement: true}}, _} =
+             List.last(effects)
+
     refute Enum.any?(effects, &match?({:finish, :call, _}, &1))
     refute {:close, gen} in effects
     refute s.stopping?
 
     {failed, effects} = step(s, {:completed, barrier, {:ok, %{}, []}, :connected})
-    assert Enum.any?(effects, &match?({:finish, :call, {:error, %Error{code: :protocol_mismatch}}}, &1))
+
+    assert Enum.any?(
+             effects,
+             &match?({:finish, :call, {:error, %Error{code: :protocol_mismatch}}}, &1)
+           )
+
     refute failed.stopping?
 
     echo = {:ok, %{"await_settlement" => true}, []}
