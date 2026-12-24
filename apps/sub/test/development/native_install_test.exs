@@ -13,12 +13,23 @@ defmodule Sub.NativeInstallTest do
     manifest = Path.join(dir, "installed-native.json")
     fields = [:size, :mtime, :ctime, :mode, :inode]
     first = File.stat!(manifest, time: :posix) |> Map.take(fields)
-    assert :noop = apply(SubBuild.Native, :install!, args)
-    assert Map.take(File.stat!(manifest, time: :posix), fields) == first
-    File.rm!(manifest)
-    assert :ok = apply(SubBuild.Native, :install!, args)
     name = JSON.decode!(File.read!(manifest))["name"]
     installed = Path.join([dir, "native", name])
+    first_binary = File.stat!(installed, time: :posix) |> Map.take(fields)
+    assert :noop = apply(SubBuild.Native, :install!, args)
+    assert Map.take(File.stat!(manifest, time: :posix), fields) == first
+    assert Map.take(File.stat!(installed, time: :posix), fields) == first_binary
+
+    if not match?({:win32, _}, :os.type()) do
+      File.chmod!(installed, 0o600)
+      assert :ok = apply(SubBuild.Native, :install!, args)
+      assert :erlang.band(File.stat!(installed).mode, 0o7777) == 0o700
+      assert :noop = apply(SubBuild.Native, :install!, args)
+    end
+
+    File.rm!(manifest)
+    assert :ok = apply(SubBuild.Native, :install!, args)
+    assert JSON.decode!(File.read!(manifest))["name"] == name
     File.rm!(installed)
     assert :ok = apply(SubBuild.Native, :install!, args)
     File.write!(installed, "corrupt")

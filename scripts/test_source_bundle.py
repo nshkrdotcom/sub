@@ -19,6 +19,15 @@ class SourceProjection(unittest.TestCase):
 
 
 class WorkingTreeProjection(unittest.TestCase):
+    def test_shared_compiler_sources_are_projected(self):
+        from source_bundle import source_paths
+
+        root = Path(__file__).resolve().parents[1]
+        projected = source_paths(root, ['core/sub_core'])
+        for name in ('native.exs', 'prerequisites.exs'):
+            with self.subTest(name=name):
+                self.assertIn(f'core/sub_core/build/{name}', projected)
+
     def test_new_source_is_included_deleted_source_and_ignored_cache_are_absent(self):
         import subprocess
         from source_bundle import source_paths
