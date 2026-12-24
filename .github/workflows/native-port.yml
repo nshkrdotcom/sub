@@ -50,10 +50,10 @@ jobs:
         run: |
           for root in core/sub_core apps/sub apps/sub_ind integration/combined; do
             (cd "$root" && mix deps.get --only test && mix format --check-formatted)
-            if [[ "$root" == integration/combined ]]; then
-              (cd "$root" && mix test --warnings-as-errors)
+            if [[ "$root" == apps/sub_ind ]]; then
+              (cd "$root" && SUB_TEST_PEER_BUILD=1 mix test --warnings-as-errors)
             else
-              SUB_TEST_PEER_BUILD=1 python scripts/isolated.py "$root"
+              (cd "$root" && mix test --warnings-as-errors)
             fi
           done
       - name: Assemble and exercise Independent and combined releases
@@ -68,3 +68,10 @@ jobs:
       - name: Qualify standalone consumer and assembled release custody
         run: elixir qualify.exs ../../native/target/release/examples/startup_fixture${{ runner.os == 'Windows' && '.exe' || '' }}
         working-directory: integration/port_only
+      - name: Compile isolated source products
+        working-directory: .
+        shell: bash
+        run: |
+          for root in core/sub_core apps/sub apps/sub_ind; do
+            python scripts/isolated.py "$root"
+          done

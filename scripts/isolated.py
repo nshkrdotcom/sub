@@ -1,4 +1,4 @@
-"""Run one CI test project with the other product absent from its source tree."""
+"""Compile one source product with the other product absent from its tree."""
 from pathlib import Path
 import os
 import shutil
@@ -26,14 +26,16 @@ with tempfile.TemporaryDirectory(prefix='sub-source-') as tmp:
     if project != 'core/sub_core':
         native = Path(tmp) / "native"
         project_lock(native, project)
-        subprocess.run(['cargo', 'tree', '--locked', '--depth', '1'], cwd=native, check=True)
-    if os.getenv('SUB_OFFLINE'):
-        # The installed driver runs each Mix suite at the signed source root.
-        # Keep its signing context and avoid running the suites twice.
-        sys.exit(0)
-    env = dict(os.environ, MIX_ENV='test', MIX_DEPS_PATH=os.environ.get('MIX_DEPS_PATH', str(root/project/'deps')),
-               CARGO_TARGET_DIR=os.environ.get('CARGO_TARGET_DIR',str(Path(tmp)/'target')))
+        subprocess.run(['cargo', 'tree', '--locked', '--offline', '--depth', '1'], cwd=native, check=True)
+    # A detached compilation is the isolation witness, not a duplicate run of
+    # all checkout tests. Reuse downloaded packages and Cargo dependencies, but
+    # never the checkout's BEAM output. Offline mode must not skip compilation.
+    env = dict(os.environ, MIX_ENV='prod',
+               MIX_DEPS_PATH=os.environ.get('MIX_DEPS_PATH', str(root / project / 'deps')),
+               CARGO_TARGET_DIR=os.environ.get('CARGO_TARGET_DIR', str(root / 'native/target')))
+    env.pop('MIX_BUILD_PATH', None)
     if project == 'core/sub_core':
         env['RUSTUP_TOOLCHAIN'] = 'absent'
     mix = shutil.which('mix.bat' if os.name == 'nt' else 'mix')
-    subprocess.run([mix,'test','--warnings-as-errors'],cwd=Path(tmp)/project,env=env,check=True)
+    subprocess.run([mix, 'compile', '--warnings-as-errors'], cwd=Path(tmp) / project,
+                   env=env, check=True)
