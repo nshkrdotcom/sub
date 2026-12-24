@@ -59,7 +59,7 @@ flowchart LR
 
 **Step** is a transition from a state and typed input to a state and a finite list of effect intents. **Trace** is a finite or infinite sequence of such transitions and external events. **Reachable** means obtained from an allowed initial state via legal transitions. **Invariant** means true at every reachable state. Ghost history is proof-only bookkeeping, never a requirement to persist an unbounded production log.
 
-Existing anchors: native/core/src/{owner,lifecycle,input,retention,admission}.rs; native/src/startup.rs Owner, next, dispatch; apps/sub/lib/sub/core/client.ex step/3; docs/foundation.md. The target composes those policies behind one native transition boundary.
+Existing anchors: native/core/src/{owner,lifecycle,input,retention,admission}.rs; native/platform/src/workload.rs Owner, next, dispatch; core/sub_core/lib/sub_core/exchange.ex step/3; docs/foundation.md. The target composes those policies behind one native transition boundary.
 
 ## What the proof must trust
 
@@ -79,7 +79,7 @@ Do not encode the desired system behavior as an assumption. These contracts conc
 
 **Review discipline.** A1–A6 support safety; A7 is never needed to prove that forbidden effects do not occur. A2–A6 are concrete implementation obligations, not axioms to silently trust in production. Test them with actual platform, driver and crash-cut witnesses. A3 does not imply atomicity between a transaction and kernel process creation.
 
-Reference: docs/foundation.md, “Protocol and evidence”, “Effects and cancellation”; docs/maintenance.md, “Custody and failure boundaries”; native/src/{linux,windows,local,bootstrap}.rs. See Volume 02 for the trusted computing base and crash-refinement argument.
+Reference: docs/foundation.md, “Protocol and evidence”, “Effects and cancellation”; docs/maintenance.md, “Custody and failure boundaries”; native/platform/src/{linux,windows}.rs and native/independent/src/{local,bootstrap}.rs. See Volume 02 for the trusted computing base and crash-refinement argument.
 
 ## Only the reducer authorizes effects
 
@@ -105,7 +105,7 @@ The shell sees a successful create followed by failed runtime registration and r
 
 Prove a step-local authorization invariant plus a trace-level uniqueness theorem using ghost permit history. Prove driver conformance separately under A1–A4. An implementation may combine several pure steps as long as it refines this trace and cannot skip an authorization.
 
-Current anchors: native/src/startup.rs Owner::register, acquire_with, acquire_inner, finalize, dispatch; native/core/src/owner.rs OwnerPolicy::{enter_launch,complete_launch,freeze}; apps/sub/lib/sub/core/client.ex step/3. Witness: native/src/startup/tests.rs acquisition_evidence_failure_after_acquisition_settles_real_root. Target: Owner.step and typed Effect / Completion.
+Current anchors: native/platform/src/workload.rs Owner::register, acquire_with, acquire_inner, finalize, dispatch; native/core/src/owner.rs OwnerPolicy::{enter_launch,complete_launch,freeze}; core/sub_core/lib/sub_core/exchange.ex step/3. Witness: native/independent/src/startup/tests.rs acquisition_evidence_failure_after_acquisition_settles_real_root. Target: Owner.step and typed Effect / Completion.
 
 ## One admitted intent, at most one launch
 
@@ -133,7 +133,7 @@ Independent generation turnover fences new admissions only. It does not revoke t
 
 Use a ghost count of launch entry and an irreversible phase/permit invariant. Show that every step either leaves the count unchanged or consumes the one legal permit, and that recovery cannot regenerate it. Under A3–A4, show that no accepted launch precedes the durable Independent seal. A crash after seal but before observed entry may conservatively strand debt.
 
-Current anchors: native/core/src/owner.rs enter_launch, complete_launch; native/core/src/admission.rs Phase::permits; native/src/startup.rs register, acquire_inner; native/src/bootstrap.rs Reservation::seal; apps/sub/lib/sub/core/client.ex independent START/reconcile branches. Witnesses: one_launch_and_monotone_control_across_takeovers; native/src/startup/tests.rs acquisition_evidence_seal_and_failed_start_accounting; independent_test.exs “recovery never issues START, including a prepared snapshot”.
+Current anchors: native/core/src/owner.rs enter_launch, complete_launch; native/core/src/admission.rs Phase::permits; native/platform/src/workload.rs register, acquire_inner; native/independent/src/bootstrap.rs Reservation::seal; core/sub_core/lib/sub_core/exchange.ex independent START/reconcile branches. Witnesses: one_launch_and_monotone_control_across_takeovers; native/independent/src/startup/tests.rs acquisition_evidence_seal_and_failed_start_accounting; independent_test.exs “recovery never issues START, including a prepared snapshot”.
 
 ## Authority cannot survive its epoch
 
@@ -157,7 +157,7 @@ Epoch issuance strictly increases without wraparound; exhaustion refuses new iss
 
 The proof uses a monotonically increasing epoch and a predicate Current(id, epoch). Inspect rejected stale events for no mutation effects. For internal effects, use the outstanding-permit rule from L1 instead. This law is a non-interference property for authority, not a claim that stale packets cost zero resources.
 
-Current anchors: native/core/src/owner.rs attach, retire; native/core/src/retention.rs retire_attachment; native/src/startup.rs attach, retire_attachment, check_attachment, check_order; native/src/local.rs authentication; apps/sub/lib/sub/core/client.ex completed/down/event branches. Witnesses: attachment_lookahead_and_owner_epoch_fence; independent_test.exs “stale generation and epoch cannot update the replacement”.
+Current anchors: native/core/src/owner.rs attach, retire; native/core/src/retention.rs retire_attachment; native/platform/src/workload.rs attach, retire_attachment, check_attachment, check_order; native/independent/src/local.rs authentication; core/sub_core/lib/sub_core/exchange.ex completed/down/event branches. Witnesses: attachment_lookahead_and_owner_epoch_fence; independent_test.exs “stale generation and epoch cannot update the replacement”.
 
 ## The client never invents owner facts
 
@@ -179,7 +179,7 @@ A lower-sequence event may retire its notification window without replacing a ne
 
 Define project(O), normalized wire observations and a relation R(C, history). Show initial soundness, preservation by client events and owner-to-client messages, and a sound public-result projection. Treat malformed or missing messages as explicit input cases, not impossible cases. Correlation and snapshot validation are necessary premises, not shortcuts to currentness.
 
-Current anchors: apps/sub/lib/sub/core/{client,observation,delivery}.ex, accept_snapshot, timeout_result, stale, Observation.decode; native/src/startup.rs snapshot; native/tests/contracts/sp1.json. Witnesses: client_test.exs “an older event releases its window without replacing a newer reply”, “only an exact negative START witness returns engaged credit”, and “only a current coherent terminal observation can retire a session”.
+Current anchors: core/sub_core/lib/sub_core/{exchange,observation,delivery}.ex, accept_snapshot, timeout_result, stale, Observation.decode; native/platform/src/workload.rs snapshot; native/tests/contracts/frames.json. Witnesses: client_test.exs “an older event releases its window without replacing a newer reply”, “only an exact negative START witness returns engaged credit”, and “only a current coherent terminal observation can retire a session”.
 
 ## Termination is monotone; final is immutable
 
@@ -201,7 +201,7 @@ The first accepted termination reason is not overwritten merely because a strong
 
 Prove that control is inflationary, freeze is single-assignment, and the guard implies all three independent witnesses. Cleanup confirmation requires A4’s root and actual-scope-empty evidence. Model the live cleanup state separately from the frozen result. The enum should not treat “TimedOut” as equivalent to “Confirmed.” Prove the frame property: ACK, takeover, late cleanup and settlement cannot alter the frozen result.
 
-Current anchors: native/core/src/owner.rs stop, request, freeze; native/core/src/lifecycle.rs Grace, Cleanup::observe; native/src/startup.rs request_stop, probe_cleanup, finalize; apps/sub/lib/sub/core/observation.ex. Witnesses: cleanup_budget_does_not_release_custody_or_reset_on_observation; independent_final_retained_while_settlement_pending; direct_test.exs “root exit while descendants own inherited output”.
+Current anchors: native/core/src/owner.rs stop, request, freeze; native/core/src/lifecycle.rs Grace, Cleanup::observe; native/platform/src/workload.rs request_stop, probe_cleanup, finalize; core/sub_core/lib/sub_core/observation.ex. Witnesses: cleanup_budget_does_not_release_custody_or_reset_on_observation; independent_final_retained_while_settlement_pending; direct_test.exs “root exit while descendants own inherited output”.
 
 ## Accepted bytes are not written bytes
 
@@ -223,7 +223,7 @@ A positive OS write observation advances only the exact pending write by a valid
 
 Use a ghost list of accepted intervals and confirmed prefixes. Show disjoint contiguous accepted intervals, range-preserving progress, replay idempotence for retained identity, and stale-offset refusal after history expiry. The concrete implementation retains only the bounded history and payload needed by the contract. Do not extend scope to durable or globally exactly-once input.
 
-Current anchors: native/core/src/input.rs Input::{admit,advance,stop,close}, HISTORY = 4096; native/src/streaming.rs; apps/sub/lib/sub/core/client.ex write_request and write-result/status continuations. Witnesses: stale_completion_and_close_never_reopen_input; native/src/startup/tests.rs attachment_unattached_write_lifecycle_and_replay and state_request_close_lost_reply_preserves_pending_write; client_test.exs “unrelated or inconsistent write progress fences the sender and preserves identity”.
+Current anchors: native/core/src/input.rs Input::{admit,advance,stop,close}, HISTORY = 4096; native/platform/src/streaming.rs; core/sub_core/lib/sub_core/exchange.ex write_request and write-result/status continuations. Witnesses: stale_completion_and_close_never_reopen_input; native/independent/src/startup/tests.rs attachment_unattached_write_lifecycle_and_replay and state_request_close_lost_reply_preserves_pending_write; client_test.exs “unrelated or inconsistent write progress fences the sender and preserves identity”.
 
 ## Delivery rights are earned, not assumed
 
@@ -250,7 +250,7 @@ A prepared response is not yet submitted. Only the exact prepared delivery ticke
 
 Track ghost produced bytes, a retained interval, submitted coverage, and a terminal marker. Prove data fidelity, contiguous frontier updates, ticket uniqueness and the frame property under retirement. Prove shared stdout/stderr retained bytes ≤ admitted limit, with a separate physical allocation bound. Model block, drop-oldest and terminate policies; each makes a different loss/progress tradeoff, not a different truth contract.
 
-Current anchors: native/core/src/retention.rs prepare, settle, acknowledge, retire_attachment, append, allocation_bound; native/src/streaming.rs; apps/sub/lib/sub/core/delivery.ex. Witnesses: native/tests/retention.rs delivery_is_contiguous_and_settled_exactly_once; prepared_bytes_survive_eviction_and_cancelled_frame_does_not_ack; deterministic_drop_and_ack_sequences_match_flat_byte_oracle.
+Current anchors: native/core/src/retention.rs prepare, settle, acknowledge, retire_attachment, append, allocation_bound; native/platform/src/streaming.rs; core/sub_core/lib/sub_core/delivery.ex. Witnesses: native/tests/retention.rs delivery_is_contiguous_and_settled_exactly_once; prepared_bytes_survive_eviction_and_cancelled_frame_does_not_ack; deterministic_drop_and_ack_sequences_match_flat_byte_oracle.
 
 ## Debt is conserved until discharged
 
@@ -270,7 +270,7 @@ A reservation is an obligation, not merely a live PID or a row that happens to e
 
 Use a resource ledger as a finite map keyed by exact identities, with each charge nonnegative. Admission is a checked atomic add; discharge is a matching evidence-backed subtract at most once. Prove limits and no-forgiveness by induction across crashes and generation changes. Require a refinement of durable transactions under A3 and exclude unbounded physical artifacts via separate adapter accounting. A proof over a count alone cannot recover which obligation was discharged.
 
-Current anchors: native/core/src/admission.rs Phase::charge, permits, successor; native/src/bootstrap.rs reserve_with_byte_limit, settlement; apps/sub/lib/sub/core/admission.ex; apps/sub/lib/sub/runtime/namespace.ex; docs/maintenance.md “Record turnover and retirement”. Witnesses: bootstrap_contested_byte_budget, bootstrap_capacity_census_preserves_debt, foundation_turnover_two_rotations_with_live_reservation; client_test.exs “independent credit returns once after both monitors in either order”.
+Current anchors: native/core/src/admission.rs Phase::charge, permits, successor; native/independent/src/bootstrap.rs reserve_with_byte_limit, settlement; apps/sub/lib/sub/core/admission.ex; apps/sub/lib/sub/runtime/namespace.ex; docs/maintenance.md “Record turnover and retirement”. Witnesses: bootstrap_contested_byte_budget, bootstrap_capacity_census_preserves_debt, foundation_turnover_two_rotations_with_live_reservation; client_test.exs production ledger_restart_test.exs actor/owner cuts.
 
 ## Progress is not a promise of omnipotence
 
@@ -292,7 +292,7 @@ The uploaded working tree permits one stop request to pass an outstanding exchan
 
 First prove safety with arbitrary event ordering. Then prove bounded local queue disposition using a finite ranking measure and explicitly scheduled deadline events. Prove conditional native progress with fairness for relevant enabled actions and assumptions on effect completion. Test saturation, stalled sinks, delayed catalog completion and caller abandonment. If a synchronous effect can indefinitely block the reactor, no unconditional cancellation bound is justified.
 
-Current anchors: docs/foundation.md “Effects and cancellation” (stale wording for stop scheduling); apps/sub/lib/sub/core/client.ex pump, expire; apps/sub/lib/sub/runtime/effects.ex; native/src/startup.rs next, step, serve; native/core/src/lifecycle.rs Grace. Witnesses: transport_test.exs “a stop reaches a blocked peer before the first reply, then receipts arrive in order”; direct_test.exs “full ordinary admission cannot starve cancellation and dead parked callers release”.
+Current anchors: docs/foundation.md “Effects and cancellation”; core/sub_core/lib/sub_core/exchange.ex pump, expire; apps/sub_ind/lib/sub_ind/runtime/connection.ex; native/platform/src/workload.rs next, step, serve; native/core/src/lifecycle.rs Grace. Witnesses: transport_test.exs “a stop reaches a blocked peer before the first reply, then receipts arrive in order”; direct_test.exs “full ordinary admission cannot starve cancellation and dead parked callers release”.
 
 ## From reviewed laws to Lean
 

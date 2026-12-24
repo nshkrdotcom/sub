@@ -62,7 +62,7 @@ qualification command independently binds the observed paths to its assembly.
 `release_hold/0` requires the external fixture and runner handshake in `qualify.exs`.
 
 The release configuration uses the current-only build-time assembly steps in
-`apps/sub/scripts/release.exs`. Before ordinary Mix assembly, those steps stage
+`scripts/release.exs`. Before ordinary Mix assembly, those steps stage
 only the verified current native executable and its manifest. After Mix copies
 the build application, the fresh release's copied `priv` is replaced with that
 allowlist and verified again. The completed release contains no historical

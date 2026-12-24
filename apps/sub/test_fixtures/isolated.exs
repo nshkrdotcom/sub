@@ -4,6 +4,51 @@ defmodule Sub.IsolatedAdmission do
   @supervisor Sub.Runtime.SessionSupervisor
   @table :sub_pending_starts
 
+  def run_repeated(fixture) do
+    observer = self()
+    key = {Sub.Runtime.Run, :observer}
+    noise = make_ref()
+    send(self(), {:unrelated, noise})
+    :persistent_term.put(key, fn stage, helper, operation ->
+      case stage do
+        :before ->
+          marker = make_ref()
+          Process.put({:run_noise, helper}, marker)
+          send(self(), {:unrelated, marker})
+          send(self(), {:EXIT, observer, marker})
+          send(self(), {:DOWN, marker, :process, observer, marker})
+        :after ->
+          {:messages, messages} = Process.info(self(), :messages)
+          send(observer, {:bounded, helper, operation, Process.alive?(helper),
+                          Process.get({:run_noise, helper}), messages})
+      end
+    end)
+
+    try do
+      for _ <- 1..8 do
+        assert {:ok, _} = Sub.run(fixture, ["run-eof"],
+          max_input_bytes: 0, max_output_bytes: 0, timeout: 5000)
+        for operation <- [{:wait, :final}, :forget] do
+          assert_receive {:bounded, helper, ^operation, false, marker, messages}, 5000
+          assert {:unrelated, marker} in messages
+          assert {:EXIT, observer, marker} in messages
+          assert {:DOWN, marker, :process, observer, marker} in messages
+          refute Enum.any?(messages, fn
+            {^helper, _} -> true
+            {:EXIT, ^helper, _} -> true
+            {:DOWN, _, :process, ^helper, _} -> true
+            _ -> false
+          end)
+        end
+      end
+      assert_receive {:unrelated, ^noise}
+      refute_received {:bounded, _, _, _, _, _}
+      :ok
+    after
+      :persistent_term.erase(key)
+    end
+  end
+
   def run_failures(fixture, dir) do
     observer = self()
 
@@ -444,7 +489,7 @@ defmodule Sub.IsolatedNamespace do
   @registry Sub.Runtime.Registry
   def restart() do
     s = :sys.get_state(Sub.Runtime.Ledger)
-    assert map_size(s.slots) == 0 and :atomics.get(s.count, 1) == 0
+    assert map_size(s.records) == 0
 
     old_pid = Process.whereis(Namespace)
     old_ns = Namespace.id()

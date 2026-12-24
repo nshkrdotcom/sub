@@ -5,25 +5,24 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from source_bundle import project_lock
+from source_bundle import project_lock, source_paths
 
 root = Path(__file__).resolve().parents[1]
 project, = sys.argv[1:]
 sources = {
-    'core/sub_core': ['native/tests/contracts/sp2.json'],
+    'core/sub_core': ['native/tests/contracts/frames.json'],
     'apps/sub': ['scripts', 'native/Cargo.toml', 'native/Cargo.lock', 'native/rust-toolchain.toml', 'native/core', 'native/platform',
                  'native/direct', 'native/examples', 'native/tests'],
     'apps/sub_ind': ['scripts', 'native/Cargo.toml', 'native/Cargo.lock', 'native/rust-toolchain.toml', 'native/core', 'native/platform',
                      'native/independent', 'native/examples', 'native/tests/contracts.rs',
                      'native/tests/contracts', 'native/tests/retention.rs'],
 }
-files = subprocess.check_output(['git','ls-files','-z','--',project,'core/sub_core',
-                                 *sources[project]], cwd=root).decode().split(chr(0))
+files = source_paths(root, [project, 'core/sub_core', *sources[project]])
 with tempfile.TemporaryDirectory(prefix='sub-source-') as tmp:
-    for f in filter(None,files):
+    for f in files:
         dest = Path(tmp)/f
         dest.parent.mkdir(parents=True,exist_ok=True)
-        shutil.copyfile(root/f,dest)
+        shutil.copy2(root/f,dest,follow_symlinks=False)
     if project != 'core/sub_core':
         native = Path(tmp) / "native"
         project_lock(native, project)

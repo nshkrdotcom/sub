@@ -1,10 +1,11 @@
 defmodule SubCore do
-  @moduledoc "Shared process observations, contracts and bounded SP2 transactions."
+  @moduledoc "Shared process observations, contracts and bounded native frame transactions."
   use Boundary,
     type: :strict,
     deps: [],
     exports: [
       Exchange,
+      Deadline,
       Contract.Status,
       Contract.Capabilities,
       Wire,

@@ -82,18 +82,23 @@ An unavailable or full audit store blocks new operator mutations. Recover the
 store before retrying. Never delete an intent to free a slot. Guarantees cover
 process interruption. Power loss and filesystem rollback are outside scope.
 
-Native admission and BEAM-local admission are
-separate. A VM has at most 64 independent local actor/worker records, not 64
-native reservations. A local credit returns only after both actor and worker
-DOWN have been observed. The ledger lives outside the client restart group. If it loses its local map with a nonzero
-persistent count, it rejects new local independent clients with
-`namespace_unverifiable` at `attach`, retry `never`, for the rest of that VM.
-Even observed later worker exit cannot reconstruct the lost ledger. This is an
-intentional availability cost, not a native cleanup receipt. The separate
-direct ledger is not poisoned by independent debt. Recover live independent
-owners by exact anchor in a fresh VM; never clear a poisoned count or launch a
-replacement workload to bypass it. Preserve uncertain custody instead of
-deleting evidence or respawning.
+Native admission and BEAM-local admission are separate. A VM has at most
+64 Independent local actor/connection records, not 64 native reservations.
+A local credit returns only after both original owners have ended. An owner
+starts dormant; the ledger records its exact grant and activation before it
+can open a port or socket. The ledger lives outside the client restart group
+and reconstructs its monitor set from bounded VM-lifetime persistent rows.
+A ledger restart does not tear down the live client group or discard rows.
+
+`SubInd.reconcile/0` reports local capacity and phases. `Sub.reconcile/0`
+reports Direct capacity, original outstanding phases, oldest unresolved age
+and a safe next action. These observations never clear physical custody on
+process absence. Direct dead engaged rows remain uncertain; only a validated
+final for the original identity and operation permits terminal shrink. Dead
+reservations known never engaged may retire. Lowering configured capacity
+never discards existing obligations or silently enlarges the limit. Recover
+Independent native custody with its exact persisted anchor; an absent local
+actor or terminal row is never a substitute for physical cleanup evidence.
 
 An Independent client retires as soon as the local owner and last
 subscriber leave and all calls, parked readers and native operations settle.
@@ -206,17 +211,18 @@ sufficient even without per-caller attribution. If still necessary, repeat the
 same state request; do not turn retrying CANCEL into KILL. A local timeout
 remains distinct from transport loss and from the effect. A caller deadline
 bounds its wait, not an already-sent correlated exchange. The executor owns a
-separate 5000 ms exchange deadline. One CANCEL or KILL can follow an ordinary
-request before its reply arrives, using the next request ID and the same
-epoch. The executor validates both replies in order against the original
-exchange deadline. START, implicit-offset discovery, forget and other stops
+separate absolute progress end computed once at submission from the caller's
+remaining time, clamped to 5–60 seconds. One CANCEL or KILL can follow an
+ordinary request before its reply arrives, using the next request ID and the
+same epoch. Its own progress end is independent. The owner validates replies
+in FIFO order and closes the binding if the earlier receipt cannot be observed. START, implicit-offset discovery, forget and other stops
 remain serialized. A stop that might have been sent requires reconciliation
 after loss. A queued call that expires before dispatch is safe to retry.
 An unresponsive owner or blocked send can still delay acceptance. Never
 infer completion from sending a stop or abandon accepted writes on timeout.
 For an independent session, recover the exact anchor and observe native state
 before repeating control. Native request-failure telemetry reports the actual
-adapter (`port` or `socket`), wire operation, lifetime, error stage and outcome;
+adapter (`port`, `socket` or `tls`), wire operation, lifetime, error stage and outcome;
 it contains no payload, credential, endpoint or raw native error details.
 Stale snapshots do not establish acceptance. Obsolete token-bearing state requests are explicitly
 rejected; there is no dual wire contract. Final results remain immutable.
@@ -275,3 +281,25 @@ frame credit. Reserve eight connections and 8 MiB for progress. A full
 relay reservation charges four maximum frames plus 8192 bytes against
 the remaining 56 MiB, so the byte ceiling can bind first. These ceilings are independent of native namespace limits.
 A restart drops streams. Inspect the original guardian before any new claim.
+
+
+### Terminal observations and transport budgets
+
+An authorized unlocked `settled` or `never_started` original record remains
+inspectable after its guardian exits. Its existing `anchor`,
+`attachment_epoch` and `attach_id` fields are null; its exact session,
+generation, containment and phase remain in `record`. Inventory alone cannot
+authorize this projection: local and agent paths recheck the sealed original
+principal, host, artifact and profile. An unlocked prepared record remains
+unsettled. Reclaim keeps its idempotent terminal catalog record; preserve the
+original operation ID through a lost receipt and local intent-retirement cut.
+
+Agent management envelopes admit budgets of 1–60,000 ms. A relay is a separate
+long-lived connection. Ordinary and stop descriptors have independent send
+ends. A stop may be delivered while an earlier native reply is missing, but
+a later stop reply cannot stand in for that ordered predecessor. On a front
+receipt timeout the connection closes with unknown disposition. During START
+authorization one stop may queue under its own end; failed or expired
+authorization never forwards an unauthorized START or skips its request ID.
+Async management jobs retain admission through actual child exit or bounded
+filesystem work completion, including after a caller stops waiting.

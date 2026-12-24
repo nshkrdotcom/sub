@@ -224,6 +224,25 @@ fn main() -> io::Result<()> {
     if matches!(mode.as_str(), "group-leader" | "group-child") {
         return signal_witness(mode, marker);
     }
+    #[cfg(target_os = "linux")]
+    if mode == "orphan-leaf" { return Ok(()); }
+    #[cfg(target_os = "linux")]
+    if mode == "orphan-parent" {
+        std::process::Command::new(env::current_exe()?)
+            .args(["orphan-leaf", &format!("{marker}.leaf")]).spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if mode == "orphan-root" {
+        for index in 0..160 {
+            let mut child = std::process::Command::new(env::current_exe()?)
+                .args(["orphan-parent", &format!("{marker}.{index}")]).spawn()?;
+            if !child.wait()?.success() { return Err(io::Error::other("orphan parent failed")); }
+        }
+        std::fs::write(format!("{marker}.ready"), b"ready")?;
+        marker::wait(format!("{marker}.release").as_ref(), 0, Duration::from_secs(20))?;
+        std::process::exit(42);
+    }
     if mode == "linger" {
         // Finite independent witness: inherited output held after root exit.
         let release = format!("{marker}.release");
@@ -570,9 +589,40 @@ fn witness_exited() -> io::Result<()> {
     witness_receipt(Duration::from_secs(10))
 }
 
+// A bounded gate keeps the actual pipe unread until :nosuspend reports busy.
+// The witness then checks every accepted ID, including the next valid request.
+fn transport_busy(gate: &str) -> io::Result<()> {
+    use bytes::Bytes;
+    use sub_platform::wire::{Frame, PING, PONG};
+    let _guard = workload::watchdog(15);
+    marker::wait(std::path::Path::new(gate), 1, Duration::from_secs(10))?;
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut expected = 2;
+    loop {
+        let mut prefix = [0; 4];
+        if input.read(&mut prefix[..1])? == 0 { return Ok(()); }
+        input.read_exact(&mut prefix[1..])?;
+        let size = u32::from_be_bytes(prefix) as usize;
+        if size > 262_144 || expected > 18 { return Err(io::ErrorKind::InvalidData.into()); }
+        let mut bytes = vec![0; size];
+        input.read_exact(&mut bytes)?;
+        let request = Frame::decode(Bytes::from(bytes))?;
+        if (request.kind, request.request, request.epoch) != (PING, expected, 1) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let reply = request.respond(PONG, 1, serde_json::json!({}))?;
+        output.write_all(&(reply.len() as u32).to_be_bytes())?;
+        output.write_all(&reply)?;
+        output.flush()?;
+        expected += 1;
+    }
+}
+
 // Test-only peer: real packet framing, deliberately invalid responses. No
 // test switches or fault injection in the installed helper.
 fn transport(fault: &str) -> io::Result<()> {
+    if let Some(gate) = fault.strip_prefix("busy:") { return transport_busy(gate); }
     use bytes::Bytes;
     use sub_platform::wire::{EVENT, Frame, PONG, REPLY, SNAPSHOT_REPLY};
     let mut input = io::stdin().lock();
@@ -660,7 +710,7 @@ fn transport(fault: &str) -> io::Result<()> {
             b"{}",
             request.context(),
         )?)?,
-        "malformed" => packet(b"not SP2")?,
+        "malformed" => packet(b"not native frame")?,
         "bad_error" => packet(&Frame::encode_context(
             REPLY,
             request.request(),

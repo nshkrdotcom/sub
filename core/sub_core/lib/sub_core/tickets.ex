@@ -1,8 +1,20 @@
 defmodule SubCore.Tickets do
-  use Boundary, top_level?: true, type: :strict, deps: [SubCore], exports: []
+  use Boundary, top_level?: true, type: :strict, deps: [SubCore, SubCore.Slots], exports: []
   alias SubCore.Contract.Error
   @start_slots 1..32
   # Private engineering ceiling, not a native reservation or a deployment default.
+
+  def init_table(name), do: :ets.new(name, [:named_table, :set, :public, write_concurrency: true])
+
+  def wait(name, at, fun) do
+    target = :erlang.alias()
+    try do
+      with {:ok, ticket} <- async(name, at, fun, target),
+        do: SubCore.Slots.await(ticket, 86_400_000)
+    after
+      :erlang.unalias(target)
+    end
+  end
 
   # Bound concurrent spawn preparation before validation or supervisor calls.
   # The table belongs to this namespace generation. Supervisor requests carry

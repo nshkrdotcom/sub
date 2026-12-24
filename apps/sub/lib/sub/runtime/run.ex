@@ -230,24 +230,47 @@ defmodule Sub.Runtime.Run do
     h = s.h
     deadline = s.deadline
     owner = self()
-    pid = spawn_link(fn -> send(owner, {self(), call(h, op, deadline)}) end)
+    {pid, child_ref} = spawn_monitor(fn -> send(owner, {self(), call(h, op, deadline)}) end)
+    bounded_observe(:before, pid, op)
     monitor = s.monitor
 
-    receive do
-      {^pid, result} ->
-        result
-
-      {:EXIT, ^pid, _} ->
-        {:error, Error.new(:worker_failed, :run, :reconcile)}
-
-      {:DOWN, ^monitor, :process, _, _} when is_nil(s.error) and op == {:wait, :final} ->
-        Process.exit(pid, :kill)
-        {:error, Error.new(:cancelled, :run)}
+    try do
+      receive do
+        {^pid, result} -> result
+        {:DOWN, ^child_ref, :process, ^pid, _} ->
+          {:error, Error.new(:worker_failed, :run, :reconcile)}
+        {:DOWN, ^monitor, :process, _, _} when is_nil(s.error) and op == {:wait, :final} ->
+          {:error, Error.new(:cancelled, :run)}
+      after
+        max(0, deadline - now()) -> {:error, Error.new(:timeout, :run, :reconcile)}
+      end
     after
-      max(0, deadline - now()) ->
-        Process.exit(pid, :kill)
-        {:error, Error.new(:timeout, :run, :reconcile)}
+      termination = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      # A fresh monitor also covers the branch that consumed child_ref's DOWN.
+      # Kill is untrappable; its exact DOWN orders all preceding child replies.
+      receive do
+        {:DOWN, ^termination, :process, ^pid, _} -> :ok
+      end
+      Process.demonitor(child_ref, [:flush])
+      receive do
+        {^pid, _} -> :ok
+      after
+        0 -> :ok
+      end
+      bounded_observe(:after, pid, op)
     end
+  end
+
+  if Application.compile_env(:sub, :run_cleanup_test_hook, false) do
+    defp bounded_observe(stage, helper, operation) do
+      case :persistent_term.get({__MODULE__, :observer}, nil) do
+        nil -> :ok
+        observer -> observer.(stage, helper, operation)
+      end
+    end
+  else
+    defp bounded_observe(_, _, _), do: :ok
   end
 
   defp finish(s) do

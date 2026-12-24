@@ -56,7 +56,7 @@ A labeled transition system consists of states and labeled steps. A trace is the
 
 The pure Rust reducer can be deterministic given the complete supplied input, while the composed system is nondeterministic: the environment decides when an exit is observed, whether a write completes, whether the transport disconnects, and which of several ready events arrives first. A total reducer should define refusal or stuttering behavior for every well-typed adverse input rather than silently assume a convenient order. The OS adapter should not be represented as a magical deterministic oracle.
 
-Repository anchors: native/core/src/lib.rs and owner.rs; native/src/startup.rs next, step, apply_next, dispatch; apps/sub/lib/sub/core/client.ex step/3. The redesign moves semantic composition into the native reducer, not OS handles into the core. Lawbook L1.
+Repository anchors: native/core/src/lib.rs and owner.rs; native/platform/src/workload.rs next, step, apply_next, dispatch; core/sub_core/lib/sub_core/exchange.ex step/3. The redesign moves semantic composition into the native reducer, not OS handles into the core. Lawbook L1.
 
 ## The functional core is a policy interpreter
 
@@ -82,7 +82,7 @@ This resembles a reified effect system: the program describes effects as data be
 
 Acquisition permits and delivery tickets behave like single-use capabilities. In the mathematical model they may be represented as tokens consumed by a transition; Rust ownership can help encode some local single-use constraints, but cannot by itself prove nonduplication across persistent storage, transport and process restart. A typed completion must match the intended outstanding effect, and the driver must retain custody after physical success before performing fallible registration. These are the premises of the authorization theorem, not consequences of referential transparency.
 
-Anchors: native/src/startup.rs acquire_inner, register, finalize; native/core/src/owner.rs; apps/sub/lib/sub/core/client.ex step/3; native/check_core.py. Lawbook L1–L2. Further reading: concurrent axiomatic reasoning and inductive proofs [2, 8].
+Anchors: native/platform/src/workload.rs acquire_inner, register, finalize; native/core/src/owner.rs; core/sub_core/lib/sub_core/exchange.ex step/3; native/check_core.py. Lawbook L1–L2. Further reading: concurrent axiomatic reasoning and inductive proofs [2, 8].
 
 ## One semantics; two different representations
 
@@ -110,7 +110,7 @@ A forward simulation starts by relating initial states. For each concrete step, 
 
 Two independently tested reducers can still disagree at their composition boundary. The correct target is a common message semantics plus preservation of the client/owner relation under delay, stale completion, malformed input and abandonment. Conformance traces should compare normalized results, not raw internal state dumps.
 
-Anchors: apps/sub/lib/sub/core/{client,observation,delivery}.ex; native/src/startup.rs snapshot; native/tests/contracts/sp1.json. Lawbook L3–L4. Refinement is stronger than matching test vectors; test vectors are evidence, not universal proof.
+Anchors: core/sub_core/lib/sub_core/{exchange,observation,delivery}.ex; native/platform/src/workload.rs snapshot; native/tests/contracts/frames.json. Lawbook L3–L4. Refinement is stronger than matching test vectors; test vectors are evidence, not universal proof.
 
 ## A missing reply cannot settle an effect
 
@@ -137,7 +137,7 @@ Knowledge of past facts can persist while freshness is revoked. After disconnect
 
 This is the classic remote-call failure ambiguity [4]. Sub is not solving distributed consensus: there is one native authority per workload. The general impossibility of perfect failure knowledge in an asynchronous environment explains conservative reconciliation, not a reason to add a consensus system.
 
-Anchors: Sub.Core.Client timeout_result, accept_snapshot, stale; Sub.Core.Observation.decode; docs/maintenance.md “Mutation identity and reconciliation”; independent_test.exs recovery and stale generation cases. Lawbook L3–L4.
+Anchors: SubCore.Exchange timeout_result, accept_snapshot, stale; SubCore.Observation.decode; docs/maintenance.md “Mutation identity and reconciliation”; independent_test.exs recovery and stale generation cases. Lawbook L3–L4.
 
 ## The seal is a logical fact, not a process
 
@@ -167,7 +167,7 @@ Linearizability [5] makes a concurrent object behave as if each operation takes 
 
 The catalog commits logical facts; the reducer still defines when they authorize effects. Transactional storage removes survivor-file inventories and staging logic, not crash reasoning. A3 is a storage refinement contract; A4 is a custody witness contract. A committed seal does not prove acquisition.
 
-Anchors: native/core/src/admission.rs Phase; native/src/bootstrap.rs; native/src/startup.rs register, acquire_inner, try_settlement; docs/maintenance.md record turnover. Lawbook L2 and L8. SQLite/redb selection is intentionally outside the model.
+Anchors: native/core/src/admission.rs Phase; native/independent/src/bootstrap.rs; native/platform/src/workload.rs register, acquire_inner, try_settlement; docs/maintenance.md record turnover. Lawbook L2 and L8. SQLite/redb selection is intentionally outside the model.
 
 ## An epoch is a revocable permission
 
@@ -196,7 +196,7 @@ e8: query op -> observe completed receipt
 
 If a reducer were to reject all completions from a retired attachment indiscriminately, it would lose real progress on an already accepted operation. If it accepted all such messages, it could transfer obsolete authority. The fix is to type the source of an event: attachment-originated command versus internal completion of a previously authorized effect. This is a deeper design seam than simply increasing an integer.
 
-Anchors: native/core/src/owner.rs attach, retire; native/src/local.rs authentication; native/core/src/retention.rs retire_attachment; Sub.Core.Client connection generation and correlation. Lawbook L1, L3, L7.
+Anchors: native/core/src/owner.rs attach, retire; native/independent/src/local.rs authentication; native/core/src/retention.rs retire_attachment; SubCore.Exchange connection generation and correlation. Lawbook L1, L3, L7.
 
 ## Safety is not progress
 
@@ -220,7 +220,7 @@ An inductive invariant is a property true initially and preserved by every allow
 
 Sub’s absolute grace/force schedule and separate request deadlines express different temporal obligations. A timeout may freeze an unconfirmed final result; it does not convert a live scope into an empty one. A stop command’s reserved scheduling slot avoids ordinary-queue starvation, but it cannot make an indefinitely blocking OS call return. A proof of bounded abstract transitions is not a wall-clock guarantee unless execution-time and scheduling bounds are also justified.
 
-Anchors: native/core/src/lifecycle.rs Grace, Cleanup; native/src/startup.rs next and outbox progress; Sub.Core.Client expire/pump; modified transport_test.exs stop-before-first-reply case. Lawbook L5, L9. See Lamport [7], chapters on liveness and fairness.
+Anchors: native/core/src/lifecycle.rs Grace, Cleanup; native/platform/src/workload.rs next and outbox progress; SubCore.Exchange expire/pump; modified transport_test.exs stop-before-first-reply case. Lawbook L5, L9. See Lamport [7], chapters on liveness and fairness.
 
 ## Debt is a conserved quantity
 
@@ -247,7 +247,7 @@ The target VM-lifetime ledger retains exact local actor and worker obligations w
 
 If a catalog is corrupt or the authoritative ledger is genuinely lost, there may be no sound way to determine which obligations remain. A fail-closed admission fence is then a correct outcome, despite poor availability. Restoring the exact ledger makes more recoveries possible; forgiving unknown debt makes the model false. This is the difference between preservation of authority and preservation of a mere count.
 
-Anchors: native/core/src/admission.rs permits, Phase::charge; native/src/bootstrap/management.rs; apps/sub/lib/sub/runtime/namespace.ex and core/admission.ex. Lawbook L8. Existing native limits: 256 records, 32 resident reservations, 2 GiB reserved bytes; docs/maintenance.md.
+Anchors: native/core/src/admission.rs permits, Phase::charge; native/independent/src/bootstrap/management.rs; apps/sub/lib/sub/runtime/namespace.ex and core/admission.ex. Lawbook L8. Existing native limits: 256 records, 32 resident reservations, 2 GiB reserved bytes; docs/maintenance.md.
 
 ## The log is logical; retention is physical
 
@@ -276,7 +276,7 @@ A delivery ticket is a small transactional protocol: preparing a read may copy b
 
 For input, accepted and confirmed-written offsets similarly separate authorization from physical progress. A bounded receipt history cannot establish all-time deduplication of arbitrary reused IDs at new offsets; refusal of old offsets closes the replay hole within the documented contract. Successful kernel writes still do not prove application consumption: that guarantee belongs to an endpoint that understands the application [9].
 
-Anchors: native/core/src/{retention,input}.rs; native/src/streaming.rs; apps/sub/lib/sub/core/delivery.ex; native/tests/retention.rs flat-byte oracle. Lawbook L6–L7.
+Anchors: native/core/src/{retention,input}.rs; native/platform/src/streaming.rs; core/sub_core/lib/sub_core/delivery.ex; native/tests/retention.rs flat-byte oracle. Lawbook L6–L7.
 
 ## Factor state, not authority
 
@@ -302,7 +302,7 @@ Use a rely/guarantee-style decomposition [11]: a component may rely on another c
 
 Define a frame condition for each event: which semantic factors may change? If an ACK leaves acquisition and control untouched, its proof need not re-derive their internals. If two transitions are independent, show that executing them in either order yields equivalent projected facts; if they share a quota, a delivery right or a permit, retain both orders in the model. This is the intuition behind partial-order reduction, not permission to prune inconvenient schedules.
 
-Anchors: native/core/src/{owner,lifecycle,input,retention,admission}.rs; native/src/startup.rs Owner::finalize, probe_cleanup and acquire_inner. Lawbook L1, L5, L8. The target keeps useful factorization and moves cross-factor authority into Owner.step.
+Anchors: native/core/src/{owner,lifecycle,input,retention,admission}.rs; native/platform/src/workload.rs Owner::finalize, probe_cleanup and acquire_inner. Lawbook L1, L5, L8. The target keeps useful factorization and moves cross-factor authority into Owner.step.
 
 ## Choose the smallest model that can fail
 
@@ -325,7 +325,7 @@ For safety, a model can deliberately allow more environment behaviors than the i
 
 A useful counterexample is a sequence of legal abstract transitions reaching a forbidden state. Shrinking it makes the invariant or missing premise easier to understand. If a counterexample is impossible under the real adapter contract, add that justified contract explicitly rather than manually filtering the trace. If it is possible, repair the design. Include positive witness traces so that “no duplicate launch” cannot pass merely because launch was accidentally disabled.
 
-Anchors: native/src/startup/tests.rs acquisition evidence and attachment tests; native/src/bootstrap/tests.rs contention and interrupted turnover; native/tests/retention.rs flat-byte oracle. Lawbook L2, L4, L7–L8.
+Anchors: native/independent/src/startup/tests.rs acquisition evidence and attachment tests; native/independent/src/bootstrap/tests.rs contention and interrupted turnover; native/tests/retention.rs flat-byte oracle. Lawbook L2, L4, L7–L8.
 
 ## Use invariants before sophisticated mathematics
 
@@ -380,7 +380,7 @@ The trusted computing base comprises the definitions and assumptions on which a 
 
 Use property-based tests to generate and shrink counterexamples, with explicit reference oracles where useful. Differential tests must not assume that two matching implementations are correct; both can share the same mistake. Keep independently specified laws as the arbiter. Delete tests about obsolete storage files and generic response-pair machinery, but preserve tests witnessing semantics the replacement still promises.
 
-Anchors: native/check_core.py; apps/sub/test/core/purity_test.exs; native/tests/contracts/sp1.json; native/tests/custody/{linux,windows}.rs; native/src/bootstrap/tests.rs; apps/sub/test_fixtures/mutation_recovery.exs. Current tests were inspected, not newly executed.
+Anchors: native/check_core.py; apps/sub/test/core/purity_test.exs; native/tests/contracts/frames.json; native/tests/custody/{linux,windows}.rs; native/independent/src/bootstrap/tests.rs; integration/combined/test_fixtures/mutation_recovery.exs. Current tests were inspected, not newly executed.
 
 ## The transferable framework
 
@@ -436,4 +436,4 @@ The references below are foundational works, not a claim that any of them has ve
 
 ### Repository navigation
 
-Start with docs/foundation.md and docs/maintenance.md. Then read native/core/src/{owner,lifecycle,input,retention,admission}.rs alongside native/src/startup.rs and apps/sub/lib/sub/core/{client,observation,delivery,admission}.ex. Finish with their tests and native custody fixtures. These are existing paths in the uploaded snapshot, not the proposed final module layout.
+Start with docs/foundation.md and docs/maintenance.md. Then read native/core/src/{owner,lifecycle,input,retention,admission}.rs alongside native/platform/src/workload.rs and core/sub_core/lib/sub_core/{exchange,observation,delivery}.ex and apps/sub/lib/sub/core/admission.ex. Finish with their tests and native custody fixtures. These anchors identify the current product separation; proposed research changes are not implied implementation commitments.

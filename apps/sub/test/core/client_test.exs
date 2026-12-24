@@ -279,6 +279,7 @@ defmodule Sub.ClientTest do
       )
 
     {:io, start_token, {:request, ^token, :start, _}, _} = List.last(effects)
+    {s, []} = step(s, {:submitted, start_token})
     {s, start_token}
   end
 
@@ -299,8 +300,7 @@ defmodule Sub.ClientTest do
           %{rejected | stage: :spawn},
           %{rejected | retry: :safe},
           %{rejected | detail: Map.delete(detail, "operation")},
-          %{rejected | detail: %{detail | "operation" => hex(@handle.id)}},
-          %{rejected | detail: %{detail | "outcome" => "uncertain"}}
+          %{rejected | detail: %{detail | "operation" => hex(@handle.id)}}
         ] do
       {_, effects} = step(s, {:completed, token, {:error, bad}, :connected})
       refute :release_rejected in effects
@@ -321,15 +321,41 @@ defmodule Sub.ClientTest do
     refute :release_rejected in effects
   end
 
-  test "a successful START receipt after caller abandonment closes the session" do
+  test "native post-launch error retains the original reachable cleanup guardian" do
+    {s, token} = dispatched_start()
+    # The native registration-failure witness asserts this exact production reply.
+    fixture = Path.expand("../../../../native/tests/contracts/start_failure.json", __DIR__)
+    error = fixture |> File.read!() |> JSON.decode!() |> Map.fetch!("error") |> Error.from_wire()
+    {s, effects} = step(s, {:completed, token, {:error, error}, :connected})
+    assert s.acquisition == :acquired_or_pending
+    refute s.stopping?
+    refute :stop in effects
+    refute :release_rejected in effects
+    assert {:finish, :starter, {:error, %Error{operation_id: @op_id, retry: :reconcile}}} = List.last(effects)
+    assert s.connection.generation != nil
+  end
+
+  test "definite pre-send refusal differs from accepted transport loss" do
+    {s, token} = dispatched_start()
+    for {effect, disposition} <- [{:not_applied, :not_acquired}, {:possible, :unknown}] do
+      error = Error.new(:busy, :transport, :safe, %{effect: effect})
+      {next, effects} = step(s, {:completed, token, {:error, error}, :disconnected})
+      assert next.acquisition == disposition
+      assert (:release_rejected in effects) == (effect == :not_applied)
+      assert {:finish, :starter, {:error, %Error{operation_id: @op_id}}} = List.last(effects)
+    end
+  end
+
+  test "a successful START receipt after caller abandonment retains cleanup custody" do
     {s, start_token} = dispatched_start()
     {s, []} = step(s, {:expire, :starter, :down}, 1)
 
     {s, effects} =
       step(s, {:completed, start_token, {:ok, snapshot(1, 1), []}, :connected}, 2)
 
-    assert s.stopping?
-    assert :stop in effects
+    refute s.stopping?
+    refute :stop in effects
+    assert s.acquisition == :acquired_or_pending
     assert {:release, :starter} in effects
     refute :release_unstarted in effects
   end
@@ -496,14 +522,14 @@ defmodule Sub.ClientTest do
   end
 
   test "discard admission charges process slots alongside retained output debt" do
-    slots = Map.new(1..192, &{&1, {nil, 4096, :inactive}})
+    slots = Map.new(1..192, &{&1, %{actor: &1, bytes: 4096, phase: :inactive}})
     limit = %{bytes: 192 * 4096, max_records: 256, max_active: 64}
 
     full =
       Enum.reduce(193..256, slots, fn i, acc ->
         assert Core.direct?(acc, limit, i, 0)
         refute Core.direct?(acc, limit, i, 1)
-        Map.put(acc, i, {nil, 0, :active})
+        Map.put(acc, i, %{actor: i, bytes: 0, phase: :engaged})
       end)
 
     refute Core.direct?(full, %{limit | max_records: 257}, 257, 0)

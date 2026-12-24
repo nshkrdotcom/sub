@@ -33,6 +33,42 @@ defmodule Sub.TransportTest do
     end)
   end
 
+  test "expired and invalid proposals leave the next actual request at the original sequence" do
+    peer("valid", fn conn ->
+      for {kind, at, code} <- [{:removed, System.monotonic_time(:millisecond) + 5000, :invalid_spec},
+                               {:ping, System.monotonic_time(:millisecond) - 1, :timeout}] do
+        assert {:error, %Error{code: ^code, retry: :safe, detail: %{effect: :not_applied}}} =
+          Transport.enqueue(conn, kind, %{}, at, nil)
+      end
+      assert {:ok, %{}, [%{request: 2}], _} = ping(conn, 3000)
+    end)
+  end
+
+  @tag :tmp_dir
+  test "busy port rejects without a skipped ID and later sends exactly once", %{tmp_dir: dir} do
+    gate = Path.join(dir, "read")
+    peer("busy:" <> gate, fn original ->
+      at = System.monotonic_time(:millisecond) + 10_000
+      {conn, accepted} = Enum.reduce_while(1..16, {original, []}, fn _, {conn, accepted} ->
+        case Transport.enqueue(conn, :ping, String.duplicate("p", 245_758), at, nil) do
+          {:ok, next} -> {:cont, {next, accepted ++ [next]}}
+          {:error, %Error{code: :busy, retry: :safe, detail: %{effect: :not_applied}}} ->
+            {:halt, {conn, accepted}}
+        end
+      end)
+      assert length(accepted) in 1..15
+      File.write!(gate, "1")
+      for sent <- accepted do
+        assert {:ok, %{}, [%{request: request}], _} = response(sent, :ping, at)
+        assert request == sent.request
+      end
+      assert {:ok, next} = Transport.enqueue(conn, :ping, %{}, at, nil)
+      assert next.request == conn.request + 1
+      assert {:ok, %{}, [%{request: request}], _} = response(next, :ping, at)
+      assert request == next.request
+    end)
+  end
+
   test "one exact correlated response" do
     peer("valid", fn conn ->
       assert {:ok, %{}, [%{kind: :pong, request: 2}], _} =

@@ -34,8 +34,8 @@ defmodule Sub.Transport.Artifacts do
     case :persistent_term.get(key, nil) do
       nil ->
         with {:ok, path} <- if(selected, do: {:ok, selected}, else: executable()),
-             {:ok, timeout} <- budget(controller, deadline),
-             {:ok, id} <- probe_identity(path, timeout, controller),
+             {:ok, _} <- budget(controller, deadline),
+             {:ok, id} <- probe_identity(path, deadline, controller),
              {:ok, _} <- budget(controller, deadline) do
           :persistent_term.put(key, id)
           {:ok, id}
@@ -46,11 +46,11 @@ defmodule Sub.Transport.Artifacts do
     end
   end
 
-  defp probe_identity(path, timeout, controller) do
+  defp probe_identity(path, deadline, controller) do
     :telemetry.execute([:sub, :vm_identity, :probe], %{count: 1}, %{})
 
     with {:ok, raw} <-
-           SubCore.NativeCommand.run(path, ["vm-identity", System.pid()], timeout,
+           SubCore.NativeCommand.run(path, ["vm-identity", System.pid()], deadline,
              controller: controller,
              max_bytes: 132
            ),
@@ -101,5 +101,5 @@ defmodule Sub.Transport.Artifacts do
   end
 
   defp command(path, args, timeout \\ 5000),
-    do: SubCore.NativeCommand.run(path, args, timeout)
+    do: SubCore.NativeCommand.run(path, args, System.monotonic_time(:millisecond) + timeout)
 end

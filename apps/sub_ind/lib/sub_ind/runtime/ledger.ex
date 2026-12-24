@@ -3,87 +3,119 @@ defmodule SubInd.Runtime.Ledger do
   use GenServer
   alias SubCore.Contract.Error
   alias SubInd.Core
-  alias SubInd.Runtime.Effects
-  @independent_count {__MODULE__, :independent_count}
+  @records {__MODULE__, :records}
   def start_link(_), do: GenServer.start_link(__MODULE__, [], name: __MODULE__)
-
-  def reserve_independent(pid, config),
-    do: GenServer.call(__MODULE__, {:reserve_independent, pid, config})
+  def reserve(actor, grant), do: call({:reserve, actor, grant})
+  def register(actor, grant, owner), do: call({:register, actor, grant, owner})
+  def activate(actor, grant, owner), do: call({:activate, actor, grant, owner})
+  def activated?(actor, grant, owner), do: call({:activated?, actor, grant, owner})
+  defp call(message) do
+    GenServer.call(__MODULE__, message)
+  catch
+    :exit, _ -> {:error, Error.new(:guardian_lost, :attach, :reconcile)}
+  end
 
   @impl true
   def init(_) do
-    local_count = reservation_count(@independent_count)
-
-    {:ok,
-     %{
-       independent: %{},
-       independent_count: local_count,
-       independent_poisoned?: :atomics.get(local_count, 1) != 0
-     }}
-  end
-
-  defp reservation_count(key) do
-    case :persistent_term.get(key, nil) do
-      nil ->
-        count = :atomics.new(1, signed: false)
-        :persistent_term.put(key, count)
-        count
-
-      count ->
-        count
-    end
+    records = :persistent_term.get(@records, %{})
+    state = %{records: records, monitors: %{}}
+    state = Enum.reduce(records, state, fn {grant, row}, s ->
+      s = if row.actor && Process.alive?(row.actor), do: monitor(s, grant, :actor, row.actor),
+            else: ended(s, grant, :actor)
+      if row.owner && Process.alive?(row.owner), do: monitor(s, grant, :owner, row.owner),
+        else: ended(s, grant, :owner)
+    end)
+    {:ok, persist(state)}
   end
 
   @impl true
   def handle_call(:admission, _, s) do
-    {:reply,
-     %{
-       fenced?: s.independent_poisoned?,
-       capacity: Core.capacity(),
-       remaining:
-         if(s.independent_poisoned?, do: 0, else: Core.capacity() - map_size(s.independent)),
-       safe_action: if(s.independent_poisoned?, do: :reconcile_original_domains, else: :none),
-       outstanding: :atomics.get(s.independent_count, 1)
-     }, s}
+    {:reply, %{capacity: Core.capacity(), remaining: max(0, Core.capacity() - map_size(s.records)),
+      outstanding: map_size(s.records), fenced?: false,
+      phases: Enum.frequencies_by(Map.values(s.records), & &1.phase),
+      safe_action: :none, oldest_unresolved_ms: nil}, s}
   end
 
-  def handle_call({:reserve_independent, _, _}, _from, %{independent_poisoned?: true} = s) do
-    {:reply,
-     {:error,
-      Error.new(:namespace_unverifiable, :attach, :never, %{reason: :lost_local_client_ledger})},
-     s}
-  end
-
-  def handle_call({:reserve_independent, pid, config}, _from, s) do
-    if Core.independent?(s.independent, pid) do
-      # Charge before creating either attachment resources or a worker. The
-      # worker links to the actor, not the namespace. Monitor both before the
-      # actor can submit I/O. A lost local ledger fails closed in this VM;
-      # it does not poison direct admission or affect native custody.
-      :atomics.add(s.independent_count, 1, 1)
-      actor_ref = Process.monitor(pid)
-      worker = Effects.start_independent(pid, config)
-      refs = %{actor: actor_ref, worker: Process.monitor(worker)}
-      {:reply, {:ok, worker}, put_in(s.independent[pid], refs)}
-    else
-      {:reply, {:error, Error.new(:quota_exceeded, :attach, :safe)}, s}
+  def handle_call({:reserve, actor, grant}, {actor, _}, s)
+      when is_pid(actor) and is_reference(grant) do
+    cond do
+      match?(%{actor: ^actor, phase: :reserved}, s.records[grant]) -> {:reply, :ok, s}
+      map_size(s.records) < Core.capacity() and not Map.has_key?(s.records, grant) and
+          not Enum.any?(s.records, fn {_, r} -> r.actor == actor end) ->
+        row = %{actor: actor, owner: nil, phase: :reserved}
+        {:reply, :ok, put(s, grant, row) |> monitor(grant, :actor, actor)}
+      true -> {:reply, {:error, Error.new(:quota_exceeded, :attach, :safe)}, s}
     end
   end
+
+  def handle_call({:register, actor, grant, owner}, {actor, _}, s) when is_pid(owner) do
+    case s.records[grant] do
+      %{actor: ^actor, owner: nil, phase: :reserved} = row ->
+        if Process.alive?(actor) and Process.alive?(owner) do
+          {:reply, :ok, put(s, grant, %{row | owner: owner, phase: :dormant})
+                       |> monitor(grant, :owner, owner)}
+        else
+          invalid(s)
+        end
+      %{actor: ^actor, owner: ^owner, phase: :dormant} -> {:reply, :ok, s}
+      _ -> invalid(s)
+    end
+  end
+
+  def handle_call({:activate, actor, grant, owner}, {actor, _}, s) do
+    case s.records[grant] do
+      %{actor: ^actor, owner: ^owner, phase: phase} = row when phase in [:dormant, :active] ->
+        if Process.alive?(actor) and Process.alive?(owner),
+          do: {:reply, :ok, put(s, grant, %{row | phase: :active})}, else: invalid(s)
+      _ -> invalid(s)
+    end
+  end
+
+  def handle_call({:activated?, actor, grant, owner}, {owner, _}, s) do
+    valid = match?(%{actor: ^actor, owner: ^owner, phase: :active}, s.records[grant]) and
+      Process.alive?(actor)
+    {:reply, valid, s}
+  end
+  def handle_call(_, _, s), do: invalid(s)
 
   @impl true
-  def handle_info({:DOWN, ref, :process, _pid, _}, s) do
-    # Local credit returns only after both actor and its port-owning worker
-    # have exited. It cannot alter the separate direct or native ledgers.
-    case Core.down(s.independent, ref) do
-      {:release, slots} ->
-        :atomics.sub(s.independent_count, 1, 1)
-        {:noreply, %{s | independent: slots}}
-
-      {:keep, slots} ->
-        {:noreply, %{s | independent: slots}}
-
-      :unrelated ->
-        {:noreply, s}
+  def handle_info({:DOWN, ref, :process, pid, _}, s) do
+    case Map.pop(s.monitors, ref) do
+      {{grant, kind, ^pid}, monitors} -> {:noreply, ended(%{s | monitors: monitors}, grant, kind)}
+      _ -> {:noreply, s}
     end
   end
+  def handle_info(_, s), do: {:noreply, s}
+  defp ended(s, grant, kind) do
+    case s.records[grant] do
+      nil -> s
+      row ->
+        row = Map.put(row, kind, nil)
+        if is_nil(row.actor) and is_nil(row.owner),
+          do: persist(%{s | records: Map.delete(s.records, grant)}), else: put(s, grant, row)
+    end
+  end
+  defp monitor(s, grant, kind, pid),
+    do: %{s | monitors: Map.put(s.monitors, Process.monitor(pid), {grant, kind, pid})}
+  defp put(s, grant, row), do: persist(%{s | records: Map.put(s.records, grant, row)})
+  if Application.compile_env(:sub_ind, :ledger_cut_test_hook, false) do
+    defp persisted(records) do
+      case :persistent_term.get({__MODULE__, :cut}, nil) do
+        nil -> :ok
+        observer -> observer.(records)
+      end
+    end
+  else
+    defp persisted(_), do: :ok
+  end
+
+  defp persist(s) do
+    if :persistent_term.get(@records, %{}) != s.records do
+      :persistent_term.put(@records, s.records)
+      persisted(s.records)
+    end
+    s
+  end
+  defp invalid(s), do: {:reply, {:error, Error.new(:invalid_spec, :attach, :never,
+                                               %{reason: :invalid_activation})}, s}
 end

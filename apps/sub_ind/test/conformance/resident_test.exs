@@ -80,6 +80,12 @@ defmodule SubInd.ResidentTest do
           "SUB_CURRENT namespace=#{Base.encode16(id, case: :lower)} artifact=#{anchor.artifact} version=#{Application.spec(:sub_ind, :vsn)}"
         )
 
+    client = SubInd.TestFixture.client()
+    assert {:ok, %{"generation" => generation}} = Independent.capabilities(client, id)
+    assert byte_size(generation) == 32
+    assert generation == Base.encode16(anchor.handle.incarnation, case: :lower)
+    assert {:ok, %{"generation" => ^generation}} = Independent.admission(client, id)
+
     assert {:ok, ^anchor} = Independent.prepare(SubInd.TestFixture.client(), anchor, raw)
     assert {:ok, h} = SubInd.TestFixture.connect(anchor)
     assert {:ok, _} = Independent.start(h, raw)
@@ -98,6 +104,11 @@ defmodule SubInd.ResidentTest do
 
     assert {:ok, ^receipt} =
              Independent.reclaim(SubInd.TestFixture.client(), id, sid, h.incarnation, operation)
+
+    assert {:ok, %{"record" => %{"phase" => "settled", "locked" => false},
+                   "anchor" => nil, "attachment_epoch" => nil, "attach_id" => nil,
+                   "generation" => ^generation}} = Independent.inspect(client, id, sid)
+
 
     assert {:error, %{code: :capacity_conflict}} =
              Independent.reclaim(

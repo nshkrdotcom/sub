@@ -1,4 +1,4 @@
-# Native registered startup, using the current production SP2 codec and OTP
+# Native registered startup, using the current production native frame codec and OTP
 # overlapped executable ports. No Mix dependencies or test-only helper mode.
 root = Path.expand("../..", __DIR__)
 
@@ -51,6 +51,7 @@ defmodule NativeStartupTest do
       invalid_attach(helper, owner, identity)
       cancelled_before(helper, fixture, dir, owner, identity)
       invalid_start(helper, fixture, dir, owner, identity)
+      refused_profile(helper, fixture, dir, owner, identity)
       failed_launch(helper, fixture, dir, owner, identity)
       duplicate_start(helper, fixture, dir, owner, identity)
       queued_cancel(helper, fixture, dir, owner, identity)
@@ -66,6 +67,7 @@ defmodule NativeStartupTest do
       total_deadline(helper, fixture, dir, owner, identity)
       idle_activity(helper, fixture, dir, owner, identity)
       staged_cancel(helper, fixture, dir, owner, identity)
+      adopted_children(helper, fixture, dir, owner, identity)
     after
       File.rm_rf!(dir)
     end
@@ -161,6 +163,27 @@ defmodule NativeStartupTest do
     end)
 
     IO.puts("STARTUP raw digest and required capabilities checked before acquisition")
+  end
+
+  defp refused_profile(helper, fixture, dir, owner, identity) do
+    for fields <- [%{detach_policy: "retain"}, %{lease_ms: 1000}] do
+      marker = Path.join(dir, "refused-#{map_size(fields)}-#{System.unique_integer([:positive])}")
+
+      attached(helper, owner, identity, fn p ->
+        data = start(Map.merge(spec(fixture, dir, marker), fields))
+        send_frame(p, :start, 2, 1, data)
+        error(p, 2, "unsupported_capability")
+        send_frame(p, :start, 3, 1, data)
+        error(p, 3, "unsupported_capability")
+        send_frame(p, :start, 4, 1, start(spec(fixture, dir, marker), @other_op))
+        error(p, 4, "session_exists")
+        send_frame(p, :cancel, 5, 1, @cancel)
+        ok(p, 5)
+        false = File.exists?(marker)
+      end)
+    end
+
+    IO.puts("STARTUP unsupported Direct fields reply once and seal without acquisition")
   end
 
   defp failed_launch(helper, fixture, dir, owner, identity) do
@@ -667,6 +690,46 @@ defmodule NativeStartupTest do
     IO.puts("LIFECYCLE native output extends idle deadline; snapshots do not")
   end
 
+  defp adopted_children(helper, fixture, dir, owner, identity) do
+    if not @windows do
+      %{"containment_available" => scopes} = JSON.decode!(line(helper, ["probe"]))
+      if "group" in scopes do
+        marker = Path.join(dir, "orphan-burst")
+        profile = %{spec(fixture, dir, marker, "orphan-root") | containment: "group"}
+        attached(helper, owner, identity, fn port ->
+          send_frame(port, :start, 2, 1, start(profile))
+          %{"pid" => root} = ok(port, 2)
+          Sub.TestMarker.expect!(fixture, marker <> ".ready", "ready")
+          deadline = System.monotonic_time(:millisecond) + 5000
+          adopted_absent(marker, 160, deadline)
+          # Root status remains owned by Child, and ordinary progress continues.
+          send_frame(port, :snapshot, 3, 1, %{})
+          %{kind: :snapshot_reply, request: 3, payload: %{"pid" => ^root, "root_exit" => nil}} = frame(port)
+          File.write!(marker <> ".release", "1")
+          %{"root_exit" => ["code", 42], "cleanup" => ["confirmed", "group"]} =
+            wait_snapshot(port, 4, deadline)
+        end)
+        IO.puts("LIFECYCLE adopted orphan burst reaped while original root is live")
+      end
+    end
+  end
+
+  defp adopted_absent(marker, count, deadline) do
+    gone? = Enum.all?(0..(count - 1), fn index ->
+      case File.read(marker <> ".#{index}.leaf") do
+        {:ok, text} ->
+          [pid | _] = String.split(text)
+          not File.exists?("/proc/" <> pid)
+        _ -> false
+      end
+    end)
+    unless gone? do
+      true = System.monotonic_time(:millisecond) < deadline
+      receive do after 10 -> :ok end
+      adopted_absent(marker, count, deadline)
+    end
+  end
+
   defp staged_cancel(helper, fixture, dir, owner, identity) do
     marker = Path.join(dir, "stages")
     plan = [["interrupt", 100], ["terminate", 2000], ["kill", 0]]
@@ -776,7 +839,7 @@ defmodule NativeStartupTest do
     snapshot
   end
 
-  # SP2 permits one unacknowledged event. A change can precede the reply
+  # native frame permits one unacknowledged event. A change can precede the reply
   # we're reading, so retain its sequence and acknowledge before retrying.
   defp acknowledge_change(p, req, deadline) do
     seq =

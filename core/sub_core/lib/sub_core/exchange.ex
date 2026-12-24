@@ -18,6 +18,8 @@ defmodule SubCore.Exchange do
       lifetime: config.lifetime,
       anchor: config[:anchor],
       start_state: :disabled,
+      acquisition: :not_acquired,
+      start_operation: nil,
       spec: config[:spec],
       owner_death: config[:owner_death] || :detach,
       owner: nil,
@@ -51,6 +53,8 @@ defmodule SubCore.Exchange do
     {s, pending} = pump(s, facts)
     {s, effects ++ pending}
   end
+
+  defp reduce(s, {:submitted, token}, _), do: {submitted(s, token), []}
 
   defp reduce(s, {:command, id, caller, op, deadline}, f) do
     cond do
@@ -597,7 +601,7 @@ defmodule SubCore.Exchange do
     payload = %{op_id: hex(s.active.op_id), spec: spec.native, spec_digest: f.spec_digest}
 
     request(
-      put_in(s.expected.operation, hex(s.active.op_id)),
+      %{put_in(s.expected.operation, hex(s.active.op_id)) | start_operation: s.active.op_id},
       :start,
       payload,
       :started,
@@ -611,7 +615,7 @@ defmodule SubCore.Exchange do
       {:ok, %{snapshot: %{phase: phase, pid: pid}} = s, effects}
       when is_integer(pid) and phase in [:running, :finalizing, :finalized] and
              :erlang.map_get("startup_failure", v) == nil ->
-        prepend(finish(%{s | spec: nil}, {:ok, s.handle}, f), effects)
+        prepend(finish(%{s | spec: nil, acquisition: :acquired_or_pending}, {:ok, s.handle}, f), effects)
 
       _ ->
         {s, effects} = disconnect(s)
@@ -620,37 +624,37 @@ defmodule SubCore.Exchange do
   end
 
   defp continue(s, :started, {:error, %Error{code: code} = e}, f) do
-    verified? =
+    # Classify custody before constructing the public error. A live failed
+    # launch still owns cleanup; transport ambiguity never becomes rejection.
+    disposition =
       case e do
-        %Error{
-          stage: :start,
-          retry: :never,
-          detail: %{"operation" => op, "outcome" => outcome, "reason" => reason}
-        } ->
-          op == hex(s.active.op_id) and
+        %Error{detail: %{effect: :not_applied}} -> :not_acquired
+        %Error{stage: :start, retry: :never,
+               detail: %{"operation" => op, "outcome" => outcome, "reason" => reason}} ->
+          cond do
+            op != hex(s.start_operation) -> :unknown
             {code, reason, outcome} in [
               {:unsupported_capability, "startup_profile", "refused"},
               {:spawn_failed, "no_root_acquired", "refused"},
               {:spawn_failed, "no_root_acquired", "no_execution"}
-            ]
-
-        _ ->
-          false
+            ] -> :not_acquired
+            outcome in ["acquired", "uncertain"] and not is_nil(s.connection) ->
+              :acquired_or_pending
+            true -> :unknown
+          end
+        _ -> :unknown
       end
 
-    effects = if verified?, do: [:release_rejected], else: []
-
-    prepend(
-      finish(
-        %{s | spec: nil},
-        if(verified?,
-          do: {:error, %{e | session_id: s.handle.id, operation_id: s.active.op_id}},
-          else: start_unknown(s)
-        ),
-        f
-      ),
-      effects
-    )
+    s = %{s | spec: nil, acquisition: disposition}
+    effects = if disposition == :not_acquired, do: [:release_rejected], else: []
+    result =
+      case disposition do
+        :not_acquired -> {:error, %{e | session_id: s.handle.id, operation_id: s.start_operation}}
+        :acquired_or_pending ->
+          {:error, %{e | session_id: s.handle.id, operation_id: s.start_operation, retry: :reconcile}}
+        :unknown -> start_unknown(s)
+      end
+    prepend(finish(s, result, f), effects)
   end
 
   defp continue(s, {:status, purpose}, {:ok, v, _}, f) do
@@ -917,17 +921,12 @@ defmodule SubCore.Exchange do
   defp finish_call(s, result, f, stop?) do
     call = s.active
 
-    # A native launch rejection with cleanup evidence belongs to an existing
-    # guardian. Keep its connection until it publishes the immutable result.
-    # Pre-START or ambiguous transport failures cannot be treated as that result.
-    retain_launch_failure? =
-      call.sent_start? and s.connection != nil and
-        match?({:error, %Error{stage: :spawn, detail: %{"cleanup" => _}}}, result)
+    retain_custody? = s.acquisition == :acquired_or_pending and s.connection != nil
 
     stop? =
       stop? or (match?({:independent_connect, _}, call.op) and call.sent? and expired?(s, f)) or
-        (call.op == :start and
-           (expired?(s, f) or (match?({:error, _}, result) and not retain_launch_failure?)))
+        (call.op == :start and not retain_custody? and
+           (expired?(s, f) or match?({:error, _}, result)))
 
     finish_call(s, result, f, stop?, if(expired?(s, f), do: timeout_result(s)))
   end
@@ -961,7 +960,8 @@ defmodule SubCore.Exchange do
     do: {:error, bind_start(s, Error.new(:outcome_unknown, :start, :reconcile))}
 
   defp start_unknown(s),
-    do: {:error, %{Error.new(:outcome_unknown, :start, :reconcile) | session_id: s.handle.id}}
+    do: {:error, %{Error.new(:outcome_unknown, :start, :reconcile) |
+                    session_id: s.handle.id, operation_id: s.start_operation || s.active.op_id}}
 
   defp connection_error(%{lifetime: :independent}),
     do: error(:unreachable, :transport, :reconcile)

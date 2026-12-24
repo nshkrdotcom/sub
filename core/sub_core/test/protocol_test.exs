@@ -4,8 +4,8 @@ defmodule SubCore.ProtocolTest do
   alias SubCore.Wire.Frame
   alias SubCore.Wire.Codec
 
-  test "SP2 vectors agree across native and BEAM decoders" do
-    path = Path.expand("../../../native/tests/contracts/sp2.json", __DIR__)
+  test "native frame vectors agree across native and BEAM decoders" do
+    path = Path.expand("../../../native/tests/contracts/frames.json", __DIR__)
     cases = JSON.decode!(File.read!(path))
     assert %{"schema" => 1, "generation" => 1, "record" => 1, "header_bytes" => 72} = cases
 

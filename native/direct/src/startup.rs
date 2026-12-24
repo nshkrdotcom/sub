@@ -139,13 +139,19 @@ async fn serve(owner: &mut Workload, vm: &VmWatch, vm_digest: &str) -> io::Resul
             Step::Progress => {}
             Step::Closed | Step::Expired => return Ok(()),
             Step::Command(f) => {
-                if let Some(start) = dispatch(owner, &mut attachment, &f)?
-                    && start.spec.detach_policy.is_none()
-                    && start.spec.lease_ms.is_none()
-                    && owner.register(start)
-                    && !acquire_direct(owner, vm, &mut attachment, &f).await?
-                {
-                    return Ok(());
+                if let Some(start) = dispatch(owner, &mut attachment, &f)? {
+                    if owner.register(start) {
+                        if !acquire_direct(owner, vm, &mut attachment, &f).await? {
+                            return Ok(());
+                        }
+                    } else {
+                        // A valid START always has exactly one bounded reply.
+                        // Registration refusal cannot silently consume its ID.
+                        attachment.tx.push(
+                            f.reply_error("session_exists", "start", "registration_refused")?,
+                            None,
+                        )?;
+                    }
                 }
             }
         }

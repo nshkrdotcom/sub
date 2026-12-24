@@ -35,7 +35,8 @@ defmodule SubCore.Channel do
       lane == :unsupported ->
         {:error, :unsupported}
 
-      Map.has_key?(pending, lane) ->
+      (lane == :disconnect and map_size(pending) != 0) or
+          Map.has_key?(pending, :disconnect) or Map.has_key?(pending, lane) ->
         {:error, :busy}
 
       true ->
@@ -112,8 +113,11 @@ defmodule SubCore.Channel do
   defp lane({:ack_monitor, _, _}), do: :event
   defp lane({:demonitor, _}), do: :subscription
 
+  defp lane(:disconnect_independent), do: :disconnect
+  defp lane(op) when op in [:interrupt, :cancel, :kill], do: :control
+
   defp lane(op)
-       when op in [:monitor, :status, :reconcile_start, :cancel, :kill, :close_stdin, :forget],
+       when op in [:monitor, :status, :reconcile_start, :close_stdin, :forget],
        do: op
 
   defp lane(_), do: :unsupported

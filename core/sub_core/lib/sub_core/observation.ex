@@ -29,7 +29,6 @@ defmodule SubCore.Observation do
       case status.cleanup do
         {:confirmed, _} when phase == :exited and scope != :unknown -> :confirmed
         nil -> :not_requested
-        {:pending, _} -> :pending
         _ -> :unresolved
       end
 

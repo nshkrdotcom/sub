@@ -105,8 +105,16 @@ impl Agent {
         verified(&PathBuf::from(&p.executable), &p.executable_sha256)?;
         Ok(p)
     }
-    pub(crate) fn control(
-        &self,
+    async fn profile_async(self: &Arc<Self>, access: &Access, value: &Value) -> io::Result<Profile> {
+        let this = self.clone();
+        let access = access.clone();
+        let value = value.clone();
+        tokio::task::spawn_blocking(move || this.profile(&access, &value))
+            .await.map_err(io::Error::other)?
+    }
+
+    pub(crate) async fn control(
+        self: &Arc<Self>,
         access: &Access,
         method: &str,
         b: &Value,
@@ -143,30 +151,21 @@ impl Agent {
             return Err(denied());
         }
         let guardian = &installation.guardian;
-        let run = |cmd: &str, args: &[&str]| -> io::Result<Value> {
-            // The installation directory must be operator-controlled. Verification
-            // and OS process creation resolve this path separately.
-            verified(&guardian.path, &guardian.sha256)?;
+        let run = async |cmd: &str, args: &[&str]| -> io::Result<Value> {
+            let path = guardian.path.clone();
+            let digest = guardian.sha256.clone();
+            // Only bounded filesystem verification runs on blocking workers.
+            // The async job retains admission until the spawned child is reaped.
+            tokio::task::spawn_blocking(move || verified(&path, &digest))
+                .await.map_err(io::Error::other)??;
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            // The blocking job owns the permit until its CLI has actually exited.
-            // Expiry is ambiguous for a command which may have prepared an owner.
-            let v: Value = tokio::runtime::Handle::current()
-                .block_on(async {
-                    let mut child = Command::new(&guardian.path)
-                        .arg(cmd)
-                        .arg(&installation.dir)
-                        .arg(ns)
-                        .args(args)
-                        .stdin(Stdio::null())
-                        .stderr(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .kill_on_drop(true)
-                        .spawn()?;
-                    command_result(&mut child, deadline).await
-                })
-                .map_err(io::Error::other)?;
+            let mut child = Command::new(&guardian.path)
+                .arg(cmd).arg(&installation.dir).arg(ns).args(args)
+                .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
+                .kill_on_drop(true).spawn()?;
+            let v = command_result(&mut child, deadline).await?;
             if matches!(cmd, "independent-manage" | "independent-generation")
                 || v["namespace"].is_string()
             {
@@ -174,15 +173,15 @@ impl Agent {
             }
             Ok(v)
         };
-        let manage = |args: &[&str]| -> io::Result<Value> {
-            let mut report = run("independent-manage", args)?;
+        let manage = async |args: &[&str]| -> io::Result<Value> {
+            let mut report = run("independent-manage", args).await?;
             if !report["body"]["ok"].is_object() {
                 return Err(invalid());
             }
             Ok(report["body"]["ok"].take())
         };
-        let generation = || -> io::Result<Value> {
-            let v = run("independent-generation", &[])?;
+        let generation = async || -> io::Result<Value> {
+            let v = run("independent-generation", &[]).await?;
             if !fixed_hex(text(&v["incarnation"])?, 16) {
                 return Err(invalid());
             }
@@ -191,13 +190,13 @@ impl Agent {
         let mut attach = None;
         let mut result = match method {
             "capabilities" => {
-                let inventory = manage(&["admission"])?;
+                let inventory = manage(&["admission"]).await?;
                 json!({"generation":inventory["generation"],"agent_instance_id":self.id,"sp_major":2,"containment_available":startup::capabilities()["containment_available"],"recoverable":true,"max_frame_bytes":262144,"native_artifacts":[guardian.sha256],"limits":{"resident":32,"records":256,"retained_bytes":2147483648u64,"relay_slots":64}})
             }
             "plan" => {
                 id(&b["session_id"])?;
                 id(&b["operation_id"])?;
-                let p = self.profile(access, b)?;
+                let p = self.profile_async(access, b).await?;
                 let o = &b["spawn_options"];
                 keys(
                     o,
@@ -216,7 +215,7 @@ impl Agent {
                 if raw.len() > 245504 {
                     return Err(invalid());
                 }
-                let a = json!({"v":2,"host_id":b["host_id"],"namespace_id":ns,"generation":generation()?,"session_id":id(&b["session_id"])?,"operation_id":id(&b["operation_id"])?,"intent_sha256":hash(&raw),"artifact_sha256":guardian.sha256,"profile_id":b["profile_id"],"profile_sha256":b["profile_sha256"],"retained_bytes":limits["bytes"],"claim_ms":claim});
+                let a = json!({"v":2,"host_id":b["host_id"],"namespace_id":ns,"generation":generation().await?,"session_id":id(&b["session_id"])?,"operation_id":id(&b["operation_id"])?,"intent_sha256":hash(&raw),"artifact_sha256":guardian.sha256,"profile_id":b["profile_id"],"profile_sha256":b["profile_sha256"],"retained_bytes":limits["bytes"],"claim_ms":claim});
                 json!({"anchor":a,"raw_start_b64":STANDARD.encode(raw),"profile_id":b["profile_id"],"profile_sha256":b["profile_sha256"]})
             }
             "prepare" => {
@@ -225,7 +224,7 @@ impl Agent {
                     a,
                     "v host_id namespace_id generation session_id operation_id intent_sha256 artifact_sha256 profile_id profile_sha256 retained_bytes claim_ms",
                 )?;
-                let profile = self.profile(access, a)?;
+                let profile = self.profile_async(access, a).await?;
                 let encoded = text(&b["raw_start_b64"])?;
                 let raw = STANDARD.decode(encoded).map_err(io::Error::other)?;
                 if raw.len() > 245504
@@ -266,7 +265,7 @@ impl Agent {
                         &access.principal,
                         &lease,
                     ],
-                )?;
+                ).await?;
                 if report["kind"] == "prepare_refusal"
                     && report["schema"] == 1
                     && report["effect"] == "not_reserved_by_attempt"
@@ -293,14 +292,14 @@ impl Agent {
                 }
                 json!({"anchor":a,"phase":"prepared"})
             }
-            "list" | "admission" => manage(&[method])?,
+            "list" | "admission" => manage(&[method]).await?,
             "inspect" | "attach" => {
                 let sid = id(if method == "inspect" {
                     &b["session_id"]
                 } else {
                     &b["anchor"]["session_id"]
                 })?;
-                let report = manage(&["inspect", sid])?;
+                let report = manage(&["inspect", sid]).await?;
                 if method == "inspect" && report["count"] == 0 && report["rows"] == json!([]) {
                     return Ok((
                         json!({"host_id":self.host.host_id,"namespace_id":ns,"generation":report["generation"],"session_id":sid,"record":null,"anchor":null,"attach_id":null,"attachment_epoch":null}),
@@ -308,26 +307,49 @@ impl Agent {
                     ));
                 }
                 let row = &report["rows"][0];
-                let (endpoint, auth, facts) = bootstrap::resolve(
-                    &installation.dir,
-                    &guardian.sha256,
-                    ns,
-                    sid,
-                    &access.principal,
-                )?;
+                let dir = installation.dir.clone();
+                let digest = guardian.sha256.clone();
+                let namespace = ns.to_owned();
+                let session = sid.to_owned();
+                let principal = access.principal.clone();
+                if method == "inspect" {
+                    let (dir, digest, namespace, session, principal) =
+                        (dir.clone(), digest.clone(), namespace.clone(), session.clone(), principal.clone());
+                    let terminal = tokio::task::spawn_blocking(move ||
+                        bootstrap::inspect_terminal(&dir, &digest, &namespace, &session, &principal)
+                    ).await.map_err(io::Error::other)??;
+                    if let Some(proof) = terminal {
+                        let a = anchor(&proof["anchor"]);
+                        if proof["record"] != *row || a["host_id"] != self.host.host_id
+                            || !access.profiles.iter().any(|p| a["profile_id"] == *p)
+                            || !self.host.profiles.get(text(&a["profile_id"])?)
+                                .is_some_and(|p| a["profile_sha256"] == p.sha256) {
+                            return Err(denied());
+                        }
+                        return Ok((json!({"host_id":self.host.host_id,"namespace_id":ns,
+                            "generation":report["generation"],"session_id":sid,"record":row,
+                            "anchor":null,"attachment_epoch":null,"attach_id":null}), None));
+                    }
+                }
+                let (endpoint, auth, facts) = tokio::task::spawn_blocking(move ||
+                    bootstrap::resolve(&dir, &digest, &namespace, &session, &principal)
+                ).await.map_err(io::Error::other)??;
                 let a = anchor(&facts);
                 if a["host_id"] != self.host.host_id
                     || row["locked"] != true
                     || row["session"] != sid
                     || row["incarnation"] != a["generation"]
                     || row["bytes"] != a["retained_bytes"]
+                    || !access.profiles.iter().any(|p| a["profile_id"] == *p)
+                    || !self.host.profiles.get(text(&a["profile_id"])?)
+                        .is_some_and(|p| a["profile_sha256"] == p.sha256)
                 {
                     return Err(denied());
                 }
                 if method == "inspect" {
-                    let (_, _, proof) = tokio::runtime::Handle::current().block_on(
-                        timeout_at(deadline, handshake(&endpoint, &auth, "inspect", None, None)),
-                    )??;
+                    let (_, _, proof) = timeout_at(
+                        deadline, handshake(&endpoint, &auth, "inspect", None, None)
+                    ).await??;
                     json!({"generation":report["generation"],"session_id":sid,"anchor":a,"record":row,"attachment_epoch":proof["attachment_epoch"],"attach_id":proof["attach_id"]})
                 } else {
                     id(&b["attach_id"])?;
@@ -349,7 +371,7 @@ impl Agent {
                                 && b["expected_epoch"].is_null()
                                 && can("launch") =>
                         {
-                            self.profile(access, &a)?;
+                            self.profile_async(access, &a).await?;
                         }
                         "takeover"
                             if can("takeover")
@@ -378,7 +400,7 @@ impl Agent {
                     installation.audit_dir.to_str().ok_or_else(invalid)?,
                     op,
                     reason,
-                ])?;
+                ]).await?;
                 if v["operation_id"] != op
                     || v["session_id"] != sid
                     || v["generation"] != b["generation"]
@@ -389,7 +411,7 @@ impl Agent {
                 v
             }
             "resume_maintenance" => {
-                let v = manage(&["resume", text(&b["generation"])?])?;
+                let v = manage(&["resume", text(&b["generation"])?]).await?;
                 json!({"generation":v["generation"],"disposition":"resumed"})
             }
             "retire_namespace" => {
@@ -401,7 +423,7 @@ impl Agent {
                         installation.audit_dir.to_str().ok_or_else(invalid)?,
                         op,
                     ],
-                )?;
+                ).await?;
                 if v["operation_id"] != op || v["retired"] != b["generation"] {
                     return Err(invalid());
                 }
@@ -470,4 +492,38 @@ fn expired_command_is_reaped() -> io::Result<()> {
             assert!(child.try_wait()?.is_some());
             Ok(())
         })
+}
+
+#[test]
+fn detached_control_job_keeps_admission_until_its_child_is_reaped() -> io::Result<()> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let capacity = Arc::new(Semaphore::new(1));
+        for _ in 0..16 {
+        let permit = capacity.clone().try_acquire_owned().map_err(io::Error::other)?;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (settled, finished) = tokio::sync::oneshot::channel();
+        let job = tokio::spawn(async move {
+            let _permit = permit;
+            let mut child = Command::new(std::env::current_exe()?)
+                .args(["--exact", "control::expired_command_is_reaped"])
+                .env("SUB_TEST_WAIT_ON_INPUT", "1")
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+            let _input = child.stdin.take();
+            let _ = started.send(());
+            let result = command_result(&mut child, Instant::now() + Duration::from_millis(100)).await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(child.try_wait()?.is_some());
+            let _ = settled.send(());
+            Ok::<_, io::Error>(())
+        });
+        timeout(IO, ready).await?.map_err(io::Error::other)?;
+        // Same ownership cut as serve's dropped timed-out JoinHandle.
+        drop(job);
+        assert_eq!(capacity.available_permits(), 0);
+        timeout(IO, finished).await?.map_err(io::Error::other)?;
+        tokio::task::yield_now().await;
+        assert_eq!(capacity.available_permits(), 1);
+        }
+        Ok(())
+    })
 }

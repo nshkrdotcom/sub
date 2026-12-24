@@ -52,7 +52,7 @@ flowchart LR
 
 The two execution profiles are different compositions of the same owner semantics. Direct adds the original VM as a lifetime dependency and keeps admission local to that VM. Independent adds persistent native admission and an authenticated replaceable attachment. This is not replication: there is one authority over the workload, not two parties attempting to converge on a jointly written process state.
 
-**Repository anchor.** `native/core/src/{owner,lifecycle,input,retention,admission}.rs`, `native/src/startup.rs`, `apps/sub/lib/sub/core/client.ex`, `docs/foundation.md`, `docs/maintenance.md`. The current owner policy is already pure in important respects; the proposal moves the composition of its decisions into one transition authority.
+**Repository anchor.** `native/core/src/{owner,lifecycle,input,retention,admission}.rs`, `native/platform/src/workload.rs`, `core/sub_core/lib/sub_core/exchange.ex`, `docs/foundation.md`, `docs/maintenance.md`. The current owner policy is already pure in important respects; the proposal moves the composition of its decisions into one transition authority.
 
 ## 2. From functions to labelled transition systems
 
@@ -107,7 +107,7 @@ For example, `launch_entries <= 1` is a desired theorem. It may not be inductive
 
 A trace-level property can often become a state invariant using *ghost state*: a mathematical counter or history that records prior actions but is absent from production memory. Auxiliary variables used in this way must not constrain the real system to convenient executions [2, 3]. An infinite proof history does not imply an infinite runtime log.
 
-**Current seam.** `Sub.Core.Client.step/3` already reduces inputs and pumps pending effects. The native `OwnerPolicy` and independent core modules contain rules, but `native/src/startup.rs::Owner`, `next`, `apply_next`, and `dispatch` currently compose them with shell state. The goal is to make the semantic transition system complete, not to prove a small helper while omitting the effects it authorizes.
+**Current seam.** `SubCore.Exchange.step/3` already reduces inputs and pumps pending effects. The native `OwnerPolicy` and independent core modules contain rules, but `native/platform/src/workload.rs::Owner`, `next`, `apply_next`, and `dispatch` currently compose them with shell state. The goal is to make the semantic transition system complete, not to prove a small helper while omitting the effects it authorizes.
 
 ## 3. Effects as an algebra of authorized requests
 
@@ -163,7 +163,7 @@ The proof-level resource need not be exposed as an elaborate runtime trait. Rust
 
 **Design corollary.** A permit identity must be allocated at the decision boundary, or injected as a unique fact and recorded there. No driver may synthesize a fresh permit on retry. On the completion path a correlation check is required before policy mutation, not after it.
 
-**Existing anchor.** `Owner::register`, `acquire_with`, `acquire_inner`, `finalize` in `native/src/startup.rs`; `OwnerPolicy::enter_launch`, `complete_launch` and `freeze` in `native/core/src/owner.rs`. The important acquisition regression in `native/src/startup/tests.rs` is `acquisition_evidence_failure_after_acquisition_settles_real_root`.
+**Existing anchor.** `Owner::register`, `acquire_with`, `acquire_inner`, `finalize` in `native/platform/src/workload.rs`; `OwnerPolicy::enter_launch`, `complete_launch` and `freeze` in `native/core/src/owner.rs`. The important acquisition regression in `native/independent/src/startup/tests.rs` is `acquisition_evidence_failure_after_acquisition_settles_real_root`.
 
 ## 4. Acquisition: at-most-once entry, not exactly-once execution
 
@@ -233,7 +233,7 @@ Recovery is a relation $Recover(d,w)$ returning allowed logical states from pers
 
 Crash Hoare logic [6] is an instructive conceptual framework: a specification has both a normal postcondition and a crash postcondition, together with a recovery procedure. For Sub, the crash postcondition must explicitly retain debt where physical acquisition cannot be excluded. This is why a transactional catalog is useful but not sufficient.
 
-**Code anchors.** `native/core/src/admission.rs::Phase`, `native/src/bootstrap.rs::Reservation::seal`, `Owner::acquire_inner`; `native/src/bootstrap/tests.rs`, `native/src/startup/tests.rs`, Independent recovery conformance. A catalog redesign can delete inventory-publication machinery while preserving this law verbatim.
+**Code anchors.** `native/core/src/admission.rs::Phase`, `native/independent/src/bootstrap.rs::Reservation::seal`, `Owner::acquire_inner`; `native/independent/src/bootstrap/tests.rs`, `native/independent/src/startup/tests.rs`, Independent recovery conformance. A catalog redesign can delete inventory-publication machinery while preserving this law verbatim.
 
 ## 5. Epistemic semantics: what does the Elixir side actually know?
 
@@ -279,7 +279,7 @@ With perfect recall, knowledge of a fixed *historical* proposition can only stre
 
 **Proof pattern.** Define a relation $R(C,h)$ stating that each retained owner-derived fact has a valid witness in the history and every pending caller/transport token is coherent. Show that caller events do not invent owner facts, accepted messages supply witnesses, rejected messages supply none, and timeout/disconnect update knowledge without converting possible submission into definite refusal. Derive public-result soundness from $R$.
 
-**Repository anchor.** `apps/sub/lib/sub/core/{client,observation,delivery}.ex`, `Sub.Core.Client.step/3`, `accept_snapshot`, `timeout_result`; `native/src/startup.rs` snapshot construction; `native/tests/contracts/sp1.json`. The test for an older event releasing its window without replacing a newer reply is a concrete witness of the distinction.
+**Repository anchor.** `core/sub_core/lib/sub_core/{exchange,observation,delivery}.ex`, `SubCore.Exchange.step/3`, `accept_snapshot`, `timeout_result`; `native/platform/src/workload.rs` snapshot construction; `native/tests/contracts/frames.json`. The test for an older event releasing its window without replacing a newer reply is a concrete witness of the distinction.
 
 ## 6. Revocable authority and non-interference
 
@@ -299,7 +299,7 @@ A genuine old completion is intentionally not in the class of stale commands. Do
 
 **Not a distributed consensus protocol.** Epochs are locally issued by the single owner. Namespace generation is a separate fence for *new admissions*; a live reservation can survive generation turnover. Neither is a ballot for choosing the authoritative guardian among replicas. The model should not need Paxos, CRDT convergence or common knowledge of a replicated state.
 
-**Code anchors.** `native/core/src/owner.rs::{attach,retire}` and the attachment orchestration in `native/src/startup.rs`; `native/src/local.rs` authentication, `Sub.Core.Client` connection correlation, `native/core/src/retention.rs::retire_attachment`. Inspect exact identity binding, not only the increment operation.
+**Code anchors.** `native/core/src/owner.rs::{attach,retire}` and the attachment orchestration in `native/platform/src/workload.rs`; `native/independent/src/local.rs` authentication, `SubCore.Exchange` connection correlation, `native/core/src/retention.rs::retire_attachment`. Inspect exact identity binding, not only the increment operation.
 
 ## 7. Refinement: the right meaning of synchronized Rust and Elixir
 
@@ -345,7 +345,7 @@ The corresponding language-specific encoders need not generate identical JSON ob
 
 Refinement allows a catalog migration, buffer implementation change, new driver scheduling arrangement or direct-correlated read response to change concrete mechanics while preserving the semantic contract. It makes architectural deletion safe: tests of discarded implementation details need not survive if the replacement independently establishes the abstract property. It also makes change expensive in the right place: a public semantic change must explicitly update the law rather than accidentally leak out of a shell convention.
 
-**Code anchors.** `native/src/wire.rs`, `native/src/spec.rs`, `native/src/streaming.rs::credit`, `apps/sub/lib/sub/transport.ex::receive_response`, `Sub.Core.Delivery.parse`, shared `native/tests/contracts/sp1.json`. These are current SP1 seams; the proposed typed transaction model changes concrete messages, not the semantic observations the laws require.
+**Code anchors.** `native/platform/src/wire.rs`, `native/platform/src/spec.rs`, `native/platform/src/streaming.rs::credit`, `apps/sub_ind/lib/sub_ind/runtime/connection.ex::reply`, `SubCore.Delivery.parse`, shared `native/tests/contracts/frames.json`. These are current native frame seams; the proposed typed transaction model changes concrete messages, not the semantic observations the laws require.
 
 ## 8. Linearizability and the limits of a transaction
 
@@ -400,7 +400,7 @@ That permits a final explicitly marked cleanup-unconfirmed if the cleanup policy
 
 This resembles a product of information orders, but not every field is monotone in one global lattice. A live attachment becomes retired, a retention window moves, and current knowledge can weaken. Prove monotonicity only for explicitly ordered projections: accepted offset, written prefix, control strength, epoch issuance, frozen final, and relevant persistent phase transitions. Sub is not a join-semilattice replicated datastore.
 
-**Code anchors.** `native/core/src/owner.rs::freeze`, `stop`, `observe_exit`; `native/core/src/lifecycle.rs::Grace`, `Cleanup`; `native/src/startup.rs::finalize`, cleanup probes. `independent_final_retained_while_settlement_pending` exercises the key separation.
+**Code anchors.** `native/core/src/owner.rs::freeze`, `stop`, `observe_exit`; `native/core/src/lifecycle.rs::Grace`, `Cleanup`; `native/platform/src/workload.rs::finalize`, cleanup probes. `independent_final_retained_while_settlement_pending` exercises the key separation.
 
 ## 10. Resource algebra: debt, escrow and bounded physical storage (L8)
 
@@ -436,7 +436,7 @@ $$
 
 Each term needs a declared bound and measurement or proof at the appropriate layer. Total process RSS is not exactly the sum of logical payload sizes. Checked arithmetic and fixed-width conversions belong here: use natural numbers in the abstract proof, then show each representable runtime update respects machine-width bounds. Elixir's arbitrary precision integers must not cause the wire contract to accept values outside native widths.
 
-**Code anchors.** `native/core/src/admission.rs`, `native/src/bootstrap.rs::reserve_with_byte_limit`, `Reservation::try_transition`; `apps/sub/lib/sub/runtime/namespace.ex`, `Sub.Core.Admission`; `native/core/src/retention.rs::allocation_bound`. The proposed VM-lifetime ledger preserves exact obligations across actor restart rather than preserving only a count and poisoning on ordinary coordinator loss. If the ledger itself is destroyed, fail closed.
+**Code anchors.** `native/core/src/admission.rs`, `native/independent/src/bootstrap.rs::reserve_with_byte_limit`, `Reservation::try_transition`; `apps/sub/lib/sub/runtime/namespace.ex`, `Sub.Core.Admission`; `native/core/src/retention.rs::allocation_bound`. The VM-lifetime ledger preserves exact bounded rows across its coordinator restart. Native Direct uncertainty remains charged to the original identity. Destruction of the VM ends that local storage failure domain; it does not create native cleanup proof.
 
 ## 11. Stream semantics: abstract logs, interval rights and bounded replay
 
@@ -508,7 +508,7 @@ $$
 
 Unless each term is bounded in the qualified environment, the inequality cannot yield a deterministic bound. A measured percentile is performance evidence, not a universal theorem. Use monotonic sampled time in each reducer; across language/process clocks, do not compare absolute values without an explicit clock relation. In the model use logical time advance actions and separate fairness assumptions. Avoid stutter divergence (endless no-op transitions) and time that never advances.
 
-**Current evidence.** Uploaded working-tree `Sub.Core.Client.pump`, `Sub.Runtime.Effects` and `Sub.Transport.receive_response` allow one stop request while an earlier native response remains outstanding, preserving correlation. `transport_test.exs` exercises this. The redesign should retain this property rather than introduce a second general-purpose command lane. Native `startup.rs::next`, `Outbox`, and lifecycle grace logic are the other side of the progress obligation.
+**Current evidence.** `SubCore.Exchange.pump`, `SubInd.Runtime.Connection` and `SubInd.Runtime.Connection` allow one stop request while an earlier native response remains outstanding, preserving correlation. `transport_test.exs` exercises this. The redesign should retain this property rather than introduce a second general-purpose command lane. Native `startup.rs::next`, `Outbox`, and lifecycle grace logic are the other side of the progress obligation.
 
 ## 13. Composition without a monstrous global reducer
 

@@ -194,7 +194,7 @@ defmodule SubInd.TestFixture do
 
     observation =
       with {:ok, raw} <-
-             SubCore.NativeCommand.run(fixture, ["independent-placement"], 20_000,
+             SubCore.NativeCommand.run(fixture, ["independent-placement"], System.monotonic_time(:millisecond) + 20_000,
                max_bytes: 1024
              ),
            {:ok, obs} <- decode_observation(raw, platform) do
@@ -276,9 +276,7 @@ defmodule SubInd.TestFixture do
 
   def local_independent_retired?(registry_entries, namespace_state) do
     registry_entries == [] and
-      not namespace_state.independent_poisoned? and
-      map_size(namespace_state.independent) == 0 and
-      :atomics.get(namespace_state.independent_count, 1) == 0
+      map_size(namespace_state.records) == 0
   end
 
   defp log_placement(%{policy: policy, observation: obs, scope: scope}) do
@@ -301,7 +299,7 @@ defmodule SubInd.TestFixture do
              SubCore.NativeCommand.run(
                exe,
                ["independent-inspect", SubInd.TestFixture.dir(anchor), ns, sid],
-               5_000,
+               System.monotonic_time(:millisecond) + 5_000,
                max_bytes: 8192
              )
 
@@ -317,7 +315,7 @@ defmodule SubInd.TestFixture do
              SubCore.NativeCommand.run(
                path(),
                ["placement-admission", exe, SubInd.TestFixture.dir(anchor), ns],
-               20_000,
+               System.monotonic_time(:millisecond) + 20_000,
                max_bytes: 8192
              )
 

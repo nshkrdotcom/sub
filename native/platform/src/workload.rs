@@ -146,6 +146,8 @@ pub struct Workload {
     pub policy: OwnerPolicy,
     #[cfg(any(test, feature = "test-probes"))]
     pub flush_probe: Option<(u64, std::sync::mpsc::Sender<()>)>,
+    #[cfg(test)]
+    pub fail_registration: bool,
     // Identity is chosen once by the bootstrap, never by an attachment.
     pub namespace: NamespaceId,
     pub session: SessionId,
@@ -206,6 +208,8 @@ impl Workload {
             origin: Origin::default(),
             #[cfg(any(test, feature = "test-probes"))]
             flush_probe: None,
+            #[cfg(test)]
+            fail_registration: false,
             intent: None,
             admitted_spec: None,
             acquisition_at: None,
@@ -419,9 +423,15 @@ impl Workload {
         self.started = Some((Instant::now(), wall_ms()));
         self.retention_ms = spec.retention_ms;
         self.pipes = Some(pipes);
+        // Preserve the original observation identity before reactor setup can
+        // fail. Cleanup still uses the owned Root handle, never this number.
+        self.pid = Some(self.root.as_ref().unwrap().pid()?);
+        #[cfg(all(test, target_os = "linux"))]
+        if self.fail_registration {
+            return Err(io::Error::other("injected reactor registration failure"));
+        }
         #[cfg(target_os = "linux")]
         self.root.as_mut().unwrap().register()?;
-        self.pid = Some(self.root.as_ref().unwrap().pid()?);
         self.policy.changed();
         Ok(())
     }
@@ -1092,5 +1102,61 @@ pub async fn finish_owner(owner: &mut Workload, reason: Termination) {
             sleep_until(at).await;
         }
         owner.probe_cleanup();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid_survives_reactor_registration_failure() -> io::Result<()> {
+        if std::env::var_os("SUB_REACTOR_CHILD").is_some() {
+            std::thread::park_timeout(Duration::from_secs(10));
+            return Ok(());
+        }
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let mut owner = Workload::new(["01".repeat(16), "02".repeat(16), "03".repeat(16)],
+                                          || json!({"platform":"linux","transport":"port"}))?;
+            let spec = json!({"executable":std::env::current_exe()?,
+                "args":["--exact","workload::tests::pid_survives_reactor_registration_failure"],
+                "cwd":std::env::current_dir()?,"env":[["SUB_REACTOR_CHILD","1"]],
+                "containment":"root","stdin":"closed","stdout":"capture","stderr":"discard",
+                "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":100,
+                "required_capabilities":[],"overflow":"block","output_bytes":4096,
+                "retention_ms":1000,"cancel_plan":[["kill",0]]});
+            let start: Start = serde_json::from_value(json!({"op_id":format!("{:032x}", 4),
+                "spec_digest":"05".repeat(32),"spec":spec}))?;
+            assert!(owner.register(start));
+            owner.fail_registration = true;
+            assert!(owner.acquire().await.is_err());
+            let original = owner.root.as_ref().unwrap().pid()?;
+            assert_eq!(owner.pid, Some(original));
+            owner.failure = Some(("spawn_failed", "acquisition"));
+            let request = Frame::decode(Frame::encode(START, 2, 1, b"{}")?)?;
+            let response = Frame::decode(start_reply(&owner, &request)?)?;
+            assert_eq!(response.value()?["error"]["detail"]["outcome"], "acquired");
+            let expected: Value = serde_json::from_str(include_str!(
+                "../../tests/contracts/start_failure.json"))?;
+            assert_eq!(response.value()?, &expected);
+            assert_eq!(owner.snapshot()["pid"], original);
+            assert!(owner.snapshot()["streams"]["stdout"].is_object());
+            let mut attachment = owner.attach(1, futures_util::stream::pending(),
+                crate::writer(tokio::io::sink()), 1)?;
+            owner.stop(Termination::SpawnError);
+            tokio::time::timeout(Duration::from_secs(6), async {
+                while owner.final_result.is_none() {
+                    step(&mut owner, Some(&mut attachment)).await.map_err(io::Error::from)?;
+                }
+                Ok::<_, io::Error>(())
+            }).await??;
+            assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
+            assert!(owner.status.is_some());
+            assert_eq!(owner.pid, Some(original));
+            let final_snapshot = owner.snapshot();
+            assert_eq!(final_snapshot["phase"], "finalized");
+            assert!(final_snapshot["final"]["stream_summaries"]["stdout"].is_object());
+            Ok(())
+        })
     }
 }

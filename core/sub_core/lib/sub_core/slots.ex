@@ -92,6 +92,11 @@ defmodule SubCore.Slots do
 
   defp loss(_, code), do: {:error, Error.new(code, :request, :reconcile)}
 
+  defp local_wait(key) do
+    {:error, error} = loss(key, :timeout)
+    {:error, %{error | stage: :await, detail: %{scope: :local_wait}}}
+  end
+
   def await({:sub_ticket, caller, pid, key, at} = ticket, ms)
       when caller == self() and is_pid(pid) and is_integer(at) and is_integer(ms) and ms >= 0 do
     ref = Process.monitor(pid)
@@ -101,7 +106,7 @@ defmodule SubCore.Slots do
         {:sub_reply, ^ticket, result} -> result
         {:DOWN, ^ref, :process, _, _} -> loss(key, :guardian_lost)
       after
-        min(ms, max(0, at - now())) -> loss(key, :timeout)
+        min(ms, max(0, at - now())) -> local_wait(key)
       end
     after
       Process.demonitor(ref, [:flush])

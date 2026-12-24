@@ -96,16 +96,24 @@ drain deadline expires, output may be truncated even after a successful exit.
 
 Direct sessions have no persistent recovery. The namespace reserves retained-output capacity,
 not total RSS. Unknown acquisition/custody can retain admission debt until VM
-restart. a lost controller is not a confirmed cleanup.
+restart. A lost controller is not a confirmed cleanup.
 
 ### Admission failures
 
-The ledger survives registry, coordinator and session supervisor restarts. If the
-admission ledger is lost while any reservation is outstanding, new spawns fail
-with `:namespace_unverifiable` for the rest of that VM. This is intentional
-fail-closed behavior, not automatic recovery. Restart the VM after investigating
-owned-process cleanup. A caller-abandoned START is closed instead of leaving an
-unclaimed live session. A startup reservation that never receives START expires.
+The ledger survives registry, coordinator and session supervisor restarts.
+Its own restart restores bounded VM-lifetime rows and original monitors while
+live sessions keep progressing. An engaged row with unavailable proof remains
+charged; unrelated verified capacity is still available. A reservation that
+never received START can retire after its original actor ends. A post-launch
+START failure with an available guardian retains that session for observation
+and cleanup, even if its caller stopped waiting. Use the original session ID
+with `Sub.lookup/1`; never issue a new START to reconcile an unknown result.
+
+`Sub.reconcile/0` returns configured capacity, remaining capacity, phase counts,
+outstanding rows, oldest unresolved age and the safe next action. It does not
+clear a row or treat a missing actor as cleanup. Validated confirmed terminal
+proof must match the original session, incarnation and operation before shrink
+or forget. Lower limits do not erase previously acquired debt.
 
 ### Startup slots
 
@@ -132,14 +140,26 @@ still requires reconciliation.
 
 ### Native transport
 
-A correlated native round trip has an independent five-second
-transport deadline. A missing or invalid receipt closes that connection rather
+A correlated native exchange fixes a progress deadline at submission:
+now plus the caller remaining time, clamped to 5–60 seconds. Expired callers
+cannot begin an effect. Connect, send and response share that absolute end;
+unsolicited events do not reset it. A pipelined stop has its own bounded end. A missing or invalid receipt closes that connection rather
 than resending a possibly committed operation. The linked I/O executor directly
 owns the linked OTP port; there is no separate forwarding actor. Native
 transport loss does not prove cleanup and cannot release uncertain custody.
 The local BEAM is a trusted boundary. These limits bound
 admitted payloads, not arbitrary BEAM mailboxes, stale ticket traffic,
 caller memory, or total RSS.
+
+### Local wait outcomes
+
+`Sub.await(ticket, timeout)` only observes that ticket. A local wait expiry is
+`:timeout` at `:await`, retry `:reconcile`, with `detail.scope == :local_wait`
+and the original operation ID. It does not release the ticket or dispatch
+again. Await the same ticket to observe its later result. An already queued
+native rejection stays that rejection. Run's `:worker_failed`, `:cancelled`
+and `:output_limit` are local orchestration outcomes, not native wire codes.
+Run consumes only its own helper monitor and result signals.
 
 ## Build and test
 

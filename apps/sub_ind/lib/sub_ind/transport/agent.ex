@@ -9,17 +9,29 @@ defmodule SubInd.Transport.Agent do
   alias SubCore.Wire.Codec
 
   def call(client, cmd, opts, at) do
-    {method, ns, fields} = body(client, cmd, opts)
-
-    exchange(client, method, ns, fields, opts[:trace], at, fn _, reply ->
-      decode(cmd, client, reply, opts)
-    end)
+    {sid, op} = identity(cmd, opts)
+    with {:ok, _} <- budget(at, :request, :safe),
+         {:ok, progress} <- SubCore.Deadline.watchdog(at, boundary_now(:watchdog)) do
+      {method, ns, fields} = body(client, cmd, opts)
+      exchange(client, method, ns, fields, opts[:trace], at, progress, fn _, reply, _ ->
+        decode(cmd, client, reply, opts)
+      end)
+    else
+      :expired -> {:error, timeout(:watchdog, :safe)}
+      {:error, %Error{} = error} -> {:error, error}
+    end
+    |> bind(sid, op)
   rescue
     _ -> invalid()
   end
 
-  def attach(anchor, claim, timeout, owner) do
-    at = now() + timeout
+  defp identity({:prepare, a, _}, _), do: {a.handle.id, a.operation_id}
+  defp identity({:plan, _, _, _}, opts), do: {opts[:session_id], opts[:operation_id]}
+  defp identity({:inspect, _, sid}, _), do: {sid, nil}
+  defp identity({:reclaim, _, sid, _}, opts), do: {sid, opts[:operation_id]}
+  defp identity(_, opts), do: {nil, opts[:operation_id]}
+
+  def attach(anchor, claim, at, progress, owner) do
     a = RecoveryAnchor.portable(anchor)
 
     fields = %{
@@ -29,8 +41,8 @@ defmodule SubInd.Transport.Agent do
       expected_epoch: claim.expected_epoch
     }
 
-    exchange(claim.client, :attach, anchor.handle.namespace, fields, claim.trace, at, fn socket,
-                                                                                         reply ->
+    exchange(claim.client, :attach, anchor.handle.namespace, fields, claim.trace, at, progress, fn socket,
+                                                                                         reply, progress ->
       with %{
              "anchor" => ^a,
              "sp_major" => 2,
@@ -47,6 +59,7 @@ defmodule SubInd.Transport.Agent do
                row["incarnation"] == a["generation"] and reply["lease_ms"] == anchor.lease_ms,
            n = 1 + String.to_integer(claim.expected_epoch || "0"),
            true <- Integer.to_string(n) == epoch,
+           {:ok, _} <- budget(progress, :attach_transfer, :reconcile),
            :ok <- :ssl.setopts(socket, packet_size: 262_144, active: :once),
            conn = %{
              adapter: :tls,
@@ -57,129 +70,130 @@ defmodule SubInd.Transport.Agent do
              event_pending: nil
            },
            {:ok, value, _, next} <-
-             Transport.request(conn, :snapshot, %{}, left(at), nil, claim.trace, at) do
+             Transport.handshake_request(conn, :snapshot, %{}, progress, claim.trace) do
         {:ok, value, next}
       else
+        {:error, %Error{} = error} -> {:error, error}
+        {:error, %Error{} = error, _} -> {:error, error}
         _ -> unknown()
       end
     end)
+    |> bind(anchor.handle.id, anchor.operation_id)
   end
 
-  defp exchange(c, method, ns, fields, trace, at, done) do
-    if Process.whereis(:ssl_sup) && at > now() do
-      connect(c, method, ns, fields, trace, at, done)
+  defp exchange(c, method, ns, fields, trace, at, progress, done) do
+    with {:ok, _} <- budget(at, :before_connect, :safe),
+         {:ok, _} <- budget(progress, :before_connect, :safe),
+         true <- not is_nil(Process.whereis(:ssl_sup)) do
+      connect(c, method, ns, fields, trace, at, progress, done)
     else
-      {:error, Error.new(:host_unreachable, :agent, :safe)}
+      {:error, %Error{} = error} -> {:error, error}
+      false -> {:error, Error.new(:host_unreachable, :agent, :safe, %{reason: :ssl_unavailable})}
     end
   end
 
-  defp connect(c, method, ns, fields, trace, at, done) do
+  defp connect(c, method, ns, fields, trace, at, progress, done) do
     route = c.route
     method = Atom.to_string(method)
-
-    trace =
-      if trace,
-        do: %{
-          trace_id: hex(trace.trace_id),
-          span_id: hex(trace.span_id),
-          parent_span_id: trace.parent_span_id && hex(trace.parent_span_id)
-        },
-        else: %{trace_id: fresh(16), span_id: fresh(8), parent_span_id: nil}
-
+    trace = if trace,
+      do: %{trace_id: hex(trace.trace_id), span_id: hex(trace.span_id),
+            parent_span_id: trace.parent_span_id && hex(trace.parent_span_id)},
+      else: %{trace_id: fresh(16), span_id: fresh(8), parent_span_id: nil}
     id = fresh(16)
     body = Map.merge(fields, %{host_id: c.host, namespace_id: hex(ns)})
 
-    tls = [
-      :binary,
-      active: false,
-      packet: 4,
-      packet_size: 524_288,
-      verify: :verify_peer,
-      server_name_indication: String.to_charlist(c.host),
-      versions: [:"tlsv1.3"],
-      alpn_advertised_protocols: ["sub-agent/1"],
-      certfile: String.to_charlist(route.certfile),
-      keyfile: String.to_charlist(route.keyfile),
-      cacertfile: String.to_charlist(route.cacertfile),
-      send_timeout: left(at),
-      send_timeout_close: true
-    ]
-
-    case :ssl.connect(String.to_charlist(route.address), route.port, tls, left(at)) do
-      {:ok, socket} ->
-        result =
-          try do
-            with {:ok, "sub-agent/1"} <- :ssl.negotiated_protocol(socket),
-                 data =
-                   JSON.encode!(%{
-                     v: 1,
-                     kind: "request",
-                     call_id: id,
-                     method: method,
-                     budget_ms: left(at),
-                     trace: trace,
-                     body: body
-                   }),
-                 true <- byte_size(data) <= 524_288,
-                 :ok <- :ssl.setopts(socket, send_timeout: left(at)),
-                 :ok <- :ssl.send(socket, data),
-                 {:ok, raw} <- :ssl.recv(socket, 0, left(at)),
-                 {:ok,
-                  %{
-                    "v" => 1,
-                    "kind" => "reply",
-                    "method" => ^method,
-                    "call_id" => ^id,
-                    "trace" => echo
-                  } = reply} <- Codec.agent(raw),
-                 true <-
-                   echo == Map.new(trace, fn {k, v} -> {Atom.to_string(k), v} end) and
-                     map_size(reply) == 7 do
-              case reply do
-                %{
-                  "status" => "ok",
-                  "body" => %{"host_id" => host, "namespace_id" => namespace} = value
-                }
-                when host == c.host and namespace == body.namespace_id ->
-                  done.(socket, value)
-
-                %{
-                  "status" => "rejected",
-                  "error" =>
-                    %{"stage" => ^method, "retry" => retry, "detail" => detail, "code" => code} =
-                        e
-                }
-                when map_size(e) == 4 and is_map(detail) and map_size(detail) <= 32 and
-                       byte_size(raw) <= 8192 and retry in ["never", "safe"] and
-                       code in [
-                         "busy",
-                         "unauthorized",
-                         "profile_mismatch",
-                         "invalid_spec",
-                         "version_mismatch",
-                         "capacity_conflict",
-                         "quota_exceeded",
-                         "stale_attachment"
-                       ] ->
-                  {:error, Error.from_wire(e) |> Map.put(:stage, :agent)}
-
-                _ ->
-                  unknown()
-              end
-            else
-              _ -> unknown()
-            end
+    with {:ok, options_left} <- budget(at, :tls_options, :safe),
+         tls = [:binary, active: false, packet: 4, packet_size: 524_288,
+                verify: :verify_peer, server_name_indication: String.to_charlist(c.host),
+                versions: [:"tlsv1.3"], alpn_advertised_protocols: ["sub-agent/1"],
+                certfile: String.to_charlist(route.certfile),
+                keyfile: String.to_charlist(route.keyfile),
+                cacertfile: String.to_charlist(route.cacertfile),
+                send_timeout: options_left, send_timeout_close: true],
+         {:ok, connect_left} <- budget(at, :connect, :safe) do
+      case :ssl.connect(String.to_charlist(route.address), route.port, tls, connect_left) do
+        {:ok, socket} ->
+          result = try do
+            request(socket, c, method, id, trace, body, at, progress, done)
           rescue
             _ -> unknown()
           end
-
-        unless match?({:ok, _, %{adapter: :tls}}, result), do: :ssl.close(socket, 0)
-        result
-
-      _ ->
-        {:error, Error.new(:host_unreachable, :agent, :safe)}
+          unless match?({:ok, _, %{adapter: :tls}}, result), do: :ssl.close(socket, 0)
+          result
+        {:error, :timeout} -> {:error, timeout(:connect, :safe)}
+        _ -> {:error, Error.new(:host_unreachable, :agent, :safe)}
+      end
     end
   end
+
+  defp request(socket, c, method, id, trace, body, at, progress, done) do
+    with {:ok, "sub-agent/1"} <- :ssl.negotiated_protocol(socket),
+         {:ok, _} <- budget(at, :encode, :safe),
+         {:ok, native_budget} <- budget(progress, :native_budget, :safe),
+         data = JSON.encode!(%{v: 1, kind: "request", call_id: id, method: method,
+                               budget_ms: native_budget, trace: trace, body: body}),
+         true <- byte_size(data) <= 524_288,
+         {:ok, left} <- budget(at, :before_send, :safe),
+         :ok <- :ssl.setopts(socket, send_timeout: left) do
+      case :ssl.send(socket, data) do
+        :ok -> receive_reply(socket, c, method, id, trace, body, progress, done)
+        _ -> unknown()
+      end
+    else
+      {:error, %Error{} = error} -> {:error, error}
+      _ -> invalid()
+    end
+  end
+
+  defp receive_reply(socket, c, method, id, trace, body, progress, done) do
+    with {:ok, left} <- budget(progress, :response, :reconcile),
+         {:ok, raw} <- :ssl.recv(socket, 0, left),
+         {:ok, %{"v" => 1, "kind" => "reply", "method" => ^method,
+                 "call_id" => ^id, "trace" => echo} = reply} <- Codec.agent(raw),
+         true <- echo == Map.new(trace, fn {k, v} -> {Atom.to_string(k), v} end) and
+                   map_size(reply) == 7 do
+      case reply do
+        %{"status" => "ok", "body" => %{"host_id" => host, "namespace_id" => ns} = value}
+            when host == c.host and ns == body.namespace_id -> done.(socket, value, progress)
+        %{"status" => "rejected", "error" =>
+            %{"stage" => ^method, "retry" => retry, "detail" => detail, "code" => code} = error}
+            when map_size(error) == 4 and is_map(detail) and map_size(detail) <= 32 and
+                 byte_size(raw) <= 8192 and retry in ["never", "safe"] and
+                 code in ["busy", "unauthorized", "profile_mismatch", "invalid_spec",
+                          "version_mismatch", "capacity_conflict", "quota_exceeded", "stale_attachment"] ->
+          {:error, Error.from_wire(error) |> Map.put(:stage, :agent)}
+        _ -> unknown()
+      end
+    else
+      {:error, %Error{} = error} -> {:error, error}
+      {:error, :timeout} -> {:error, timeout(:response, :reconcile)}
+      _ -> unknown()
+    end
+  end
+
+  defp budget(at, stage, retry) do
+    case SubCore.Deadline.remaining(at, boundary_now(stage)) do
+      {:ok, left} -> {:ok, left}
+      :expired -> {:error, timeout(stage, retry)}
+    end
+  end
+  if Application.compile_env(:sub_ind, :agent_deadline_test_hook, false) do
+    defp boundary_now(boundary) do
+      case :persistent_term.get({__MODULE__, :clock, self()}, nil) do
+        nil -> now()
+        clock -> clock.(boundary)
+      end
+    end
+  else
+    defp boundary_now(_), do: now()
+  end
+
+  defp timeout(stage, retry),
+    do: Error.new(:timeout, :agent, retry, %{boundary: stage,
+                 effect: if(retry == :safe, do: :not_applied, else: :possible)})
+  defp bind({:error, %Error{} = error}, sid, op),
+    do: {:error, %{error | session_id: sid, operation_id: op}}
+  defp bind(result, _, _), do: result
 
   defp body(c, {:plan, ns, {:profile, name}, args}, opts) do
     digest = Map.fetch!(c.route.profiles, name)
@@ -297,11 +311,6 @@ defmodule SubInd.Transport.Agent do
 
   defp now, do: System.monotonic_time(:millisecond)
 
-  defp left(at) do
-    n = at - now()
-    if n <= 0, do: raise(ArgumentError)
-    n
-  end
 
   defp invalid, do: {:error, Error.new(:invalid_spec, :agent)}
   defp unknown, do: {:error, Error.new(:outcome_unknown, :agent, :reconcile)}

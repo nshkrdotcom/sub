@@ -117,7 +117,6 @@ defmodule SubCore.Calls do
 
   def dispatch(s, kind, payload, next, policy) do
     active = %{s.active | sent?: true} |> Map.put(:observed_event, s.last_event)
-    active = if kind == :start, do: %{active | sent_start?: true}, else: active
 
     run(
       %{s | active: active},
@@ -125,6 +124,10 @@ defmodule SubCore.Calls do
       {:requested, kind, payload, next, policy}
     )
   end
+
+  def submitted(%{flight: %{token: token, action: {:request, _, :start, _}}, active: active} = s, token),
+    do: %{s | active: %{active | sent_start?: true}, acquisition: :unknown}
+  def submitted(s, _), do: s
 
   def observe_write(s, {:write_result, op, offset, length}, value) do
     with {:ok, %{input_offset: ^offset, accepted_bytes: ^length} = receipt} <-

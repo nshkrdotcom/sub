@@ -5,20 +5,14 @@ defmodule Mix.Tasks.Compile.SubIndNative do
   @source Path.join(Map.fetch!(Mix.Project.deps_paths(), :sub_core), "build/native.exs")
   @external_resource @source
   @impl true
-  def run(_args) do
+  def run(_args), do: native(:compile)
+  @impl true
+  def manifests, do: native(:manifests)
+  @impl true
+  def clean, do: native(:clean)
+
+  defp native(operation) do
     Code.require_file(@source)
-    apply(SubBuild.Native, :source!, [])
-
-    {:ok, []}
-  end
-
-  @impl true
-  def manifests,
-    do: [Path.join(Path.join(Mix.Project.app_path(), "priv"), "installed-native.json")]
-
-  @impl true
-  def clean do
-    File.rm(Path.join(Path.join(Mix.Project.app_path(), "priv"), "installed-native.json"))
-    :ok
+    apply(SubBuild.Native, operation, [])
   end
 end

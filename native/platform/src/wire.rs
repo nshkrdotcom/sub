@@ -1,4 +1,4 @@
-//! Inner SP2 frame validation. The outer packet codec owns the length prefix.
+//! Inner native frame validation. The outer packet codec owns the length prefix.
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
@@ -15,11 +15,8 @@ pub const WRITE: u8 = 0x11;
 pub const CLOSE_STDIN: u8 = 0x12;
 pub const OP_STATUS: u8 = 0x13;
 pub const INTERRUPT: u8 = 0x14;
-pub const TERMINATE: u8 = 0x15;
 pub const KILL: u8 = 0x16;
 pub const CANCEL: u8 = 0x17;
-pub const RESIZE: u8 = 0x18;
-pub const STATS: u8 = 0x19;
 pub const RELEASE: u8 = 0x1a;
 pub const CREDIT: u8 = 0x20;
 pub const OUTPUT: u8 = 0x21;
@@ -31,7 +28,6 @@ pub const EVENT_ACK: u8 = 0x26;
 pub const PING: u8 = 0x30;
 pub const PONG: u8 = 0x31;
 pub const REPLY: u8 = 0x32;
-pub const ERROR: u8 = 0x33;
 pub fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid protocol data")
 }
@@ -60,7 +56,7 @@ impl Frame {
     pub fn decode(packet: Bytes) -> io::Result<Self> {
         if !(72..=crate::MAX_PACKET).contains(&packet.len())
             || packet[0] != 2
-            || !matches!(packet[1], 1..=6 | 0x10..=0x1a | 0x20..=0x26 | 0x30..=0x33)
+            || !matches!(packet[1], 1..=6 | 0x10..=0x14 | 0x16..=0x17 | 0x1a | 0x20..=0x26 | 0x30..=0x32)
             || packet[2..4] != [0, 1]
             || packet[24..40] == [0; 16]
             || packet[40..48] == [0; 8]

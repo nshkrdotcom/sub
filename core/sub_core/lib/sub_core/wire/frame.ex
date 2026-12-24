@@ -14,11 +14,8 @@ defmodule SubCore.Wire.Frame do
     close_stdin: 0x12,
     op_status: 0x13,
     interrupt: 0x14,
-    terminate: 0x15,
     kill: 0x16,
     cancel: 0x17,
-    resize: 0x18,
-    stats: 0x19,
     release: 0x1A,
     credit: 0x20,
     output: 0x21,
@@ -29,8 +26,7 @@ defmodule SubCore.Wire.Frame do
     event_ack: 0x26,
     ping: 0x30,
     pong: 0x31,
-    reply: 0x32,
-    error: 0x33
+    reply: 0x32
   }
   @reverse Map.new(@kinds, fn {k, v} -> {v, k} end)
   @raw [:write, :credit, :output, :ack]

@@ -59,8 +59,14 @@ defmodule SubCore.NativeCommand do
   # OTP's Windows port driver can report exit before its pending stdout read.
   # Our one-line native commands optionally wait for a receipt so that both
   # complete stdout and the real exit status are available to the caller.
-  def run(path, args, timeout, opts \\ []) do
-    deadline = System.monotonic_time(:millisecond) + timeout
+  def run(path, args, deadline, opts \\ []) do
+    case SubCore.Deadline.remaining(deadline, System.monotonic_time(:millisecond)) do
+      {:ok, _} -> run_command(path, args, deadline, opts)
+      :expired -> {:error, %{reason: :probe_timeout, effect: :not_applied}}
+    end
+  end
+
+  defp run_command(path, args, deadline, opts) do
     max_bytes = Keyword.get(opts, :max_bytes, 16_384)
     controller = Keyword.get(opts, :controller)
 

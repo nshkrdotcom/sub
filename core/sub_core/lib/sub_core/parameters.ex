@@ -52,7 +52,7 @@ defmodule SubCore.Parameters do
           required_capabilities: required
         })
 
-      bounded_native(native)
+      bounded_native(Map.merge(native, Map.get(ctx, :native_fields, %{})))
     else
       {:error, %Error{} = error} -> {:error, error}
       _ -> {:error, Error.new(:invalid_spec, :validation)}
@@ -65,13 +65,13 @@ defmodule SubCore.Parameters do
   @max_start_bytes 245_504
   defp bounded_native(native) do
     if text_bytes(native) <= @max_start_bytes do
-      encoded = JSON.encode!(native)
+      case SubCore.Wire.Codec.encode(native) do
+        {:ok, encoded} when byte_size(encoded) <= @max_start_bytes ->
+          digest = :crypto.hash(:sha256, encoded) |> Base.encode16(case: :lower)
+          {:ok, compact(native), digest, encoded}
 
-      if byte_size(encoded) <= @max_start_bytes do
-        digest = :crypto.hash(:sha256, encoded) |> Base.encode16(case: :lower)
-        {:ok, compact(native), digest, encoded}
-      else
-        start_size_error()
+        _ ->
+          start_size_error()
       end
     else
       start_size_error()

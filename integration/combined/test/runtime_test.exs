@@ -14,31 +14,17 @@ defmodule CombinedConsumer.RuntimeTest do
     assert is_integer(Process.cancel_timer(state.timers[input]))
   end
 
-  test "unresolved Direct custody survives a fence as debt with no remaining capacity" do
-    count = :atomics.new(1, signed: false)
-    :atomics.put(count, 1, 1)
+  test "unresolved Direct custody preserves exact debt and unrelated capacity" do
     {:ok, capacity} = Sub.Core.capacity(nil)
-
-    state = %{
-      capacity: capacity,
-      count: count,
-      slots: %{},
-      poisoned?: false,
-      uncertain: %{self() => System.monotonic_time(:millisecond)}
-    }
-
-    assert {:reply, %{oldest_unresolved_ms: age, safe_action: :inspect_unresolved}, _} =
-             Sub.Runtime.Ledger.handle_call(:admission, nil, state)
-
+    row = %{actor: self(), bytes: 1, phase: :uncertain,
+            unresolved_at: System.monotonic_time(:millisecond)}
+    state = %{capacity: capacity, records: %{make_ref() => row}, monitors: %{}}
+    assert {:reply, %{oldest_unresolved_ms: age, safe_action: :inspect_original_custody,
+                     remaining: remaining, outstanding: 1, fenced?: false}, ^state} =
+      Sub.Runtime.Ledger.handle_call(:admission, nil, state)
     assert age >= 0
-
-    assert {:reply,
-            %{
-              fenced?: true,
-              outstanding: 1,
-              remaining: %{active: 0, records: 0, bytes: 0},
-              safe_action: :verify_custody_before_restart
-            }, _} =
-             Sub.Runtime.Ledger.handle_call(:admission, nil, %{state | poisoned?: true})
+    assert remaining.active == capacity.max_active - 1
+    assert remaining.records == capacity.max_records - 1
+    assert remaining.bytes == capacity.bytes - 1
   end
 end

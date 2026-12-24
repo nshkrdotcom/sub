@@ -28,7 +28,7 @@ defmodule Sub.Runtime do
         Sub.Runtime.Ledger,
         %{id: Sub.Runtime.Supervisor, type: :supervisor, start: {__MODULE__, :start_sessions, []}}
       ],
-      strategy: :rest_for_one,
+      strategy: :one_for_one,
       name: Sub.Runtime.Root
     )
   end
@@ -185,6 +185,8 @@ defmodule Sub.Runtime do
   catch
     :exit, _ -> {:error, Error.new(:guardian_lost, :spawn, :reconcile)}
   end
+
+  def reconcile, do: GenServer.call(Sub.Runtime.Ledger, :admission)
 
   def local_admission, do: GenServer.call(Sub.Runtime.Ledger, :admission)
 

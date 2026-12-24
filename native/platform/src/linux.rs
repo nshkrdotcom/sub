@@ -229,16 +229,62 @@ impl Root {
         if self.wait.is_none() {
             self.register()?;
         }
-        let wait = self.wait.as_ref().unwrap();
         loop {
-            let mut ready = wait.readable().await?;
-            if let Some(status) = self.child.try_wait()? {
-                self.reaped = true;
+            self.reap_adopted()?;
+            // Orphan exits need not make the original root pidfd readable.
+            // A bounded tick keeps reaping live even while the root is idle.
+            let ready = tokio::time::timeout(
+                std::time::Duration::from_millis(25),
+                self.wait.as_ref().unwrap().readable(),
+            ).await;
+            if let Ok(ready) = ready {
+                ready?.clear_ready();
+            }
+            if let Some(status) = self.try_wait()? {
                 return Ok(status);
             }
-            ready.clear_ready();
         }
     }
+
+    fn reap_adopted(&self) -> io::Result<()> {
+        if !self.group {
+            return Ok(());
+        }
+        for _ in 0..64 {
+            // SAFETY: waitid initializes this POD siginfo. WNOWAIT leaves the
+            // status owned until the selected child identity is classified.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let result = unsafe {
+                libc::waitid(libc::P_ALL, 0, &mut info,
+                             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+            };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::ECHILD) => break,
+                    Some(libc::EINTR) => continue,
+                    _ => return Err(error),
+                }
+            }
+            // SAFETY: successful waitid supplies the child PID union field.
+            let child = unsafe { info.si_pid() };
+            if child == 0 || child == self.child.id() as libc::pid_t {
+                // The original root status belongs exclusively to Child.
+                break;
+            }
+            // SAFETY: selected unreaped child pins this PID; no other thread
+            // waits for guardian children. Never use broad consuming wait.
+            let result = unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if !matches!(error.raw_os_error(), Some(libc::EINTR | libc::ECHILD)) {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn group_fd(&self) -> Option<&OwnedFd> {
         if !self.group {
             return None;
@@ -253,16 +299,7 @@ impl Root {
             return Err(io::ErrorKind::Other.into());
         }
         if let Some(fd) = self.group_fd() {
-            if self.reaped {
-                // Only after the owner collected the root. Bound each reactor turn.
-                for _ in 0..64 {
-                    // SAFETY: no status pointer, only this guardian's children.
-                    let reaped = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
-                    if reaped <= 0 {
-                        break;
-                    }
-                }
-            }
+            self.reap_adopted()?;
             return match group_signal(fd, 0) {
                 Ok(()) => Ok(Population::Populated),
                 Err(e) if e.raw_os_error() == Some(libc::ESRCH) && self.reaped => {

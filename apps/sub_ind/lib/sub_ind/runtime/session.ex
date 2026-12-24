@@ -3,7 +3,7 @@ defmodule SubInd.Runtime.Session do
   use GenServer, restart: :temporary
   alias SubCore.Contract.Error
   alias SubInd.Core
-  alias SubInd.Runtime.{Namespace, Ledger}
+  alias SubInd.Runtime.{Namespace, Ledger, Connection}
   alias SubCore.Slots
   defdelegate submit(pid, table, op, timeout), to: SubCore.Slots
   @registry SubInd.Runtime.Registry
@@ -25,7 +25,7 @@ defmodule SubInd.Runtime.Session do
     admission = Slots.new()
 
     with {:ok, _} <- Registry.register(@registry, key, registry_value(config, admission)),
-         {:ok, worker} <- start_worker(config) do
+         {:ok, worker, grant} <- start_worker(config) do
       startup_timer =
         Process.send_after(
           self(),
@@ -47,6 +47,7 @@ defmodule SubInd.Runtime.Session do
            ),
          admission: admission,
          worker: worker,
+         grant: grant,
          start_deadline: config.start_deadline,
          startup_timer: startup_timer,
          registry: @registry,
@@ -73,8 +74,21 @@ defmodule SubInd.Runtime.Session do
 
   defp registry_value(%{lifetime: :independent, handle: h, anchor: a}, slots), do: {h, slots, a}
 
-  defp start_worker(%{lifetime: :independent} = config),
-    do: Ledger.reserve_independent(self(), Map.drop(config, [:spec]))
+  defp start_worker(%{lifetime: :independent} = config) do
+    grant = make_ref()
+    with :ok <- Ledger.reserve(self(), grant),
+         {:ok, worker} <- Connection.start_link(self(), grant, Map.drop(config, [:spec])) do
+      case with :ok <- Ledger.register(self(), grant, worker),
+                :ok <- Ledger.activate(self(), grant, worker),
+                :ok <- Connection.activate(worker, grant), do: :ok do
+        :ok -> {:ok, worker, grant}
+        error ->
+          Process.unlink(worker)
+          Process.exit(worker, :kill)
+          error
+      end
+    end
+  end
 
   defp admit(
          %{client: %{connection: %{generation: gen}}} = s,
@@ -134,6 +148,9 @@ defmodule SubInd.Runtime.Session do
   @impl true
   def handle_info({:admitted, slot, wake}, s),
     do: Slots.consume(s, slot, wake, &admit/5)
+
+  def handle_info({:io_submitted, worker, token}, %{worker: worker} = s),
+    do: transition(s, {:submitted, token})
 
   def handle_info({:io_completed, worker, token, result, link}, %{worker: worker} = s),
     do: transition(s, {:completed, token, result, link})

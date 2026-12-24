@@ -122,28 +122,14 @@ defmodule SubInd.PlacementPolicyTest do
     end
   end
 
-  test "local independent retirement predicate inspects PID-keyed map, count, poison flag and registry" do
-    zero = :atomics.new(1, signed: false)
-    nonzero = :atomics.new(1, signed: false)
-    :atomics.put(nonzero, 1, 1)
-
-    clean = %{independent: %{}, independent_count: zero, independent_poisoned?: false}
+  test "local retirement requires empty exact records and registry" do
+    clean = %{records: %{}, monitors: %{}}
     assert SubInd.TestFixture.local_independent_retired?([], clean)
     refute SubInd.TestFixture.local_independent_retired?([{self(), :entry}], clean)
-
-    leaked_pid = %{
-      clean
-      | independent: %{self() => %{actor: make_ref(), worker: make_ref()}}
-    }
-
-    refute SubInd.TestFixture.local_independent_retired?([], leaked_pid)
-
-    refute SubInd.TestFixture.local_independent_retired?([], %{clean | independent_count: nonzero})
-
-    refute SubInd.TestFixture.local_independent_retired?([], %{
-             clean
-             | independent_poisoned?: true
-           })
+    for row <- [%{actor: self(), owner: nil, phase: :reserved},
+                %{actor: nil, owner: self(), phase: :active}] do
+      refute SubInd.TestFixture.local_independent_retired?([], %{clean | records: %{make_ref() => row}})
+    end
   end
 
   test "bounded admission relay observes the expected faults and a successful control" do
@@ -151,7 +137,7 @@ defmodule SubInd.PlacementPolicyTest do
              SubCore.NativeCommand.run(
                SubInd.TestFixture.path(),
                ["placement-relay-regression"],
-               30_000,
+               System.monotonic_time(:millisecond) + 30_000,
                max_bytes: 1024
              )
 

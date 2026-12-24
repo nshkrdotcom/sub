@@ -1,157 +1,166 @@
 defmodule Sub.Runtime.Ledger do
   @moduledoc false
   use GenServer
-  alias SubCore.Contract.Error
+  alias SubCore.Contract.{Error, Status, Result}
   alias Sub.Core
-  @reservation_count {__MODULE__, :reservation_count}
+  @records {__MODULE__, :records}
+
   def start_link(_), do: GenServer.start_link(__MODULE__, [], name: __MODULE__)
-  def reserve(pid, bytes), do: GenServer.call(__MODULE__, {:reserve, pid, bytes})
-  def engage(pid), do: GenServer.call(__MODULE__, {:engage, pid})
-  def release_unstarted(pid), do: GenServer.call(__MODULE__, {:release, pid, :reserved})
-  def release_rejected(pid), do: GenServer.call(__MODULE__, {:release, pid, :engaged})
-  def shrink(pid, bytes), do: GenServer.call(__MODULE__, {:shrink, pid, bytes})
-  def release_terminal(pid), do: GenServer.call(__MODULE__, {:release_terminal, pid})
-  @impl true
-  def init(_) do
-    case Core.capacity(Application.get_env(:sub, :direct_capacity)) do
-      {:ok, capacity} ->
-        # The count survives a supervisor/application restart in this VM.
-        # A restarted namespace cannot reconstruct custody from a lost map.
-        # Never clear outstanding debt based on actor death alone.
-        count = reservation_count(@reservation_count)
+  def reserve(actor, grant, identity, bytes), do: call({:reserve, actor, grant, identity, bytes})
+  def engage(actor, grant, operation), do: call({:engage, actor, grant, operation})
+  def release_unstarted(actor, grant), do: call({:release, actor, grant, :reserved, nil})
+  def release_rejected(actor, grant, operation), do: call({:release, actor, grant, :engaged, operation})
+  def shrink(actor, grant, proof), do: call({:shrink, actor, grant, proof})
+  def release_terminal(actor, grant), do: call({:release_terminal, actor, grant})
 
-        {:ok,
-         %{
-           slots: %{},
-           uncertain: %{},
-           capacity: capacity,
-           count: count,
-           poisoned?: :atomics.get(count, 1) != 0
-         }}
-
-      {:error, error} ->
-        {:stop, %{error | detail: %{field: :direct_capacity}}}
-    end
+  defp call(message) do
+    GenServer.call(__MODULE__, message)
+  catch
+    :exit, _ -> {:error, Error.new(:guardian_lost, :spawn, :reconcile)}
   end
 
-  defp reservation_count(key) do
-    case :persistent_term.get(key, nil) do
-      nil ->
-        count = :atomics.new(1, signed: false)
-        :persistent_term.put(key, count)
-        count
-
-      count ->
-        count
+  @impl true
+  def init(_) do
+    with {:ok, capacity} <- Core.capacity(Application.get_env(:sub, :direct_capacity)) do
+      records = :persistent_term.get(@records, %{})
+      state = %{records: records, monitors: %{}, capacity: capacity}
+      state = Enum.reduce(records, state, fn {grant, row}, s ->
+        if Process.alive?(row.actor), do: monitor(s, grant, row.actor), else: ended(s, grant)
+      end)
+      {:ok, persist(state)}
+    else
+      {:error, error} -> {:stop, %{error | detail: %{field: :direct_capacity}}}
     end
   end
 
   @impl true
   def handle_call(:admission, _, s) do
-    rows = Map.values(s.slots)
-
-    {:reply,
-     %{
-       capacity: s.capacity,
-       remaining:
-         if(s.poisoned?,
-           do: %{active: 0, records: 0, bytes: 0},
-           else: Core.remaining(s.slots, s.capacity)
-         ),
-       oldest_unresolved_ms:
-         if(map_size(s.uncertain) > 0,
-           do: System.monotonic_time(:millisecond) - Enum.min(Map.values(s.uncertain))
-         ),
-       safe_action:
-         cond do
-           s.poisoned? -> :verify_custody_before_restart
-           map_size(s.uncertain) > 0 -> :inspect_unresolved
-           true -> :none
-         end,
-       fenced?: s.poisoned?,
-       outstanding: :atomics.get(s.count, 1),
-       phases: Enum.frequencies_by(rows, &elem(&1, 2)),
-       bytes: if(not s.poisoned?, do: Enum.sum_by(rows, &elem(&1, 1)))
-     }, s}
+    rows = Map.values(s.records)
+    unresolved = for %{unresolved_at: at} <- rows, not is_nil(at), do: at
+    {:reply, %{
+      capacity: s.capacity,
+      remaining: Core.remaining(s.records, s.capacity),
+      outstanding: map_size(s.records),
+      phases: Enum.frequencies_by(rows, & &1.phase),
+      bytes: Enum.sum_by(rows, & &1.bytes),
+      oldest_unresolved_ms: if(unresolved != [], do: max(0, now() - Enum.min(unresolved))),
+      safe_action: if(unresolved == [], do: :none, else: :inspect_original_custody),
+      fenced?: false
+    }, s}
   end
 
-  def handle_call({:reserve, _, _}, _from, %{poisoned?: true} = s) do
-    {:reply,
-     {:error,
-      Error.new(:namespace_unverifiable, :spawn, :never, %{reason: :lost_admission_ledger})}, s}
-  end
-
-  def handle_call({:reserve, pid, bytes}, _from, s) do
-    if Core.direct?(s.slots, s.capacity, pid, bytes) do
-      # Charge before returning permission to acquire native custody. A
-      # crash between the counter and map update can overcharge, never erase debt.
-      :atomics.add(s.count, 1, 1)
-      {:reply, :ok, put_in(s.slots[pid], {Process.monitor(pid), bytes, :reserved})}
-    else
-      {:reply, {:error, Error.new(:quota_exceeded, :spawn, :safe)}, s}
-    end
-  end
-
-  def handle_call({:engage, pid}, _from, s) do
-    case s.slots do
-      %{^pid => {ref, n, :reserved}} -> {:reply, :ok, put_in(s.slots[pid], {ref, n, :engaged})}
-      _ -> {:reply, {:error, :invalid_reservation}, s}
-    end
-  end
-
-  def handle_call({:release, pid, state}, _from, s) when state in [:reserved, :engaged] do
-    case s.slots do
-      %{^pid => {ref, _, ^state}} ->
-        Process.demonitor(ref, [:flush])
-        {:reply, :ok, retire(s, pid)}
-
-      _ ->
+  def handle_call({:reserve, actor, grant, identity, bytes}, {actor, _}, s)
+      when is_pid(actor) and is_reference(grant) do
+    case s.records[grant] do
+      %{actor: ^actor, identity: ^identity, bytes: ^bytes, phase: :reserved} ->
         {:reply, :ok, s}
+      nil ->
+        if valid_identity?(identity) and Core.direct?(s.records, s.capacity, actor, bytes) do
+          row = %{actor: actor, identity: identity, bytes: bytes, phase: :reserved,
+                  operation: nil, unresolved_at: nil}
+          next = %{s | records: Map.put(s.records, grant, row)} |> persist() |> monitor(grant, actor)
+          {:reply, :ok, next}
+        else
+          {:reply, {:error, Error.new(:quota_exceeded, :spawn, :safe)}, s}
+        end
+      _ -> invalid(s)
     end
   end
 
-  def handle_call({:shrink, pid, bytes}, _from, s) do
-    case s.slots do
-      %{^pid => {ref, old, state}}
-      when state in [:engaged, :inactive] and is_integer(bytes) and bytes >= 0 and bytes <= old ->
-        {:reply, :ok, put_in(s.slots[pid], {ref, bytes, :inactive})}
-
-      _ ->
-        {:reply, :ok, s}
+  def handle_call({:engage, actor, grant, <<_::128>> = operation}, {actor, _}, s) do
+    case s.records[grant] do
+      %{actor: ^actor, phase: :reserved} = row ->
+        {:reply, :ok, put(s, grant, %{row | phase: :engaged, operation: operation})}
+      %{actor: ^actor, phase: :engaged, operation: ^operation} -> {:reply, :ok, s}
+      _ -> invalid(s)
     end
   end
 
-  # A successful forget retires a confirmed terminal record synchronously.
-  # Uncertain acquisition or custody does not release admission on actor loss.
-  def handle_call({:release_terminal, pid}, _from, s) do
-    case s.slots do
-      %{^pid => {ref, _, :inactive}} ->
-        Process.demonitor(ref, [:flush])
-        {:reply, :ok, retire(s, pid)}
-
-      _ ->
-        {:reply, :ok, s}
+  def handle_call({:release, actor, grant, phase, operation}, {actor, _}, s)
+      when phase in [:reserved, :engaged] do
+    case s.records[grant] do
+      %{actor: ^actor, phase: ^phase, operation: ^operation} -> {:reply, :ok, retire(s, grant)}
+      nil -> {:reply, :ok, s}
+      _ -> invalid(s)
     end
   end
+
+  def handle_call({:shrink, actor, grant, proof}, {actor, _}, s) do
+    case s.records[grant] do
+      %{actor: ^actor, phase: phase} = row when phase in [:engaged, :inactive] ->
+        if terminal?(row, proof) do
+          {:reply, :ok, put(s, grant, %{row | phase: :inactive, bytes: proof.retained_bytes})}
+        else
+          invalid(s)
+        end
+      _ -> invalid(s)
+    end
+  end
+
+  def handle_call({:release_terminal, actor, grant}, {actor, _}, s) do
+    case s.records[grant] do
+      %{actor: ^actor, phase: :inactive} -> {:reply, :ok, retire(s, grant)}
+      _ -> {:reply, :ok, s}
+    end
+  end
+
+  def handle_call(_, _, s), do: invalid(s)
 
   @impl true
-  def handle_info({:DOWN, ref, :process, pid, _}, s) do
-    case s.slots do
-      %{^pid => {^ref, n, :engaged}} ->
-        {:noreply,
-         put_in(s.slots[pid], {nil, n, :uncertain})
-         |> put_in([:uncertain, pid], System.monotonic_time(:millisecond))}
-
-      %{^pid => {^ref, _, _}} ->
-        {:noreply, retire(s, pid)}
-
-      _ ->
-        {:noreply, s}
+  def handle_info({:DOWN, ref, :process, actor, _}, s) do
+    case Map.pop(s.monitors, ref) do
+      {{grant, ^actor}, monitors} -> {:noreply, ended(%{s | monitors: monitors}, grant)}
+      _ -> {:noreply, s}
     end
   end
+  def handle_info(_, s), do: {:noreply, s}
 
-  defp retire(s, pid) do
-    :atomics.sub(s.count, 1, 1)
-    %{s | slots: Map.delete(s.slots, pid)}
+  defp terminal?(%{identity: identity, operation: op, bytes: bytes}, %Status{
+         id: id, incarnation: incarnation, phase: :finalized, freshness: :authoritative,
+         startup_operation: operation, cleanup: {:confirmed, scope}, retained_bytes: n,
+         final: %Result{id: id, incarnation: incarnation, cleanup: {:confirmed, scope}}}) do
+    identity.id == id and identity.incarnation == incarnation and identity.scope == scope and
+      operation == Base.encode16(op, case: :lower) and is_integer(n) and n >= 0 and n <= bytes
   end
+  defp terminal?(_, _), do: false
+  defp valid_identity?(%{namespace: <<_::128>>, id: <<_::128>>, incarnation: <<_::128>>,
+                        scope: scope}), do: scope in [:root, :group, :strong]
+  defp valid_identity?(_), do: false
+  defp invalid(s), do: {:reply, {:error, Error.new(:invalid_spec, :spawn, :never,
+                                               %{reason: :invalid_reservation})}, s}
+  defp put(s, grant, row), do: persist(%{s | records: Map.put(s.records, grant, row)})
+  if Application.compile_env(:sub, :ledger_cut_test_hook, false) do
+    defp persisted(records) do
+      case :persistent_term.get({__MODULE__, :cut}, nil) do
+        nil -> :ok
+        observer -> observer.(records)
+      end
+    end
+  else
+    defp persisted(_), do: :ok
+  end
+
+  defp persist(s) do
+    if :persistent_term.get(@records, %{}) != s.records do
+      :persistent_term.put(@records, s.records)
+      persisted(s.records)
+    end
+    s
+  end
+  defp monitor(s, grant, actor),
+    do: %{s | monitors: Map.put(s.monitors, Process.monitor(actor), {grant, actor})}
+  defp ended(s, grant) do
+    case s.records[grant] do
+      %{phase: phase} when phase in [:reserved, :inactive] -> retire(s, grant)
+      %{phase: :engaged} = row ->
+        put(s, grant, %{row | phase: :uncertain, unresolved_at: row.unresolved_at || now()})
+      _ -> s
+    end
+  end
+  defp retire(s, grant) do
+    {removed, keep} = Enum.split_with(s.monitors, fn {_, {g, _}} -> g == grant end)
+    Enum.each(removed, fn {ref, _} -> Process.demonitor(ref, [:flush]) end)
+    persist(%{s | records: Map.delete(s.records, grant), monitors: Map.new(keep)})
+  end
+  defp now, do: System.monotonic_time(:millisecond)
 end

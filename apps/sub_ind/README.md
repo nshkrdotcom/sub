@@ -102,3 +102,26 @@ Match the profile's exact literal argument list and containment. Use `:strong`
 for a Windows Job, and `:root` or `:group` on Linux. Pass the remote client
 through the same persistence, preparation and claim steps. The verified TLS
 name is the stable host ID. Each attachment has a dedicated TLS stream.
+
+
+## Local capacity and terminal inspection
+
+`I.reconcile/0` observes the bounded local actor/connection ledger. A ledger
+restart restores exact rows and monitors without tearing down unrelated
+sessions. Each connection stays dormant until its original actor's grant,
+owner registration and activation are committed. The credit returns only
+after both local owners end; native Independent custody is accounted elsewhere.
+
+After confirmed cleanup, an unlocked settled or never-started original record
+has null `anchor`, `attachment_epoch` and `attach_id` fields in `I.inspect/3`.
+The authorized terminal record retains its original identity and containment.
+Unlocked prepared records are not terminal evidence. Inspect and reclaim keep
+the original host, principal, artifact and profile authorization requirements.
+
+`I.await(ticket, timeout)` does not redispatch. Local wait expiry returns
+`:timeout` at `:await` with `detail.scope == :local_wait`; retain the ticket to
+observe its eventual completion. A native exchange computes one progress end
+from the caller remaining time, clamped to 5–60 seconds, before connecting.
+Each subsequent phase uses that same end. Stops have independent bounded
+ends while receipt correlation remains FIFO. An unresolved predecessor closes
+the binding even if a later stop may already have reached the guardian.

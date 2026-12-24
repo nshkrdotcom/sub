@@ -193,3 +193,14 @@ fn start_pairs_and_constraints() {
         !cfg!(windows)
     );
 }
+
+#[test]
+fn unsupported_opcode_gaps_are_rejected() {
+    let good = Frame::encode(PING, 1, 1, b"{}").unwrap();
+    for kind in [0x15, 0x18, 0x19, 0x33] {
+        let mut bytes = good.to_vec();
+        bytes[1] = kind;
+        assert!(Frame::decode(Bytes::from(bytes)).is_err());
+        assert!(Frame::encode(kind, 1, 1, b"{}").is_err());
+    }
+}

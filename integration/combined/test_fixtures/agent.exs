@@ -89,7 +89,7 @@ defmodule RemoteWitness do
             5000 -> raise "claim barrier"
           end
 
-          case Agent.attach(a, k, 10000, self()) do
+          case Agent.attach(a, k, System.monotonic_time(:millisecond) + 10000, System.monotonic_time(:millisecond) + 10000, self()) do
             {:ok, _, conn} ->
               I.Transport.close(conn)
               [k.attach_id]
@@ -117,6 +117,64 @@ defmodule RemoteWitness do
     true = observed == Integer.to_string(epoch + 1)
     [^winner] = receipts
     winner
+  end
+
+  # Invoke this witness from a MIX_ENV=test build, so the private boundary
+  # clock is present. It never changes production clock/deadline semantics.
+  defp deadline_cuts(c, a, raw) do
+    key = {Agent, :clock, self()}
+    at = System.monotonic_time(:millisecond) + 10000
+    try do
+      for boundary <- [:tls_options, :connect, :encode, :native_budget, :before_send] do
+        :persistent_term.put(key, fn stage ->
+          if stage == boundary, do: at + 60000, else: System.monotonic_time(:millisecond)
+        end)
+        {:error, %{code: :timeout, retry: :safe, operation_id: op,
+                   detail: %{boundary: ^boundary, effect: :not_applied}}} =
+          Agent.call(c, {:prepare, a, raw}, [], at)
+        true = op == a.operation_id
+      end
+      :persistent_term.put(key, fn stage ->
+        if stage == :response, do: at + 60000, else: System.monotonic_time(:millisecond)
+      end)
+      {:error, %{code: :timeout, retry: :reconcile, operation_id: op,
+                 detail: %{boundary: :response, effect: :possible}}} =
+        Agent.call(c, {:prepare, a, raw}, [], at)
+      true = op == a.operation_id
+    after
+      :persistent_term.erase(key)
+    end
+  end
+
+  defp transfer_cut(c, ns, opts, marker) do
+    opts = Keyword.merge(opts, session_id: id(), operation_id: id())
+    {:ok, a, raw} = I.plan(c, ns, {:profile, "worker"}, ["echo", marker], opts)
+    {:ok, ^a} = I.prepare(c, a, raw)
+    k = claim(c, 0)
+    at = System.monotonic_time(:millisecond) + 10000
+    key = {Agent, :clock, self()}
+    :persistent_term.put(key, fn boundary ->
+      if boundary == :attach_transfer, do: at + 60000,
+        else: System.monotonic_time(:millisecond)
+    end)
+    try do
+      {:error, %{code: :timeout, retry: :reconcile, operation_id: op,
+                 detail: %{boundary: :attach_transfer, effect: :possible}}} =
+        Agent.attach(a, k, at, at, self())
+      true = op == a.operation_id
+    after
+      :persistent_term.erase(key)
+    end
+    {:ok, %{"record" => %{"phase" => "prepared"}, "attachment_epoch" => "1",
+            "attach_id" => claim_id}} = I.inspect(c, ns, a.handle.id)
+    true = claim_id == k.attach_id
+    operation = [operation_id: a.operation_id, reason: "terminal transfer witness"]
+    {:ok, receipt} = I.reclaim(c, ns, a.handle.id, a.handle.incarnation, operation)
+    {:ok, ^receipt} = I.reclaim(c, ns, a.handle.id, a.handle.incarnation, operation)
+    {:ok, %{"record" => %{"phase" => "never_started", "locked" => false},
+            "anchor" => nil, "attachment_epoch" => nil, "attach_id" => nil}} =
+      I.inspect(c, ns, a.handle.id)
+    IO.puts("transfer expiry reconciled without START")
   end
 
   def run([dir, address, port, ns, digest, scope, marker]) do
@@ -188,6 +246,7 @@ defmodule RemoteWitness do
 
     {:ok, %{"capacity" => %{"resident" => 0}}} = I.admission(c, ns)
     IO.puts("policy verified")
+    deadline_cuts(c, a, raw)
     cut(c, a, "prepare", %{raw_start_b64: Base.encode64(raw)})
     portable = RecoveryAnchor.portable(a)
 
@@ -195,7 +254,7 @@ defmodule RemoteWitness do
      %{"record" => %{"phase" => "prepared"}, "anchor" => ^portable, "attachment_epoch" => nil}} =
       I.inspect(c, ns, sid)
 
-    {:ok, _, conn} = Agent.attach(a, claim(c, 0), 10000, self())
+    {:ok, _, conn} = Agent.attach(a, claim(c, 0), System.monotonic_time(:millisecond) + 10000, System.monotonic_time(:millisecond) + 10000, self())
     :ok = :ssl.setopts(conn.port, active: false, packet: 0)
 
     payload =
@@ -214,7 +273,7 @@ defmodule RemoteWitness do
     {:ok, %{"attachment_epoch" => "2", "attach_id" => ^lost}} = I.inspect(c, ns, sid)
     winner = race(c, a, 2)
     {:ok, %{"attachment_epoch" => "3", "attach_id" => ^winner}} = I.inspect(c, ns, sid)
-    {:error, _} = Agent.attach(a, claim(c, 2), 5000, self())
+    {:error, _} = Agent.attach(a, claim(c, 2), System.monotonic_time(:millisecond) + 5000, System.monotonic_time(:millisecond) + 5000, self())
     {:ok, h} = I.reconnect(c, a, expected_epoch: 3, attach_id: id())
     {:ok, %{pid: pid}} = I.reconcile_start(h)
     true = is_integer(pid)
@@ -244,6 +303,9 @@ defmodule RemoteWitness do
     end
 
     :ok = I.forget(h)
+    {:ok, %{"record" => %{"phase" => "settled", "locked" => false},
+            "anchor" => nil, "attachment_epoch" => nil, "attach_id" => nil}} =
+      I.inspect(c, ns, sid)
     IO.puts("retained #{pid} bytes 65536 exit 42 #{scope}")
 
     opts =
@@ -271,6 +333,7 @@ defmodule RemoteWitness do
     {:error, _} = I.write(f, "x", op_id: id(), expected_offset: 0)
     {:ok, %{"count" => 2}} = I.list(c, ns)
     IO.puts("expiry confirmed #{scope}")
+    transfer_cut(c, ns, opts, marker <> ".transfer")
   end
 end
 

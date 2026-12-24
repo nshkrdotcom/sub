@@ -20,13 +20,8 @@ defmodule SubInd.Runtime.Independent do
          true <-
            (policy == :retain and is_nil(ttl)) or
              (policy == :terminate_on_lease_expiry and ttl in 300..300_000),
-         {:ok, spec, _, encoded} <- Core.encode_spec(exe, args, opts, context()),
-         raw =
-           binary_part(encoded, 0, byte_size(encoded) - 1) <>
-             ",\"detach_policy\":\"" <>
-             Atom.to_string(policy) <> "\",\"lease_ms\":" <> JSON.encode!(ttl) <> "}",
-         true <- byte_size(raw) <= 245_504,
-         digest = Base.encode16(:crypto.hash(:sha256, raw), case: :lower),
+         ctx = Map.put(context(), :native_fields, %{detach_policy: policy, lease_ms: ttl}),
+         {:ok, spec, digest, raw} <- Core.encode_spec(exe, args, opts, ctx),
          {:ok, artifact, incarnation} <- Transport.independent_generation(path, ns, at),
          anchor = %RecoveryAnchor{
            lease_ms: ttl,

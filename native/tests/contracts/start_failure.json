@@ -1,0 +1,1 @@
+{"status":"error","error":{"code":"spawn_failed","stage":"start","retry":"never","detail":{"reason":"acquisition","launch":{"phase":"custody","cause":"other","os_code":null},"outcome":"acquired","operation":"00000000000000000000000000000004"}}}

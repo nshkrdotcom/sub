@@ -793,10 +793,8 @@ defmodule SubInd.TestMutationRecovery do
       when class in ~w(ledger coordinator registry supervisor) do
     assert {:ok, vm} = Sub.Transport.vm_identity(self())
 
-    assert %{independent: clients, independent_poisoned?: false, independent_count: count} =
-             :sys.get_state(Namespace)
-
-    assert map_size(clients) == 0 and :atomics.get(count, 1) == 0
+    assert %{records: clients} = :sys.get_state(Namespace)
+    assert map_size(clients) == 0
     data = dialogue_data(0)
     caller = self()
 
@@ -872,8 +870,8 @@ defmodule SubInd.TestMutationRecovery do
         }
       end
 
-    assert %{independent: clients} = :sys.get_state(Namespace)
-    assert map_size(clients) == length(modes) and :atomics.get(count, 1) == length(modes)
+    assert %{records: clients} = :sys.get_state(Namespace)
+    assert map_size(clients) == length(modes)
 
     monitors =
       for %{actor: actor, worker: worker} <- records,
@@ -939,60 +937,48 @@ defmodule SubInd.TestMutationRecovery do
     assert Process.whereis(Namespace) != old_namespace == (class == "ledger")
     IO.puts("SUB_FAILURE_DOMAIN " <> class)
 
+    if class == "ledger" do
+      assert Process.whereis(@registry) == old_registry
+      assert Process.whereis(SubInd.Runtime.SessionSupervisor) == old_supervisor
+      assert %{records: ^clients} = :sys.get_state(Namespace)
+      assert %{outstanding: 3, remaining: 61, fenced?: false} = SubInd.reconcile()
+      for record <- records do
+        assert Process.alive?(record.actor) and Process.alive?(record.worker)
+        assert identity(record.pid) == record.root
+        unless record.mode == :blocked do
+          assert {:ok, %Status{attachment_epoch: 1, freshness: :authoritative}} =
+                   SubInd.status(record.anchor.handle)
+        end
+      end
+      # The restart itself preserves both local owners and real progress.
+      # End those owners explicitly for the subsequent fresh-VM takeover cut.
+      for record <- records, do: Process.exit(record.actor, :kill)
+    end
+
     for {pid, ref} <- monitors do
       assert_receive {:DOWN, ^ref, :process, ^pid, _}, 10_000
     end
-
     registry = Process.whereis(@registry)
     supervisor = Process.whereis(SubInd.Runtime.SessionSupervisor)
-    assert is_pid(registry) and registry != old_registry
-    assert is_pid(supervisor) and supervisor != old_supervisor
-
-    unless class == "ledger", do: await_local_empty()
-
-    assert %{
-             independent: remaining,
-             independent_poisoned?: poisoned?,
-             independent_count: ^count
-           } = :sys.get_state(Namespace)
-
-    lost = :atomics.get(count, 1)
+    assert is_pid(registry) and is_pid(supervisor)
+    assert (registry != old_registry) == (class != "ledger")
+    assert (supervisor != old_supervisor) == (class != "ledger")
+    await_local_empty()
+    assert %{records: remaining} = :sys.get_state(Namespace)
     assert remaining == %{}
-    assert lost in 0..length(modes)
-    assert lost == if(class == "ledger", do: 3, else: 0)
-    assert poisoned? == lost > 0
-
-    if poisoned? do
-      assert %{
-               fenced?: true,
-               outstanding: ^lost,
-               remaining: 0,
-               safe_action: :reconcile_original_domains
-             } =
-               SubInd.local_admission()
-    end
+    assert %{outstanding: 0, remaining: 64, fenced?: false} = SubInd.reconcile()
 
     for record <- records do
       h = record.anchor.handle
       assert Registry.lookup(@registry, SubInd.Contract.Handle.key(h)) == []
       assert {:error, %Error{code: :not_found}} = SubInd.status(h)
 
-      if poisoned? do
-        assert {:error,
-                %Error{
-                  code: :namespace_unverifiable,
-                  stage: :attach,
-                  retry: :never,
-                  detail: %{reason: :lost_local_client_ledger}
-                }} = SubInd.TestFixture.recover(record.anchor)
-      end
-
       assert Registry.lookup(@registry, SubInd.Contract.Handle.key(h)) == []
       assert identity(record.pid) == record.root
     end
 
-    # Independent poisoning does not consume the direct ledger. Prove real
-    # public admission and confirmed direct retirement in the same VM.
+    # Reconstructing Independent local rows never consumes Direct capacity.
+    # Prove real public admission and confirmed retirement in this VM.
     direct_id = fresh()
     direct_marker = Path.join(dir, "direct")
 
@@ -1005,7 +991,7 @@ defmodule SubInd.TestMutationRecovery do
     assert {:ok, _} = Sub.kill(direct)
     assert {:ok, %Result{cleanup: {:confirmed, _}}} = Sub.wait(direct, timeout: 10_000)
     assert :ok = Sub.forget(direct)
-    assert :atomics.get(count, 1) == lost
+    assert SubInd.reconcile().outstanding == 0
 
     save(dir, "ledger", %{
       vm: vm,
@@ -1018,13 +1004,13 @@ defmodule SubInd.TestMutationRecovery do
           local_state: record.mode,
           epoch: 1,
           actor_and_worker_down: true,
-          lost_local_credits: lost,
-          independent_poisoned?: poisoned?,
+          local_outstanding: 0,
+          ledger_reconstructed?: class == "ledger",
           direct_admission: :ok,
           blocked_request: if(record.mode == :blocked, do: frame.request),
           blocked_reply_sha256: if(record.mode == :blocked, do: reply_hash)
         }),
-        label: "local ledger lost"
+        label: "local ledger restart and owner retirement"
       )
     end
   end
@@ -1034,10 +1020,8 @@ defmodule SubInd.TestMutationRecovery do
     assert {:ok, vm} = Sub.Transport.vm_identity(self())
     assert vm != old_vm
 
-    assert %{independent: clients, independent_poisoned?: false, independent_count: count} =
-             :sys.get_state(Namespace)
-
-    assert map_size(clients) == 0 and :atomics.get(count, 1) == 0
+    assert %{records: clients} = :sys.get_state(Namespace)
+    assert map_size(clients) == 0
     data = dialogue_data(0)
 
     for %{mode: mode, anchor: anchor, pid: pid, root: root, write: op} <- records do
@@ -1123,7 +1107,7 @@ defmodule SubInd.TestMutationRecovery do
       fn ->
         s = :sys.get_state(Namespace)
 
-        if map_size(s.independent) == 0 and :atomics.get(count, 1) == 0,
+        if map_size(s.records) == 0,
           do: {:ok, :retired},
           else: false
       end,
@@ -1479,7 +1463,8 @@ defmodule SubInd.TestMutationRecovery do
                SubInd.Transport.Independent.connect(
                  anchor,
                  SubInd.TestFixture.claim(true),
-                 10_000,
+                 System.monotonic_time(:millisecond) + 10_000,
+                 System.monotonic_time(:millisecond) + 10_000,
                  self()
                )
 
@@ -1654,8 +1639,7 @@ defmodule SubInd.TestMutationRecovery do
       fn ->
         state = :sys.get_state(Namespace)
 
-        if not state.independent_poisoned? and map_size(state.independent) == 0 and
-             :atomics.get(state.independent_count, 1) == 0,
+        if map_size(state.records) == 0,
            do: {:ok, :retired},
            else: false
       end,
@@ -1718,6 +1702,7 @@ defmodule SubInd.TestMutationRecovery do
                 # Consume the exact accepted frame, leaving normal transport
                 # code to observe loss of the socket or relay on takeover.
                 assert {:ok, ^bytes} = Transport.receive_frame(conn, deadline)
+                assert :ok = Transport.rearm(conn)
             after
               15_000 -> flunk("reply-loss barrier expired")
             end
@@ -1770,7 +1755,8 @@ defmodule SubInd.TestMutationRecovery do
                  SubInd.Transport.Independent.connect(
                    anchor,
                    SubInd.TestFixture.claim(true),
-                   10_000,
+                   System.monotonic_time(:millisecond) + 10_000,
+                 System.monotonic_time(:millisecond) + 10_000,
                    self()
                  )
 
@@ -1884,7 +1870,7 @@ defmodule SubInd.TestMutationRecovery do
     assert {:ok, helper} = Sub.Transport.artifact()
 
     assert {:ok, raw} =
-             SubCore.NativeCommand.run(helper, ["vm-identity", Integer.to_string(pid)], 5000)
+             SubCore.NativeCommand.run(helper, ["vm-identity", Integer.to_string(pid)], System.monotonic_time(:millisecond) + 5000)
 
     String.trim(raw)
   end

@@ -116,6 +116,8 @@ struct Agent {
     control: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     progress_bytes: Arc<Semaphore>,
+    #[cfg(test)]
+    authorization_barrier: Option<Arc<AuthorizationBarrier>>,
 }
 type Tls = TlsStream<TcpStream>;
 fn main() -> io::Result<()> {
@@ -195,6 +197,8 @@ fn main() -> io::Result<()> {
         control: Arc::new(Semaphore::new(8)),
         bytes: Arc::new(Semaphore::new(56 * 1024 * 1024)),
         progress_bytes: Arc::new(Semaphore::new(8 * 2 * LIMIT)),
+        #[cfg(test)]
+        authorization_barrier: None,
     });
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -276,6 +280,27 @@ async fn send(tls: &mut Tls, reply: &Value) -> io::Result<()> {
     })
     .await?
 }
+fn management_budget(ms: u64) -> bool { (1..=60_000).contains(&ms) }
+
+#[cfg(test)]
+struct AuthorizationBarrier {
+    entered: std::sync::mpsc::SyncSender<()>,
+    resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+struct RelayAuthorization {
+    frame: Frame,
+    deadline: Instant,
+    job: tokio::task::JoinHandle<io::Result<()>>,
+    stop: Option<(Frame, Instant)>,
+}
+
+enum RelayEvent {
+    Native(Option<Bytes>),
+    Peer(Option<Bytes>),
+    Authorized(Result<io::Result<()>, tokio::task::JoinError>),
+}
+
 impl Agent {
     async fn serve(self: Arc<Self>, mut tls: Tls, mut reserved: bool) -> io::Result<()> {
         let session = tls.get_ref().1;
@@ -331,7 +356,7 @@ impl Agent {
         if r.v != 1
             || r.kind != "request"
             || id(&json!(r.call_id)).is_err()
-            || !(1..=86400000).contains(&r.budget_ms)
+            || !management_budget(r.budget_ms)
         {
             return Err(invalid());
         }
@@ -381,12 +406,12 @@ impl Agent {
             let a = self.clone();
             let b = r.body.clone();
             let m = r.method.clone();
-            let out = tokio::task::spawn_blocking(move || {
+            let out = tokio::spawn(async move {
                 let _held = (slot, memory);
                 if Instant::now() >= deadline {
                     return Err(io::Error::from(io::ErrorKind::TimedOut));
                 }
-                a.control(&a.host.clients[&pin], &m, &b, deadline)
+                a.control(&a.host.clients[&pin], &m, &b, deadline).await
                     .map(|out| (out, response_credit))
             })
             .await
@@ -442,116 +467,154 @@ impl Agent {
     }
     async fn relay(
         self: Arc<Self>,
-        tls: Tls,
+        peer: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
         mut input: impl futures_util::Stream<Item = io::Result<Bytes>> + Unpin,
         mut output: impl futures_util::Sink<Bytes, Error = io::Error> + Unpin,
         epoch: u64,
         claim: &Value,
         access: &Access,
     ) -> io::Result<()> {
-        let (rd, wr) = tokio::io::split(tls);
+        let (rd, wr) = tokio::io::split(peer);
         let mut read = sub_platform::packets(rd);
         let mut write = sub_platform::writer(wr);
         let epoch_text = epoch.to_string();
         let mut next = 3u64;
-        let mut pending = VecDeque::new();
+        let mut pending: VecDeque<(u64, [u8; 48], Instant)> = VecDeque::new();
+        let mut authorizing: Option<RelayAuthorization> = None;
         let mut ready = false;
         loop {
-            let receive = async {
-                match select(pin!(input.try_next()), pin!(read.try_next())).await {
-                    Either::Left((r, _)) => r.map(|v| (false, v)),
-                    Either::Right((r, _)) => r.map(|v| (true, v)),
+            let until = pending.front().map(|(_, _, at)| *at)
+                .or_else(|| authorizing.as_ref().map(|a| a.deadline))
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(300));
+            let event = {
+                let incoming = async {
+                    match select(pin!(input.try_next()), pin!(read.try_next())).await {
+                        Either::Left((value, _)) => value.map(RelayEvent::Native),
+                        Either::Right((value, _)) => value.map(RelayEvent::Peer),
+                    }
+                };
+                let authorized = async {
+                    match authorizing.as_mut() {
+                        Some(a) => RelayEvent::Authorized((&mut a.job).await),
+                        None => futures_util::future::pending::<RelayEvent>().await,
+                    }
+                };
+                timeout_at(until, async {
+                    match select(pin!(incoming), pin!(authorized)).await {
+                        Either::Left((event, _)) => event,
+                        Either::Right((event, _)) => Ok(event),
+                    }
+                }).await??
+            };
+            let (client, bytes) = match event {
+                RelayEvent::Authorized(result) => {
+                    result.map_err(io::Error::other)??;
+                    let authorization = authorizing.take().ok_or_else(invalid)?;
+                    let f = authorization.frame;
+                    if Instant::now() >= authorization.deadline {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    let descriptor = (f.request, *f.context(), authorization.deadline);
+                    timeout_at(authorization.deadline, output.send(f.into_packet())).await??;
+                    // Correlation changes only after accepted send, never merely
+                    // after decoding or authorizing a proposed command.
+                    pending.push_back(descriptor);
+                    next = next.checked_add(1).ok_or_else(invalid)?;
+                    if let Some((stop, at)) = authorization.stop {
+                        if Instant::now() >= at { return Err(io::ErrorKind::TimedOut.into()); }
+                        let descriptor = (stop.request, *stop.context(), at);
+                        timeout_at(at, output.send(stop.into_packet())).await??;
+                        pending.push_back(descriptor);
+                        next = next.checked_add(1).ok_or_else(invalid)?;
+                    }
+                    continue;
                 }
+                RelayEvent::Native(bytes) => (false, bytes),
+                RelayEvent::Peer(bytes) => (true, bytes),
             };
-            let (client, bytes) = if let Some((_, _, deadline)) = pending.front() {
-                timeout_at(*deadline, receive).await??
-            } else {
-                timeout(Duration::from_secs(300), receive).await??
-            };
-            let until = pending
-                .front()
-                .map_or(Instant::now() + IO, |(_, _, at)| *at);
             let f = Frame::decode(bytes.ok_or_else(invalid)?)?;
-            if f.epoch != epoch {
-                return Err(invalid());
-            }
+            if f.epoch != epoch { return Err(invalid()); }
             if client {
-                if f.request != next
-                    || (!ready && (next != 3 || f.kind != SNAPSHOT))
-                    || pending.len() >= 2
-                    || (!pending.is_empty() && !matches!(f.kind, CANCEL | KILL))
-                {
+                let command_deadline = Instant::now() + IO;
+                if let Some(authorization) = authorizing.as_mut() {
+                    if authorization.stop.is_some() || !matches!(f.kind, CANCEL | KILL)
+                        || f.request != next.checked_add(1).ok_or_else(invalid)? {
+                        return Err(invalid());
+                    }
+                    // Peer reads stay live while filesystem authorization runs.
+                    // One monotone stop is retained under its own absolute end.
+                    authorization.stop = Some((f, command_deadline));
+                    continue;
+                }
+                if f.request != next || (!ready && (next != 3 || f.kind != SNAPSHOT))
+                    || pending.len() >= 2 || (!pending.is_empty() && !matches!(f.kind, CANCEL | KILL)) {
                     return Err(invalid());
                 }
                 match f.kind {
-                    START
-                        if claim["mode"] == "connect"
-                            && access.rights.iter().any(|s| s == "launch") =>
-                    {
+                    START if claim["mode"] == "connect"
+                        && access.rights.iter().any(|s| s == "launch") => {
                         let start = sub_platform::workload::verified_start(&f)?;
                         let a = &claim["anchor"];
                         if a["intent_sha256"] != start.spec_digest.as_str()
-                            || a["operation_id"] != start.op_id.as_str()
-                        {
-                            return Err(denied());
-                        }
+                            || a["operation_id"] != start.op_id.as_str() { return Err(denied()); }
                         let this = self.clone();
                         let rights = access.clone();
                         let anchor = a.clone();
                         let intent = f.value()?["spec"].clone();
-                        let slot = self
-                            .ordinary
-                            .clone()
-                            .try_acquire_owned()
-                            .map_err(|_| denied())?;
-                        timeout(
-                            IO,
-                            tokio::task::spawn_blocking(move || {
-                                let _slot = slot;
-                                let profile = this.profile(&rights, &anchor)?;
-                                control::check_spec(&profile, &intent)
-                            }),
-                        )
-                        .await?
-                        .map_err(io::Error::other)??;
+                        let slot = self.ordinary.clone().try_acquire_owned().map_err(|_| denied())?;
+                        let job = tokio::task::spawn_blocking(move || {
+                            let _slot = slot;
+                            #[cfg(test)]
+                            if let Some(barrier) = &this.authorization_barrier {
+                                barrier.entered.send(()).map_err(io::Error::other)?;
+                                barrier.resume.lock().map_err(|_| invalid())?
+                                    .recv_timeout(IO + Duration::from_secs(2))
+                                    .map_err(io::Error::other)?;
+                            }
+                            let profile = this.profile(&rights, &anchor)?;
+                            control::check_spec(&profile, &intent)
+                        });
+                        authorizing = Some(RelayAuthorization {
+                            frame: f, deadline: command_deadline, job, stop: None,
+                        });
+                        continue;
                     }
                     SNAPSHOT | OP_STATUS | CREDIT | ACK | EVENT_ACK | PING | WRITE | RELEASE
                     | CLOSE_STDIN | KILL | CANCEL | INTERRUPT => {}
                     _ => return Err(denied()),
                 }
-                if Instant::now() >= until {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
+                let descriptor = (f.request, *f.context(), command_deadline);
+                // A stop's bounded send may finish after the front response
+                // deadline. Then the next loop closes this ambiguous binding;
+                // no later stop reply is promoted past the missing predecessor.
+                timeout_at(command_deadline, output.send(f.into_packet())).await??;
+                pending.push_back(descriptor);
                 next = next.checked_add(1).ok_or_else(invalid)?;
-                pending.push_back((f.request, *f.context(), until));
-                timeout_at(until, output.send(f.into_packet())).await??;
             } else {
-                if f.kind != EVENT {
-                    let (request, ctx, _) = pending.pop_front().ok_or_else(invalid)?;
+                let response_deadline = if f.kind != EVENT {
+                    // Inspect the front before removing it. Later replies can
+                    // never stand in for missing ordered predecessor evidence.
+                    let (request, ctx, at) = *pending.front().ok_or_else(invalid)?;
+                    if f.request != request || *f.context() != ctx { return Err(invalid()); }
                     if request == 3 {
                         let v = f.value()?;
                         let a = &claim["anchor"];
-                        if f.kind != SNAPSHOT_REPLY
-                            || v["session_id"] != a["session_id"]
-                            || v["namespace_id"] != a["namespace_id"]
-                            || v["incarnation"] != a["generation"]
-                            || v["attachment_epoch"] != epoch_text
-                            || v["attached"] != true
+                        if f.kind != SNAPSHOT_REPLY || v["session_id"] != a["session_id"]
+                            || v["namespace_id"] != a["namespace_id"] || v["incarnation"] != a["generation"]
+                            || v["attachment_epoch"] != epoch_text || v["attached"] != true
                             || v["freshness"] != "authoritative"
-                            || (!v["startup_operation"].is_null()
-                                && v["startup_operation"] != a["operation_id"])
-                        {
+                            || (!v["startup_operation"].is_null() && v["startup_operation"] != a["operation_id"]) {
                             return Err(invalid());
                         }
                         ready = true;
                     }
-                    if f.request != request || *f.context() != ctx {
-                        return Err(invalid());
-                    }
-                }
-                timeout_at(until, write.send(f.into_packet())).await??;
+                    pending.pop_front();
+                    at
+                } else { Instant::now() + IO };
+                timeout_at(response_deadline, write.send(f.into_packet())).await??;
             }
         }
+
     }
 }
 
@@ -571,13 +634,23 @@ mod tests {
 
 #[test]
 fn growth_after_open_fails_even_with_matching_prefix_digest() -> io::Result<()> {
-    let path = std::env::temp_dir().join(format!("sub-agent-growth-{}", std::process::id()));
+    struct Temporary(PathBuf);
+    impl Drop for Temporary {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    let dir = std::env::temp_dir().join(format!("sub-agent-growth-{}-{}",
+        std::process::id(), hex::encode(sub_platform::random()?)));
+    fs::create_dir(&dir)?;
+    let temporary = Temporary(dir);
+    let path = temporary.0.join("input");
     let mut writer = fs::File::create_new(&path)?;
     let reader = bounded_file(&path, 2)?;
     io::Write::write_all(&mut writer, b"abcd")?;
     drop(writer);
     let result = verify_contents(reader, &hash(b"abc"));
-    fs::remove_file(path)?;
     assert!(result.is_err());
     Ok(())
 }
+
+#[cfg(test)]
+mod relay_tests;

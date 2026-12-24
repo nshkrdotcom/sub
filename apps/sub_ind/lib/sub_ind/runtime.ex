@@ -30,7 +30,7 @@ defmodule SubInd.Runtime do
           start: {__MODULE__, :start_sessions, []}
         }
       ],
-      strategy: :rest_for_one,
+      strategy: :one_for_one,
       name: SubInd.Runtime.Root
     )
   end
@@ -79,6 +79,7 @@ defmodule SubInd.Runtime do
          :ok <- route_matches(client, cmd) do
       run = fn reservation, endpoint ->
         execute(client, cmd, Keyword.drop(opts, [:deadline, :timeout]), at, reservation, endpoint)
+        |> bind_bootstrap_error(cmd, opts)
       end
 
       if mode == :async,
@@ -86,6 +87,18 @@ defmodule SubInd.Runtime do
         else: Namespace.wait(at, run)
     end
   end
+
+  defp bind_bootstrap_error({:error, %Error{} = error}, cmd, opts) do
+    {session, operation} = case cmd do
+      {_, %RecoveryAnchor{} = anchor} -> {anchor.handle.id, anchor.operation_id}
+      {:prepare, %RecoveryAnchor{} = anchor, _} -> {anchor.handle.id, anchor.operation_id}
+      {:reclaim, _, session, _} -> {session, opts[:operation_id]}
+      {:inspect, _, session} -> {session, nil}
+      _ -> {opts[:session_id], opts[:operation_id]}
+    end
+    {:error, %{error | session_id: session, operation_id: operation}}
+  end
+  defp bind_bootstrap_error(result, _, _), do: result
 
   defp route_matches(c, cmd) do
     case elem(cmd, 1) do
@@ -247,7 +260,7 @@ defmodule SubInd.Runtime do
 
   defp execute(_, {:prepare, a, raw}, _, at, _, _) do
     with :ok <- Independent.validate_local(a, raw),
-         do: Transport.prepare_independent(a, at - System.monotonic_time(:millisecond))
+         do: Transport.prepare_independent(a, at)
   end
 
   defp execute(c, {:capabilities, ns}, _, at, _, _) do
@@ -257,7 +270,7 @@ defmodule SubInd.Runtime do
        %{
          "host_id" => c.host,
          "namespace_id" => hex(ns),
-         "generation" => hex(gen),
+         "generation" => gen,
          "sp_major" => 2,
          "recoverable" => true,
          "native_artifacts" => [digest],
@@ -282,7 +295,7 @@ defmodule SubInd.Runtime do
        %{
          "host_id" => c.host,
          "namespace_id" => hex(ns),
-         "generation" => hex(gen),
+         "generation" => gen,
          "operation_id" => hex(opts[:operation_id]),
          "successor_generation" => hex(next)
        }}
@@ -404,6 +417,8 @@ defmodule SubInd.Runtime do
   catch
     :exit, _ -> {:error, Error.new(:guardian_lost, :spawn, :reconcile)}
   end
+
+  def reconcile, do: GenServer.call(SubInd.Runtime.Ledger, :admission)
 
   def local_admission, do: GenServer.call(SubInd.Runtime.Ledger, :admission)
 

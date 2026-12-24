@@ -49,36 +49,20 @@ defmodule Sub.Transport do
     ArgumentError -> :ok
   end
 
-  # Exactly one unsolicited event is permitted until its ACK is sent. A
-  # second event cannot be credited by a future operation or inflate queues.
-  def event(conn, frame) when is_binary(frame) do
-    with {:ok, decoded} <- Wire.decode(frame), do: event(conn, decoded)
-  end
-
-  def event(
-        %{event_pending: nil, epoch: epoch} = conn,
-        %{kind: :event, request: 0, epoch: epoch, payload: %{"event_seq" => seq} = value}
-      )
-      when epoch > 0 and is_integer(seq) and seq >= 0 do
-    {:ok, value, %{conn | event_pending: seq}}
-  end
-
-  def event(_, _), do: :error
+  defdelegate event(conn, frame), to: Wire
 
   def enqueue(conn, kind, payload, deadline, trace) do
-    ctx = SubCore.NativeCommand.context(trace)
-    req = conn.request + 1
-
-    with true <-
-           kind != :event_ack or
-             (is_integer(conn.event_pending) and payload[:event_seq] == conn.event_pending),
-         {:ok, frame} <- Wire.encode(kind, req, conn.epoch, payload, ctx),
+    context = SubCore.NativeCommand.context(trace)
+    with {:ok, frame, sent} <- Wire.propose(conn, kind, payload, context),
          :ok <- send_frame(conn, frame, deadline) do
-      sent = Map.merge(conn, %{request: req, context: ctx})
-      {:ok, if(kind == :event_ack, do: %{sent | event_pending: nil}, else: sent)}
+      {:ok, sent}
     else
-      {:error, code} -> {:error, Error.new(code, :transport, :safe)}
-      _ -> {:error, Error.new(:protocol_mismatch, :transport, :reconcile)}
+      {:error, code} when code in [:invalid_frame, :timeout, :busy] ->
+        {:error, Error.new(if(code == :invalid_frame, do: :invalid_spec, else: code),
+                          :transport, :safe, %{effect: :not_applied})}
+      _ ->
+        {:error, Error.new(:guardian_lost, :transport, :reconcile,
+                          %{effect: :possible, request: conn.request + 1})}
     end
   end
 

@@ -814,7 +814,7 @@ pub(crate) mod tests {
 
         pub(crate) fn send_partial(&mut self, frame: Frame) -> io::Result<()> {
             let body = frame.into_packet();
-            // Send the actual length and SP2 header, withholding the complete
+            // Send the actual length and native frame header, withholding the complete
             // control body. It is not an accepted command.
             assert!(body.len() > 24);
             let mut packet = Vec::with_capacity(28);

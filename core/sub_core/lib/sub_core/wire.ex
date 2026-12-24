@@ -4,6 +4,27 @@ defmodule SubCore.Wire do
   defdelegate decode(frame), to: SubCore.Wire.Frame
   defdelegate channel(channel), to: SubCore.Wire.Frame
   alias SubCore.Contract.Error
+  # Proposal is pure: callers commit this connection only after accepted send.
+  def propose(conn, kind, payload, context) do
+    with true <- kind != :event_ack or
+           (is_integer(conn.event_pending) and payload[:event_seq] == conn.event_pending),
+         {:ok, frame} <- encode(kind, conn.request + 1, conn.epoch, payload, context) do
+      sent = Map.merge(conn, %{request: conn.request + 1, context: context})
+      {:ok, frame, if(kind == :event_ack, do: %{sent | event_pending: nil}, else: sent)}
+    else
+      _ -> {:error, :invalid_frame}
+    end
+  end
+
+  def event(conn, frame) when is_binary(frame) do
+    with {:ok, decoded} <- decode(frame), do: event(conn, decoded)
+  end
+  def event(%{event_pending: nil, epoch: epoch} = conn,
+        %{kind: :event, request: 0, epoch: epoch, payload: %{"event_seq" => seq} = value})
+      when epoch > 0 and is_integer(seq) and seq >= 0,
+      do: {:ok, value, %{conn | event_pending: seq}}
+  def event(_, _), do: :error
+
   # Never skip an unexpected kind, epoch or request ID to reach a later reply.
   def response(%{context: a} = conn, _, %{context: b}) when a != b, do: mismatch(conn)
 
@@ -25,9 +46,6 @@ defmodule SubCore.Wire do
 
       {_, :reply, %{"status" => "error", "error" => error}}
       when epoch == conn.epoch and is_map(error) ->
-        {:error, Error.from_wire(error), conn}
-
-      {_, :error, error} when epoch == conn.epoch and is_map(error) ->
         {:error, Error.from_wire(error), conn}
 
       {kind, :reply, %{"status" => "ok", "result" => value}}

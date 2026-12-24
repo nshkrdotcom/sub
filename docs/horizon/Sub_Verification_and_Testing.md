@@ -42,12 +42,12 @@ The following existing assets should be leveraged rather than replaced wholesale
 | Current asset | What it establishes or exercises |
 |---|---|
 | `native/core/src/{owner,lifecycle,input,retention,admission}.rs`, `native/check_core.py` | Small, dependency-free native policy modules; a static boundary check |
-| `apps/sub/lib/sub/core/client.ex::step/3`, `core/{observation,delivery,admission}.ex` | Pure client coordination and validation; facts injected from shell |
+| `core/sub_core/lib/sub_core/exchange.ex::step/3`, `core/{observation,delivery,admission}.ex` | Pure client coordination and validation; facts injected from shell |
 | `apps/sub/test/core/purity_test.exs` | Existing Elixir core-purity check |
-| `native/tests/contracts/sp1.json`, `native/tests/contracts.rs`, `apps/sub/test/core/protocol_test.exs` | Shared wire-contract evidence |
+| `native/tests/contracts/frames.json`, `native/tests/contracts.rs`, `core/sub_core/test/protocol_test.exs` | Shared wire-contract evidence |
 | `native/tests/retention.rs` | Native retention boundary, page/ACK tests, and flat-byte oracle |
-| `native/src/startup/tests.rs`, `native/src/bootstrap/tests.rs` | Native lifecycle, uncertainty, admission and persistence interruption scenarios |
-| `apps/sub/test/conformance/*`, `apps/sub/test_fixtures/mutation_recovery.exs` | Real client transport, cross-VM recovery, actor failure, startup and custody |
+| `native/independent/src/startup/tests.rs`, `native/independent/src/bootstrap/tests.rs` | Native lifecycle, uncertainty, admission and persistence interruption scenarios |
+| `apps/sub/test/conformance/*`, `integration/combined/test_fixtures/mutation_recovery.exs` | Real client transport, cross-VM recovery, actor failure, startup and custody |
 | `native/tests/custody/{main,linux,windows}.rs`, `native/examples/startup_fixture.rs` | Native physical-process witnesses |
 | `.github/workflows/native-port.yml`, `integration/port_only/qualify.exs` | Linux/Windows test and assembled standalone consumer qualification |
 
@@ -293,7 +293,7 @@ including effect-list and visible-observation correspondence, error/overflow beh
 
 **Qualification experiment.** After removing the old composition machinery, extract a real pure function for launch authorization or phase transitions from `sub-core`, then a small owner `step` slice. Verify a nontrivial invariant and demonstrate a deliberately inserted guard error fails the proof. Inspect generated definitions, unsupported constructs and external models. Then attempt one harder slice (input cursor or retained delivery rights). Evaluate proof maintenance under a genuine refactor. If extraction requires substantial production rewrites, annotate the limitation and prefer Lean model proof plus executable conformance rather than warping Sub to suit an immature tool.
 
-Why Sub is unusually attractive for this path: the current `native/core` has no runtime dependencies, forbids unsafe code, and avoids effects through `check_core.py`. The proposed owner reducer can remain safe sequential Rust even when its drivers use async and FFI. Do not attempt to extract `native/src/startup.rs` wholesale or model Windows kernel calls as if they were simple pure functions.
+Why Sub is unusually attractive for this path: the current `native/core` has no runtime dependencies, forbids unsafe code, and avoids effects through `check_core.py`. The proposed owner reducer can remain safe sequential Rust even when its drivers use async and FFI. Do not attempt to extract `native/platform/src/workload.rs` wholesale or model Windows kernel calls as if they were simple pure functions.
 
 **Compatibility caution.** Rust 1.98 support is unverified. Pin the verifier's toolchain separately; if it must use a different compiler version, document what source/configuration is checked and verify behavioral parity with the actual release build. Generated definitions must be reproducible from the checked-in source; never silently patch extracted code into a more convenient program.
 
@@ -355,7 +355,7 @@ I would prove the abstract client model in Lean and require strong executable re
 
 ### 6.1 StreamData for pure transition properties
 
-[StreamData / ExUnitProperties](https://stream-data.hexdocs.pm/ExUnitProperties.html) integrates generated data and shrinking with ExUnit. Use it on the actual `Sub.Core.Client.step/3` and the target observation/delivery/ledger reducers, with deterministic facts injected from the test.
+[StreamData / ExUnitProperties](https://stream-data.hexdocs.pm/ExUnitProperties.html) integrates generated data and shrinking with ExUnit. Use it on the actual `SubCore.Exchange.step/3` and the target observation/delivery/ledger reducers, with deterministic facts injected from the test.
 
 Generate *event sequences*, not arbitrary internal maps with impossible combinations. Exercise legal and adversarial inbound events at the proper seam. At every step assert the law-specific invariant and compare its normalized outputs with the canonical executable reference. Examples:
 
@@ -418,7 +418,7 @@ This is an illustrative scenario schema, not a currently executable SP1 packet o
 
 **Rust core ↔ semantic owner model:** call the actual compiled `sub-core` through a test-only runner with explicit facts, export normalized state, emitted authorizations and public observations after each step. Compare against the owner reference; check concrete bounds that the abstract representation omits. Use `proptest` for local sequence generation and shrinking ([documentation](https://docs.rs/proptest/latest/proptest/)).
 
-**Elixir core ↔ semantic client model:** invoke actual `Sub.Core.Client.step/3`, with the same conceptual events mapped to client inputs, deterministic time/operation/monitor facts and owner observations. Compare against the client oracle. Assert both soundness of accepted facts and local scheduling rules. Do not compare its entire map to native owner state.
+**Elixir core ↔ semantic client model:** invoke actual `SubCore.Exchange.step/3`, with the same conceptual events mapped to client inputs, deterministic time/operation/monitor facts and owner observations. Compare against the client oracle. Assert both soundness of accepted facts and local scheduling rules. Do not compare its entire map to native owner state.
 
 **Composed Rust + Elixir:** run the two real reducers in a harness where a schedule controls message submission/delivery, effect completions, time, detachment and recovery. A shared monitor checks the composition relation. This is more important than differential testing two independently written copies of the same algorithm because the two production cores have different authority.
 
@@ -460,7 +460,7 @@ These are powerful because they detect subtle coupling and avoid requiring a gol
 
 ### 7.4 Corpus governance and deletion
 
-Keep the existing shared raw-wire corpus `native/tests/contracts/sp1.json` in spirit, but regenerate it against the new typed semantic protocol. One corpus should carry testable contracts in both directions: Rust encode → Elixir decode, Elixir encode → Rust decode; valid exact START byte commitment, malformed variants, identity mismatch, size/width limits. Preserve independent tests of accepted encodings and reject sets; don't generate every expected result from the same codec under test.
+Keep the existing shared raw-wire corpus `native/tests/contracts/frames.json` in spirit, but regenerate it against the new typed semantic protocol. One corpus should carry testable contracts in both directions: Rust encode → Elixir decode, Elixir encode → Rust decode; valid exact START byte commitment, malformed variants, identity mismatch, size/width limits. Preserve independent tests of accepted encodings and reject sets; don't generate every expected result from the same codec under test.
 
 Store minimized failures and a small set of intentional law witnesses. Never commit millions of passing generated traces. Delete tests of the discarded framing or record layout once the new contract supersedes it. An oracle for logical bytes should remain independent of the page allocator; do not replace it with a second copy of production indexing code.
 
@@ -508,7 +508,7 @@ Consider adding a formal counterexample importer from TLC to the shared trace ru
 | [Concuerror](https://concuerror.com/) | Local BEAM monitor/ETS/actor scheduling harness | Requires compatibility and supported built-ins; no full external guardian exploration. |
 | Tokio test clock / controlled async I/O | Timer and readiness paths in native drivers | Virtual time only covers supported Tokio time; real OS or wall clock behavior still needs qualification. |
 
-The Windows threadpool `Watch` in `native/src/windows.rs` has a boxed callback context, disarm/drain/close ordering and field ordering before process-handle destruction. That lifetime is important, but no Loom-only model proves Win32 callback API semantics. A tiny modeled lifetime protocol can supplement actual repeated registration, cancellation and destruction tests on Windows. Likewise, the overlapped named-pipe paths in `native/src/local.rs` and stream I/O require real kernel witnesses.
+The Windows threadpool `Watch` in `native/platform/src/windows.rs` has a boxed callback context, disarm/drain/close ordering and field ordering before process-handle destruction. That lifetime is important, but no Loom-only model proves Win32 callback API semantics. A tiny modeled lifetime protocol can supplement actual repeated registration, cancellation and destruction tests on Windows. Likewise, the overlapped named-pipe paths in `native/independent/src/local.rs` and stream I/O require real kernel witnesses.
 
 ### 8.3 An advanced option: controlled external fault testing
 
@@ -596,9 +596,9 @@ Inject definitive failure and ambiguous outcome separately, including busy/locke
 
 ### 10.2 Privacy and physical storage
 
-Current `native/src/bootstrap/{linux,windows,windows_create}.rs` has detailed file security invariants. Verify the selected engine opens and creates database and auxiliary objects with the required permissions/ACL, link/reparse-point policy and private directory placement. Bound physical file/journal/cache use and verify cleanup under contention; logical count/byte caps alone do not bound engine storage. Verify Windows signed-build packaging and binary dependency shape. Do not introduce a large custom storage adapter solely to retain the prior file layout. If engine integration is too complex, revisit the catalog choice before building permanent compatibility machinery.
+Current `native/independent/src/bootstrap/{linux,windows}.rs and native/platform/src/windows_create.rs` has detailed file security invariants. Verify the selected engine opens and creates database and auxiliary objects with the required permissions/ACL, link/reparse-point policy and private directory placement. Bound physical file/journal/cache use and verify cleanup under contention; logical count/byte caps alone do not bound engine storage. Verify Windows signed-build packaging and binary dependency shape. Do not introduce a large custom storage adapter solely to retain the prior file layout. If engine integration is too complex, revisit the catalog choice before building permanent compatibility machinery.
 
-Retain semantic witnesses from `native/src/bootstrap/tests.rs` (`bootstrap_contested_byte_budget`, `foundation_turnover_two_rotations_with_live_reservation`, `operator_recovery_fences_claim_and_resumes_only_published_maintenance`); replace the old publication and survivor-inventory tests with these focused transaction and crash witnesses.
+Retain semantic witnesses from `native/independent/src/bootstrap/tests.rs` (`bootstrap_contested_byte_budget`, `foundation_turnover_two_rotations_with_live_reservation`, `operator_recovery_fences_claim_and_resumes_only_published_maintenance`); replace the old publication and survivor-inventory tests with these focused transaction and crash witnesses.
 
 ## 11. Whole-system qualification: real custody is indispensable
 
@@ -616,13 +616,13 @@ The OS boundary is not a theoretical black box that can be dismissed after provi
 | Attachment takeover | Authenticated exact socket/peer identity, old attachment fenced | Authenticated private pipe/bridge, stale peer retirement, listener availability |
 | Filesystem/ledger recovery | Private namespace, concurrent processes, interrupted transactions | Private ACL and file identity, concurrent processes, signed packaged helper |
 
-Inspect `native/src/linux.rs` and `native/src/windows.rs` for exact adapter contracts. Linux's owned group does not imply universal descendant containment. Windows uses an actual private Job and `QueryInformationJobObject` observations. Test those different guarantees rather than standardizing both to a vague “process tree killed” assertion.
+Inspect `native/platform/src/linux.rs` and `native/platform/src/windows.rs` for exact adapter contracts. Linux's owned group does not imply universal descendant containment. Windows uses an actual private Job and `QueryInformationJobObject` observations. Test those different guarantees rather than standardizing both to a vague “process tree killed” assertion.
 
 ### 11.2 Cross-VM scenarios and resource witnesses
 
-Use the existing `apps/sub/test/conformance/independent_test.exs`, `direct_test.exs`, `transport_test.exs`, `apps/sub/test_fixtures/mutation_recovery.exs`, and native custody harness. Extend to a small matrix of meaningful faults: hard original VM loss, client actor death, transport worker death, bridge loss, owner loss, namespace coordinator loss, blocked output, pending input, in-flight native response and urgent stop. The uploaded transport test `a stop reaches a blocked peer before the first reply, then receipts arrive in order` is especially valuable. Preserve its guarantee when simplifying the protocol and scheduling; don't blindly add an out-of-band service.
+Use the existing `apps/sub/test/conformance/independent_test.exs`, `direct_test.exs`, `transport_test.exs`, `integration/combined/test_fixtures/mutation_recovery.exs`, and native custody harness. Extend to a small matrix of meaningful faults: hard original VM loss, client actor death, transport worker death, bridge loss, owner loss, namespace coordinator loss, blocked output, pending input, in-flight native response and urgent stop. The uploaded transport test `a stop reaches a blocked peer before the first reply, then receipts arrive in order` is especially valuable. Preserve its guarantee when simplifying the protocol and scheduling; don't blindly add an out-of-band service.
 
-Check the VM-lifetime exact ledger design by killing/restarting only the restartable coordinator/registry/session group. For Independent local credit, both actor and worker exit witnesses must be exact and order-insensitive. For Direct native debt, those same actor exits do not prove OS cleanup. If the exact ledger itself is lost, the intended refusal/fail-closed policy remains. Tests of count-only poisoning on ordinary coordinator death should be replaced by tests of the new recoverable ledger and a distinct ledger-loss failure case.
+Check the VM-lifetime exact ledger design by killing/restarting only the restartable coordinator/registry/session group. For Independent local credit, both actor and worker exit witnesses must be exact and order-insensitive. For Direct native debt, those same actor exits do not prove OS cleanup. Ledger restart reconstructs exact persistent rows and monitors. Tests cover reserve, engage, terminal and activation persist/reply cuts; unresolved Direct rows remain charged. This bounded model does not claim OS or runtime refinement proof.
 
 Record resource envelopes, not just successful API return values: number of live helper/worker/port instances; mailbox/queue bounds under contention; retained payload versus physical allocation; pending stop slots; catalog file/cache footprint; deadline behavior under stall; root/scope handles and final/settled separation. Existing fixed profile limits and artifact signing qualification are part of the contract. Performance measurements should report OS, versions, profile, sample sizes and observed distributions rather than assert universal timing bounds.
 

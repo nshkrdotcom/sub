@@ -140,7 +140,7 @@ defmodule NativeWireTest do
       end
     end
 
-    IO.puts("SP2 golden, codec, HELLO/START validation, receipt and framed EOF passed")
+    IO.puts("native frame golden, codec, HELLO/START validation, receipt and framed EOF passed")
   end
 
   defp fragmented(exe) do

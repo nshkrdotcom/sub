@@ -28,6 +28,9 @@ defmodule SubInd do
 
   alias SubInd.{Core, Runtime}
   @doc "Current local admission charges. Lost evidence fences only this product."
+  @doc "Bounded local admission diagnostics; this never clears original custody debt."
+  defdelegate reconcile(), to: SubInd.Runtime
+
   defdelegate local_admission(), to: Runtime
 
   @opaque binding_ref :: tuple()

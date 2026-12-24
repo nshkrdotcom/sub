@@ -1,0 +1,149 @@
+defmodule SubInd.ConnectionTest do
+  use ExUnit.Case, async: false
+  alias SubInd.Runtime.{Connection, Ledger}
+  alias SubCore.Wire
+  alias SubCore.Contract.Error
+
+  setup do
+    Process.flag(:trap_exit, true)
+    grant = make_ref()
+    assert :ok = Ledger.reserve(self(), grant)
+    assert {:ok, owner} = Connection.start_link(self(), grant, %{})
+    assert {:error, :invalid_activation} = Connection.activate(owner, grant)
+    assert :ok = Ledger.register(self(), grant, owner)
+    assert :ok = Ledger.activate(self(), grant, owner)
+    assert :ok = Connection.activate(owner, grant)
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, packet: 4, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listener)
+    test = self()
+    peer = spawn(fn ->
+      {:ok, socket} = :gen_tcp.accept(listener, 5000)
+      send(test, {:accepted, self()})
+      peer_loop(socket)
+    end)
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port,
+      [:binary, packet: 4, active: false, send_timeout: 5000], 5000)
+    assert_receive {:accepted, ^peer}, 5000
+    :gen_tcp.close(listener)
+    conn = %{adapter: :socket, port: socket, controller: self(), request: 2,
+             epoch: 1, event_pending: nil}
+    :ok = :gen_tcp.controlling_process(socket, owner)
+    :sys.replace_state(owner, &%{&1 | conn: conn, generation: 1})
+    :ok = :inet.setopts(socket, active: :once)
+    on_exit(fn ->
+      Process.exit(owner, :kill)
+      Process.exit(peer, :kill)
+    end)
+    {:ok, owner: owner, peer: peer, conn: conn}
+  end
+
+  test "absolute progress survives caller expiry; stale timer and socket have no authority", c do
+    token = make_ref()
+    send(c.owner, {:run, token, {:request, 1, :ping, %{}}, now() + 200, nil})
+    assert_receive {:io_submitted, owner, ^token}, 1000
+    assert owner == c.owner
+    frame = recv(c.peer)
+    [{^token, :ping, _, timer}] = :sys.get_state(owner).pending
+    assert Process.read_timer(timer) in 4500..5000
+    Process.sleep(250)
+    send(owner, {:wire_expired, make_ref()})
+    send(owner, {:tcp_closed, :old_socket})
+    assert :sys.get_state(owner).conn.request == 3
+    reply(c.peer, frame, :pong, %{})
+    assert_receive {:io_completed, ^owner, ^token, {:ok, %{}, _}, :connected}, 1000
+    assert :sys.get_state(owner).pending == []
+
+    later = make_ref()
+    send(owner, {:run, later, {:request, 1, :ping, %{}}, now() + 20_000, nil})
+    assert_receive {:io_submitted, ^owner, ^later}, 1000
+    frame = recv(c.peer)
+    [{^later, :ping, _, timer}] = :sys.get_state(owner).pending
+    assert Process.read_timer(timer) in 18_000..20_000
+    reply(c.peer, frame, :pong, %{})
+    assert_receive {:io_completed, ^owner, ^later, {:ok, %{}, _}, :connected}, 1000
+  end
+
+  test "definite unsent failures retain sequence and the next valid request", c do
+    for {kind, at, code} <- [{:removed, now() + 5000, :invalid_spec},
+                             {:ping, now() - 1, :timeout}] do
+      token = make_ref()
+      send(c.owner, {:run, token, {:request, 1, kind, %{}}, at, nil})
+      assert_receive {:io_completed, _, ^token,
+                      {:error, %Error{code: ^code, detail: %{effect: :not_applied}}}, :connected}, 1000
+      refute_received {:io_submitted, _, ^token}
+      assert :sys.get_state(c.owner).conn.request == 2
+    end
+    token = make_ref()
+    send(c.owner, {:run, token, {:request, 1, :ping, %{}}, now() + 5000, nil})
+    assert_receive {:io_submitted, _, ^token}, 1000
+    frame = recv(c.peer)
+    assert frame.request == 3
+    reply(c.peer, frame, :pong, %{})
+    assert_receive {:io_completed, _, ^token, {:ok, %{}, _}, :connected}, 1000
+  end
+
+  test "one stop is independent but a later reply cannot replace the front", c do
+    ordinary = make_ref()
+    stop = make_ref()
+    send(c.owner, {:run, ordinary, {:request, 1, :ping, %{}}, now() + 5000, nil})
+    assert_receive {:io_submitted, _, ^ordinary}, 1000
+    first = recv(c.peer)
+    send(c.owner, {:run, stop, {:request, 1, :cancel, %{scope: :containment}}, now() + 5000, nil})
+    assert_receive {:io_submitted, _, ^stop}, 1000
+    second = recv(c.peer)
+    assert second.request == first.request + 1
+    # No ordinary command or second stop can grow the owner's bounded FIFO.
+    third = make_ref()
+    send(c.owner, {:run, third, {:request, 1, :kill, %{}}, now() + 5000, nil})
+    assert_receive {:io_completed, _, ^third, {:error, %Error{code: :busy}}, :connected}, 1000
+    assert length(:sys.get_state(c.owner).pending) == 2
+    reply(c.peer, second, :reply, %{status: :ok, result: %{}})
+    for token <- [ordinary, stop] do
+      assert_receive {:io_completed, _, ^token,
+                      {:error, %Error{code: :protocol_mismatch, retry: :reconcile}}, :disconnected}, 1000
+    end
+    assert :sys.get_state(c.owner).conn == nil
+  end
+
+  test "duplicate event credit closes the real socket without granting another window", c do
+    token = make_ref()
+    send(c.owner, {:run, token, {:request, 1, :ping, %{}}, now() + 5000, nil})
+    assert_receive {:io_submitted, _, ^token}, 1000
+    frame = recv(c.peer)
+    {:ok, event} = Wire.encode(:event, 0, 1, %{event_seq: 1}, frame.context)
+    assert :ok = peer_call(c.peer, {:send, event})
+    assert_receive {:io_event, _, 1, 1, %{"event_seq" => 1}}, 1000
+    assert :sys.get_state(c.owner).conn.event_pending == 1
+    assert :ok = peer_call(c.peer, {:send, event})
+    assert_receive {:io_completed, _, ^token, {:error, %Error{code: :protocol_mismatch}}, :disconnected}, 1000
+    assert {:error, :closed} = peer_call(c.peer, :recv)
+  end
+
+  defp recv(peer) do
+    {:ok, bytes} = peer_call(peer, :recv)
+    {:ok, frame} = Wire.decode(bytes)
+    frame
+  end
+  defp reply(peer, request, kind, value) do
+    {:ok, frame} = Wire.encode(kind, request.request, request.epoch, value, request.context)
+    assert :ok = peer_call(peer, {:send, frame})
+  end
+  defp peer_call(peer, command) do
+    ref = make_ref()
+    send(peer, {self(), ref, command})
+    receive do {^ref, result} -> result after 6000 -> flunk("peer command did not settle") end
+  end
+  defp peer_loop(socket) do
+    receive do
+      {from, ref, :recv} ->
+        send(from, {ref, :gen_tcp.recv(socket, 0, 5000)})
+        peer_loop(socket)
+      {from, ref, {:send, frame}} ->
+        send(from, {ref, :gen_tcp.send(socket, frame)})
+        peer_loop(socket)
+    after
+      10_000 -> :gen_tcp.close(socket)
+    end
+  end
+  defp now, do: System.monotonic_time(:millisecond)
+end

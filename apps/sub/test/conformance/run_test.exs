@@ -46,4 +46,9 @@ defmodule Sub.RunTest do
     assert {:error, %{code: :timeout}} =
              Sub.run(TestFixture.path(), ["run-wait"], Keyword.put(opts, :timeout, 400))
   end
+
+  @tag :slow
+  test "repeated runs retire their bounded helpers and preserve unrelated messages" do
+    assert :ok = Sub.Isolated.run(Sub.IsolatedAdmission, :run_repeated, [TestFixture.path()])
+  end
 end

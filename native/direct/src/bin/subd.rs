@@ -1,7 +1,8 @@
-//! One executable. Direct startup uses the production SP2 transport.
+//! One executable. Direct startup uses the production native frame transport.
+use sub_platform::command::line;
 use futures_util::{SinkExt, TryStreamExt};
 use std::{
-    io::{self, Read, Write},
+    io,
     time::Duration,
 };
 use sub_native::{
@@ -9,29 +10,6 @@ use sub_native::{
     wire::{Frame, HELLO, Hello, START, invalid},
 };
 use tokio::{runtime::Builder, time::timeout};
-
-fn line(value: &str, receipt: bool) -> io::Result<()> {
-    {
-        let mut out = io::stdout().lock();
-        writeln!(out, "{value}")?;
-        out.flush()?;
-    }
-    if receipt {
-        // NativeCommand uses synchronous pipes for one-line commands. Keep
-        // this bounded blocking read outside the async session runtime.
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let _reader = std::thread::Builder::new().spawn(move || {
-            let mut byte = [0];
-            let result = io::stdin()
-                .read_exact(&mut byte)
-                .and_then(|()| if byte == [1] { Ok(()) } else { Err(invalid()) });
-            let _ = tx.send(result);
-        })?;
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| io::ErrorKind::TimedOut)??;
-    }
-    Ok(())
-}
 
 fn wire_check(count: u16) -> io::Result<()> {
     Builder::new_current_thread()

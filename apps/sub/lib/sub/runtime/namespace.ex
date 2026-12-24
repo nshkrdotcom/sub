@@ -4,15 +4,7 @@ defmodule Sub.Runtime.Namespace do
   @start_table :sub_pending_starts
   def async(at, fun, target \\ self()), do: SubCore.Tickets.async(@start_table, at, fun, target)
 
-  def wait(at, fun) do
-    target = :erlang.alias()
-
-    try do
-      with {:ok, ticket} <- async(at, fun, target), do: SubCore.Slots.await(ticket, 86_400_000)
-    after
-      :erlang.unalias(target)
-    end
-  end
+  def wait(at, fun), do: SubCore.Tickets.wait(@start_table, at, fun)
 
   def with_start(fun), do: SubCore.Tickets.with_start(@start_table, fun)
   defdelegate start_config(ticket), to: SubCore.Tickets
@@ -21,7 +13,7 @@ defmodule Sub.Runtime.Namespace do
   def id, do: GenServer.call(__MODULE__, :id)
   @impl true
   def init(_) do
-    :ets.new(@start_table, [:named_table, :set, :public, write_concurrency: true])
+    SubCore.Tickets.init_table(@start_table)
     {:ok, :crypto.strong_rand_bytes(16)}
   end
 

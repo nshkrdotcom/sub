@@ -6,8 +6,9 @@ The adapter supplies time. The application can run many independent sessions.
 
 ## Protocol and evidence
 
-SP2 uses a 24-byte header with major 1, kind, zero flags, 64-bit request and
-epoch and zero reserved bytes in network order. Check the handshake at attach,
+A native frame has a 24-byte base header followed by a required 48-byte
+trace/attempt context. The header carries major 2, kind, flags 1, 64-bit request
+and epoch, and four zero reserved bytes in network order. Check the handshake at attach,
 then correlate connection, epoch, kind and request. Direct HELLO uses request 1
 at epoch 0 and binds the original VM and session identities. Direct stays on
 epoch 1. Only Independent supports challenge authentication and takeover.
@@ -15,8 +16,8 @@ Only unsolicited events use request zero. Each CREDIT receives one correlated re
 is 262144 bytes, control cap 245760, chunk cap 65536 and credit cap 131072. The OTP port and its message queue use busy thresholds
 of one and two maximum packets including the four-byte prefix. This leaves
 room to submit a stop behind a large request without suspending the executor.
-IDs 0x15, 0x18, 0x19 and 0x1a are reserved for unsupported operations in this
-profile. Channels are stdout 1 and stderr 2. ACK echoes channel and cursor.
+Unused IDs 0x15, 0x18, 0x19 and 0x33 are rejected. RELEASE at 0x1a is live
+and carries terminal forget or Independent lease renewal. Channels are stdout 1 and stderr 2. ACK echoes channel and cursor.
 Cursor text is canonical unsigned decimal through u64. Duplicate keys and
 floating-point JSON fail. START hashes exact nested spec bytes.
 
@@ -30,8 +31,8 @@ can have an unknown suffix. Kernel writes cannot prove application consumption.
 
 | Owner and site | Budget, interruption and positive evidence |
 | --- | --- |
-| Namespace, Session and Effects | 32 startup tickets and 60 ordinary, 3 progress and 1 stop slots per session. Caller loss abandons the response. One stop can follow an ordinary request while its reply is pending. Both replies remain ordered under the original 5000 ms exchange limit. Both actor and worker must exit to return independent credit. |
-| Registry, Namespace and SessionSupervisor | One-for-all prevents a fresh registry from coexisting with old actors. Actor and worker loss are local. Shared child loss tears down sessions. The product ledger survives this group. Surviving counts fence the affected admission class after ledger loss. Fresh VM recovery requires the original independent owner. |
+| Namespace, Session and Runtime.Connection | 32 startup tickets and 60 ordinary, 3 progress and 1 stop slots per session. Caller loss abandons the response. One stop can follow an ordinary request while its reply is pending. At submit, the progress end is now + min(60000, max(5000, caller remaining)); expired callers cannot begin an effect. The end is fixed across phases and events. Each stop has its own bounded end; FIFO replies cannot bypass missing predecessor evidence. Both local owners must end to return Independent credit. |
+| Registry, Namespace and SessionSupervisor | One-for-all prevents a fresh registry from coexisting with old actors. Shared child loss tears down sessions. The ledger is an isolated one-for-one sibling. It restores exact bounded VM-lifetime rows and monitors without stopping unrelated actors. Unknown Direct custody remains charged to its original identity. Independent dormant owners must be registered and activated durably in this VM before opening local resources. |
 | bootstrap bounded, guard, reserve and publish | Synchronous opens, ACL checks, digest reads, sync and rename may block. Guard wait is 250 ms. A timed-out worker can still commit. Verify the exact record and life lock. Interrupted publication remains debt. |
 | startup register, acquire_inner and abort | Consume START once. Interrupted preparation keeps its charge. Independent acquisition has a 5 s budget and stays with the owner after peer loss. Check time after cwd validation. OS create itself is synchronous. Watch direct VM identity across launch. |
 | Root wait, population, Grace and Cleanup | Sample exit before stop. Force has a 5 s budget after bounded grace. Require observed root status and empty scope. Timeout freezes uncertainty. Later observations can confirm it. |
@@ -45,7 +46,7 @@ windows-spawn 0.1.0, rustix 1.1.4, libc 0.2.191 or windows-sys 0.61.2.
 
 | Source | Lifetime and failure rules | Witness |
 | --- | --- | --- |
-| linux.rs group_signal, Root, VmWatch | Borrow live pidfds. Prepare argv and environment before fork. Check parent and set death signal before literal execve. For groups, the child queues its pidfd over a private close-on-exec datagram socket before exec. A failed nonblocking send refuses execution. The parent already owns the raw child when it receives the descriptor. A failed runtime registration returns the pin to custody. AsyncFd owns a stable descriptor. Reap adopted children only after the exact leader. | Custody, launch refusal, group cancellation and VM death |
+| linux.rs group_signal, Root, VmWatch | Borrow live pidfds. Prepare argv and environment before fork. Check parent and set death signal before literal execve. For groups, the child queues its pidfd over a private close-on-exec datagram socket before exec. A failed nonblocking send refuses execution. The parent already owns the raw child when it receives the descriptor. A failed runtime registration returns the pin to custody. AsyncFd owns a stable descriptor. Bound each adopted-child reap turn to 64 observations. Nonconsuming waitid peeks exclude the original root; only Child observes its status. A 25 ms wake maintains progress while the root lives. | Custody, launch refusal, group cancellation and VM death |
 | windows.rs Watch, exited, Root, vm_handle, identity, vm_dead and VmWatch | Boxed notification outlives callback. Disarm and drain the wait before closing its process. Query identity and Job population with live handles. The pinned launcher assigns the private Job at creation and commits infallibly after successful creation. | Custody, placement and cancelled waits |
 | lib.rs inherited and streaming.rs pair | Check pipe type, duplicate necessary ends and transfer each owned handle once. Abandoned overlapped input can have unobserved progress. | Wire, duplex and stalled write |
 | local.rs random, polling, pipe and peek | OS fills a bounded buffer. Borrow buffers and descriptors only during calls. Reject failed reads and stale peers. | Authenticated takeover and peer retirement |

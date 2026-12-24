@@ -71,18 +71,6 @@ defmodule SubIndTest do
     s
   end
 
-  test "independent credit returns once after both monitors in either order" do
-    a = make_ref()
-    w = make_ref()
-
-    for {first, last} <- [{a, w}, {w, a}] do
-      {:keep, slots} = Core.down(%{self() => %{actor: a, worker: w}}, first)
-      assert :unrelated = Core.down(slots, first)
-      assert {:release, %{}} = Core.down(slots, last)
-      assert :unrelated = Core.down(%{}, last)
-    end
-  end
-
   test "private policy requires explicit retention" do
     ctx = %{id: @h.id, owner: self(), cwd: "/tmp", env: %{}, windows: false, transport: :port}
 
@@ -180,6 +168,7 @@ defmodule SubIndTest do
 
     assert JSON.decode!(payload)["op_id"] == hex(@op)
     assert s.start_state == :uncertain
+    {s, []} = step(s, {:submitted, token})
     busy = Error.new(:busy, :start, :safe, %{"reason" => "admission_busy_unaccepted"})
     {s, _} = step(s, {:completed, token, {:error, busy}, :connected})
     assert s.start_state == :ready
@@ -187,6 +176,7 @@ defmodule SubIndTest do
     {s, [{:io, token, {:request, _, :start, {:encoded, ^payload}}, _}]} =
       cmd(s, {:independent_start, @raw})
 
+    {s, []} = step(s, {:submitted, token})
     {s, _} = step(s, {:expire, :call, :timeout}, 101)
     {s, _} = step(s, {:completed, token, {:error, busy}, :connected}, 102)
     assert s.start_state == :uncertain

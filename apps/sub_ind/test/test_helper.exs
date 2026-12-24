@@ -3,7 +3,7 @@ ExUnit.start(exclude: [:slow])
 defmodule SubInd.Isolated do
   @moduledoc false
   @support for file <-
-                 ~w(marker.exs signals.exs fixture.exs records.exs isolated.exs),
+                 ~w(marker.exs signals.exs fixture.exs records.exs ledger.exs isolated.exs),
                {module, beam} <- Code.require_file(file, Path.expand("../test_fixtures", __DIR__)),
                do: {module, String.to_charlist(file), beam}
 

@@ -1,4 +1,4 @@
-"""Project a product-specific locked native workspace from tracked sources."""
+"""Project a product-specific locked native workspace from present tracked and untracked sources."""
 from pathlib import Path
 import os
 import re
@@ -6,6 +6,16 @@ import shutil
 import subprocess
 import sys
 import tomllib
+
+
+def source_paths(root, paths):
+    """Read the complete source worktree without changing its Git index."""
+    output = subprocess.check_output(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", *paths],
+        cwd=root)
+    candidates = {os.fsdecode(name) for name in output.split(b"\0") if name}
+    return sorted(name for name in candidates
+                  if (root / name).is_file() or (root / name).is_symlink())
 
 
 def project_lock(native, project):
@@ -42,11 +52,10 @@ def bundle(product, output):
              "native/Cargo.toml", "native/Cargo.lock", "native/rust-toolchain.toml"]
     for name in ("core", "platform", crate):
         paths += [f"native/{name}/src", f"native/{name}/Cargo.toml"]
-    tracked = subprocess.check_output(["git", "ls-files", "-z", "--", *paths], cwd=root)
-    for path in filter(None, tracked.decode().split("\0")):
+    for path in source_paths(root, paths):
         dest = output / path
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(root / path, dest)
+        shutil.copy2(root / path, dest, follow_symlinks=False)
     native = output / "native"
     for name in ("platform", crate):
         manifest = native / name / "Cargo.toml"

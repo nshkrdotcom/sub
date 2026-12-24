@@ -18,7 +18,7 @@ defmodule Sub.StartAdmissionTest do
     config = %{
       handle: handle,
       lifetime: :terminate_on_vm_exit,
-      spec: %{native: %{output_bytes: capacity.bytes + 1}},
+      spec: %{native: %{output_bytes: capacity.bytes + 1, containment: :root}},
       start_deadline: System.monotonic_time(:millisecond) + 5000
     }
 

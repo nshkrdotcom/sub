@@ -3,8 +3,6 @@ defmodule SubInd.Core do
   use Boundary, type: :strict, deps: [SubCore, SubInd.Contract], exports: []
   alias SubInd.Core.Validate
   defdelegate capacity(), to: SubInd.Core.Admission
-  defdelegate independent?(slots, pid), to: SubInd.Core.Admission
-  defdelegate down(slots, ref), to: SubInd.Core.Admission
   defdelegate retire_unobserved?(s), to: SubInd.Core.Admission
   defdelegate idle_independent?(state), to: SubInd.Core.Admission
   defdelegate encode_spec(executable, args, opts, context), to: Validate

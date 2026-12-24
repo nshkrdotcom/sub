@@ -1,21 +1,6 @@
 defmodule SubInd.Core.Admission do
   @moduledoc false
   def capacity, do: 64
-  def independent?(slots, pid), do: map_size(slots) < capacity() and not Map.has_key?(slots, pid)
-
-  def down(slots, ref) when is_reference(ref) do
-    Enum.find_value(slots, :unrelated, fn {actor, refs} ->
-      cond do
-        refs.actor == ref -> retire(slots, actor, %{refs | actor: nil})
-        refs.worker == ref -> retire(slots, actor, %{refs | worker: nil})
-        true -> nil
-      end
-    end)
-  end
-
-  defp retire(slots, actor, %{actor: nil, worker: nil}), do: {:release, Map.delete(slots, actor)}
-  defp retire(slots, actor, refs), do: {:keep, Map.put(slots, actor, refs)}
-
   # Only a disconnected client with interested parties needs a grace window
   # for reconnect. No local observer can benefit from retaining an empty slot.
   def retire_unobserved?(%{client: %{lifetime: :independent, owner: nil, monitors: monitors}} = s)

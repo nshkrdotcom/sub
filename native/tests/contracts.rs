@@ -3,8 +3,8 @@ use sha2::{Digest, Sha256};
 use sub_platform::wire::Frame;
 
 #[test]
-fn sp2_shared_vectors() {
-    let corpus: Value = serde_json::from_str(include_str!("contracts/sp2.json")).unwrap();
+fn shared_frame_vectors() {
+    let corpus: Value = serde_json::from_str(include_str!("contracts/frames.json")).unwrap();
     assert_eq!(corpus["schema"], 1);
     assert_eq!(corpus["generation"], 1);
     assert_eq!(corpus["record"], 1);

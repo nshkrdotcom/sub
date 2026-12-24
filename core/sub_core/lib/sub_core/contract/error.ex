@@ -1,5 +1,13 @@
 defmodule SubCore.Contract.Error do
-  @moduledoc "Structured, sanitized operational failure with explicit retry classification."
+  @moduledoc """
+  Structured, sanitized operational failure with explicit retry classification.
+
+  Local wait expiration uses `:timeout` at `:await` with
+  `%{scope: :local_wait}` and retains the original ticket. `:worker_failed`,
+  `:cancelled` and `:output_limit` describe local Run orchestration. Local
+  `:await` and `:agent` stages are deliberately separate from accepted native
+  wire stages. `from_wire/1` never extends that native vocabulary for them.
+  """
   defexception code: :unknown,
                stage: :unknown,
                operation_id: nil,

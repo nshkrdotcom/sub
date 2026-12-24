@@ -49,15 +49,15 @@ defmodule SubInd.IsolatedArtifacts do
     try do
       for raw <- [nil, JSON.encode!(fake), "{", JSON.encode!(Map.put(fake, "size", 1))] do
         if raw, do: File.write!(receipt, raw), else: File.rm(receipt)
-        mismatch!(Independent.prepare(anchor, 5000), anchor)
+        mismatch!(Independent.prepare(anchor, System.monotonic_time(:millisecond) + 5000), anchor)
 
         mismatch!(
-          Independent.connect(anchor, SubInd.TestFixture.claim(false), 5000, self()),
+          Independent.connect(anchor, SubInd.TestFixture.claim(false), System.monotonic_time(:millisecond) + 5000, System.monotonic_time(:millisecond) + 5000, self()),
           anchor
         )
 
         mismatch!(
-          Independent.connect(anchor, SubInd.TestFixture.claim(true), 5000, self()),
+          Independent.connect(anchor, SubInd.TestFixture.claim(true), System.monotonic_time(:millisecond) + 5000, System.monotonic_time(:millisecond) + 5000, self()),
           anchor
         )
 
@@ -67,7 +67,7 @@ defmodule SubInd.IsolatedArtifacts do
       end
 
       File.rm!(obsolete)
-      mismatch!(Independent.connect(anchor, SubInd.TestFixture.claim(true), 5000, self()), anchor)
+      mismatch!(Independent.connect(anchor, SubInd.TestFixture.claim(true), System.monotonic_time(:millisecond) + 5000, System.monotonic_time(:millisecond) + 5000, self()), anchor)
       assert File.read!(manifest) == original
     after
       File.rm(receipt)
@@ -122,15 +122,15 @@ defmodule SubInd.IsolatedArtifacts do
         try do
           File.write!(old_receipt, original)
           File.write!(manifest, JSON.encode!(fake))
-          mismatch!(Independent.prepare(anchor, 5000), anchor)
+          mismatch!(Independent.prepare(anchor, System.monotonic_time(:millisecond) + 5000), anchor)
 
           mismatch!(
-            Independent.connect(anchor, SubInd.TestFixture.claim(false), 5000, self()),
+            Independent.connect(anchor, SubInd.TestFixture.claim(false), System.monotonic_time(:millisecond) + 5000, System.monotonic_time(:millisecond) + 5000, self()),
             anchor
           )
 
           mismatch!(
-            Independent.connect(anchor, SubInd.TestFixture.claim(true), 5000, self()),
+            Independent.connect(anchor, SubInd.TestFixture.claim(true), System.monotonic_time(:millisecond) + 5000, System.monotonic_time(:millisecond) + 5000, self()),
             anchor
           )
         after

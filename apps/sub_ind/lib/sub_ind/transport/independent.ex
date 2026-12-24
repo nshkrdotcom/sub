@@ -12,9 +12,9 @@ defmodule SubInd.Transport.Independent do
 
     with {:ok, %{path: exe, sha256: digest, binding: %{path: ^path}}} <-
            Artifacts.for_namespace(namespace, :current),
-         {:ok, left} <- remaining(at),
+         {:ok, _} <- remaining(at),
          {:ok, raw} <-
-           NativeCommand.run(exe, ["independent-generation", path, ns], left, max_bytes: 1024),
+           NativeCommand.run(exe, ["independent-generation", path, ns], at, max_bytes: 1024),
          {:ok, receipt} <- JSON.decode(raw) do
       case receipt do
         %{"schema" => 1, "namespace" => ^ns, "artifact" => ^digest, "incarnation" => inc}
@@ -56,9 +56,9 @@ defmodule SubInd.Transport.Independent do
          {:ok, <<_::128>> = namespace} <- Base.decode16(ns, case: :lower),
          {:ok, %{path: exe, sha256: digest, binding: %{path: ^path}}} <-
            Artifacts.for_namespace(namespace),
-         {:ok, left} <- remaining(at),
+         {:ok, _} <- remaining(at),
          {:ok, raw} <-
-           NativeCommand.run(exe, ["independent-retire", path, ns, inc, audit, op], left,
+           NativeCommand.run(exe, ["independent-retire", path, ns, inc, audit, op], at,
              max_bytes: 1024
            ),
          {:ok, receipt} <- JSON.decode(raw) do
@@ -130,10 +130,9 @@ defmodule SubInd.Transport.Independent do
     end
   end
 
-  def prepare(anchor, timeout) do
-    deadline = now() + timeout
-
-    with true <- RecoveryAnchor.valid?(anchor),
+  def prepare(anchor, deadline) do
+    with {:ok, _} <- before_effect(deadline),
+         true <- RecoveryAnchor.valid?(anchor),
          {:ok, path, dir} <- bound_artifact(anchor, :current),
          [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"],
          {:ok, record} <-
@@ -173,16 +172,16 @@ defmodule SubInd.Transport.Independent do
     end
   end
 
-  def connect(anchor, claim, timeout, controller) do
-    deadline = now() + timeout
-
-    with true <- RecoveryAnchor.valid?(anchor),
+  def connect(anchor, claim, at, deadline, controller) do
+    with {:ok, _} <- before_effect(at),
+         {:ok, _} <- remaining(deadline),
+         true <- RecoveryAnchor.valid?(anchor),
          {:ok, path, dir} <-
            bound_artifact(anchor, if(claim.mode != "connect", do: :recover, else: :current)),
          [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"],
          {:ok, conn, key} <- open(path, anchor, [dir, ns, sid, inc], deadline, controller) do
       # Key and proof exist only in this handshake stack, not in the connection
-      # returned to Effects or the GenServer state/registry/telemetry.
+      # returned to the connection owner state, registry or telemetry.
       result = authenticate(conn, anchor, key, claim, deadline)
 
       case result do
@@ -202,14 +201,17 @@ defmodule SubInd.Transport.Independent do
   end
 
   defp command(path, args, anchor, deadline, controller) do
-    with {:ok, left} <- remaining(deadline),
+    with {:ok, _} <- remaining(deadline),
          {:ok, raw} <-
-           NativeCommand.run(path, args, left, controller: controller, max_bytes: 8192),
+           NativeCommand.run(path, args, deadline, controller: controller, max_bytes: 8192),
          {:ok, receipt} <- JSON.decode(raw) do
       decode_receipt(receipt, args, anchor)
     else
       # Native resolve failures include contention, expiration and invalid
       # metadata. None proves death, nor allows preparing another session.
+      {:error, %Error{} = error} -> {:error, error}
+      {:error, %{reason: :probe_timeout, effect: :not_applied}} ->
+        {:error, Error.new(:timeout, :attach, :safe, %{effect: :not_applied})}
       _ -> {:error, Error.new(:unreachable, :attach, :reconcile)}
     end
   end
@@ -364,6 +366,7 @@ defmodule SubInd.Transport.Independent do
              ])
            ]),
          true <- :crypto.hash_equals(proof, mac(key, transcript, "server")),
+         :ok <- Transport.rearm(conn),
          {:ok, second} <-
            send_auth(conn, :auth, 2, %{proof: mac(key, transcript, "client")}, deadline, claim),
          {:ok, %{kind: :attached, request: 2, epoch: epoch, context: ^second, payload: attached}} <-
@@ -373,7 +376,8 @@ defmodule SubInd.Transport.Independent do
              epoch == 1 + String.to_integer(claim.expected_epoch || "0") and
              attached["attachment_epoch"] == Integer.to_string(epoch),
          %{"namespace_id" => ^ns, "session_id" => ^sid, "incarnation" => ^inc} = snapshot <-
-           attached["state_summary"] do
+           attached["state_summary"],
+         :ok <- Transport.rearm(conn) do
       {:ok, snapshot, %{conn | request: 2, epoch: epoch}}
     else
       {:error, %Error{} = error} -> {:error, error}
@@ -408,6 +412,13 @@ defmodule SubInd.Transport.Independent do
   defp hash(data), do: hex(:crypto.hash(:sha256, data))
   defp hex(data), do: Base.encode16(data, case: :lower)
   defp now, do: System.monotonic_time(:millisecond)
+
+  defp before_effect(deadline) do
+    case SubCore.Deadline.remaining(deadline, now()) do
+      {:ok, left} -> {:ok, left}
+      :expired -> {:error, Error.new(:timeout, :attach, :safe, %{effect: :not_applied})}
+    end
+  end
 
   defp remaining(deadline) do
     case deadline - now() do
