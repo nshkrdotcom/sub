@@ -65,7 +65,10 @@ defmodule SubTest.Signals do
     sessions = Module.concat(runtime, SessionSupervisor)
     supervisor_name = Module.concat(runtime, Supervisor)
     ledger? = old == Process.whereis(ledger)
-    supervisor = Process.whereis(if ledger?, do: Module.concat(runtime, Root), else: supervisor_name)
+
+    supervisor =
+      Process.whereis(if ledger?, do: Module.concat(runtime, Root), else: supervisor_name)
+
     trace = :trace.session_create(:restart, self(), [])
 
     try do

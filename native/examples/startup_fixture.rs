@@ -505,10 +505,16 @@ fn orphan_burst(marker: &str) -> io::Result<()> {
             .trim()
             .parse::<i32>()
             .map_err(io::Error::other)?;
-        let fd = pidfd_open(Pid::from_raw(pid).ok_or(io::ErrorKind::InvalidInput)?, PidfdFlags::empty())?;
+        let fd = pidfd_open(
+            Pid::from_raw(pid).ok_or(io::ErrorKind::InvalidInput)?,
+            PidfdFlags::empty(),
+        )?;
         if poll(
             &mut [PollFd::new(&fd, PollFlags::IN)],
-            Some(&Timespec { tv_sec: 0, tv_nsec: 0 }),
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
         )? != 0
         {
             return Err(io::Error::other("orphan exited before release"));

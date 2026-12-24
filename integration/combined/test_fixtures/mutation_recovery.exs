@@ -928,7 +928,11 @@ defmodule SubInd.TestMutationRecovery do
 
     # This crash is the stimulus. Limit capture to the isolated VM.
     if class == "registry" do
-      {_, log} = ExUnit.CaptureLog.with_log(fn -> SubTest.Signals.restart_child!(SubInd.Runtime, failed) end)
+      {_, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          SubTest.Signals.restart_child!(SubInd.Runtime, failed)
+        end)
+
       if SubInd.TestFixture.evidence?(), do: IO.write(log)
     else
       SubTest.Signals.restart_child!(SubInd.Runtime, failed)
