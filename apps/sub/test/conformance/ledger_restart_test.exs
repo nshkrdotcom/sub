@@ -17,7 +17,7 @@ defmodule Sub.LedgerRestartTest do
     assert :ok = Sub.Isolated.run(Sub.TestLedger, :unresolved, [])
   end
 
-  @tag :slow
+  @tag :measurement
   @tag timeout: 120_000
   test "maximum configured exact-row storage and lifecycle cost are measured" do
     assert %{rows: 1024, snapshot_flat_bytes: bytes} =

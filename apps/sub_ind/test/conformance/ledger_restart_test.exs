@@ -11,7 +11,7 @@ defmodule SubInd.LedgerRestartTest do
     assert :ok = SubInd.Isolated.run(SubInd.TestLedger, :live, [])
   end
 
-  @tag :slow
+  @tag :measurement
   test "maximum local owner rows and lifecycle cost are measured" do
     assert %{rows: 64, snapshot_flat_bytes: bytes} =
              SubInd.Isolated.run(SubInd.TestLedger, :measure, [])

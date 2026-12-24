@@ -1,4 +1,4 @@
-ExUnit.start(exclude: [:slow, :network])
+ExUnit.start(exclude: [:slow, :measurement, :network])
 
 defmodule SubInd.Isolated do
   @moduledoc false

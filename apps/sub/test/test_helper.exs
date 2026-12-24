@@ -1,4 +1,4 @@
-ExUnit.start(exclude: [:slow])
+ExUnit.start(exclude: [:slow, :measurement])
 
 defmodule Sub.Isolated do
   @moduledoc false
