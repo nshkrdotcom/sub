@@ -691,7 +691,7 @@ defmodule NativeStartupTest do
   end
 
   defp adopted_children(helper, fixture, dir, owner, identity) do
-    if not @windows do
+    if not match?({:win32, _}, :os.type()) do
       %{"containment_available" => scopes} = JSON.decode!(line(helper, ["probe"]))
       if "group" in scopes do
         marker = Path.join(dir, "orphan-burst")
