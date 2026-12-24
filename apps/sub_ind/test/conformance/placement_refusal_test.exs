@@ -300,7 +300,7 @@ defmodule SubInd.PlacementRefusalTest do
   defp await_local_retired!(handle), do: await_retired!(SubInd.Contract.Handle.key(handle))
 
   defp await_retired!(key) do
-    SubInd.TestSignals.await(
+    SubTest.Signals.await(
       Process.whereis(Namespace),
       fn ->
         entries = if is_nil(key), do: [], else: Registry.lookup(@registry, key)

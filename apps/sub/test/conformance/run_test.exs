@@ -26,7 +26,7 @@ defmodule Sub.RunTest do
   @tag :slow
   test "worker and caller loss cancel and retire, stalled ACK observes the original deadline" do
     dir = TestFixture.private_dir!(:installation)
-    assert :ok = Sub.Isolated.run(Sub.IsolatedAdmission, :run_failures, [TestFixture.path(), dir])
+    assert :ok = SubTest.Peer.run(Sub.IsolatedAdmission, :run_failures, [TestFixture.path(), dir])
   end
 
   test "EOF, empty caps, validation and bounded cancellation" do
@@ -49,6 +49,6 @@ defmodule Sub.RunTest do
 
   @tag :slow
   test "repeated runs retire their bounded helpers and preserve unrelated messages" do
-    assert :ok = Sub.Isolated.run(Sub.IsolatedAdmission, :run_repeated, [TestFixture.path()])
+    assert :ok = SubTest.Peer.run(Sub.IsolatedAdmission, :run_repeated, [TestFixture.path()])
   end
 end

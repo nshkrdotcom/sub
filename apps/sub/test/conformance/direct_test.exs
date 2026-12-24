@@ -35,7 +35,7 @@ defmodule Sub.DirectTest do
   @tag :tmp_dir
   @tag :slow
   test "artifact integrity", %{dir: dir} do
-    Sub.Isolated.run(Sub.IsolatedArtifacts, :artifact_rejection, [dir], :private)
+    SubTest.Peer.run(Sub.IsolatedArtifacts, :artifact_rejection, [dir], :private)
   end
 
   @tag :tmp_dir
@@ -264,7 +264,7 @@ defmodule Sub.DirectTest do
 
   defp await_markers(paths, suffix, deadline) do
     for path <- paths do
-      Sub.TestMarker.wait!(Sub.TestFixture.path(), path <> "." <> suffix, 0, deadline - now())
+      SubTest.Marker.wait!(Sub.TestFixture.path(), path <> "." <> suffix, 0, deadline - now())
     end
   end
 
@@ -378,6 +378,8 @@ defmodule Sub.DirectTest do
 
     {blocked, ref} =
       spawn_monitor(fn ->
+        owner = Process.monitor(parent)
+
         for slot <- 61..63 do
           {wake, nil} = :ets.lookup_element(table, slot, 2)
           true = :ets.insert(table, {slot, {wake, self()}, nil})
@@ -386,9 +388,7 @@ defmodule Sub.DirectTest do
         send(parent, :progress_slots_full)
 
         receive do
-          :never -> :ok
-        after
-          18_000 -> :ok
+          {:DOWN, ^owner, :process, ^parent, _} -> :ok
         end
       end)
 
@@ -425,7 +425,7 @@ defmodule Sub.DirectTest do
   end
 
   defp parked(pid, count, deadline) do
-    Sub.TestSignals.await(
+    SubTest.Signals.await(
       pid,
       fn ->
         if map_size(:sys.get_state(pid).client.waiting) == count, do: {:ok, :parked}, else: false
@@ -603,7 +603,7 @@ defmodule Sub.DirectTest do
 
     {pid, _table} = admission(h)
 
-    Sub.TestSignals.await(
+    SubTest.Signals.await(
       pid,
       fn ->
         case :sys.get_state(pid).client.snapshot do

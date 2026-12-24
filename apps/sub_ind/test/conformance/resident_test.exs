@@ -145,7 +145,7 @@ defmodule SubInd.ResidentTest do
         deadline = if index == 0, do: :infinity, else: 60_000
 
         {a, pid} =
-          SubInd.Isolated.run(
+          SubTest.Peer.run(
             SubInd.IsolatedArtifacts,
             :start_resident,
             [ns, TestFixture.path(), gate, ready, deadline],
@@ -177,7 +177,7 @@ defmodule SubInd.ResidentTest do
         )
 
     for {a, pid, ready} <- runs do
-      SubInd.TestMarker.expect!(TestFixture.path(), ready, "ready", 10_000)
+      SubTest.Marker.expect!(TestFixture.path(), ready, "ready", 10_000)
 
       assert {:ok, %{"rows" => [%{"phase" => "sealed"}]}} =
                Independent.list(SubInd.TestFixture.client(), a.handle.namespace)
@@ -187,7 +187,7 @@ defmodule SubInd.ResidentTest do
       assert epoch > 1
       assert {:ok, ref} = SubInd.monitor(h)
 
-      SubInd.TestSignals.await_snapshot!(ref, h.id, fn s ->
+      SubTest.Signals.await_snapshot!(&SubInd.ack_monitor/2, ref, h.id, fn s ->
         s.retained_bytes == 4096 and s.streams["stderr"]["next"] == "1048576"
       end)
 

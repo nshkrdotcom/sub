@@ -76,13 +76,13 @@ defmodule Sub.IsolatedAdmission do
           send(observer, {:outcome, fault, Sub.run(fixture, ["run-gate", ready, gate], opts)})
         end)
 
-      Sub.TestMarker.expect!(fixture, ready, "ready")
+      SubTest.Marker.expect!(fixture, ready, "ready")
       [{_, session, :worker, _}] = DynamicSupervisor.which_children(@supervisor)
       retired = Process.monitor(session)
       deadline = System.monotonic_time(:millisecond) + 10_000
 
       state =
-        Sub.TestSignals.await(
+        SubTest.Signals.await(
           session,
           fn ->
             s = :sys.get_state(session)
@@ -127,9 +127,9 @@ defmodule Sub.IsolatedAdmission do
                              10_000
             else
               %{caller: sender, op: {:ack, :stdout, 1}} = :sys.get_state(session).client.active
-              Sub.TestSignals.expire_call!(session, sender)
+              SubTest.Signals.expire_call!(session, sender)
 
-              Sub.TestSignals.await(
+              SubTest.Signals.await(
                 session,
                 fn ->
                   case :sys.get_state(session).client.active do
@@ -523,7 +523,7 @@ defmodule Sub.IsolatedNamespace do
     try do
       assert_receive :old_registered, 5000
       assert {:ok, ^old} = Sub.lookup(id)
-      Sub.TestSignals.restart_child!(old_pid)
+      SubTest.Signals.restart_child!(Sub.Runtime, old_pid)
     after
       send(registrant, :stop)
     end

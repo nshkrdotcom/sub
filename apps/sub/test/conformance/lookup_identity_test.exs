@@ -36,7 +36,7 @@ defmodule Sub.LookupIdentityTest do
 
   @tag :slow
   test "namespace restart invalidates bare IDs from the old direct generation" do
-    Sub.Isolated.run(Sub.IsolatedNamespace, :restart, [])
+    SubTest.Peer.run(Sub.IsolatedNamespace, :restart, [])
   end
 
   defp fresh, do: :crypto.strong_rand_bytes(16)

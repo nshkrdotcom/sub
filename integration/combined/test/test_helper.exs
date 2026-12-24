@@ -2,25 +2,21 @@ ExUnit.start()
 
 defmodule SubInd.Isolated do
   @moduledoc false
-  @support for file <-
-                 ~w(direct_signals.exs marker.exs signals.exs fixture.exs records.exs mutation_recovery.exs),
-               {module, beam} <-
-                 Code.require_file(
-                   case file do
-                     "direct_signals.exs" -> "../../../apps/sub/test_fixtures/signals.exs"
-                     "mutation_recovery.exs" -> "../test_fixtures/" <> file
-                     _ -> "../../../apps/sub_ind/test_fixtures/" <> file
-                   end,
-                   __DIR__
-                 ),
-               do: {module, String.to_charlist(file), beam}
+  @support for path <-
+                 ~w(../../../core/sub_core/test_support/marker.exs
+                    ../../../core/sub_core/test_support/signals.exs
+                    ../../../apps/sub_ind/test_fixtures/fixture.exs
+                    ../../../apps/sub_ind/test_fixtures/records.exs
+                    ../test_fixtures/mutation_recovery.exs),
+               {module, beam} <- Code.require_file(path, __DIR__),
+               do: {module, beam}
 
   # Destructive VM tests need a real OS process and its exit status. Share
   # the exact same compiled fixtures as the :peer cases, once per suite.
   def install_support! do
     dir = SubInd.TestFixture.private_dir!(:installation)
 
-    for {module, _, beam} <- @support do
+    for {module, beam} <- @support do
       File.write!(Path.join(dir, Atom.to_string(module) <> ".beam"), beam, [:exclusive])
     end
 

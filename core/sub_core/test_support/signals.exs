@@ -1,4 +1,4 @@
-defmodule SubInd.TestSignals do
+defmodule SubTest.Signals do
   @moduledoc false
   import ExUnit.Assertions
 
@@ -44,27 +44,28 @@ defmodule SubInd.TestSignals do
     end
   end
 
-  def await_snapshot!(ref, id, check) do
-    snapshot(ref, id, check, System.monotonic_time(:millisecond) + 5000)
+  def await_snapshot!(ack, ref, id, check) do
+    snapshot(ack, ref, id, check, System.monotonic_time(:millisecond) + 5000)
   end
 
-  defp snapshot(ref, id, check, deadline) do
+  defp snapshot(ack, ref, id, check, deadline) do
     receive do
       {:sub, ^ref, ^id, seq, %{snapshot: status}} ->
-        :ok = SubInd.ack_monitor(ref, seq)
-        if check.(status), do: status, else: snapshot(ref, id, check, deadline)
+        :ok = ack.(ref, seq)
+        if check.(status), do: status, else: snapshot(ack, ref, id, check, deadline)
     after
       max(0, deadline - System.monotonic_time(:millisecond)) ->
         flunk("missing lifecycle snapshot")
     end
   end
 
-  def restart_child!(old) do
-    ledger? = old == Process.whereis(SubInd.Runtime.Ledger)
-
-    supervisor =
-      Process.whereis(if ledger?, do: SubInd.Runtime.Root, else: SubInd.Runtime.Supervisor)
-
+  def restart_child!(runtime, old) do
+    ledger = Module.concat(runtime, Ledger)
+    namespace = Module.concat(runtime, Namespace)
+    sessions = Module.concat(runtime, SessionSupervisor)
+    supervisor_name = Module.concat(runtime, Supervisor)
+    ledger? = old == Process.whereis(ledger)
+    supervisor = Process.whereis(if ledger?, do: Module.concat(runtime, Root), else: supervisor_name)
     trace = :trace.session_create(:restart, self(), [])
 
     try do
@@ -76,17 +77,14 @@ defmodule SubInd.TestSignals do
       # This call queues behind the exit that starts the one-for-all restart.
       if ledger? do
         Supervisor.which_children(supervisor)
-        assert is_pid(Process.whereis(SubInd.Runtime.Ledger))
-        assert Process.whereis(SubInd.Runtime.Ledger) != old
+        assert is_pid(Process.whereis(ledger))
+        assert Process.whereis(ledger) != old
       end
 
-      children = Supervisor.which_children(SubInd.Runtime.Supervisor)
-
-      assert {SubInd.Runtime.Namespace, pid, _, _} =
-               List.keyfind(children, SubInd.Runtime.Namespace, 0)
-
+      children = Supervisor.which_children(supervisor_name)
+      assert {^namespace, pid, _, _} = List.keyfind(children, namespace, 0)
       assert is_pid(pid) and pid != old
-      assert is_pid(Process.whereis(SubInd.Runtime.SessionSupervisor))
+      assert is_pid(Process.whereis(sessions))
     after
       :trace.session_destroy(trace)
     end

@@ -37,12 +37,12 @@ defmodule Sub.StartAdmissionTest do
   test "startup saturation and caller death do not queue configs or launch stale tickets", %{
     tmp_dir: dir
   } do
-    Sub.Isolated.run(Sub.IsolatedAdmission, :saturation, [Sub.TestFixture.path(), dir])
+    SubTest.Peer.run(Sub.IsolatedAdmission, :saturation, [Sub.TestFixture.path(), dir])
   end
 
   @tag :tmp_dir
   @tag :slow
   test "expired queued START never acquires a root", %{tmp_dir: dir} do
-    Sub.Isolated.run(Sub.IsolatedAdmission, :expiry, [Sub.TestFixture.path(), dir])
+    SubTest.Peer.run(Sub.IsolatedAdmission, :expiry, [Sub.TestFixture.path(), dir])
   end
 end

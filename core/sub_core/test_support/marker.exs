@@ -1,4 +1,4 @@
-defmodule SubInd.TestMarker do
+defmodule SubTest.Marker do
   @moduledoc false
 
   # Avoid launching a waiter for an already published marker. The native

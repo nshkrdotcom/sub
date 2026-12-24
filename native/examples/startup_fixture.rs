@@ -196,6 +196,23 @@ fn main() -> io::Result<()> {
         io::stdin().read_exact(&mut [0])?;
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if let [mode, path, gate] = args.as_slice() {
+        match mode.as_str() {
+            "orphan-parent" => {
+                // Deliberately leave the leaf to the guardian subreaper.
+                std::process::Command::new(env::current_exe()?)
+                    .args(["orphan-leaf", path, gate])
+                    .spawn()?;
+                return Ok(());
+            }
+            "orphan-leaf" => {
+                std::fs::write(path, format!("{:010}\n", std::process::id()))?;
+                return marker::wait(gate.as_ref(), 1, Duration::from_secs(20));
+            }
+            _ => (),
+        }
+    }
     let [mode, marker] = args.as_slice() else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
@@ -225,26 +242,8 @@ fn main() -> io::Result<()> {
         return signal_witness(mode, marker);
     }
     #[cfg(target_os = "linux")]
-    if mode == "orphan-leaf" {
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
-    if mode == "orphan-parent" {
-        std::process::Command::new(env::current_exe()?)
-            .args(["orphan-leaf", &format!("{marker}.leaf")])
-            .spawn()?;
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
     if mode == "orphan-root" {
-        for index in 0..160 {
-            let mut child = std::process::Command::new(env::current_exe()?)
-                .args(["orphan-parent", &format!("{marker}.{index}")])
-                .spawn()?;
-            if !child.wait()?.success() {
-                return Err(io::Error::other("orphan parent failed"));
-            }
-        }
+        orphan_burst(marker)?;
         std::fs::write(format!("{marker}.ready"), b"ready")?;
         marker::wait(
             format!("{marker}.release").as_ref(),
@@ -474,6 +473,57 @@ fn same_object(left: &str, right: &str) -> io::Result<bool> {
         Ok((info.VolumeSerialNumber, info.FileId.Identifier))
     };
     Ok(identity(&left)? == identity(&right)?)
+}
+
+// One more leaf than the production reaper's 64-child work budget. The
+// original root remains alive and does not own the adopted children's wait
+// status. A pidfd becomes readable on exit, but reports HUP only after reap.
+#[cfg(target_os = "linux")]
+fn orphan_burst(marker: &str) -> io::Result<()> {
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        process::{Pid, PidfdFlags, pidfd_open},
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let remaining = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+    };
+    let gate = format!("{marker}.exit");
+    let mut children = Vec::with_capacity(65);
+    for index in 0..65 {
+        let path = format!("{marker}.{index}.leaf");
+        let status = std::process::Command::new(env::current_exe()?)
+            .args(["orphan-parent", &path, &gate])
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other("orphan parent failed"));
+        }
+        marker::wait(path.as_ref(), 11, remaining()?)?;
+        let pid = std::fs::read_to_string(path)?
+            .trim()
+            .parse::<i32>()
+            .map_err(io::Error::other)?;
+        let fd = pidfd_open(Pid::from_raw(pid).ok_or(io::ErrorKind::InvalidInput)?, PidfdFlags::empty())?;
+        if poll(
+            &mut [PollFd::new(&fd, PollFlags::IN)],
+            Some(&Timespec { tv_sec: 0, tv_nsec: 0 }),
+        )? != 0
+        {
+            return Err(io::Error::other("orphan exited before release"));
+        }
+        children.push(fd);
+    }
+    std::fs::write(gate, b"1")?;
+    for fd in &children {
+        let mut fds = [PollFd::new(fd, PollFlags::HUP)];
+        let limit = remaining()?.try_into().map_err(io::Error::other)?;
+        if poll(&mut fds, Some(&limit))? == 0 || !fds[0].revents().contains(PollFlags::HUP) {
+            return Err(io::Error::other("adopted child was not reaped"));
+        }
+    }
+    Ok(())
 }
 
 // Independent death witness. Pin identity before allowing the test to inject

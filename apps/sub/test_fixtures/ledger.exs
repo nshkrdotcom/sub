@@ -53,7 +53,7 @@ defmodule Sub.TestLedger do
     assert :ok = ask(actor, :engage)
     Process.exit(actor, :kill)
 
-    Sub.TestSignals.await(
+    SubTest.Signals.await(
       Process.whereis(Ledger),
       fn ->
         report = Sub.reconcile()
@@ -74,7 +74,7 @@ defmodule Sub.TestLedger do
     assert Sub.reconcile().outstanding == 2
     Process.exit(unrelated, :kill)
 
-    Sub.TestSignals.await(
+    SubTest.Signals.await(
       Process.whereis(Ledger),
       fn ->
         report = Sub.reconcile()
@@ -256,7 +256,7 @@ defmodule Sub.TestLedger do
   end
 
   defp restart(pid) do
-    Sub.TestSignals.restart_child!(pid)
+    SubTest.Signals.restart_child!(Sub.Runtime, pid)
   end
 
   defp now, do: System.monotonic_time(:millisecond)

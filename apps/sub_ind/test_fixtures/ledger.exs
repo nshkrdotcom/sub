@@ -166,7 +166,7 @@ defmodule SubInd.TestLedger do
   end
 
   defp empty! do
-    SubInd.TestSignals.await(
+    SubTest.Signals.await(
       Process.whereis(Ledger),
       fn ->
         if SubInd.reconcile().outstanding == 0, do: {:ok, :empty}, else: false
@@ -176,6 +176,6 @@ defmodule SubInd.TestLedger do
   end
 
   defp restart(pid) do
-    SubInd.TestSignals.restart_child!(pid)
+    SubTest.Signals.restart_child!(SubInd.Runtime, pid)
   end
 end

@@ -3,13 +3,13 @@ defmodule Sub.ArtifactBoundaryTest do
 
   @tag :slow
   test "current manifest identity and bounded regular-file reads" do
-    Sub.Isolated.run(Sub.IsolatedArtifacts, :manifest, [], :private)
+    SubTest.Peer.run(Sub.IsolatedArtifacts, :manifest, [], :private)
   end
 
   @tag :slow
   test "direct attempts verify once even with warm VM identity" do
     assert :ok =
-             Sub.Isolated.run(
+             SubTest.Peer.run(
                Sub.IsolatedArtifacts,
                :direct_probe,
                [Sub.TestFixture.path()],

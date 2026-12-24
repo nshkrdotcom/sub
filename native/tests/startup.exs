@@ -2,7 +2,7 @@
 # overlapped executable ports. No Mix dependencies or test-only helper mode.
 root = Path.expand("../..", __DIR__)
 
-Code.require_file(Path.join(root, "apps/sub/test_fixtures/marker.exs"))
+Code.require_file(Path.join(root, "core/sub_core/test_support/marker.exs"))
 
 for name <- [
       "contract/channel",
@@ -701,9 +701,10 @@ defmodule NativeStartupTest do
         attached(helper, owner, identity, fn port ->
           send_frame(port, :start, 2, 1, start(profile))
           %{"pid" => root} = ok(port, 2)
-          Sub.TestMarker.expect!(fixture, marker <> ".ready", "ready")
+          # The original root publishes only after pinned pidfds report
+          # reaping, while it is still alive and awaiting our release.
+          SubTest.Marker.expect!(fixture, marker <> ".ready", "ready", 12_000)
           deadline = System.monotonic_time(:millisecond) + 5000
-          adopted_absent(marker, 160, deadline)
           # Root status remains owned by Child, and ordinary progress continues.
           send_frame(port, :snapshot, 3, 1, %{})
 
@@ -718,31 +719,6 @@ defmodule NativeStartupTest do
 
         IO.puts("LIFECYCLE adopted orphan burst reaped while original root is live")
       end
-    end
-  end
-
-  defp adopted_absent(marker, count, deadline) do
-    gone? =
-      Enum.all?(0..(count - 1), fn index ->
-        case File.read(marker <> ".#{index}.leaf") do
-          {:ok, text} ->
-            [pid | _] = String.split(text)
-            not File.exists?("/proc/" <> pid)
-
-          _ ->
-            false
-        end
-      end)
-
-    unless gone? do
-      true = System.monotonic_time(:millisecond) < deadline
-
-      receive do
-      after
-        10 -> :ok
-      end
-
-      adopted_absent(marker, count, deadline)
     end
   end
 
@@ -943,7 +919,7 @@ defmodule NativeStartupTest do
   end
 
   defp expect_marker!(fixture, path, pid) do
-    Sub.TestMarker.expect!(fixture, path, "#{pid} test=value\n", 7000)
+    SubTest.Marker.expect!(fixture, path, "#{pid} test=value\n", 7000)
   end
 
   defp gone(helper, pid, original) do

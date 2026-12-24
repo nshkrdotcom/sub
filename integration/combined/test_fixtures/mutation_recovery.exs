@@ -6,7 +6,7 @@ defmodule SubInd.TestMutationRecovery do
   alias SubInd.{Runtime, Transport}
   alias SubCore.Wire
   alias SubInd.Runtime.Ledger, as: Namespace
-  import SubInd.TestSignals, only: [await: 3]
+  import SubTest.Signals, only: [await: 3]
 
   def main do
     {:ok, _} = Application.ensure_all_started(:elixir)
@@ -913,7 +913,7 @@ defmodule SubInd.TestMutationRecovery do
       assert {:ok, _} = Sub.kill(d)
       assert {:ok, %Result{cleanup: {:confirmed, _}}} = Sub.wait(d, timeout: 10_000)
       assert :ok = Sub.forget(d)
-      Sub.TestSignals.restart_child!(Process.whereis(Sub.Runtime.Namespace))
+      SubTest.Signals.restart_child!(Sub.Runtime, Process.whereis(Sub.Runtime.Namespace))
       assert Process.alive?(blocked.actor) and Process.alive?(blocked.worker)
       assert identity(blocked.pid) == blocked.root
     end
@@ -928,10 +928,10 @@ defmodule SubInd.TestMutationRecovery do
 
     # This crash is the stimulus. Limit capture to the isolated VM.
     if class == "registry" do
-      {_, log} = ExUnit.CaptureLog.with_log(fn -> SubInd.TestSignals.restart_child!(failed) end)
+      {_, log} = ExUnit.CaptureLog.with_log(fn -> SubTest.Signals.restart_child!(SubInd.Runtime, failed) end)
       if SubInd.TestFixture.evidence?(), do: IO.write(log)
     else
-      SubInd.TestSignals.restart_child!(failed)
+      SubTest.Signals.restart_child!(SubInd.Runtime, failed)
     end
 
     assert Process.whereis(Namespace) != old_namespace == (class == "ledger")
@@ -1730,7 +1730,7 @@ defmodule SubInd.TestMutationRecovery do
         _ -> nil
       end
 
-    SubInd.TestSignals.expire_call!(actor, caller.pid)
+    SubTest.Signals.expire_call!(actor, caller.pid)
 
     {code, expected_op} =
       if kind == :start, do: {:outcome_unknown, anchor.operation_id}, else: {:timeout, operation}
@@ -1746,7 +1746,7 @@ defmodule SubInd.TestMutationRecovery do
     if operation do
       queued = Task.async(fn -> SubInd.close_stdin(h, timeout: 10_000) end)
       await_local(actor, fn s -> Enum.any?(s.client.queue, &(&1.caller == queued.pid)) end)
-      SubInd.TestSignals.expire_call!(actor, queued.pid)
+      SubTest.Signals.expire_call!(actor, queued.pid)
       assert {:error, %Error{code: :timeout, retry: :safe}} = Task.await(queued, 5000)
     end
 
@@ -1847,7 +1847,7 @@ defmodule SubInd.TestMutationRecovery do
         if(windows?(), do: "startup_fixture.exe", else: "startup_fixture")
       ])
 
-    SubInd.TestMarker.expect!(fixture, path, expected)
+    SubTest.Marker.expect!(fixture, path, expected)
   end
 
   defp read_all(h, channel, cursor, acc, limit) when is_integer(cursor) and is_integer(limit) do

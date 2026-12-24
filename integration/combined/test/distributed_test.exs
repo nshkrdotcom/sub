@@ -121,7 +121,7 @@ defmodule SubIndMutationTest do
   end
 
   defp await_barrier!(path, deadline) do
-    SubInd.TestMarker.expect!(
+    SubTest.Marker.expect!(
       SubInd.TestFixture.path(),
       path,
       "ready\n",

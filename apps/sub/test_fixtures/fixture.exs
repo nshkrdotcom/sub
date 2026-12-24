@@ -43,6 +43,6 @@ defmodule Sub.TestFixture do
   end
 
   def witness(path, pid, id, fixture \\ path()) do
-    Sub.TestMarker.expect!(fixture, path, "#{pid} #{Base.encode16(id, case: :lower)}\n")
+    SubTest.Marker.expect!(fixture, path, "#{pid} #{Base.encode16(id, case: :lower)}\n")
   end
 end
