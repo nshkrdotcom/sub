@@ -16,7 +16,10 @@ defmodule SubInd.Isolated do
   # supervisor need a separate application and VM, even with unique session IDs.
   def run(module, operation, args, installation \\ :checkout) do
     source = :code.lib_dir(:sub_ind) |> to_string() |> Path.expand()
-    app = if installation == :checkout, do: source, else: private_installation(source, installation)
+
+    app =
+      if installation == :checkout, do: source, else: private_installation(source, installation)
+
     priv = Path.join(app, "priv")
 
     args_path = [~c"-pa", String.to_charlist(Path.join(app, "ebin")) | support_paths()]
@@ -59,6 +62,7 @@ defmodule SubInd.Isolated do
       attrs = Keyword.put(attrs, :vsn, String.to_charlist(manifest["package_version"]))
       File.write!(appfile, :io_lib.format(~c"~p.~n", [{:application, :sub_ind, attrs}]))
     end
+
     app
   end
 end

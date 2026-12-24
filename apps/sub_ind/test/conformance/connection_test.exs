@@ -14,7 +14,10 @@ defmodule SubInd.ConnectionTest do
     assert :ok = Ledger.register(self(), grant, owner)
     assert :ok = Ledger.activate(self(), grant, owner)
     assert :ok = Connection.activate(owner, grant)
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, packet: 4, active: false, ip: {127, 0, 0, 1}, reuseaddr: true])
+
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, packet: 4, active: false, ip: {127, 0, 0, 1}, reuseaddr: true])
+
     {:ok, port} = :inet.port(listener)
     test = self()
 

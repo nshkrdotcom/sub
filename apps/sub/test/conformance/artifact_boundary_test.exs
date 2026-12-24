@@ -8,6 +8,12 @@ defmodule Sub.ArtifactBoundaryTest do
 
   @tag :slow
   test "direct attempts verify once even with warm VM identity" do
-    assert :ok = Sub.Isolated.run(Sub.IsolatedArtifacts, :direct_probe, [Sub.TestFixture.path()], :private)
+    assert :ok =
+             Sub.Isolated.run(
+               Sub.IsolatedArtifacts,
+               :direct_probe,
+               [Sub.TestFixture.path()],
+               :private
+             )
   end
 end

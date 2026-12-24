@@ -76,6 +76,7 @@ defmodule Sub.TestSignals do
         assert is_pid(Process.whereis(Sub.Runtime.Ledger))
         assert Process.whereis(Sub.Runtime.Ledger) != old
       end
+
       children = Supervisor.which_children(Sub.Runtime.Supervisor)
       assert {Sub.Runtime.Namespace, pid, _, _} = List.keyfind(children, Sub.Runtime.Namespace, 0)
       assert is_pid(pid) and pid != old

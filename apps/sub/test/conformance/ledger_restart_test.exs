@@ -5,7 +5,12 @@ defmodule Sub.LedgerRestartTest do
   test "persist/reply cuts preserve exact obligations and a live native actor", %{tmp_dir: dir} do
     assert :ok = Sub.Isolated.run(Sub.TestLedger, :live, [Sub.TestFixture.path(), dir])
 
-    for {action, phase} <- [reserve: :reserved, engage: :engaged, final: :inactive, forget: :retired] do
+    for {action, phase} <- [
+          reserve: :reserved,
+          engage: :engaged,
+          final: :inactive,
+          forget: :retired
+        ] do
       assert :ok = Sub.Isolated.run(Sub.TestLedger, :cut_history, [action, phase])
     end
 

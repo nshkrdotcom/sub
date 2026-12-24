@@ -590,7 +590,10 @@ impl Agent {
                             let _slot = slot;
                             #[cfg(test)]
                             if let Some(barrier) = &this.authorization_barrier {
-                                barrier.entered.blocking_send(()).map_err(io::Error::other)?;
+                                barrier
+                                    .entered
+                                    .blocking_send(())
+                                    .map_err(io::Error::other)?;
                                 barrier
                                     .resume
                                     .lock()
