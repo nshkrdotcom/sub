@@ -23,9 +23,12 @@ defmodule SubBuild.Qualification do
            ~w(native/independent native/tests/contracts.rs native/tests/contracts native/tests/retention.rs)}
         ] do
       scratch(fn dir ->
-        paths = [project, @core | paths] ++ if(member, do: ["scripts/sign.ps1" | @native], else: [])
+        paths =
+          [project, @core | paths] ++ if(member, do: ["scripts/sign.ps1" | @native], else: [])
 
-        for path <- cmd!("git", ["ls-files", "-z", "--" | paths], @root) |> String.split(<<0>>, trim: true) do
+        for path <-
+              cmd!("git", ["ls-files", "-z", "--" | paths], @root)
+              |> String.split(<<0>>, trim: true) do
           source = Path.join(@root, path)
           %File.Stat{type: :regular} = File.lstat!(source)
           dest = Path.join(dir, path)
@@ -38,8 +41,10 @@ defmodule SubBuild.Qualification do
         env = [
           {"MIX_ENV", "prod"},
           {"MIX_BUILD_PATH", nil},
-          {"MIX_DEPS_PATH", System.get_env("MIX_DEPS_PATH") || Path.join([@root, project, "deps"])},
-          {"CARGO_TARGET_DIR", System.get_env("CARGO_TARGET_DIR") || Path.join(@root, "native/target")},
+          {"MIX_DEPS_PATH",
+           System.get_env("MIX_DEPS_PATH") || Path.join([@root, project, "deps"])},
+          {"CARGO_TARGET_DIR",
+           System.get_env("CARGO_TARGET_DIR") || Path.join(@root, "native/target")},
           {"CARGO_NET_OFFLINE", "true"},
           {"HEX_OFFLINE", "1"}
         ]
@@ -57,25 +62,42 @@ defmodule SubBuild.Qualification do
     lock = Path.join(native, "Cargo.lock")
     pinned = pins(lock)
 
-    File.write!(manifest, "[workspace]\nresolver = \"3\"\nmembers = [\"core\", \"platform\", \"#{member}\"]\n")
+    File.write!(
+      manifest,
+      "[workspace]\nresolver = \"3\"\nmembers = [\"core\", \"platform\", \"#{member}\"]\n"
+    )
 
     # Cargo, not a second resolver, prunes the workspace. Preserve every
     # selected package identity/checksum on both supported platforms.
     target = if windows?(), do: "x86_64-pc-windows-msvc", else: "x86_64-unknown-linux-gnu"
-    cmd!("cargo", ["metadata", "--offline", "--format-version", "1", "--filter-platform", target], native)
+
+    cmd!(
+      "cargo",
+      ["metadata", "--offline", "--format-version", "1", "--filter-platform", target],
+      native
+    )
+
     true = MapSet.subset?(pins(lock), pinned)
     IO.write(cmd!("cargo", ["tree", "--locked", "--offline", "--depth", "1"], native))
   end
 
   defp pins(lock) do
-    [header | packages] = File.read!(lock) |> String.replace("\r\n", "\n") |> String.split("\n[[package]]\n")
+    [header | packages] =
+      File.read!(lock) |> String.replace("\r\n", "\n") |> String.split("\n[[package]]\n")
+
     true = String.ends_with?(String.trim(header), "version = 4")
     true = packages != []
 
     MapSet.new(packages, fn package ->
-      fields = Regex.scan(~r/^(name|version|source|checksum) = (.+)$/m, package, capture: :all_but_first)
+      fields =
+        Regex.scan(~r/^(name|version|source|checksum) = (.+)$/m, package, capture: :all_but_first)
+
       identity = Map.new(fields, fn [key, value] -> {key, value} end)
-      true = length(fields) == map_size(identity) and Map.has_key?(identity, "name") and Map.has_key?(identity, "version")
+
+      true =
+        length(fields) == map_size(identity) and Map.has_key?(identity, "name") and
+          Map.has_key?(identity, "version")
+
       identity
     end)
   end
@@ -87,8 +109,23 @@ defmodule SubBuild.Qualification do
         ] do
       scratch(fn dir ->
         release = Path.join(dir, "release")
-        env = [{"MIX_ENV", "prod"}, {"MIX_BUILD_PATH", nil}, {"CARGO_NET_OFFLINE", "true"}, {"HEX_OFFLINE", "1"}]
-        IO.write(cmd!("mix", ["release", "--path", release], Path.join([@root, "integration", consumer]), env))
+
+        env = [
+          {"MIX_ENV", "prod"},
+          {"MIX_BUILD_PATH", nil},
+          {"CARGO_NET_OFFLINE", "true"},
+          {"HEX_OFFLINE", "1"}
+        ]
+
+        IO.write(
+          cmd!(
+            "mix",
+            ["release", "--path", release],
+            Path.join([@root, "integration", consumer]),
+            env
+          )
+        )
+
         apps = File.ls!(Path.join(release, "lib"))
         [_] = Enum.filter(apps, &String.starts_with?(&1, "sub_core-"))
 
@@ -99,10 +136,21 @@ defmodule SubBuild.Qualification do
 
         # The existing release assembly hook verifies exact priv contents and
         # digests. The bundled consumer verifies its own runtime closure.
-        launcher = Path.join([release, "bin", String.downcase(module) <> "_consumer" <> if(windows?(), do: ".bat", else: "")])
+        launcher =
+          Path.join([
+            release,
+            "bin",
+            String.downcase(module) <> "_consumer" <> if(windows?(), do: ".bat", else: "")
+          ])
+
         runtime_env =
           System.get_env()
-          |> Enum.filter(fn {key, _} -> String.starts_with?(String.upcase(key), ~w(SUB_ MIX_ HEX_ CARGO_ RUST ERL_ ELIXIR_ RELEASE_)) end)
+          |> Enum.filter(fn {key, _} ->
+            String.starts_with?(
+              String.upcase(key),
+              ~w(SUB_ MIX_ HEX_ CARGO_ RUST ERL_ ELIXIR_ RELEASE_)
+            )
+          end)
           |> Enum.map(fn {key, _} -> {key, nil} end)
           |> Map.new()
           |> Map.merge(%{"PATH" => runtime_path(), "RELEASE_DISTRIBUTION" => "none"})
@@ -115,10 +163,21 @@ defmodule SubBuild.Qualification do
   end
 
   defp windows?, do: match?({:win32, _}, :os.type())
-  defp runtime_path, do: if(windows?(), do: Path.join(System.fetch_env!("SystemRoot"), "System32"), else: "/usr/bin:/bin")
+
+  defp runtime_path,
+    do:
+      if(windows?(),
+        do: Path.join(System.fetch_env!("SystemRoot"), "System32"),
+        else: "/usr/bin:/bin"
+      )
 
   defp scratch(fun) do
-    path = Path.join(System.tmp_dir!(), "sub-qualify-" <> Base.encode16(:crypto.strong_rand_bytes(12), case: :lower))
+    path =
+      Path.join(
+        System.tmp_dir!(),
+        "sub-qualify-" <> Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
+      )
+
     File.mkdir!(path)
 
     try do

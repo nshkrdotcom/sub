@@ -47,23 +47,47 @@ defmodule SubCore.AdmissionTest do
   end
 
   defp row(id) do
-    %{id: id, phase: :none, actor: true, grant: false, owner: :none,
-      sent: false, proof: false, bytes: 0, op: nil}
+    %{
+      id: id,
+      phase: :none,
+      actor: true,
+      grant: false,
+      owner: :none,
+      sent: false,
+      proof: false,
+      bytes: 0,
+      op: nil
+    }
   end
 
   defp explore(initial, next, invariant) do
-    {seen, _} = Enum.reduce(1..14, {MapSet.new([initial]), [initial]}, fn _, {seen, frontier} ->
-      following = for rows <- frontier, {row, index} <- Enum.with_index(rows),
-                      {event, changed} <- next.(row), reduce: MapSet.new() do
-        acc ->
-          candidate = List.replace_at(rows, index, changed)
-          assert Enum.map(candidate, & &1.id) == [1, 2]
-          if event in [:restart, :reconcile, :foreign_id, :foreign_operation, :stale_activation], do: assert(candidate == rows)
-          invariant.(candidate)
-          if MapSet.member?(seen, candidate), do: acc, else: MapSet.put(acc, candidate)
-      end
-      {MapSet.union(seen, following), following}
-    end)
+    {seen, _} =
+      Enum.reduce(1..14, {MapSet.new([initial]), [initial]}, fn _, {seen, frontier} ->
+        following =
+          for rows <- frontier,
+              {row, index} <- Enum.with_index(rows),
+              {event, changed} <- next.(row),
+              reduce: MapSet.new() do
+            acc ->
+              candidate = List.replace_at(rows, index, changed)
+              assert Enum.map(candidate, & &1.id) == [1, 2]
+
+              if event in [
+                   :restart,
+                   :reconcile,
+                   :foreign_id,
+                   :foreign_operation,
+                   :stale_activation
+                 ],
+                 do: assert(candidate == rows)
+
+              invariant.(candidate)
+              if MapSet.member?(seen, candidate), do: acc, else: MapSet.put(acc, candidate)
+          end
+
+        {MapSet.union(seen, following), following}
+      end)
+
     MapSet.size(seen)
   end
 
@@ -74,11 +98,14 @@ defmodule SubCore.AdmissionTest do
   defp direct(r) do
     reserved = r.phase == :reserved and r.actor
     engaged = r.phase == :engaged and r.actor
-    dead_phase = case r.phase do
-      phase when phase in [:reserved, :inactive] -> :none
-      :engaged -> :uncertain
-      phase -> phase
-    end
+
+    dead_phase =
+      case r.phase do
+        phase when phase in [:reserved, :inactive] -> :none
+        :engaged -> :uncertain
+        phase -> phase
+      end
+
     enabled([
       {:reserve, r.phase == :none and r.actor and not r.sent, %{r | phase: :reserved, bytes: 2}},
       {:grant_reply, reserved, %{r | grant: true}},
@@ -87,9 +114,18 @@ defmodule SubCore.AdmissionTest do
       {:send_possible, engaged and r.owner == :active, %{r | sent: true}},
       {:definite_refusal, engaged and not r.sent, row(r.id)},
       {:final, true, observe_final(r, r.id, r.op)},
-      {:forget, r.phase == :inactive and r.actor, %{r | phase: :none, grant: false, bytes: 0, owner: :none}},
-      {:worker_down, r.owner == :active, %{r | owner: :none, phase: if(r.phase == :engaged, do: :uncertain, else: r.phase)}},
-      {:actor_down, r.actor, %{r | actor: false, owner: :none, phase: dead_phase, bytes: if(dead_phase == :none, do: 0, else: r.bytes)}},
+      {:forget, r.phase == :inactive and r.actor,
+       %{r | phase: :none, grant: false, bytes: 0, owner: :none}},
+      {:worker_down, r.owner == :active,
+       %{r | owner: :none, phase: if(r.phase == :engaged, do: :uncertain, else: r.phase)}},
+      {:actor_down, r.actor,
+       %{
+         r
+         | actor: false,
+           owner: :none,
+           phase: dead_phase,
+           bytes: if(dead_phase == :none, do: 0, else: r.bytes)
+       }},
       {:foreign_id, true, observe_final(r, 3 - r.id, r.op)},
       {:foreign_operation, true, observe_final(r, r.id, 2)},
       {:restart, true, r},
@@ -98,31 +134,37 @@ defmodule SubCore.AdmissionTest do
   end
 
   defp observe_final(r, id, op) do
-    if r.phase in [:engaged, :inactive] and r.actor and r.owner == :active and r.sent and id == r.id and op == r.op,
-      do: %{r | phase: :inactive, proof: true, bytes: 1}, else: r
+    if r.phase in [:engaged, :inactive] and r.actor and r.owner == :active and r.sent and
+         id == r.id and op == r.op, do: %{r | phase: :inactive, proof: true, bytes: 1}, else: r
   end
 
   defp direct_invariant(rows) do
     assert Enum.sum(Enum.map(rows, & &1.bytes)) <= 4
+
     for r <- rows do
       if r.sent and not r.proof, do: assert(r.phase in [:engaged, :uncertain])
       if r.phase == :inactive, do: assert(r.proof)
-      assert (r.phase == :none) == (r.bytes == 0)
+      assert r.phase == :none == (r.bytes == 0)
       if r.owner == :active, do: assert(r.actor and r.grant and r.phase != :none)
     end
   end
 
   defp independent(r) do
     reserved = r.phase == :reserved and r.actor
+
     enabled([
       {:reserve, r.phase == :none and r.actor and r.owner == :none, %{r | phase: :reserved}},
       {:grant_reply, reserved, %{r | grant: true}},
       {:create_dormant, reserved and r.grant and r.owner == :none, %{r | owner: :dormant}},
       {:register_owner, reserved and r.owner == :dormant, %{r | phase: :registered}},
-      {:persist_activate, r.phase == :registered and r.actor and r.owner == :dormant, %{r | phase: :active}},
-      {:activate_reply_open, r.phase == :active and r.actor and r.owner == :dormant, %{r | owner: :active}},
-      {:actor_down, r.actor, %{r | actor: false, phase: if(r.owner in [:none, :ended], do: :none, else: r.phase)}},
-      {:owner_down, r.owner in [:dormant, :active], %{r | owner: :ended, phase: if(r.actor, do: r.phase, else: :none)}},
+      {:persist_activate, r.phase == :registered and r.actor and r.owner == :dormant,
+       %{r | phase: :active}},
+      {:activate_reply_open, r.phase == :active and r.actor and r.owner == :dormant,
+       %{r | owner: :active}},
+      {:actor_down, r.actor,
+       %{r | actor: false, phase: if(r.owner in [:none, :ended], do: :none, else: r.phase)}},
+      {:owner_down, r.owner in [:dormant, :active],
+       %{r | owner: :ended, phase: if(r.actor, do: r.phase, else: :none)}},
       {:restart, true, r},
       {:stale_activation, true, r},
       {:native_workload_survives, true, r}
