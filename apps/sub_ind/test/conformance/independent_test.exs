@@ -215,6 +215,58 @@ defmodule SubIndTest do
     refute s.stopping?
   end
 
+  test "forget requires durable settlement before releasing the attachment" do
+    s = connected(:recover, 6)
+    gen = s.connection.generation
+    final = %{
+      "id" => hex(@h.id),
+      "incarnation" => hex(@h.incarnation),
+      "root_exit" => ["code", 0],
+      "termination_reason" => "natural",
+      "started_at_wall_ms" => 1,
+      "finished_at_wall_ms" => 2,
+      "elapsed_ms" => 1,
+      "stream_summaries" => %{},
+      "output_complete" => true,
+      "containment_requested" => "root",
+      "containment_actual" => "root",
+      "cleanup" => ["confirmed", "root"],
+      "final_event_seq" => 1
+    }
+
+    snapshot =
+      Map.merge(snapshot(6, "running"), %{
+        "phase" => "finalized",
+        "event_seq" => 1,
+        "root_exit" => final["root_exit"],
+        "cleanup" => final["cleanup"],
+        "final" => final
+      })
+
+    {s, [{:io, token, {:request, ^gen, :snapshot, %{}}, _}]} = cmd(s, :forget)
+
+    {s, effects} = step(s, {:completed, token, {:ok, snapshot, []}, :connected})
+    assert {:io, barrier, {:request, ^gen, :ping, %{await_settlement: true}}, _} = List.last(effects)
+    refute Enum.any?(effects, &match?({:finish, :call, _}, &1))
+    refute {:close, gen} in effects
+    refute s.stopping?
+
+    {failed, effects} = step(s, {:completed, barrier, {:ok, %{}, []}, :connected})
+    assert Enum.any?(effects, &match?({:finish, :call, {:error, %Error{code: :protocol_mismatch}}}, &1))
+    refute failed.stopping?
+
+    echo = {:ok, %{"await_settlement" => true}, []}
+    {late, effects} = step(s, {:completed, barrier, echo, :connected}, 100)
+    assert Enum.any?(effects, &match?({:finish, :call, {:error, %Error{code: :timeout}}}, &1))
+    assert late.connection.generation == gen
+    refute late.stopping?
+
+    {done, effects} = step(s, {:completed, barrier, echo, :connected})
+    assert {:close, gen} in effects
+    assert {:finish, :call, :ok} in effects
+    assert done.stopping?
+  end
+
   test "stale generation and epoch cannot update the replacement" do
     s = connected(:recover, 6)
     gen = s.connection.generation

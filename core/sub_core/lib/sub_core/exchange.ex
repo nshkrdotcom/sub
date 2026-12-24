@@ -740,6 +740,11 @@ defmodule SubCore.Exchange do
     end
   end
 
+  defp continue(s, :forget_settled, {:ok, %{"await_settlement" => true} = echo, _}, f)
+       when map_size(echo) == 1 do
+    if expired?(s, f), do: finish(s, timeout_result(s), f), else: forget(s, f)
+  end
+
   defp continue(s, :ok, {:ok, _, _}, f), do: finish(s, :ok, f)
 
   defp continue(s, {:event_ack, seq}, {:ok, %{"event_seq" => seq}, _}, f),
@@ -809,11 +814,19 @@ defmodule SubCore.Exchange do
       not cleanup_confirmed?(s.snapshot) ->
         finish(s, error(:cleanup_unconfirmed, :forget), f)
 
-      true ->
-        {s, effects} = disconnect(s)
+      s.lifetime == :independent ->
+        # The final snapshot can precede durable native settlement. Use the
+        # same correlated barrier as management reclaim before releasing custody.
+        request(s, :ping, %{await_settlement: true}, :forget_settled, :observe, f)
 
-        prepend(finish(s, :ok, f, true), effects)
+      true ->
+        forget(s, f)
     end
+  end
+
+  defp forget(s, f) do
+    {s, effects} = disconnect(s)
+    prepend(finish(s, :ok, f, true), effects)
   end
 
   defp accept_snapshot(s, v, required \\ :none) do

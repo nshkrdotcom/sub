@@ -40,7 +40,10 @@ is 1-60,000 ms. Full discard reserves zero output bytes for either lifetime,
 while every live session still occupies a slot.
 
 Use SubInd for all session operations, including write, read, ack, wait and
-forget. Handles require the exact original namespace, ID and incarnation.
+forget. Forget requires confirmed cleanup and waits for the native settlement
+record before releasing the attachment. Final retention still applies; forget
+does not erase the native record or shorten its retention period. Handles
+require the exact original namespace, ID and incarnation.
 A connection cannot restart a lost owner. See the repository operator guide
 for configuration, audit and capacity limits.
 
