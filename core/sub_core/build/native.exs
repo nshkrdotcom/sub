@@ -51,7 +51,7 @@ defmodule SubBuild.Native do
     mode()
     Code.require_file("prerequisites.exs", __DIR__)
 
-    case apply(SubBuild.Prerequisites, :check, [:source_build, %{}]) do
+    case apply(SubBuild.Prerequisites, :check, [%{}]) do
       {:ok, report} ->
         target = target!()
 
@@ -103,6 +103,7 @@ defmodule SubBuild.Native do
         fixture_name = if product() == :sub, do: "startup_fixture", else: "startup_fixture_ind"
         # The witness can enable Cargo dev features. Keep them out of the
         # production helper even when building the test installation.
+        # Cargo is the linker and freshness authority; no disposable probe build.
         cargo.(build ++ ["--bin", binary_name()])
         if build_fixture?, do: cargo.(build ++ ["--example", fixture_name])
         base = Path.join(target_dir, "release")

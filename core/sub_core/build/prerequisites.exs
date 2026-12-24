@@ -2,21 +2,7 @@ defmodule SubBuild.Prerequisites do
   @moduledoc false
   @max_output 64 * 1024
 
-  def check!(profile \\ :developer) do
-    case check(profile, %{}) do
-      {:ok, report} ->
-        Mix.shell().info(
-          "sub prerequisites: #{report.target}, Elixir #{report.elixir}, #{otp_description(report.otp, report.otp_version, report.compiled_otp)}, Rust #{report.rust}"
-        )
-
-        :ok
-
-      {:error, reason} ->
-        Mix.raise("sub prerequisites failed: #{reason}")
-    end
-  end
-
-  def workspace do
+  defp workspace do
     root = Path.join(Keyword.fetch!(Mix.Project.config(), :sub_source_root), "native")
 
     if Enum.all?(
@@ -26,7 +12,7 @@ defmodule SubBuild.Prerequisites do
        do: root
   end
 
-  def check(profile, context) when profile in [:developer, :source_build] do
+  def check(context) do
     os = Map.get(context, :os, :os.type())
     arch = Map.get(context, :arch, List.to_string(:erlang.system_info(:system_architecture)))
     wordsize = Map.get(context, :wordsize, :erlang.system_info(:wordsize))
@@ -34,10 +20,9 @@ defmodule SubBuild.Prerequisites do
     otp = Map.get(context, :otp, List.to_string(:erlang.system_info(:otp_release)))
     compiled_otp = Map.get(context, :compiled_otp, System.build_info()[:otp_release])
     otp_version = Map.get_lazy(context, :otp_version, fn -> installed_otp_version(otp) end)
-    root = Map.get(context, :workspace, workspace())
+    root = Map.get_lazy(context, :workspace, &workspace/0)
     run = Map.get(context, :run, &command/3)
     find = Map.get(context, :find, &System.find_executable/1)
-    sign = Map.get(context, :sign, &sign_probe(&1, &2, run))
 
     with {:ok, target} <- target(os, arch, wordsize),
          true <-
@@ -64,18 +49,11 @@ defmodule SubBuild.Prerequisites do
          true <-
            String.starts_with?(cargo, "cargo #{pin} ") or
              {:error, "pinned Cargo version mismatch"},
-         :ok <- components(profile, rustup, toolchain, run),
          {:ok, signing} <- Map.get_lazy(context, :signing, fn -> signing_context(os, root) end),
-         :ok <- verify_wrapper(signing, run),
-         :ok <- probe(rustup, toolchain, run, os, signing, sign) do
+         :ok <- verify_wrapper(signing, run) do
       {:ok,
        %{
          target: target,
-         elixir: elixir,
-         otp: otp,
-         otp_version: otp_version,
-         compiled_otp: compiled_otp,
-         rust: pin,
          toolchain: toolchain,
          rustup: rustup,
          workspace: root,
@@ -157,14 +135,6 @@ defmodule SubBuild.Prerequisites do
     end
   end
 
-  defp components(:source_build, _, _, _), do: :ok
-
-  defp components(:developer, rustup, toolchain, run) do
-    with {:ok, _} <- run.(rustup, ["run", toolchain, "rustfmt", "--version"], 10_000),
-         {:ok, _} <- run.(rustup, ["run", toolchain, "cargo", "clippy", "--version"], 10_000),
-         do: :ok
-  end
-
   # This configuration exists only during an explicitly enabled Windows checkout
   # build. Packaged/precompiled runtime consumers do not invoke the signer.
   defp signing_context({:win32, _}, root) do
@@ -224,15 +194,12 @@ defmodule SubBuild.Prerequisites do
   defp same_path?(_, _), do: false
 
   defp verify_wrapper(nil, _), do: :ok
-  defp verify_wrapper(config, run), do: signing_command(config, config.wrapper, true, run)
-
-  defp sign_probe(nil, _, _), do: :ok
-  defp sign_probe(config, path, run), do: signing_command(config, path, false, run)
+  defp verify_wrapper(config, run), do: verify_signature(config, config.wrapper, run)
 
   def verify_artifact(nil, _), do: :ok
-  def verify_artifact(config, path), do: signing_command(config, path, true, &command/3)
+  def verify_artifact(config, path), do: verify_signature(config, path, &command/3)
 
-  defp signing_command(config, path, verify?, run) do
+  defp verify_signature(config, path, run) do
     args = [
       "-NoProfile",
       "-NonInteractive",
@@ -241,45 +208,13 @@ defmodule SubBuild.Prerequisites do
       "-Path",
       path,
       "-Thumbprint",
-      config.thumbprint
+      config.thumbprint,
+      "-VerifyOnly"
     ]
-
-    args = if verify?, do: args ++ ["-VerifyOnly"], else: args
 
     case run.(config.powershell, args, 60_000) do
       {:ok, _} -> :ok
-      {:error, reason} -> {:error, "development artifact signing/verification failed: #{reason}"}
-    end
-  end
-
-  defp probe(rustup, toolchain, run, os, signing, sign) do
-    path =
-      Path.join(
-        System.tmp_dir!(),
-        "sub-link-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
-      )
-
-    File.mkdir!(path)
-
-    try do
-      source = Path.join(path, "probe.rs")
-      exe = Path.join(path, if(match?({:win32, _}, os), do: "probe.exe", else: "probe"))
-      File.write!(source, "fn main() { println!(\"sub-link-ok\"); }\n")
-
-      with {:ok, _} <-
-             run.(
-               rustup,
-               ["run", toolchain, "rustc", "--edition=2024", source, "-o", exe],
-               60_000
-             ),
-           :ok <- sign.(signing, exe),
-           {:ok, output} <- run.(exe, [], 5000),
-           true <-
-             String.trim(output) == "sub-link-ok" or
-               {:error, "native executable returned unexpected output"},
-           do: :ok
-    after
-      File.rm_rf(path)
+      {:error, reason} -> {:error, "development artifact verification failed: #{reason}"}
     end
   end
 

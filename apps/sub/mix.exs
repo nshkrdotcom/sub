@@ -9,9 +9,7 @@ defmodule Sub.MixProject do
       sub_source_root: Path.expand("../..", __DIR__),
       compilers: [:boundary] ++ Mix.compilers() ++ [:sub_native],
       start_permanent: Mix.env() == :prod,
-      elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
-      aliases: aliases(),
       description: "Direct native subprocess ownership and binary I/O for Elixir",
       source_url: "https://github.com/nshkrdotcom/sub",
       package: [
@@ -49,8 +47,6 @@ defmodule Sub.MixProject do
     ]
   end
 
-  defp elixirc_paths(_), do: ["lib"]
-
   defp guides,
     do:
       Path.wildcard(Path.join(__DIR__, "guides/*.md"))
@@ -65,17 +61,5 @@ defmodule Sub.MixProject do
       {:stream_data, "~> 1.0", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false}
     ]
-  end
-
-  defp aliases do
-    [
-      "sub.prereqs": &check_prerequisites/1
-    ]
-  end
-
-  defp check_prerequisites(_args) do
-    root = Map.fetch!(Mix.Project.deps_paths(), :sub_core)
-    Code.require_file("build/prerequisites.exs", root)
-    SubBuild.Prerequisites.check!()
   end
 end
