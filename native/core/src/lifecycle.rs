@@ -1,5 +1,6 @@
 //! Absolute grace and cleanup decisions shared by direct and independent owners.
-use std::time::Duration;
+use alloc::{string::String, vec::Vec};
+use core::time::Duration;
 
 /// Native observation of the exact owned root, process group or Job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,7 +12,7 @@ pub enum Population {
 // Grace and force share one absolute upper bound. A skipped/failed stage
 // consumes no grace; an explicit kill never restarts the schedule.
 pub struct Grace {
-    stages: std::vec::IntoIter<(String, u64)>,
+    stages: alloc::vec::IntoIter<(String, u64)>,
     at: Duration,
     end: Duration,
     force_budget: Duration,
@@ -120,6 +121,7 @@ impl Cleanup {
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn grace_does_not_extend_force_budget() {

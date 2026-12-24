@@ -41,7 +41,7 @@ The following existing assets should be leveraged rather than replaced wholesale
 
 | Current asset | What it establishes or exercises |
 |---|---|
-| `native/core/src/{owner,lifecycle,input,retention,admission}.rs`, `native/check_core.py` | Small, dependency-free native policy modules; a static boundary check |
+| `native/core/src/{owner,lifecycle,input,retention}.rs`, `native/core/src/lib.rs` | Small, dependency-free native policy modules; a `no_std` boundary |
 | `core/sub_core/lib/sub_core/exchange.ex::step/3`, `core/{observation,delivery,admission}.ex` | Pure client coordination and validation; facts injected from shell |
 | `apps/sub/test/core/purity_test.exs` | Existing Elixir core-purity check |
 | `native/tests/contracts/frames.json`, `native/tests/contracts.rs`, `core/sub_core/test/protocol_test.exs` | Shared wire-contract evidence |
@@ -293,7 +293,7 @@ including effect-list and visible-observation correspondence, error/overflow beh
 
 **Qualification experiment.** After removing the old composition machinery, extract a real pure function for launch authorization or phase transitions from `sub-core`, then a small owner `step` slice. Verify a nontrivial invariant and demonstrate a deliberately inserted guard error fails the proof. Inspect generated definitions, unsupported constructs and external models. Then attempt one harder slice (input cursor or retained delivery rights). Evaluate proof maintenance under a genuine refactor. If extraction requires substantial production rewrites, annotate the limitation and prefer Lean model proof plus executable conformance rather than warping Sub to suit an immature tool.
 
-Why Sub is unusually attractive for this path: the current `native/core` has no runtime dependencies, forbids unsafe code, and avoids effects through `check_core.py`. The proposed owner reducer can remain safe sequential Rust even when its drivers use async and FFI. Do not attempt to extract `native/platform/src/workload.rs` wholesale or model Windows kernel calls as if they were simple pure functions.
+Why Sub is unusually attractive for this path: the current `native/core` has no runtime dependencies, forbids unsafe code, and uses `no_std` for its policy boundary. The proposed owner reducer can remain safe sequential Rust even when its drivers use async and FFI. Do not attempt to extract `native/platform/src/workload.rs` wholesale or model Windows kernel calls as if they were simple pure functions.
 
 **Compatibility caution.** Rust 1.98 support is unverified. Pin the verifier's toolchain separately; if it must use a different compiler version, document what source/configuration is checked and verify behavioral parity with the actual release build. Generated definitions must be reproducible from the checked-in source; never silently patch extracted code into a more convenient program.
 

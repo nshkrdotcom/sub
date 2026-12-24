@@ -82,7 +82,7 @@ This resembles a reified effect system: the program describes effects as data be
 
 Acquisition permits and delivery tickets behave like single-use capabilities. In the mathematical model they may be represented as tokens consumed by a transition; Rust ownership can help encode some local single-use constraints, but cannot by itself prove nonduplication across persistent storage, transport and process restart. A typed completion must match the intended outstanding effect, and the driver must retain custody after physical success before performing fallible registration. These are the premises of the authorization theorem, not consequences of referential transparency.
 
-Anchors: native/platform/src/workload.rs acquire_inner, register, finalize; native/core/src/owner.rs; core/sub_core/lib/sub_core/exchange.ex step/3; native/check_core.py. Lawbook L1–L2. Further reading: concurrent axiomatic reasoning and inductive proofs [2, 8].
+Anchors: native/platform/src/workload.rs acquire_inner, register, finalize; native/core/src/owner.rs; core/sub_core/lib/sub_core/exchange.ex step/3; native/core/src/lib.rs. Lawbook L1–L2. Further reading: concurrent axiomatic reasoning and inductive proofs [2, 8].
 
 ## One semantics; two different representations
 
@@ -380,7 +380,7 @@ The trusted computing base comprises the definitions and assumptions on which a 
 
 Use property-based tests to generate and shrink counterexamples, with explicit reference oracles where useful. Differential tests must not assume that two matching implementations are correct; both can share the same mistake. Keep independently specified laws as the arbiter. Delete tests about obsolete storage files and generic response-pair machinery, but preserve tests witnessing semantics the replacement still promises.
 
-Anchors: native/check_core.py; apps/sub/test/core/purity_test.exs; native/tests/contracts/frames.json; native/tests/custody/{linux,windows}.rs; native/independent/src/bootstrap/tests.rs; integration/combined/test_fixtures/mutation_recovery.exs. Current tests were inspected, not newly executed.
+Anchors: native/core/src/lib.rs; apps/sub/test/core/purity_test.exs; native/tests/contracts/frames.json; native/tests/custody/{linux,windows}.rs; native/independent/src/bootstrap/tests.rs; integration/combined/test_fixtures/mutation_recovery.exs. Current tests were inspected, not newly executed.
 
 ## The transferable framework
 

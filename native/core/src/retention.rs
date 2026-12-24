@@ -1,6 +1,7 @@
 //! Direct retention: one byte budget, bounded pages, and attachment-local delivery.
 //! The owner charges external read and frame buffers separately. No I/O or worker here.
-use std::{collections::VecDeque, mem::size_of};
+use alloc::{collections::VecDeque, vec::Vec};
+use core::mem::size_of;
 
 pub const MAX_RETAINED: usize = 64 * 1024 * 1024;
 pub const CHUNK: usize = 64 * 1024;

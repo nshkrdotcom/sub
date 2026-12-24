@@ -1,10 +1,7 @@
 """Project a product-specific locked native workspace from present tracked and untracked sources."""
 from pathlib import Path
 import os
-import re
-import shutil
 import subprocess
-import sys
 import tomllib
 
 
@@ -43,34 +40,3 @@ def project_lock(native, project):
     if not packages() <= pinned:
         raise ValueError("projection changed locked dependencies")
     subprocess.run([*metadata, "--locked"], cwd=native, check=True, stdout=subprocess.DEVNULL)
-
-
-def bundle(product, output):
-    root = Path(__file__).resolve().parents[1]
-    crate = {"sub": "direct", "sub_ind": "independent"}[product]
-    paths = ["scripts/sign.ps1",
-             "native/Cargo.toml", "native/Cargo.lock", "native/rust-toolchain.toml"]
-    for name in ("core", "platform", crate):
-        paths += [f"native/{name}/src", f"native/{name}/Cargo.toml"]
-    for path in source_paths(root, paths):
-        dest = output / path
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(root / path, dest, follow_symlinks=False)
-    native = output / "native"
-    for name in ("platform", crate):
-        manifest = native / name / "Cargo.toml"
-        text = manifest.read_text()
-        expected = tomllib.loads(text)
-        for key in ("example", "test", "dev-dependencies"):
-            expected.pop(key, None)
-        sections = re.split(r"(?m)(?=^\[)", text)
-        text = "".join(part for part in sections if not part.startswith(
-            ("[[example]]", "[[test]]", "[dev-dependencies]")))
-        if tomllib.loads(text) != expected:
-            raise ValueError(f"unsafe product projection for {name}")
-        manifest.write_text(text.rstrip() + "\n")
-    project_lock(native, "apps/" + product)
-
-
-if __name__ == "__main__":
-    bundle(sys.argv[1], Path(sys.argv[2]))

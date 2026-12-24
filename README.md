@@ -252,7 +252,8 @@ cache with a single writer.
 Use the same commands in each project. See [deployment](docs/maintenance.md).
 
 Use the locked native workspace for native/core, native/platform,
-native/direct and native/independent. Run python check_core.py in native.
+native/direct and native/independent. The native policy crate uses `no_std`
+and forbids unsafe code; Cargo checks its dependency closure.
 For the opt-in distributed suite use the Mix commands above in
 integration/combined. This suite runs real child VMs, kills a controller
 under backpressure and checks recovery, fencing, lost replies, same-ID

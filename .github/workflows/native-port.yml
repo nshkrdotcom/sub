@@ -24,7 +24,21 @@ jobs:
           otp-version: '29.1.2'
           elixir-version: '1.20.5'
       - run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
-      - run: python check_core.py
+      - name: Check native dependency closures
+        shell: bash
+        run: |
+          core=$(cargo tree --locked -p sub-core --edges normal,build,dev --prefix none)
+          test "$(printf '%s\n' "$core" | wc -l)" -eq 1
+          for product in sub-native sub-independent; do
+            graph=$(cargo tree --locked -p "$product" --edges normal,build --prefix none)
+            case "$product" in
+              sub-native) excluded=sub-independent ;;
+              sub-independent) excluded=sub-native ;;
+            esac
+            if printf '%s\n' "$graph" | grep -E "^($excluded|sub-agent|tokio-rustls|rustls|ring) "; then
+              exit 1
+            fi
+          done
       - name: Qualify Rust roots
         shell: bash
         run: |

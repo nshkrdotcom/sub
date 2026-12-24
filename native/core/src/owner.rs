@@ -221,7 +221,7 @@ fn generated_orders_never_repeat_launch() {
         let mut random = seed;
         let mut owner = OwnerPolicy::default();
         let mut launches = 0;
-        let mut trace = Vec::new();
+        let mut trace = alloc::vec::Vec::new();
         for _ in 0..64 {
             random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
             let event = random >> 61;

@@ -1,5 +1,5 @@
 //! Single pending write. Payload storage and OS polling stay in the adapter.
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
 
 pub const HISTORY: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
