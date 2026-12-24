@@ -255,6 +255,7 @@ defmodule SubBuild.Native do
 
     recorded =
       write_if_changed!(Path.join(destination, "installed-native.json"), JSON.encode!(manifest))
+
     status([copied, mode, recorded])
   end
 

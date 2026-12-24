@@ -5,7 +5,10 @@ defmodule SubCore.SendProposalTest do
   test "invalid encode and ACK preserve the original sequence and credit" do
     original = %{request: 7, epoch: 2, event_pending: 11}
     context = :binary.copy(<<1>>, 48)
-    assert {:error, :invalid_frame} = Wire.propose(original, :event_ack, %{event_seq: 12}, context)
+
+    assert {:error, :invalid_frame} =
+             Wire.propose(original, :event_ack, %{event_seq: 12}, context)
+
     assert {:error, :invalid_frame} = Wire.propose(original, :removed, %{}, context)
     assert {:ok, frame, sent} = Wire.propose(original, :event_ack, %{event_seq: 11}, context)
     assert original == %{request: 7, epoch: 2, event_pending: 11}

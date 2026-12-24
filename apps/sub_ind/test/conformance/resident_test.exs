@@ -105,10 +105,14 @@ defmodule SubInd.ResidentTest do
     assert {:ok, ^receipt} =
              Independent.reclaim(SubInd.TestFixture.client(), id, sid, h.incarnation, operation)
 
-    assert {:ok, %{"record" => %{"phase" => "settled", "locked" => false},
-                   "anchor" => nil, "attachment_epoch" => nil, "attach_id" => nil,
-                   "generation" => ^generation}} = Independent.inspect(client, id, sid)
-
+    assert {:ok,
+            %{
+              "record" => %{"phase" => "settled", "locked" => false},
+              "anchor" => nil,
+              "attachment_epoch" => nil,
+              "attach_id" => nil,
+              "generation" => ^generation
+            }} = Independent.inspect(client, id, sid)
 
     assert {:error, %{code: :capacity_conflict}} =
              Independent.reclaim(

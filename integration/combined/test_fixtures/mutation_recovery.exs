@@ -942,14 +942,17 @@ defmodule SubInd.TestMutationRecovery do
       assert Process.whereis(SubInd.Runtime.SessionSupervisor) == old_supervisor
       assert %{records: ^clients} = :sys.get_state(Namespace)
       assert %{outstanding: 3, remaining: 61, fenced?: false} = SubInd.reconcile()
+
       for record <- records do
         assert Process.alive?(record.actor) and Process.alive?(record.worker)
         assert identity(record.pid) == record.root
+
         unless record.mode == :blocked do
           assert {:ok, %Status{attachment_epoch: 1, freshness: :authoritative}} =
                    SubInd.status(record.anchor.handle)
         end
       end
+
       # The restart itself preserves both local owners and real progress.
       # End those owners explicitly for the subsequent fresh-VM takeover cut.
       for record <- records, do: Process.exit(record.actor, :kill)
@@ -958,11 +961,12 @@ defmodule SubInd.TestMutationRecovery do
     for {pid, ref} <- monitors do
       assert_receive {:DOWN, ^ref, :process, ^pid, _}, 10_000
     end
+
     registry = Process.whereis(@registry)
     supervisor = Process.whereis(SubInd.Runtime.SessionSupervisor)
     assert is_pid(registry) and is_pid(supervisor)
-    assert (registry != old_registry) == (class != "ledger")
-    assert (supervisor != old_supervisor) == (class != "ledger")
+    assert registry != old_registry == (class != "ledger")
+    assert supervisor != old_supervisor == (class != "ledger")
     await_local_empty()
     assert %{records: remaining} = :sys.get_state(Namespace)
     assert remaining == %{}
@@ -1640,8 +1644,8 @@ defmodule SubInd.TestMutationRecovery do
         state = :sys.get_state(Namespace)
 
         if map_size(state.records) == 0,
-           do: {:ok, :retired},
-           else: false
+          do: {:ok, :retired},
+          else: false
       end,
       System.monotonic_time(:millisecond) + 10_000
     )
@@ -1756,7 +1760,7 @@ defmodule SubInd.TestMutationRecovery do
                    anchor,
                    SubInd.TestFixture.claim(true),
                    System.monotonic_time(:millisecond) + 10_000,
-                 System.monotonic_time(:millisecond) + 10_000,
+                   System.monotonic_time(:millisecond) + 10_000,
                    self()
                  )
 
@@ -1870,7 +1874,11 @@ defmodule SubInd.TestMutationRecovery do
     assert {:ok, helper} = Sub.Transport.artifact()
 
     assert {:ok, raw} =
-             SubCore.NativeCommand.run(helper, ["vm-identity", Integer.to_string(pid)], System.monotonic_time(:millisecond) + 5000)
+             SubCore.NativeCommand.run(
+               helper,
+               ["vm-identity", Integer.to_string(pid)],
+               System.monotonic_time(:millisecond) + 5000
+             )
 
     String.trim(raw)
   end

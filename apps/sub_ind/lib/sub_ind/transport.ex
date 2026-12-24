@@ -26,10 +26,13 @@ defmodule SubInd.Transport do
     to: SubInd.Transport.Independent,
     as: :retire
 
-  defdelegate prepare_independent(anchor, deadline), to: SubInd.Transport.Independent, as: :prepare
+  defdelegate prepare_independent(anchor, deadline),
+    to: SubInd.Transport.Independent,
+    as: :prepare
 
   def connect_independent(anchor, %{client: %{route: route}} = claim, at, progress, controller)
-      when route != :local, do: SubInd.Transport.Agent.attach(anchor, claim, at, progress, controller)
+      when route != :local,
+      do: SubInd.Transport.Agent.attach(anchor, claim, at, progress, controller)
 
   defdelegate connect_independent(anchor, takeover, at, progress, controller),
     to: SubInd.Transport.Independent,
@@ -76,6 +79,7 @@ defmodule SubInd.Transport do
   def close(%{adapter: :tls, port: s}), do: :ssl.close(s, 0)
   def close(nil), do: :ok
   def close(%{adapter: :socket, port: s}), do: :gen_tcp.close(s)
+
   def close(%{port: port}) do
     Port.close(port)
     :ok
@@ -87,16 +91,26 @@ defmodule SubInd.Transport do
 
   def enqueue(conn, kind, payload, deadline, trace) do
     context = SubCore.NativeCommand.context(trace)
+
     with {:ok, frame, sent} <- Wire.propose(conn, kind, payload, context),
          :ok <- send_frame(conn, frame, deadline) do
       {:ok, sent}
     else
       {:error, code} when code in [:invalid_frame, :timeout, :busy] ->
-        {:error, Error.new(if(code == :invalid_frame, do: :invalid_spec, else: code),
-                          :transport, :safe, %{effect: :not_applied})}
+        {:error,
+         Error.new(
+           if(code == :invalid_frame, do: :invalid_spec, else: code),
+           :transport,
+           :safe,
+           %{effect: :not_applied}
+         )}
+
       _ ->
-        {:error, Error.new(:guardian_lost, :transport, :reconcile,
-                          %{effect: :possible, request: conn.request + 1})}
+        {:error,
+         Error.new(:guardian_lost, :transport, :reconcile, %{
+           effect: :possible,
+           request: conn.request + 1
+         })}
     end
   end
 
@@ -104,14 +118,21 @@ defmodule SubInd.Transport do
     # The port path obeys the same pre-send absolute deadline as TLS/TCP.
     with {:ok, left} <- remaining(deadline), do: send_bytes(conn, frame, left)
   end
+
   defp send_bytes(%{adapter: :tls, port: socket}, frame, left) do
     with :ok <- :ssl.setopts(socket, send_timeout: left),
-         :ok <- :ssl.send(socket, frame), do: :ok, else: (_ -> {:error, :closed})
+         :ok <- :ssl.send(socket, frame),
+         do: :ok,
+         else: (_ -> {:error, :closed})
   end
+
   defp send_bytes(%{adapter: :socket, port: socket}, frame, left) do
     with :ok <- :inet.setopts(socket, send_timeout: left),
-         :ok <- :gen_tcp.send(socket, frame), do: :ok, else: (_ -> {:error, :closed})
+         :ok <- :gen_tcp.send(socket, frame),
+         do: :ok,
+         else: (_ -> {:error, :closed})
   end
+
   defp send_bytes(%{port: port}, frame, _) do
     if Port.command(port, frame, [:nosuspend]), do: :ok, else: {:error, :busy}
   rescue
@@ -172,6 +193,7 @@ defmodule SubInd.Transport do
           else
             _ -> failure(conn, :protocol_mismatch)
           end
+
         _ ->
           case Wire.response(conn, kind, frame) do
             {:ok, value, frames, next} ->
@@ -179,7 +201,9 @@ defmodule SubInd.Transport do
                 :ok -> {:ok, value, frames, next}
                 _ -> failure(conn, :guardian_lost)
               end
-            error -> error
+
+            error ->
+              error
           end
       end
     else

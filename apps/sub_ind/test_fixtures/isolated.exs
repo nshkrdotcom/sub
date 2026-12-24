@@ -52,12 +52,24 @@ defmodule SubInd.IsolatedArtifacts do
         mismatch!(Independent.prepare(anchor, System.monotonic_time(:millisecond) + 5000), anchor)
 
         mismatch!(
-          Independent.connect(anchor, SubInd.TestFixture.claim(false), System.monotonic_time(:millisecond) + 5000, System.monotonic_time(:millisecond) + 5000, self()),
+          Independent.connect(
+            anchor,
+            SubInd.TestFixture.claim(false),
+            System.monotonic_time(:millisecond) + 5000,
+            System.monotonic_time(:millisecond) + 5000,
+            self()
+          ),
           anchor
         )
 
         mismatch!(
-          Independent.connect(anchor, SubInd.TestFixture.claim(true), System.monotonic_time(:millisecond) + 5000, System.monotonic_time(:millisecond) + 5000, self()),
+          Independent.connect(
+            anchor,
+            SubInd.TestFixture.claim(true),
+            System.monotonic_time(:millisecond) + 5000,
+            System.monotonic_time(:millisecond) + 5000,
+            self()
+          ),
           anchor
         )
 
@@ -67,7 +79,18 @@ defmodule SubInd.IsolatedArtifacts do
       end
 
       File.rm!(obsolete)
-      mismatch!(Independent.connect(anchor, SubInd.TestFixture.claim(true), System.monotonic_time(:millisecond) + 5000, System.monotonic_time(:millisecond) + 5000, self()), anchor)
+
+      mismatch!(
+        Independent.connect(
+          anchor,
+          SubInd.TestFixture.claim(true),
+          System.monotonic_time(:millisecond) + 5000,
+          System.monotonic_time(:millisecond) + 5000,
+          self()
+        ),
+        anchor
+      )
+
       assert File.read!(manifest) == original
     after
       File.rm(receipt)
@@ -122,15 +145,31 @@ defmodule SubInd.IsolatedArtifacts do
         try do
           File.write!(old_receipt, original)
           File.write!(manifest, JSON.encode!(fake))
-          mismatch!(Independent.prepare(anchor, System.monotonic_time(:millisecond) + 5000), anchor)
 
           mismatch!(
-            Independent.connect(anchor, SubInd.TestFixture.claim(false), System.monotonic_time(:millisecond) + 5000, System.monotonic_time(:millisecond) + 5000, self()),
+            Independent.prepare(anchor, System.monotonic_time(:millisecond) + 5000),
             anchor
           )
 
           mismatch!(
-            Independent.connect(anchor, SubInd.TestFixture.claim(true), System.monotonic_time(:millisecond) + 5000, System.monotonic_time(:millisecond) + 5000, self()),
+            Independent.connect(
+              anchor,
+              SubInd.TestFixture.claim(false),
+              System.monotonic_time(:millisecond) + 5000,
+              System.monotonic_time(:millisecond) + 5000,
+              self()
+            ),
+            anchor
+          )
+
+          mismatch!(
+            Independent.connect(
+              anchor,
+              SubInd.TestFixture.claim(true),
+              System.monotonic_time(:millisecond) + 5000,
+              System.monotonic_time(:millisecond) + 5000,
+              self()
+            ),
             anchor
           )
         after

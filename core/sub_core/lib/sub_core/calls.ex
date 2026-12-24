@@ -125,8 +125,12 @@ defmodule SubCore.Calls do
     )
   end
 
-  def submitted(%{flight: %{token: token, action: {:request, _, :start, _}}, active: active} = s, token),
-    do: %{s | active: %{active | sent_start?: true}, acquisition: :unknown}
+  def submitted(
+        %{flight: %{token: token, action: {:request, _, :start, _}}, active: active} = s,
+        token
+      ),
+      do: %{s | active: %{active | sent_start?: true}, acquisition: :unknown}
+
   def submitted(s, _), do: s
 
   def observe_write(s, {:write_result, op, offset, length}, value) do

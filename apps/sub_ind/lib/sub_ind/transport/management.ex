@@ -16,9 +16,10 @@ defmodule SubInd.Transport.Management do
          ns = hex(namespace),
          {:ok, _} <- budget(deadline),
          {:ok, raw} <-
-           SubCore.NativeCommand.run(exe, ["independent-manage", binding.path, ns | args], deadline,
-             max_bytes: if(action == :list, do: @list_bytes, else: 8192)
-           ),
+           SubCore.NativeCommand.run(
+             exe,
+             ["independent-manage", binding.path, ns | args],
+             deadline, max_bytes: if(action == :list, do: @list_bytes, else: 8192)),
          {:ok, %{"namespace" => ^ns, "schema" => 1, "artifact" => ^digest, "body" => body}} <-
            JSON.decode(raw) do
       with {:ok, result} <- decode(action, body),
@@ -26,10 +27,14 @@ defmodule SubInd.Transport.Management do
         validate(action, Map.merge(value, %{"host_id" => host, "namespace_id" => ns}))
       end
     else
-      {:error, %Error{}} = error -> error
+      {:error, %Error{}} = error ->
+        error
+
       {:error, %{reason: :probe_timeout, effect: :not_applied}} ->
         {:error, Error.new(:timeout, :recover, :safe, %{effect: :not_applied})}
-      _ -> failure(action)
+
+      _ ->
+        failure(action)
     end
     |> bind(action)
   end
@@ -38,8 +43,10 @@ defmodule SubInd.Transport.Management do
 
   defp bind({:error, %Error{} = error}, {:reclaim, sid, _, operation, _}),
     do: {:error, %{error | session_id: sid, operation_id: operation}}
+
   defp bind({:error, %Error{} = error}, {:inspect, sid}),
     do: {:error, %{error | session_id: sid}}
+
   defp bind(result, _), do: result
 
   defp arguments(action, _) when action in [:list, :admission],
@@ -79,9 +86,10 @@ defmodule SubInd.Transport.Management do
       {true, [%{"locked" => true, "session" => ^sid, "incarnation" => inc}]} ->
         with {:ok, _} <- budget(deadline),
              {:ok, raw} <-
-               SubCore.NativeCommand.run(exe, ["independent-claim", binding.path, ns, sid], deadline,
-                 max_bytes: 8192
-               ),
+               SubCore.NativeCommand.run(
+                 exe,
+                 ["independent-claim", binding.path, ns, sid],
+                 deadline, max_bytes: 8192),
              {:ok,
               %{
                 "anchor" =>
@@ -115,21 +123,48 @@ defmodule SubInd.Transport.Management do
           _ -> failure(action)
         end
 
-      {true, [%{"locked" => false, "session" => ^sid, "incarnation" => inc,
-                "phase" => phase, "scope" => scope, "bytes" => bytes}]}
-          when phase in ["settled", "never_started"] ->
+      {true,
+       [
+         %{
+           "locked" => false,
+           "session" => ^sid,
+           "incarnation" => inc,
+           "phase" => phase,
+           "scope" => scope,
+           "bytes" => bytes
+         }
+       ]}
+      when phase in ["settled", "never_started"] ->
         # Inventory is only a census. Re-read and authorize the original record
         # under the native guard before projecting terminal cleanup evidence.
         with {:ok, _} <- budget(deadline),
-             {:ok, raw} <- SubCore.NativeCommand.run(
-               exe, ["independent-inspect", binding.path, ns, sid], deadline, max_bytes: 8192),
-             {:ok, %{"lifetime_locked" => false, "record" =>
-               %{"phase" => ^phase, "containment" => ^scope, "anchor" =>
-                 %{"ids" => [^ns, ^sid, ^inc], "bytes" => ^bytes, "host" => ^host,
-                   "artifact" => ^digest, "principal" => "local",
-                   "profile_id" => "local-explicit"} = anchor}}} <- JSON.decode(raw),
+             {:ok, raw} <-
+               SubCore.NativeCommand.run(
+                 exe,
+                 ["independent-inspect", binding.path, ns, sid],
+                 deadline,
+                 max_bytes: 8192
+               ),
+             {:ok,
+              %{
+                "lifetime_locked" => false,
+                "record" => %{
+                  "phase" => ^phase,
+                  "containment" => ^scope,
+                  "anchor" =>
+                    %{
+                      "ids" => [^ns, ^sid, ^inc],
+                      "bytes" => ^bytes,
+                      "host" => ^host,
+                      "artifact" => ^digest,
+                      "principal" => "local",
+                      "profile_id" => "local-explicit"
+                    } = anchor
+                }
+              }} <- JSON.decode(raw),
              true <- anchor["profile_sha256"] == anchor["digest"] do
-          {:ok, Map.merge(base, %{"anchor" => nil, "attachment_epoch" => nil, "attach_id" => nil})}
+          {:ok,
+           Map.merge(base, %{"anchor" => nil, "attachment_epoch" => nil, "attach_id" => nil})}
         else
           {:error, %Error{} = error} -> {:error, error}
           _ -> failure(action)
@@ -189,8 +224,14 @@ defmodule SubInd.Transport.Management do
        }),
        do: true
 
-  defp inspection?(%{"anchor" => nil, "attachment_epoch" => nil, "attach_id" => nil,
-                     "record" => %{"locked" => false, "phase" => phase} = row} = b)
+  defp inspection?(
+         %{
+           "anchor" => nil,
+           "attachment_epoch" => nil,
+           "attach_id" => nil,
+           "record" => %{"locked" => false, "phase" => phase} = row
+         } = b
+       )
        when phase in ["settled", "never_started"],
        do: valid_row?(row) and row["session"] == b["session_id"]
 
@@ -274,6 +315,7 @@ defmodule SubInd.Transport.Management do
   def valid_row?(_), do: false
   defp valid_id?(id), do: is_binary(id) and Regex.match?(~r/\A[0-9a-f]{32}\z/, id)
   defp hex(id), do: Base.encode16(id, case: :lower)
+
   defp budget(deadline) do
     case SubCore.Deadline.remaining(deadline, System.monotonic_time(:millisecond)) do
       {:ok, left} -> {:ok, left}

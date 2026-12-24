@@ -1464,19 +1464,30 @@ pub fn resolve(
 /// Read original terminal evidence without requiring a live private endpoint.
 /// A vacant lifetime lock alone never proves no execution or cleanup.
 pub fn inspect_terminal(
-    path: &Path, artifact: &str, namespace: &str, sid: &str, principal: &str,
+    path: &Path,
+    artifact: &str,
+    namespace: &str,
+    sid: &str,
+    principal: &str,
 ) -> io::Result<Option<serde_json::Value>> {
     let ns = Namespace::open(path, namespace, artifact)?;
-    let _guard = ns.try_guard()?.ok_or_else(|| ReserveRefusal::GuardBusy.error())?;
+    let _guard = ns
+        .try_guard()?
+        .ok_or_else(|| ReserveRefusal::GuardBusy.error())?;
     let observation = ns.observe_locked(sid, false, None)?;
     let record = observation.record;
     if record.anchor.principal != principal || record.anchor.artifact != ns.artifact {
         return Err(denied("binding mismatch"));
     }
-    if observation.lifetime_locked || !matches!(record.phase, Phase::Settled | Phase::NeverStarted) {
+    if observation.lifetime_locked || !matches!(record.phase, Phase::Settled | Phase::NeverStarted)
+    {
         return Ok(None);
     }
-    let phase = if record.phase == Phase::Settled { "settled" } else { "never_started" };
+    let phase = if record.phase == Phase::Settled {
+        "settled"
+    } else {
+        "never_started"
+    };
     Ok(Some(serde_json::json!({"anchor":record.anchor,"record":{
         "session":sid,"incarnation":record.anchor.ids[2],"scope":record.containment,
         "phase":phase,"locked":false,"bytes":record.anchor.bytes

@@ -110,7 +110,10 @@ defmodule SubInd.AdmissionRefusalTest do
 
   defp refused!(anchor, code, retry, reason) do
     assert {:error, %Error{code: ^code, stage: :bootstrap, retry: ^retry} = error} =
-             SubInd.Transport.Independent.prepare(anchor, System.monotonic_time(:millisecond) + 30_000)
+             SubInd.Transport.Independent.prepare(
+               anchor,
+               System.monotonic_time(:millisecond) + 30_000
+             )
 
     assert error.session_id == anchor.handle.id
     assert error.operation_id == anchor.operation_id

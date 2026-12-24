@@ -16,12 +16,26 @@ defmodule CombinedConsumer.RuntimeTest do
 
   test "unresolved Direct custody preserves exact debt and unrelated capacity" do
     {:ok, capacity} = Sub.Core.capacity(nil)
-    row = %{actor: self(), bytes: 1, phase: :uncertain,
-            unresolved_at: System.monotonic_time(:millisecond)}
+
+    row = %{
+      actor: self(),
+      bytes: 1,
+      phase: :uncertain,
+      unresolved_at: System.monotonic_time(:millisecond)
+    }
+
     state = %{capacity: capacity, records: %{make_ref() => row}, monitors: %{}}
-    assert {:reply, %{oldest_unresolved_ms: age, safe_action: :inspect_original_custody,
-                     remaining: remaining, outstanding: 1, fenced?: false}, ^state} =
-      Sub.Runtime.Ledger.handle_call(:admission, nil, state)
+
+    assert {:reply,
+            %{
+              oldest_unresolved_ms: age,
+              safe_action: :inspect_original_custody,
+              remaining: remaining,
+              outstanding: 1,
+              fenced?: false
+            }, ^state} =
+             Sub.Runtime.Ledger.handle_call(:admission, nil, state)
+
     assert age >= 0
     assert remaining.active == capacity.max_active - 1
     assert remaining.records == capacity.max_records - 1

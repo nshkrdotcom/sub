@@ -209,10 +209,14 @@ defmodule SubInd.Transport.Independent do
     else
       # Native resolve failures include contention, expiration and invalid
       # metadata. None proves death, nor allows preparing another session.
-      {:error, %Error{} = error} -> {:error, error}
+      {:error, %Error{} = error} ->
+        {:error, error}
+
       {:error, %{reason: :probe_timeout, effect: :not_applied}} ->
         {:error, Error.new(:timeout, :attach, :safe, %{effect: :not_applied})}
-      _ -> {:error, Error.new(:unreachable, :attach, :reconcile)}
+
+      _ ->
+        {:error, Error.new(:unreachable, :attach, :reconcile)}
     end
   end
 

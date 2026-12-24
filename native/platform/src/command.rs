@@ -1,6 +1,9 @@
 //! The identical one-line executable receipt used by the two product binaries.
 //! This runs before their async session runtimes and never waits without a bound.
-use std::{io::{self, Read, Write}, time::Duration};
+use std::{
+    io::{self, Read, Write},
+    time::Duration,
+};
 
 pub fn line(value: &str, receipt: bool) -> io::Result<()> {
     {
@@ -22,7 +25,11 @@ pub fn line(value: &str, receipt: bool) -> io::Result<()> {
 fn read_receipt(mut input: impl Read) -> io::Result<()> {
     let mut byte = [0];
     input.read_exact(&mut byte)?;
-    if byte == [1] { Ok(()) } else { Err(crate::wire::invalid()) }
+    if byte == [1] {
+        Ok(())
+    } else {
+        Err(crate::wire::invalid())
+    }
 }
 
 #[cfg(test)]

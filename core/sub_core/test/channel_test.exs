@@ -12,8 +12,10 @@ defmodule SubCore.ChannelTest do
     assert {:error, :busy} = Channel.submit(interrupt, :disconnect_independent, 100)
     assert {:error, :busy} = Channel.submit(interrupt, :kill, 100)
     assert :unmatched = Channel.receive_reply(interrupt, {:sub_reply, :stale, :ok})
+
     assert {:ok, :interrupt, :ok, ^channel} =
              Channel.receive_reply(interrupt, {:sub_reply, {:ticket, :interrupt}, :ok})
+
     assert {:ok, closing} = Channel.submit(channel, :disconnect_independent, 100)
     assert {:error, :busy} = Channel.submit(closing, :status, 100)
     assert {:error, :unsupported} = Channel.submit(channel, :invented, 100)

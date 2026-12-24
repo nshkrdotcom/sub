@@ -236,7 +236,8 @@ impl Root {
             let ready = tokio::time::timeout(
                 std::time::Duration::from_millis(25),
                 self.wait.as_ref().unwrap().readable(),
-            ).await;
+            )
+            .await;
             if let Ok(ready) = ready {
                 ready?.clear_ready();
             }
@@ -255,8 +256,12 @@ impl Root {
             // status owned until the selected child identity is classified.
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
             let result = unsafe {
-                libc::waitid(libc::P_ALL, 0, &mut info,
-                             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+                libc::waitid(
+                    libc::P_ALL,
+                    0,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
             };
             if result < 0 {
                 let error = io::Error::last_os_error();

@@ -12,12 +12,17 @@ struct Fixture {
     spec: Vec<u8>,
 }
 impl Drop for Fixture {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.directory); }
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
 }
 impl Fixture {
     fn new() -> io::Result<Self> {
-        let directory = env::temp_dir().join(format!("sub-agent-relay-{}-{}",
-            std::process::id(), hex::encode(sub_platform::random()?)));
+        let directory = env::temp_dir().join(format!(
+            "sub-agent-relay-{}-{}",
+            std::process::id(),
+            hex::encode(sub_platform::random()?)
+        ));
         fs::create_dir(&directory)?;
         let executable = env::current_exe()?.canonicalize()?;
         let scope = if cfg!(windows) { "strong" } else { "root" };
@@ -38,27 +43,56 @@ impl Fixture {
             "generation":"cc".repeat(16), "operation_id":"dd".repeat(16),
             "intent_sha256":hash(&spec), "profile_id":"worker", "profile_sha256":pin}});
         let agent = Arc::new(Agent {
-            host: Host { listen: String::new(), host_id: "test".into(),
-                ca: PathBuf::new(), cert: PathBuf::new(), key: PathBuf::new(),
-                clients: BTreeMap::new(), namespaces: BTreeMap::new(),
-                profiles: BTreeMap::from([("worker".into(), File {path: profile_path, sha256: pin})]) },
-            id: "test".into(), relay: Arc::new(Semaphore::new(1)),
-            ordinary: Arc::new(Semaphore::new(1)), control: Arc::new(Semaphore::new(1)),
+            host: Host {
+                listen: String::new(),
+                host_id: "test".into(),
+                ca: PathBuf::new(),
+                cert: PathBuf::new(),
+                key: PathBuf::new(),
+                clients: BTreeMap::new(),
+                namespaces: BTreeMap::new(),
+                profiles: BTreeMap::from([(
+                    "worker".into(),
+                    File {
+                        path: profile_path,
+                        sha256: pin,
+                    },
+                )]),
+            },
+            id: "test".into(),
+            relay: Arc::new(Semaphore::new(1)),
+            ordinary: Arc::new(Semaphore::new(1)),
+            control: Arc::new(Semaphore::new(1)),
             bytes: Arc::new(Semaphore::new(4 * LIMIT)),
             progress_bytes: Arc::new(Semaphore::new(2 * LIMIT)),
             authorization_barrier: None,
         });
-        Ok(Self {directory, agent, claim, spec, access: Access {
-            principal: "operator".into(), rights: vec!["launch".into()],
-            profiles: vec!["worker".into()], namespaces: vec!["aa".repeat(16)] }})
+        Ok(Self {
+            directory,
+            agent,
+            claim,
+            spec,
+            access: Access {
+                principal: "operator".into(),
+                rights: vec!["launch".into()],
+                profiles: vec!["worker".into()],
+                namespaces: vec!["aa".repeat(16)],
+            },
+        })
     }
-    fn block_authorization(&mut self) -> (
-        std::sync::mpsc::Receiver<()>, std::sync::mpsc::SyncSender<()>
+    fn block_authorization(
+        &mut self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
     ) {
         let (entered, seen) = std::sync::mpsc::sync_channel(1);
         let (resume, waiting) = std::sync::mpsc::sync_channel(1);
-        Arc::get_mut(&mut self.agent).unwrap().authorization_barrier = Some(Arc::new(
-            AuthorizationBarrier {entered, resume: std::sync::Mutex::new(waiting)}));
+        Arc::get_mut(&mut self.agent).unwrap().authorization_barrier =
+            Some(Arc::new(AuthorizationBarrier {
+                entered,
+                resume: std::sync::Mutex::new(waiting),
+            }));
         (seen, resume)
     }
     fn start(&self, capacity: usize) -> Harness {
@@ -68,15 +102,26 @@ impl Fixture {
         let agent = self.agent.clone();
         let (claim, access) = (self.claim.clone(), self.access.clone());
         let job = tokio::spawn(async move {
-            agent.relay(relay_peer, sub_platform::packets(rd), sub_platform::writer(wr),
-                        1, &claim, &access).await
+            agent
+                .relay(
+                    relay_peer,
+                    sub_platform::packets(rd),
+                    sub_platform::writer(wr),
+                    1,
+                    &claim,
+                    &access,
+                )
+                .await
         });
-        Harness {peer, native, job}
+        Harness { peer, native, job }
     }
     fn start_packet(&self) -> io::Result<Bytes> {
-        let raw = format!("{{\"op_id\":\"{}\",\"spec_digest\":\"{}\",\"spec\":{}}}",
-                          "dd".repeat(16), hash(&self.spec),
-                          std::str::from_utf8(&self.spec).map_err(io::Error::other)?);
+        let raw = format!(
+            "{{\"op_id\":\"{}\",\"spec_digest\":\"{}\",\"spec\":{}}}",
+            "dd".repeat(16),
+            hash(&self.spec),
+            std::str::from_utf8(&self.spec).map_err(io::Error::other)?
+        );
         Frame::encode(START, 4, 1, raw.as_bytes())
     }
 }
@@ -90,16 +135,20 @@ async fn put(stream: &mut DuplexStream, bytes: Bytes) -> io::Result<()> {
         stream.write_u32(bytes.len() as u32).await?;
         stream.write_all(&bytes).await?;
         stream.flush().await
-    }).await?
+    })
+    .await?
 }
 async fn get(stream: &mut DuplexStream) -> io::Result<Frame> {
     timeout(IO, async {
         let n = stream.read_u32().await? as usize;
-        if n > sub_platform::MAX_PACKET { return Err(invalid()); }
+        if n > sub_platform::MAX_PACKET {
+            return Err(invalid());
+        }
         let mut bytes = vec![0; n];
         stream.read_exact(&mut bytes).await?;
         Frame::decode(Bytes::from(bytes))
-    }).await?
+    })
+    .await?
 }
 impl Harness {
     async fn ready(&mut self, claim: &Value) -> io::Result<()> {
@@ -115,7 +164,9 @@ impl Harness {
     }
 }
 fn runtime() -> io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build()
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 async fn authorization_entered(seen: &std::sync::mpsc::Receiver<()>) -> io::Result<()> {
     timeout(IO, async {
@@ -126,13 +177,18 @@ async fn authorization_entered(seen: &std::sync::mpsc::Receiver<()>) -> io::Resu
                 Err(e) => return Err(io::Error::other(e)),
             }
         }
-    }).await?
+    })
+    .await?
 }
 
 #[test]
 fn management_budget_is_not_the_relay_lifetime() {
-    for ms in [1, 5000, 60000] { assert!(management_budget(ms)); }
-    for ms in [0, 60001, 86400000, u64::MAX] { assert!(!management_budget(ms)); }
+    for ms in [1, 5000, 60000] {
+        assert!(management_budget(ms));
+    }
+    for ms in [0, 60001, 86400000, u64::MAX] {
+        assert!(!management_budget(ms));
+    }
 }
 
 #[test]
@@ -145,12 +201,22 @@ fn queued_stop_has_its_own_send_end_but_never_replaces_front_evidence() -> io::R
         h.ready(&fixture.claim).await?;
         put(&mut h.peer, Frame::encode(PING, 4, 1, b"{}")?).await?;
         tokio::time::sleep(Duration::from_millis(4500)).await;
-        put(&mut h.peer, Frame::encode(CANCEL, 5, 1, br#"{"scope":"containment"}"#)?).await?;
+        put(
+            &mut h.peer,
+            Frame::encode(CANCEL, 5, 1, br#"{"scope":"containment"}"#)?,
+        )
+        .await?;
         tokio::time::sleep(Duration::from_millis(800)).await;
         assert_eq!(get(&mut h.native).await?.request, 4);
         assert_eq!(get(&mut h.native).await?.request, 5);
-        assert_eq!(timeout(IO, h.job).await?.map_err(io::Error::other)?
-            .unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            timeout(IO, h.job)
+                .await?
+                .map_err(io::Error::other)?
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
         // Both requests may be applied, but neither receipt was observed.
         assert!(get(&mut h.peer).await.is_err());
         Ok(())
@@ -167,9 +233,19 @@ fn later_stop_reply_cannot_skip_an_unobserved_front() -> io::Result<()> {
         put(&mut h.peer, Frame::encode(KILL, 5, 1, b"{}")?).await?;
         assert_eq!(get(&mut h.native).await?.request, 4);
         let stop = get(&mut h.native).await?;
-        put(&mut h.native, stop.respond(REPLY, 1, json!({"status":"ok","result":{}}))?).await?;
-        assert_eq!(timeout(IO, h.job).await?.map_err(io::Error::other)?
-            .unwrap_err().kind(), io::ErrorKind::InvalidData);
+        put(
+            &mut h.native,
+            stop.respond(REPLY, 1, json!({"status":"ok","result":{}}))?,
+        )
+        .await?;
+        assert_eq!(
+            timeout(IO, h.job)
+                .await?
+                .map_err(io::Error::other)?
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
         assert!(get(&mut h.peer).await.is_err());
         Ok(())
     })
@@ -187,8 +263,12 @@ fn blocked_authorization_observes_peer_eof_and_retains_its_real_permit() -> io::
         assert_eq!(fixture.agent.ordinary.available_permits(), 0);
         put(&mut h.peer, Frame::encode(CANCEL, 5, 1, b"{}")?).await?;
         h.peer.shutdown().await?;
-        assert!(timeout(Duration::from_millis(500), h.job).await?
-            .map_err(io::Error::other)?.is_err());
+        assert!(
+            timeout(Duration::from_millis(500), h.job)
+                .await?
+                .map_err(io::Error::other)?
+                .is_err()
+        );
         assert_eq!(fixture.agent.ordinary.available_permits(), 0);
         assert!(get(&mut h.native).await.is_err());
         resume.send(()).map_err(io::Error::other)?;
@@ -196,7 +276,8 @@ fn blocked_authorization_observes_peer_eof_and_retains_its_real_permit() -> io::
             while fixture.agent.ordinary.available_permits() != 1 {
                 tokio::task::yield_now().await;
             }
-        }).await?;
+        })
+        .await?;
         Ok(())
     })
 }
@@ -218,12 +299,25 @@ fn authorization_success_forwards_start_then_its_one_stop() -> io::Result<()> {
         let stop = get(&mut h.native).await?;
         assert_eq!((start.kind, start.request), (START, 4));
         assert_eq!((stop.kind, stop.request), (CANCEL, 5));
-        put(&mut h.native, start.respond(REPLY, 1, json!({"status":"ok","result":{}}))?).await?;
-        put(&mut h.native, stop.respond(REPLY, 1, json!({"status":"ok","result":{}}))?).await?;
+        put(
+            &mut h.native,
+            start.respond(REPLY, 1, json!({"status":"ok","result":{}}))?,
+        )
+        .await?;
+        put(
+            &mut h.native,
+            stop.respond(REPLY, 1, json!({"status":"ok","result":{}}))?,
+        )
+        .await?;
         assert_eq!(get(&mut h.peer).await?.request, 4);
         assert_eq!(get(&mut h.peer).await?.request, 5);
         h.peer.shutdown().await?;
-        assert!(timeout(IO, h.job).await?.map_err(io::Error::other)?.is_err());
+        assert!(
+            timeout(IO, h.job)
+                .await?
+                .map_err(io::Error::other)?
+                .is_err()
+        );
         assert_eq!(fixture.agent.ordinary.available_permits(), 1);
         Ok(())
     })
@@ -241,7 +335,12 @@ fn failed_authorization_never_sends_start_or_skips_its_id_for_stop() -> io::Resu
         put(&mut h.peer, Frame::encode(KILL, 5, 1, b"{}")?).await?;
         fs::write(fixture.directory.join("profile.json"), b"changed")?;
         resume.send(()).map_err(io::Error::other)?;
-        assert!(timeout(IO, h.job).await?.map_err(io::Error::other)?.is_err());
+        assert!(
+            timeout(IO, h.job)
+                .await?
+                .map_err(io::Error::other)?
+                .is_err()
+        );
         assert!(get(&mut h.native).await.is_err());
         assert_eq!(fixture.agent.ordinary.available_permits(), 1);
         Ok(())

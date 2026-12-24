@@ -105,12 +105,17 @@ impl Agent {
         verified(&PathBuf::from(&p.executable), &p.executable_sha256)?;
         Ok(p)
     }
-    async fn profile_async(self: &Arc<Self>, access: &Access, value: &Value) -> io::Result<Profile> {
+    async fn profile_async(
+        self: &Arc<Self>,
+        access: &Access,
+        value: &Value,
+    ) -> io::Result<Profile> {
         let this = self.clone();
         let access = access.clone();
         let value = value.clone();
         tokio::task::spawn_blocking(move || this.profile(&access, &value))
-            .await.map_err(io::Error::other)?
+            .await
+            .map_err(io::Error::other)?
     }
 
     pub(crate) async fn control(
@@ -157,14 +162,21 @@ impl Agent {
             // Only bounded filesystem verification runs on blocking workers.
             // The async job retains admission until the spawned child is reaped.
             tokio::task::spawn_blocking(move || verified(&path, &digest))
-                .await.map_err(io::Error::other)??;
+                .await
+                .map_err(io::Error::other)??;
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             let mut child = Command::new(&guardian.path)
-                .arg(cmd).arg(&installation.dir).arg(ns).args(args)
-                .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
-                .kill_on_drop(true).spawn()?;
+                .arg(cmd)
+                .arg(&installation.dir)
+                .arg(ns)
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
             let v = command_result(&mut child, deadline).await?;
             if matches!(cmd, "independent-manage" | "independent-generation")
                 || v["namespace"].is_string()
@@ -265,7 +277,8 @@ impl Agent {
                         &access.principal,
                         &lease,
                     ],
-                ).await?;
+                )
+                .await?;
                 if report["kind"] == "prepare_refusal"
                     && report["schema"] == 1
                     && report["effect"] == "not_reserved_by_attempt"
@@ -313,27 +326,44 @@ impl Agent {
                 let session = sid.to_owned();
                 let principal = access.principal.clone();
                 if method == "inspect" {
-                    let (dir, digest, namespace, session, principal) =
-                        (dir.clone(), digest.clone(), namespace.clone(), session.clone(), principal.clone());
-                    let terminal = tokio::task::spawn_blocking(move ||
+                    let (dir, digest, namespace, session, principal) = (
+                        dir.clone(),
+                        digest.clone(),
+                        namespace.clone(),
+                        session.clone(),
+                        principal.clone(),
+                    );
+                    let terminal = tokio::task::spawn_blocking(move || {
                         bootstrap::inspect_terminal(&dir, &digest, &namespace, &session, &principal)
-                    ).await.map_err(io::Error::other)??;
+                    })
+                    .await
+                    .map_err(io::Error::other)??;
                     if let Some(proof) = terminal {
                         let a = anchor(&proof["anchor"]);
-                        if proof["record"] != *row || a["host_id"] != self.host.host_id
+                        if proof["record"] != *row
+                            || a["host_id"] != self.host.host_id
                             || !access.profiles.iter().any(|p| a["profile_id"] == *p)
-                            || !self.host.profiles.get(text(&a["profile_id"])?)
-                                .is_some_and(|p| a["profile_sha256"] == p.sha256) {
+                            || !self
+                                .host
+                                .profiles
+                                .get(text(&a["profile_id"])?)
+                                .is_some_and(|p| a["profile_sha256"] == p.sha256)
+                        {
                             return Err(denied());
                         }
-                        return Ok((json!({"host_id":self.host.host_id,"namespace_id":ns,
+                        return Ok((
+                            json!({"host_id":self.host.host_id,"namespace_id":ns,
                             "generation":report["generation"],"session_id":sid,"record":row,
-                            "anchor":null,"attachment_epoch":null,"attach_id":null}), None));
+                            "anchor":null,"attachment_epoch":null,"attach_id":null}),
+                            None,
+                        ));
                     }
                 }
-                let (endpoint, auth, facts) = tokio::task::spawn_blocking(move ||
+                let (endpoint, auth, facts) = tokio::task::spawn_blocking(move || {
                     bootstrap::resolve(&dir, &digest, &namespace, &session, &principal)
-                ).await.map_err(io::Error::other)??;
+                })
+                .await
+                .map_err(io::Error::other)??;
                 let a = anchor(&facts);
                 if a["host_id"] != self.host.host_id
                     || row["locked"] != true
@@ -341,15 +371,18 @@ impl Agent {
                     || row["incarnation"] != a["generation"]
                     || row["bytes"] != a["retained_bytes"]
                     || !access.profiles.iter().any(|p| a["profile_id"] == *p)
-                    || !self.host.profiles.get(text(&a["profile_id"])?)
+                    || !self
+                        .host
+                        .profiles
+                        .get(text(&a["profile_id"])?)
                         .is_some_and(|p| a["profile_sha256"] == p.sha256)
                 {
                     return Err(denied());
                 }
                 if method == "inspect" {
-                    let (_, _, proof) = timeout_at(
-                        deadline, handshake(&endpoint, &auth, "inspect", None, None)
-                    ).await??;
+                    let (_, _, proof) =
+                        timeout_at(deadline, handshake(&endpoint, &auth, "inspect", None, None))
+                            .await??;
                     json!({"generation":report["generation"],"session_id":sid,"anchor":a,"record":row,"attachment_epoch":proof["attachment_epoch"],"attach_id":proof["attach_id"]})
                 } else {
                     id(&b["attach_id"])?;
@@ -400,7 +433,8 @@ impl Agent {
                     installation.audit_dir.to_str().ok_or_else(invalid)?,
                     op,
                     reason,
-                ]).await?;
+                ])
+                .await?;
                 if v["operation_id"] != op
                     || v["session_id"] != sid
                     || v["generation"] != b["generation"]
@@ -423,7 +457,8 @@ impl Agent {
                         installation.audit_dir.to_str().ok_or_else(invalid)?,
                         op,
                     ],
-                ).await?;
+                )
+                .await?;
                 if v["operation_id"] != op || v["retired"] != b["generation"] {
                     return Err(invalid());
                 }
@@ -496,34 +531,45 @@ fn expired_command_is_reaped() -> io::Result<()> {
 
 #[test]
 fn detached_control_job_keeps_admission_until_its_child_is_reaped() -> io::Result<()> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        let capacity = Arc::new(Semaphore::new(1));
-        for _ in 0..16 {
-        let permit = capacity.clone().try_acquire_owned().map_err(io::Error::other)?;
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let (settled, finished) = tokio::sync::oneshot::channel();
-        let job = tokio::spawn(async move {
-            let _permit = permit;
-            let mut child = Command::new(std::env::current_exe()?)
-                .args(["--exact", "control::expired_command_is_reaped"])
-                .env("SUB_TEST_WAIT_ON_INPUT", "1")
-                .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
-            let _input = child.stdin.take();
-            let _ = started.send(());
-            let result = command_result(&mut child, Instant::now() + Duration::from_millis(100)).await;
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-            assert!(child.try_wait()?.is_some());
-            let _ = settled.send(());
-            Ok::<_, io::Error>(())
-        });
-        timeout(IO, ready).await?.map_err(io::Error::other)?;
-        // Same ownership cut as serve's dropped timed-out JoinHandle.
-        drop(job);
-        assert_eq!(capacity.available_permits(), 0);
-        timeout(IO, finished).await?.map_err(io::Error::other)?;
-        tokio::task::yield_now().await;
-        assert_eq!(capacity.available_permits(), 1);
-        }
-        Ok(())
-    })
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let capacity = Arc::new(Semaphore::new(1));
+            for _ in 0..16 {
+                let permit = capacity
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(io::Error::other)?;
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let (settled, finished) = tokio::sync::oneshot::channel();
+                let job = tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut child = Command::new(std::env::current_exe()?)
+                        .args(["--exact", "control::expired_command_is_reaped"])
+                        .env("SUB_TEST_WAIT_ON_INPUT", "1")
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .kill_on_drop(true)
+                        .spawn()?;
+                    let _input = child.stdin.take();
+                    let _ = started.send(());
+                    let result =
+                        command_result(&mut child, Instant::now() + Duration::from_millis(100))
+                            .await;
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                    assert!(child.try_wait()?.is_some());
+                    let _ = settled.send(());
+                    Ok::<_, io::Error>(())
+                });
+                timeout(IO, ready).await?.map_err(io::Error::other)?;
+                // Same ownership cut as serve's dropped timed-out JoinHandle.
+                drop(job);
+                assert_eq!(capacity.available_permits(), 0);
+                timeout(IO, finished).await?.map_err(io::Error::other)?;
+                tokio::task::yield_now().await;
+                assert_eq!(capacity.available_permits(), 1);
+            }
+            Ok(())
+        })
 }

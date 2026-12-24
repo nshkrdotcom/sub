@@ -236,9 +236,12 @@ defmodule Sub.Runtime.Run do
 
     try do
       receive do
-        {^pid, result} -> result
+        {^pid, result} ->
+          result
+
         {:DOWN, ^child_ref, :process, ^pid, _} ->
           {:error, Error.new(:worker_failed, :run, :reconcile)}
+
         {:DOWN, ^monitor, :process, _, _} when is_nil(s.error) and op == {:wait, :final} ->
           {:error, Error.new(:cancelled, :run)}
       after
@@ -252,12 +255,15 @@ defmodule Sub.Runtime.Run do
       receive do
         {:DOWN, ^termination, :process, ^pid, _} -> :ok
       end
+
       Process.demonitor(child_ref, [:flush])
+
       receive do
         {^pid, _} -> :ok
       after
         0 -> :ok
       end
+
       bounded_observe(:after, pid, op)
     end
   end

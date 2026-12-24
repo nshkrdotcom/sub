@@ -615,7 +615,10 @@ defmodule SubCore.Exchange do
       {:ok, %{snapshot: %{phase: phase, pid: pid}} = s, effects}
       when is_integer(pid) and phase in [:running, :finalizing, :finalized] and
              :erlang.map_get("startup_failure", v) == nil ->
-        prepend(finish(%{s | spec: nil, acquisition: :acquired_or_pending}, {:ok, s.handle}, f), effects)
+        prepend(
+          finish(%{s | spec: nil, acquisition: :acquired_or_pending}, {:ok, s.handle}, f),
+          effects
+        )
 
       _ ->
         {s, effects} = disconnect(s)
@@ -628,32 +631,52 @@ defmodule SubCore.Exchange do
     # launch still owns cleanup; transport ambiguity never becomes rejection.
     disposition =
       case e do
-        %Error{detail: %{effect: :not_applied}} -> :not_acquired
-        %Error{stage: :start, retry: :never,
-               detail: %{"operation" => op, "outcome" => outcome, "reason" => reason}} ->
+        %Error{detail: %{effect: :not_applied}} ->
+          :not_acquired
+
+        %Error{
+          stage: :start,
+          retry: :never,
+          detail: %{"operation" => op, "outcome" => outcome, "reason" => reason}
+        } ->
           cond do
-            op != hex(s.start_operation) -> :unknown
+            op != hex(s.start_operation) ->
+              :unknown
+
             {code, reason, outcome} in [
               {:unsupported_capability, "startup_profile", "refused"},
               {:spawn_failed, "no_root_acquired", "refused"},
               {:spawn_failed, "no_root_acquired", "no_execution"}
-            ] -> :not_acquired
+            ] ->
+              :not_acquired
+
             outcome in ["acquired", "uncertain"] and not is_nil(s.connection) ->
               :acquired_or_pending
-            true -> :unknown
+
+            true ->
+              :unknown
           end
-        _ -> :unknown
+
+        _ ->
+          :unknown
       end
 
     s = %{s | spec: nil, acquisition: disposition}
     effects = if disposition == :not_acquired, do: [:release_rejected], else: []
+
     result =
       case disposition do
-        :not_acquired -> {:error, %{e | session_id: s.handle.id, operation_id: s.start_operation}}
+        :not_acquired ->
+          {:error, %{e | session_id: s.handle.id, operation_id: s.start_operation}}
+
         :acquired_or_pending ->
-          {:error, %{e | session_id: s.handle.id, operation_id: s.start_operation, retry: :reconcile}}
-        :unknown -> start_unknown(s)
+          {:error,
+           %{e | session_id: s.handle.id, operation_id: s.start_operation, retry: :reconcile}}
+
+        :unknown ->
+          start_unknown(s)
       end
+
     prepend(finish(s, result, f), effects)
   end
 
@@ -960,8 +983,13 @@ defmodule SubCore.Exchange do
     do: {:error, bind_start(s, Error.new(:outcome_unknown, :start, :reconcile))}
 
   defp start_unknown(s),
-    do: {:error, %{Error.new(:outcome_unknown, :start, :reconcile) |
-                    session_id: s.handle.id, operation_id: s.start_operation || s.active.op_id}}
+    do:
+      {:error,
+       %{
+         Error.new(:outcome_unknown, :start, :reconcile)
+         | session_id: s.handle.id,
+           operation_id: s.start_operation || s.active.op_id
+       }}
 
   defp connection_error(%{lifetime: :independent}),
     do: error(:unreachable, :transport, :reconcile)

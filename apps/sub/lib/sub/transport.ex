@@ -53,16 +53,26 @@ defmodule Sub.Transport do
 
   def enqueue(conn, kind, payload, deadline, trace) do
     context = SubCore.NativeCommand.context(trace)
+
     with {:ok, frame, sent} <- Wire.propose(conn, kind, payload, context),
          :ok <- send_frame(conn, frame, deadline) do
       {:ok, sent}
     else
       {:error, code} when code in [:invalid_frame, :timeout, :busy] ->
-        {:error, Error.new(if(code == :invalid_frame, do: :invalid_spec, else: code),
-                          :transport, :safe, %{effect: :not_applied})}
+        {:error,
+         Error.new(
+           if(code == :invalid_frame, do: :invalid_spec, else: code),
+           :transport,
+           :safe,
+           %{effect: :not_applied}
+         )}
+
       _ ->
-        {:error, Error.new(:guardian_lost, :transport, :reconcile,
-                          %{effect: :possible, request: conn.request + 1})}
+        {:error,
+         Error.new(:guardian_lost, :transport, :reconcile, %{
+           effect: :possible,
+           request: conn.request + 1
+         })}
     end
   end
 

@@ -225,22 +225,32 @@ fn main() -> io::Result<()> {
         return signal_witness(mode, marker);
     }
     #[cfg(target_os = "linux")]
-    if mode == "orphan-leaf" { return Ok(()); }
+    if mode == "orphan-leaf" {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     if mode == "orphan-parent" {
         std::process::Command::new(env::current_exe()?)
-            .args(["orphan-leaf", &format!("{marker}.leaf")]).spawn()?;
+            .args(["orphan-leaf", &format!("{marker}.leaf")])
+            .spawn()?;
         return Ok(());
     }
     #[cfg(target_os = "linux")]
     if mode == "orphan-root" {
         for index in 0..160 {
             let mut child = std::process::Command::new(env::current_exe()?)
-                .args(["orphan-parent", &format!("{marker}.{index}")]).spawn()?;
-            if !child.wait()?.success() { return Err(io::Error::other("orphan parent failed")); }
+                .args(["orphan-parent", &format!("{marker}.{index}")])
+                .spawn()?;
+            if !child.wait()?.success() {
+                return Err(io::Error::other("orphan parent failed"));
+            }
         }
         std::fs::write(format!("{marker}.ready"), b"ready")?;
-        marker::wait(format!("{marker}.release").as_ref(), 0, Duration::from_secs(20))?;
+        marker::wait(
+            format!("{marker}.release").as_ref(),
+            0,
+            Duration::from_secs(20),
+        )?;
         std::process::exit(42);
     }
     if mode == "linger" {
@@ -601,10 +611,14 @@ fn transport_busy(gate: &str) -> io::Result<()> {
     let mut expected = 2;
     loop {
         let mut prefix = [0; 4];
-        if input.read(&mut prefix[..1])? == 0 { return Ok(()); }
+        if input.read(&mut prefix[..1])? == 0 {
+            return Ok(());
+        }
         input.read_exact(&mut prefix[1..])?;
         let size = u32::from_be_bytes(prefix) as usize;
-        if size > 262_144 || expected > 18 { return Err(io::ErrorKind::InvalidData.into()); }
+        if size > 262_144 || expected > 18 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mut bytes = vec![0; size];
         input.read_exact(&mut bytes)?;
         let request = Frame::decode(Bytes::from(bytes))?;
@@ -622,7 +636,9 @@ fn transport_busy(gate: &str) -> io::Result<()> {
 // Test-only peer: real packet framing, deliberately invalid responses. No
 // test switches or fault injection in the installed helper.
 fn transport(fault: &str) -> io::Result<()> {
-    if let Some(gate) = fault.strip_prefix("busy:") { return transport_busy(gate); }
+    if let Some(gate) = fault.strip_prefix("busy:") {
+        return transport_busy(gate);
+    }
     use bytes::Bytes;
     use sub_platform::wire::{EVENT, Frame, PONG, REPLY, SNAPSHOT_REPLY};
     let mut input = io::stdin().lock();

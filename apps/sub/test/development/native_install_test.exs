@@ -3,7 +3,9 @@ defmodule Sub.NativeInstallTest do
   @moduletag :slow
 
   @tag :tmp_dir
-  test "unchanged verified install is noop but missing or corrupt evidence is observed", %{tmp_dir: dir} do
+  test "unchanged verified install is noop but missing or corrupt evidence is observed", %{
+    tmp_dir: dir
+  } do
     Code.require_file("build/native.exs", Mix.Project.deps_paths()[:sub_core])
     assert {:ok, %{path: source}} = Sub.Transport.Artifacts.verified()
     bytes = File.read!(source)
@@ -33,6 +35,7 @@ defmodule Sub.NativeInstallTest do
     File.rm!(installed)
     assert :ok = apply(SubBuild.Native, :install!, args)
     File.write!(installed, "corrupt")
+
     assert_raise Mix.Error, ~r/native artifact integrity failure/, fn ->
       apply(SubBuild.Native, :install!, args)
     end

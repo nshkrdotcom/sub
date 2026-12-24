@@ -36,7 +36,7 @@ defmodule SubCore.Channel do
         {:error, :unsupported}
 
       (lane == :disconnect and map_size(pending) != 0) or
-          Map.has_key?(pending, :disconnect) or Map.has_key?(pending, lane) ->
+        Map.has_key?(pending, :disconnect) or Map.has_key?(pending, lane) ->
         {:error, :busy}
 
       true ->

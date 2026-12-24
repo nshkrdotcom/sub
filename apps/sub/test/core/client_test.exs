@@ -331,17 +331,21 @@ defmodule Sub.ClientTest do
     refute s.stopping?
     refute :stop in effects
     refute :release_rejected in effects
-    assert {:finish, :starter, {:error, %Error{operation_id: @op_id, retry: :reconcile}}} = List.last(effects)
+
+    assert {:finish, :starter, {:error, %Error{operation_id: @op_id, retry: :reconcile}}} =
+             List.last(effects)
+
     assert s.connection.generation != nil
   end
 
   test "definite pre-send refusal differs from accepted transport loss" do
     {s, token} = dispatched_start()
+
     for {effect, disposition} <- [{:not_applied, :not_acquired}, {:possible, :unknown}] do
       error = Error.new(:busy, :transport, :safe, %{effect: effect})
       {next, effects} = step(s, {:completed, token, {:error, error}, :disconnected})
       assert next.acquisition == disposition
-      assert (:release_rejected in effects) == (effect == :not_applied)
+      assert :release_rejected in effects == (effect == :not_applied)
       assert {:finish, :starter, {:error, %Error{operation_id: @op_id}}} = List.last(effects)
     end
   end

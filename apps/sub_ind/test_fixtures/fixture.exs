@@ -194,9 +194,10 @@ defmodule SubInd.TestFixture do
 
     observation =
       with {:ok, raw} <-
-             SubCore.NativeCommand.run(fixture, ["independent-placement"], System.monotonic_time(:millisecond) + 20_000,
-               max_bytes: 1024
-             ),
+             SubCore.NativeCommand.run(
+               fixture,
+               ["independent-placement"],
+               System.monotonic_time(:millisecond) + 20_000, max_bytes: 1024),
            {:ok, obs} <- decode_observation(raw, platform) do
         obs
       else

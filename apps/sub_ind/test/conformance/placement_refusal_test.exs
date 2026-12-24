@@ -126,9 +126,15 @@ defmodule SubInd.PlacementPolicyTest do
     clean = %{records: %{}, monitors: %{}}
     assert SubInd.TestFixture.local_independent_retired?([], clean)
     refute SubInd.TestFixture.local_independent_retired?([{self(), :entry}], clean)
-    for row <- [%{actor: self(), owner: nil, phase: :reserved},
-                %{actor: nil, owner: self(), phase: :active}] do
-      refute SubInd.TestFixture.local_independent_retired?([], %{clean | records: %{make_ref() => row}})
+
+    for row <- [
+          %{actor: self(), owner: nil, phase: :reserved},
+          %{actor: nil, owner: self(), phase: :active}
+        ] do
+      refute SubInd.TestFixture.local_independent_retired?([], %{
+               clean
+               | records: %{make_ref() => row}
+             })
     end
   end
 

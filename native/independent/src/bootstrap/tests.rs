@@ -1276,10 +1276,20 @@ fn terminal_inspection_authorizes_the_original_record() -> io::Result<()> {
     isolated_namespace!();
     let f = fixture()?;
     let mut owner = f.reserve_and_claim()?;
-    let inspect = |principal: &str| inspect_terminal(&f.namespace.root, &f.anchor.artifact,
-        &f.anchor.ids[0], &f.anchor.ids[1], principal);
+    let inspect = |principal: &str| {
+        inspect_terminal(
+            &f.namespace.root,
+            &f.anchor.artifact,
+            &f.anchor.ids[0],
+            &f.anchor.ids[1],
+            principal,
+        )
+    };
     assert!(inspect("local")?.is_none());
-    assert_eq!(inspect("other").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        inspect("other").unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
     assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Sealed);
     assert!(owner.settled()?);
     assert!(inspect("local")?.is_none());
@@ -1289,7 +1299,10 @@ fn terminal_inspection_authorizes_the_original_record() -> io::Result<()> {
     assert_eq!(proof["record"]["locked"], false);
     assert_eq!(proof["record"]["incarnation"], f.anchor.ids[2]);
     assert_eq!(proof["anchor"]["operation"], f.anchor.operation);
-    assert_eq!(inspect("other").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        inspect("other").unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
     Ok(())
 }
 
@@ -1298,8 +1311,16 @@ fn unlocked_prepared_is_not_terminal_inspection_evidence() -> io::Result<()> {
     isolated_namespace!();
     let f = fixture()?;
     drop(f.reserve_and_claim()?);
-    assert!(inspect_terminal(&f.namespace.root, &f.anchor.artifact,
-        &f.anchor.ids[0], &f.anchor.ids[1], "local")?.is_none());
+    assert!(
+        inspect_terminal(
+            &f.namespace.root,
+            &f.anchor.artifact,
+            &f.anchor.ids[0],
+            &f.anchor.ids[1],
+            "local"
+        )?
+        .is_none()
+    );
     Ok(())
 }
 
@@ -1310,12 +1331,26 @@ fn terminal_inspection_keeps_never_started_distinct_from_absence() -> io::Result
     let mut owner = f.reserve_and_claim()?;
     assert!(owner.never_started()?);
     drop(owner);
-    let proof = inspect_terminal(&f.namespace.root, &f.anchor.artifact,
-        &f.anchor.ids[0], &f.anchor.ids[1], "local")?.expect("retained original record");
+    let proof = inspect_terminal(
+        &f.namespace.root,
+        &f.anchor.artifact,
+        &f.anchor.ids[0],
+        &f.anchor.ids[1],
+        "local",
+    )?
+    .expect("retained original record");
     assert_eq!(proof["record"]["phase"], "never_started");
     assert_eq!(proof["record"]["locked"], false);
     assert_eq!(proof["anchor"]["operation"], f.anchor.operation);
-    assert!(inspect_terminal(&f.namespace.root, &"ee".repeat(32),
-        &f.anchor.ids[0], &f.anchor.ids[1], "local").is_err());
+    assert!(
+        inspect_terminal(
+            &f.namespace.root,
+            &"ee".repeat(32),
+            &f.anchor.ids[0],
+            &f.anchor.ids[1],
+            "local"
+        )
+        .is_err()
+    );
     Ok(())
 }

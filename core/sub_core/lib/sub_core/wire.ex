@@ -6,8 +6,9 @@ defmodule SubCore.Wire do
   alias SubCore.Contract.Error
   # Proposal is pure: callers commit this connection only after accepted send.
   def propose(conn, kind, payload, context) do
-    with true <- kind != :event_ack or
-           (is_integer(conn.event_pending) and payload[:event_seq] == conn.event_pending),
+    with true <-
+           kind != :event_ack or
+             (is_integer(conn.event_pending) and payload[:event_seq] == conn.event_pending),
          {:ok, frame} <- encode(kind, conn.request + 1, conn.epoch, payload, context) do
       sent = Map.merge(conn, %{request: conn.request + 1, context: context})
       {:ok, frame, if(kind == :event_ack, do: %{sent | event_pending: nil}, else: sent)}
@@ -19,10 +20,14 @@ defmodule SubCore.Wire do
   def event(conn, frame) when is_binary(frame) do
     with {:ok, decoded} <- decode(frame), do: event(conn, decoded)
   end
-  def event(%{event_pending: nil, epoch: epoch} = conn,
-        %{kind: :event, request: 0, epoch: epoch, payload: %{"event_seq" => seq} = value})
+
+  def event(
+        %{event_pending: nil, epoch: epoch} = conn,
+        %{kind: :event, request: 0, epoch: epoch, payload: %{"event_seq" => seq} = value}
+      )
       when epoch > 0 and is_integer(seq) and seq >= 0,
       do: {:ok, value, %{conn | event_pending: seq}}
+
   def event(_, _), do: :error
 
   # Never skip an unexpected kind, epoch or request ID to reach a later reply.

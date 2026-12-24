@@ -693,9 +693,11 @@ defmodule NativeStartupTest do
   defp adopted_children(helper, fixture, dir, owner, identity) do
     if not match?({:win32, _}, :os.type()) do
       %{"containment_available" => scopes} = JSON.decode!(line(helper, ["probe"]))
+
       if "group" in scopes do
         marker = Path.join(dir, "orphan-burst")
         profile = %{spec(fixture, dir, marker, "orphan-root") | containment: "group"}
+
         attached(helper, owner, identity, fn port ->
           send_frame(port, :start, 2, 1, start(profile))
           %{"pid" => root} = ok(port, 2)
@@ -704,28 +706,42 @@ defmodule NativeStartupTest do
           adopted_absent(marker, 160, deadline)
           # Root status remains owned by Child, and ordinary progress continues.
           send_frame(port, :snapshot, 3, 1, %{})
-          %{kind: :snapshot_reply, request: 3, payload: %{"pid" => ^root, "root_exit" => nil}} = frame(port)
+
+          %{kind: :snapshot_reply, request: 3, payload: %{"pid" => ^root, "root_exit" => nil}} =
+            frame(port)
+
           File.write!(marker <> ".release", "1")
+
           %{"root_exit" => ["code", 42], "cleanup" => ["confirmed", "group"]} =
             wait_snapshot(port, 4, deadline)
         end)
+
         IO.puts("LIFECYCLE adopted orphan burst reaped while original root is live")
       end
     end
   end
 
   defp adopted_absent(marker, count, deadline) do
-    gone? = Enum.all?(0..(count - 1), fn index ->
-      case File.read(marker <> ".#{index}.leaf") do
-        {:ok, text} ->
-          [pid | _] = String.split(text)
-          not File.exists?("/proc/" <> pid)
-        _ -> false
-      end
-    end)
+    gone? =
+      Enum.all?(0..(count - 1), fn index ->
+        case File.read(marker <> ".#{index}.leaf") do
+          {:ok, text} ->
+            [pid | _] = String.split(text)
+            not File.exists?("/proc/" <> pid)
+
+          _ ->
+            false
+        end
+      end)
+
     unless gone? do
       true = System.monotonic_time(:millisecond) < deadline
-      receive do after 10 -> :ok end
+
+      receive do
+      after
+        10 -> :ok
+      end
+
       adopted_absent(marker, count, deadline)
     end
   end

@@ -89,15 +89,18 @@ defmodule SubInd.Runtime do
   end
 
   defp bind_bootstrap_error({:error, %Error{} = error}, cmd, opts) do
-    {session, operation} = case cmd do
-      {_, %RecoveryAnchor{} = anchor} -> {anchor.handle.id, anchor.operation_id}
-      {:prepare, %RecoveryAnchor{} = anchor, _} -> {anchor.handle.id, anchor.operation_id}
-      {:reclaim, _, session, _} -> {session, opts[:operation_id]}
-      {:inspect, _, session} -> {session, nil}
-      _ -> {opts[:session_id], opts[:operation_id]}
-    end
+    {session, operation} =
+      case cmd do
+        {_, %RecoveryAnchor{} = anchor} -> {anchor.handle.id, anchor.operation_id}
+        {:prepare, %RecoveryAnchor{} = anchor, _} -> {anchor.handle.id, anchor.operation_id}
+        {:reclaim, _, session, _} -> {session, opts[:operation_id]}
+        {:inspect, _, session} -> {session, nil}
+        _ -> {opts[:session_id], opts[:operation_id]}
+      end
+
     {:error, %{error | session_id: session, operation_id: operation}}
   end
+
   defp bind_bootstrap_error(result, _, _), do: result
 
   defp route_matches(c, cmd) do

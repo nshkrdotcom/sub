@@ -280,7 +280,9 @@ async fn send(tls: &mut Tls, reply: &Value) -> io::Result<()> {
     })
     .await?
 }
-fn management_budget(ms: u64) -> bool { (1..=60_000).contains(&ms) }
+fn management_budget(ms: u64) -> bool {
+    (1..=60_000).contains(&ms)
+}
 
 #[cfg(test)]
 struct AuthorizationBarrier {
@@ -411,7 +413,8 @@ impl Agent {
                 if Instant::now() >= deadline {
                     return Err(io::Error::from(io::ErrorKind::TimedOut));
                 }
-                a.control(&a.host.clients[&pin], &m, &b, deadline).await
+                a.control(&a.host.clients[&pin], &m, &b, deadline)
+                    .await
                     .map(|out| (out, response_credit))
             })
             .await
@@ -483,7 +486,9 @@ impl Agent {
         let mut authorizing: Option<RelayAuthorization> = None;
         let mut ready = false;
         loop {
-            let until = pending.front().map(|(_, _, at)| *at)
+            let until = pending
+                .front()
+                .map(|(_, _, at)| *at)
                 .or_else(|| authorizing.as_ref().map(|a| a.deadline))
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(300));
             let event = {
@@ -504,7 +509,8 @@ impl Agent {
                         Either::Left((event, _)) => event,
                         Either::Right((event, _)) => Ok(event),
                     }
-                }).await??
+                })
+                .await??
             };
             let (client, bytes) = match event {
                 RelayEvent::Authorized(result) => {
@@ -521,7 +527,9 @@ impl Agent {
                     pending.push_back(descriptor);
                     next = next.checked_add(1).ok_or_else(invalid)?;
                     if let Some((stop, at)) = authorization.stop {
-                        if Instant::now() >= at { return Err(io::ErrorKind::TimedOut.into()); }
+                        if Instant::now() >= at {
+                            return Err(io::ErrorKind::TimedOut.into());
+                        }
                         let descriptor = (stop.request, *stop.context(), at);
                         timeout_at(at, output.send(stop.into_packet())).await??;
                         pending.push_back(descriptor);
@@ -533,12 +541,16 @@ impl Agent {
                 RelayEvent::Peer(bytes) => (true, bytes),
             };
             let f = Frame::decode(bytes.ok_or_else(invalid)?)?;
-            if f.epoch != epoch { return Err(invalid()); }
+            if f.epoch != epoch {
+                return Err(invalid());
+            }
             if client {
                 let command_deadline = Instant::now() + IO;
                 if let Some(authorization) = authorizing.as_mut() {
-                    if authorization.stop.is_some() || !matches!(f.kind, CANCEL | KILL)
-                        || f.request != next.checked_add(1).ok_or_else(invalid)? {
+                    if authorization.stop.is_some()
+                        || !matches!(f.kind, CANCEL | KILL)
+                        || f.request != next.checked_add(1).ok_or_else(invalid)?
+                    {
                         return Err(invalid());
                     }
                     // Peer reads stay live while filesystem authorization runs.
@@ -546,28 +558,43 @@ impl Agent {
                     authorization.stop = Some((f, command_deadline));
                     continue;
                 }
-                if f.request != next || (!ready && (next != 3 || f.kind != SNAPSHOT))
-                    || pending.len() >= 2 || (!pending.is_empty() && !matches!(f.kind, CANCEL | KILL)) {
+                if f.request != next
+                    || (!ready && (next != 3 || f.kind != SNAPSHOT))
+                    || pending.len() >= 2
+                    || (!pending.is_empty() && !matches!(f.kind, CANCEL | KILL))
+                {
                     return Err(invalid());
                 }
                 match f.kind {
-                    START if claim["mode"] == "connect"
-                        && access.rights.iter().any(|s| s == "launch") => {
+                    START
+                        if claim["mode"] == "connect"
+                            && access.rights.iter().any(|s| s == "launch") =>
+                    {
                         let start = sub_platform::workload::verified_start(&f)?;
                         let a = &claim["anchor"];
                         if a["intent_sha256"] != start.spec_digest.as_str()
-                            || a["operation_id"] != start.op_id.as_str() { return Err(denied()); }
+                            || a["operation_id"] != start.op_id.as_str()
+                        {
+                            return Err(denied());
+                        }
                         let this = self.clone();
                         let rights = access.clone();
                         let anchor = a.clone();
                         let intent = f.value()?["spec"].clone();
-                        let slot = self.ordinary.clone().try_acquire_owned().map_err(|_| denied())?;
+                        let slot = self
+                            .ordinary
+                            .clone()
+                            .try_acquire_owned()
+                            .map_err(|_| denied())?;
                         let job = tokio::task::spawn_blocking(move || {
                             let _slot = slot;
                             #[cfg(test)]
                             if let Some(barrier) = &this.authorization_barrier {
                                 barrier.entered.send(()).map_err(io::Error::other)?;
-                                barrier.resume.lock().map_err(|_| invalid())?
+                                barrier
+                                    .resume
+                                    .lock()
+                                    .map_err(|_| invalid())?
                                     .recv_timeout(IO + Duration::from_secs(2))
                                     .map_err(io::Error::other)?;
                             }
@@ -575,7 +602,10 @@ impl Agent {
                             control::check_spec(&profile, &intent)
                         });
                         authorizing = Some(RelayAuthorization {
-                            frame: f, deadline: command_deadline, job, stop: None,
+                            frame: f,
+                            deadline: command_deadline,
+                            job,
+                            stop: None,
                         });
                         continue;
                     }
@@ -595,26 +625,34 @@ impl Agent {
                     // Inspect the front before removing it. Later replies can
                     // never stand in for missing ordered predecessor evidence.
                     let (request, ctx, at) = *pending.front().ok_or_else(invalid)?;
-                    if f.request != request || *f.context() != ctx { return Err(invalid()); }
+                    if f.request != request || *f.context() != ctx {
+                        return Err(invalid());
+                    }
                     if request == 3 {
                         let v = f.value()?;
                         let a = &claim["anchor"];
-                        if f.kind != SNAPSHOT_REPLY || v["session_id"] != a["session_id"]
-                            || v["namespace_id"] != a["namespace_id"] || v["incarnation"] != a["generation"]
-                            || v["attachment_epoch"] != epoch_text || v["attached"] != true
+                        if f.kind != SNAPSHOT_REPLY
+                            || v["session_id"] != a["session_id"]
+                            || v["namespace_id"] != a["namespace_id"]
+                            || v["incarnation"] != a["generation"]
+                            || v["attachment_epoch"] != epoch_text
+                            || v["attached"] != true
                             || v["freshness"] != "authoritative"
-                            || (!v["startup_operation"].is_null() && v["startup_operation"] != a["operation_id"]) {
+                            || (!v["startup_operation"].is_null()
+                                && v["startup_operation"] != a["operation_id"])
+                        {
                             return Err(invalid());
                         }
                         ready = true;
                     }
                     pending.pop_front();
                     at
-                } else { Instant::now() + IO };
+                } else {
+                    Instant::now() + IO
+                };
                 timeout_at(response_deadline, write.send(f.into_packet())).await??;
             }
         }
-
     }
 }
 
@@ -636,10 +674,15 @@ mod tests {
 fn growth_after_open_fails_even_with_matching_prefix_digest() -> io::Result<()> {
     struct Temporary(PathBuf);
     impl Drop for Temporary {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
-    let dir = std::env::temp_dir().join(format!("sub-agent-growth-{}-{}",
-        std::process::id(), hex::encode(sub_platform::random()?)));
+    let dir = std::env::temp_dir().join(format!(
+        "sub-agent-growth-{}-{}",
+        std::process::id(),
+        hex::encode(sub_platform::random()?)
+    ));
     fs::create_dir(&dir)?;
     let temporary = Temporary(dir);
     let path = temporary.0.join("input");

@@ -1,14 +1,11 @@
 //! One executable. Direct startup uses the production native frame transport.
-use sub_platform::command::line;
 use futures_util::{SinkExt, TryStreamExt};
-use std::{
-    io,
-    time::Duration,
-};
+use std::{io, time::Duration};
 use sub_native::{
     spec::Start,
     wire::{Frame, HELLO, Hello, START, invalid},
 };
+use sub_platform::command::line;
 use tokio::{runtime::Builder, time::timeout};
 
 fn wire_check(count: u16) -> io::Result<()> {

@@ -9,6 +9,7 @@ defmodule Sub.IsolatedAdmission do
     key = {Sub.Runtime.Run, :observer}
     noise = make_ref()
     send(self(), {:unrelated, noise})
+
     :persistent_term.put(key, fn stage, helper, operation ->
       case stage do
         :before ->
@@ -17,30 +18,42 @@ defmodule Sub.IsolatedAdmission do
           send(self(), {:unrelated, marker})
           send(self(), {:EXIT, observer, marker})
           send(self(), {:DOWN, marker, :process, observer, marker})
+
         :after ->
           {:messages, messages} = Process.info(self(), :messages)
-          send(observer, {:bounded, helper, operation, Process.alive?(helper),
-                          Process.get({:run_noise, helper}), messages})
+
+          send(
+            observer,
+            {:bounded, helper, operation, Process.alive?(helper),
+             Process.get({:run_noise, helper}), messages}
+          )
       end
     end)
 
     try do
       for _ <- 1..8 do
-        assert {:ok, _} = Sub.run(fixture, ["run-eof"],
-          max_input_bytes: 0, max_output_bytes: 0, timeout: 5000)
+        assert {:ok, _} =
+                 Sub.run(fixture, ["run-eof"],
+                   max_input_bytes: 0,
+                   max_output_bytes: 0,
+                   timeout: 5000
+                 )
+
         for operation <- [{:wait, :final}, :forget] do
           assert_receive {:bounded, helper, ^operation, false, marker, messages}, 5000
           assert {:unrelated, marker} in messages
           assert {:EXIT, observer, marker} in messages
           assert {:DOWN, marker, :process, observer, marker} in messages
+
           refute Enum.any?(messages, fn
-            {^helper, _} -> true
-            {:EXIT, ^helper, _} -> true
-            {:DOWN, _, :process, ^helper, _} -> true
-            _ -> false
-          end)
+                   {^helper, _} -> true
+                   {:EXIT, ^helper, _} -> true
+                   {:DOWN, _, :process, ^helper, _} -> true
+                   _ -> false
+                 end)
         end
       end
+
       assert_receive {:unrelated, ^noise}
       refute_received {:bounded, _, _, _, _, _}
       :ok

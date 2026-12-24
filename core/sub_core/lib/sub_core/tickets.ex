@@ -8,9 +8,10 @@ defmodule SubCore.Tickets do
 
   def wait(name, at, fun) do
     target = :erlang.alias()
+
     try do
       with {:ok, ticket} <- async(name, at, fun, target),
-        do: SubCore.Slots.await(ticket, 86_400_000)
+           do: SubCore.Slots.await(ticket, 86_400_000)
     after
       :erlang.unalias(target)
     end

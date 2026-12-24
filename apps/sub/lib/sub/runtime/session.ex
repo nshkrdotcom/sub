@@ -26,8 +26,10 @@ defmodule Sub.Runtime.Session do
     key = {handle.namespace, handle.id}
     admission = Slots.new()
     grant = make_ref()
-    identity = Map.take(handle, [:namespace, :id, :incarnation])
-               |> Map.put(:scope, config.spec.native.containment)
+
+    identity =
+      Map.take(handle, [:namespace, :id, :incarnation])
+      |> Map.put(:scope, config.spec.native.containment)
 
     with {:ok, _} <- Registry.register(@registry, key, registry_value(config, admission)),
          :ok <- Ledger.reserve(self(), grant, identity, config.spec.native.output_bytes) do
@@ -300,34 +302,54 @@ defmodule Sub.Runtime.Session do
 
     trace = if kind in [:hello, :start], do: s.launch_trace, else: trace
     now = System.monotonic_time(:millisecond)
-    progress = if kind in [:hello, :start] and s.startup_progress do
-      with {:ok, _} <- SubCore.Deadline.remaining(s.startup_progress, now),
-        do: {:ok, s.startup_progress}
-    else
-      SubCore.Deadline.watchdog(deadline, now)
-    end
-    admission = if kind == :start,
-      do: Ledger.engage(self(), s.grant, s.client.start_operation), else: :ok
+
+    progress =
+      if kind in [:hello, :start] and s.startup_progress do
+        with {:ok, _} <- SubCore.Deadline.remaining(s.startup_progress, now),
+             do: {:ok, s.startup_progress}
+      else
+        SubCore.Deadline.watchdog(deadline, now)
+      end
+
+    admission =
+      if kind == :start, do: Ledger.engage(self(), s.grant, s.client.start_operation), else: :ok
 
     result =
       cond do
         progress == :expired or (kind == :start and not Process.alive?(s.endpoint)) ->
           {:error, Error.new(:timeout, :spawn, :safe, %{effect: :not_applied})}
-        admission != :ok -> admission
-        true -> Transport.enqueue(s.conn, kind, payload, deadline, trace)
+
+        admission != :ok ->
+          admission
+
+        true ->
+          Transport.enqueue(s.conn, kind, payload, deadline, trace)
       end
 
     case result do
       {:ok, sent} ->
         {:ok, until} = progress
-        timer = Process.send_after(self(), {:wire_expired, token},
-                                   max(0, until - System.monotonic_time(:millisecond)))
-        %{s | conn: sent, pending: s.pending ++ [{token, kind, sent, timer}],
-              client: SubCore.Calls.submitted(s.client, token)}
+
+        timer =
+          Process.send_after(
+            self(),
+            {:wire_expired, token},
+            max(0, until - System.monotonic_time(:millisecond))
+          )
+
+        %{
+          s
+          | conn: sent,
+            pending: s.pending ++ [{token, kind, sent, timer}],
+            client: SubCore.Calls.submitted(s.client, token)
+        }
 
       {:error, e} ->
-        s = if e.detail[:effect] == :not_applied, do: s,
-          else: %{s | client: SubCore.Calls.submitted(s.client, token)}
+        s =
+          if e.detail[:effect] == :not_applied,
+            do: s,
+            else: %{s | client: SubCore.Calls.submitted(s.client, token)}
+
         if kind in [:hello, :cancel, :kill, :event_ack] or e.code != :busy do
           next = fail_pending(s, close(s), Error.new(:guardian_lost, :transport, :reconcile))
           send(self(), {:failed, token, e, :disconnected})
@@ -340,20 +362,30 @@ defmodule Sub.Runtime.Session do
   end
 
   defp interpret({:io, token, :connect, deadline}, s) do
-    result = with true <- Process.alive?(s.endpoint),
-                  {:ok, progress} <- SubCore.Deadline.watchdog(
-                    deadline, System.monotonic_time(:millisecond)),
-                  {:ok, conn, hello} <- Transport.open(s.artifact, s.client.handle) do
-      {:ok, conn, hello, progress}
-    else
-      {:error, error} -> {:error, error}
-      _ -> {:error, Error.new(:timeout, :spawn, :safe, %{effect: :not_applied})}
-    end
+    result =
+      with true <- Process.alive?(s.endpoint),
+           {:ok, progress} <-
+             SubCore.Deadline.watchdog(
+               deadline,
+               System.monotonic_time(:millisecond)
+             ),
+           {:ok, conn, hello} <- Transport.open(s.artifact, s.client.handle) do
+        {:ok, conn, hello, progress}
+      else
+        {:error, error} -> {:error, error}
+        _ -> {:error, Error.new(:timeout, :spawn, :safe, %{effect: :not_applied})}
+      end
 
     case result do
       {:ok, conn, hello, progress} ->
-        dispatch(%{s | conn: conn, generation: token, startup_progress: progress},
-                 token, :hello, hello, deadline)
+        dispatch(
+          %{s | conn: conn, generation: token, startup_progress: progress},
+          token,
+          :hello,
+          hello,
+          deadline
+        )
+
       {:error, error} ->
         send(self(), {:failed, token, error, :disconnected})
         s

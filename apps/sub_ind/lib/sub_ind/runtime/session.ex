@@ -76,12 +76,16 @@ defmodule SubInd.Runtime.Session do
 
   defp start_worker(%{lifetime: :independent} = config) do
     grant = make_ref()
+
     with :ok <- Ledger.reserve(self(), grant),
          {:ok, worker} <- Connection.start_link(self(), grant, Map.drop(config, [:spec])) do
       case with :ok <- Ledger.register(self(), grant, worker),
                 :ok <- Ledger.activate(self(), grant, worker),
-                :ok <- Connection.activate(worker, grant), do: :ok do
-        :ok -> {:ok, worker, grant}
+                :ok <- Connection.activate(worker, grant),
+                do: :ok do
+        :ok ->
+          {:ok, worker, grant}
+
         error ->
           Process.unlink(worker)
           Process.exit(worker, :kill)

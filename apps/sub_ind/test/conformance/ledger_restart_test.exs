@@ -8,8 +8,8 @@ defmodule SubInd.LedgerRestartTest do
   @tag :slow
   test "maximum local owner rows and lifecycle cost are measured" do
     assert %{rows: 64, snapshot_flat_bytes: bytes} =
-      SubInd.Isolated.run(SubInd.TestLedger, :measure, [])
+             SubInd.Isolated.run(SubInd.TestLedger, :measure, [])
+
     assert bytes < 131_072
   end
-
 end

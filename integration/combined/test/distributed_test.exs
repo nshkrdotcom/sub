@@ -133,7 +133,11 @@ defmodule SubIndMutationTest do
     assert {:ok, helper} = Sub.Transport.artifact()
 
     assert {:ok, raw} =
-             SubCore.NativeCommand.run(helper, ["vm-identity", Integer.to_string(pid)], System.monotonic_time(:millisecond) + 5000)
+             SubCore.NativeCommand.run(
+               helper,
+               ["vm-identity", Integer.to_string(pid)],
+               System.monotonic_time(:millisecond) + 5000
+             )
 
     String.trim(raw)
   end

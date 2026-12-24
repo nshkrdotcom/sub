@@ -9,7 +9,10 @@ defmodule Sub.Runtime.Ledger do
   def reserve(actor, grant, identity, bytes), do: call({:reserve, actor, grant, identity, bytes})
   def engage(actor, grant, operation), do: call({:engage, actor, grant, operation})
   def release_unstarted(actor, grant), do: call({:release, actor, grant, :reserved, nil})
-  def release_rejected(actor, grant, operation), do: call({:release, actor, grant, :engaged, operation})
+
+  def release_rejected(actor, grant, operation),
+    do: call({:release, actor, grant, :engaged, operation})
+
   def shrink(actor, grant, proof), do: call({:shrink, actor, grant, proof})
   def release_terminal(actor, grant), do: call({:release_terminal, actor, grant})
 
@@ -24,9 +27,12 @@ defmodule Sub.Runtime.Ledger do
     with {:ok, capacity} <- Core.capacity(Application.get_env(:sub, :direct_capacity)) do
       records = :persistent_term.get(@records, %{})
       state = %{records: records, monitors: %{}, capacity: capacity}
-      state = Enum.reduce(records, state, fn {grant, row}, s ->
-        if Process.alive?(row.actor), do: monitor(s, grant, row.actor), else: ended(s, grant)
-      end)
+
+      state =
+        Enum.reduce(records, state, fn {grant, row}, s ->
+          if Process.alive?(row.actor), do: monitor(s, grant, row.actor), else: ended(s, grant)
+        end)
+
       {:ok, persist(state)}
     else
       {:error, error} -> {:stop, %{error | detail: %{field: :direct_capacity}}}
@@ -37,16 +43,18 @@ defmodule Sub.Runtime.Ledger do
   def handle_call(:admission, _, s) do
     rows = Map.values(s.records)
     unresolved = for %{unresolved_at: at} <- rows, not is_nil(at), do: at
-    {:reply, %{
-      capacity: s.capacity,
-      remaining: Core.remaining(s.records, s.capacity),
-      outstanding: map_size(s.records),
-      phases: Enum.frequencies_by(rows, & &1.phase),
-      bytes: Enum.sum_by(rows, & &1.bytes),
-      oldest_unresolved_ms: if(unresolved != [], do: max(0, now() - Enum.min(unresolved))),
-      safe_action: if(unresolved == [], do: :none, else: :inspect_original_custody),
-      fenced?: false
-    }, s}
+
+    {:reply,
+     %{
+       capacity: s.capacity,
+       remaining: Core.remaining(s.records, s.capacity),
+       outstanding: map_size(s.records),
+       phases: Enum.frequencies_by(rows, & &1.phase),
+       bytes: Enum.sum_by(rows, & &1.bytes),
+       oldest_unresolved_ms: if(unresolved != [], do: max(0, now() - Enum.min(unresolved))),
+       safe_action: if(unresolved == [], do: :none, else: :inspect_original_custody),
+       fenced?: false
+     }, s}
   end
 
   def handle_call({:reserve, actor, grant, identity, bytes}, {actor, _}, s)
@@ -54,16 +62,28 @@ defmodule Sub.Runtime.Ledger do
     case s.records[grant] do
       %{actor: ^actor, identity: ^identity, bytes: ^bytes, phase: :reserved} ->
         {:reply, :ok, s}
+
       nil ->
         if valid_identity?(identity) and Core.direct?(s.records, s.capacity, actor, bytes) do
-          row = %{actor: actor, identity: identity, bytes: bytes, phase: :reserved,
-                  operation: nil, unresolved_at: nil}
-          next = %{s | records: Map.put(s.records, grant, row)} |> persist() |> monitor(grant, actor)
+          row = %{
+            actor: actor,
+            identity: identity,
+            bytes: bytes,
+            phase: :reserved,
+            operation: nil,
+            unresolved_at: nil
+          }
+
+          next =
+            %{s | records: Map.put(s.records, grant, row)} |> persist() |> monitor(grant, actor)
+
           {:reply, :ok, next}
         else
           {:reply, {:error, Error.new(:quota_exceeded, :spawn, :safe)}, s}
         end
-      _ -> invalid(s)
+
+      _ ->
+        invalid(s)
     end
   end
 
@@ -71,8 +91,12 @@ defmodule Sub.Runtime.Ledger do
     case s.records[grant] do
       %{actor: ^actor, phase: :reserved} = row ->
         {:reply, :ok, put(s, grant, %{row | phase: :engaged, operation: operation})}
-      %{actor: ^actor, phase: :engaged, operation: ^operation} -> {:reply, :ok, s}
-      _ -> invalid(s)
+
+      %{actor: ^actor, phase: :engaged, operation: ^operation} ->
+        {:reply, :ok, s}
+
+      _ ->
+        invalid(s)
     end
   end
 
@@ -93,7 +117,9 @@ defmodule Sub.Runtime.Ledger do
         else
           invalid(s)
         end
-      _ -> invalid(s)
+
+      _ ->
+        invalid(s)
     end
   end
 
@@ -113,22 +139,42 @@ defmodule Sub.Runtime.Ledger do
       _ -> {:noreply, s}
     end
   end
+
   def handle_info(_, s), do: {:noreply, s}
 
   defp terminal?(%{identity: identity, operation: op, bytes: bytes}, %Status{
-         id: id, incarnation: incarnation, phase: :finalized, freshness: :authoritative,
-         startup_operation: operation, cleanup: {:confirmed, scope}, retained_bytes: n,
-         final: %Result{id: id, incarnation: incarnation, cleanup: {:confirmed, scope}}}) do
+         id: id,
+         incarnation: incarnation,
+         phase: :finalized,
+         freshness: :authoritative,
+         startup_operation: operation,
+         cleanup: {:confirmed, scope},
+         retained_bytes: n,
+         final: %Result{id: id, incarnation: incarnation, cleanup: {:confirmed, scope}}
+       }) do
     identity.id == id and identity.incarnation == incarnation and identity.scope == scope and
       operation == Base.encode16(op, case: :lower) and is_integer(n) and n >= 0 and n <= bytes
   end
+
   defp terminal?(_, _), do: false
-  defp valid_identity?(%{namespace: <<_::128>>, id: <<_::128>>, incarnation: <<_::128>>,
-                        scope: scope}), do: scope in [:root, :group, :strong]
+
+  defp valid_identity?(%{
+         namespace: <<_::128>>,
+         id: <<_::128>>,
+         incarnation: <<_::128>>,
+         scope: scope
+       }),
+       do: scope in [:root, :group, :strong]
+
   defp valid_identity?(_), do: false
-  defp invalid(s), do: {:reply, {:error, Error.new(:invalid_spec, :spawn, :never,
-                                               %{reason: :invalid_reservation})}, s}
+
+  defp invalid(s),
+    do:
+      {:reply,
+       {:error, Error.new(:invalid_spec, :spawn, :never, %{reason: :invalid_reservation})}, s}
+
   defp put(s, grant, row), do: persist(%{s | records: Map.put(s.records, grant, row)})
+
   if Application.compile_env(:sub, :ledger_cut_test_hook, false) do
     defp persisted(records) do
       case :persistent_term.get({__MODULE__, :cut}, nil) do
@@ -145,22 +191,31 @@ defmodule Sub.Runtime.Ledger do
       :persistent_term.put(@records, s.records)
       persisted(s.records)
     end
+
     s
   end
+
   defp monitor(s, grant, actor),
     do: %{s | monitors: Map.put(s.monitors, Process.monitor(actor), {grant, actor})}
+
   defp ended(s, grant) do
     case s.records[grant] do
-      %{phase: phase} when phase in [:reserved, :inactive] -> retire(s, grant)
+      %{phase: phase} when phase in [:reserved, :inactive] ->
+        retire(s, grant)
+
       %{phase: :engaged} = row ->
         put(s, grant, %{row | phase: :uncertain, unresolved_at: row.unresolved_at || now()})
-      _ -> s
+
+      _ ->
+        s
     end
   end
+
   defp retire(s, grant) do
     {removed, keep} = Enum.split_with(s.monitors, fn {_, {g, _}} -> g == grant end)
     Enum.each(removed, fn {ref, _} -> Process.demonitor(ref, [:flush]) end)
     persist(%{s | records: Map.delete(s.records, grant), monitors: Map.new(keep)})
   end
+
   defp now, do: System.monotonic_time(:millisecond)
 end
