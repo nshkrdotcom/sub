@@ -1,5 +1,8 @@
 # Explicit two-host test. The launcher owns the disposable PKI, service,
 # private namespace and marker. Never point this at a deployed namespace.
+# Mix prunes optional OTP application paths from the local-only build.
+Mix.ensure_application!(:ssl)
+
 defmodule RemoteWitness do
   alias SubInd, as: I
   alias SubInd.Contract.RecoveryAnchor
