@@ -105,8 +105,13 @@ fn endpoint_refusal_requires_exact_native_anchor() {
         "effect":"not_reserved_by_attempt","reason":"invalid_endpoint","anchor":raw});
     let result = prepare_refusal(&report, &requested, "operator", &json!(3000)).unwrap();
     assert!(result.get_ref().unwrap().is::<EndpointRefused>());
-    for (key, value) in [("operation", json!("other")), ("principal", json!("other")),
-        ("lease_ms", json!(4000)), ("ids", json!(["ns", "sid", "gen", "extra"])), ("extra", json!(true))] {
+    for (key, value) in [
+        ("operation", json!("other")),
+        ("principal", json!("other")),
+        ("lease_ms", json!(4000)),
+        ("ids", json!(["ns", "sid", "gen", "extra"])),
+        ("extra", json!(true)),
+    ] {
         let mut bad = report.clone();
         bad["anchor"][key] = value;
         assert!(prepare_refusal(&bad, &requested, "operator", &json!(3000)).is_none());
@@ -228,7 +233,9 @@ impl Agent {
                 .spawn()
                 .map_err(io::Error::other)?;
             // Only a validated report may establish a definite refusal.
-            let v = command_result(&mut child, deadline).await.map_err(io::Error::other)?;
+            let v = command_result(&mut child, deadline)
+                .await
+                .map_err(io::Error::other)?;
             if matches!(cmd, "independent-manage" | "independent-generation")
                 || v["namespace"].is_string()
             {
@@ -330,7 +337,8 @@ impl Agent {
                     ],
                 )
                 .await?;
-                if let Some(error) = prepare_refusal(&report, a, &access.principal, &v["lease_ms"]) {
+                if let Some(error) = prepare_refusal(&report, a, &access.principal, &v["lease_ms"])
+                {
                     return Err(error);
                 }
                 if report["record"]["phase"] != "prepared"

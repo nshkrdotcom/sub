@@ -34,18 +34,22 @@ defmodule SubInd.Transport.Agent do
             code: :invalid_spec,
             stage: :agent,
             retry: :never,
-            detail: %{"effect" => "not_reserved_by_attempt", "reason" => "invalid_endpoint"} = detail
+            detail:
+              %{"effect" => "not_reserved_by_attempt", "reason" => "invalid_endpoint"} = detail
           } = error},
          {:prepare, a, _}
        )
        when map_size(detail) == 2 do
     {:error,
-     %{error | detail: %{
-         effect: :not_reserved_by_attempt,
-         reason: "invalid_endpoint",
-         namespace: a.handle.namespace,
-         incarnation: a.handle.incarnation
-       }}}
+     %{
+       error
+       | detail: %{
+           effect: :not_reserved_by_attempt,
+           reason: "invalid_endpoint",
+           namespace: a.handle.namespace,
+           incarnation: a.handle.incarnation
+         }
+     }}
   end
 
   defp prepare_refusal(result, _), do: result

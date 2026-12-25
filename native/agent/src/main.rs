@@ -455,9 +455,16 @@ impl Agent {
                 self.clone().relay(tls, input, out, epoch, b, access).await
             }
             Err(e) => {
-                let endpoint_refused = e.get_ref().is_some_and(|error| error.is::<control::EndpointRefused>());
+                let endpoint_refused = e
+                    .get_ref()
+                    .is_some_and(|error| error.is::<control::EndpointRefused>());
                 let (status, code, retry, detail) = if endpoint_refused {
-                    ("rejected", "invalid_spec", "never", json!({"effect":"not_reserved_by_attempt","reason":"invalid_endpoint"}))
+                    (
+                        "rejected",
+                        "invalid_spec",
+                        "never",
+                        json!({"effect":"not_reserved_by_attempt","reason":"invalid_endpoint"}),
+                    )
                 } else {
                     let (status, code, retry) = match e.kind() {
                         io::ErrorKind::PermissionDenied => ("rejected", "unauthorized", "never"),
@@ -468,7 +475,8 @@ impl Agent {
                     (status, code, retry, json!({}))
                 };
                 response["status"] = json!(status);
-                response["error"] = json!({"code":code,"stage":r.method,"retry":retry,"detail":detail});
+                response["error"] =
+                    json!({"code":code,"stage":r.method,"retry":retry,"detail":detail});
                 send(&mut tls, &response).await
             }
             _ => Err(invalid()),
