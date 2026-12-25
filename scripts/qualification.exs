@@ -221,4 +221,3 @@ defmodule SubBuild.Qualification do
     end
   end
 end
-
