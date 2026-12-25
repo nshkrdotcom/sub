@@ -150,13 +150,24 @@ defmodule Sub.Runtime.Ledger do
          startup_operation: operation,
          cleanup: {:confirmed, scope},
          retained_bytes: n,
-         final: %Result{id: id, incarnation: incarnation, cleanup: {:confirmed, scope}}
+         final: %Result{id: id, incarnation: incarnation, cleanup: frozen}
        }) do
     identity.id == id and identity.incarnation == incarnation and identity.scope == scope and
-      operation == Base.encode16(op, case: :lower) and is_integer(n) and n >= 0 and n <= bytes
+      final_scope?(frozen, scope) and operation == Base.encode16(op, case: :lower) and
+      is_integer(n) and n >= 0 and n <= bytes
   end
 
   defp terminal?(_, _), do: false
+
+  defp final_scope?({:confirmed, scope}, scope), do: true
+
+  # The original immutable result can precede a later authoritative cleanup
+  # observation. The live proof above must still confirm the original scope.
+  defp final_scope?({:unconfirmed, reason, %{"scope" => observed}}, scope)
+       when reason in [:observation_failed, :cleanup_timeout],
+       do: observed == Atom.to_string(scope)
+
+  defp final_scope?(_, _), do: false
 
   defp valid_identity?(%{
          namespace: <<_::128>>,

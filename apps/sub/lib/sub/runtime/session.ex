@@ -415,8 +415,8 @@ defmodule Sub.Runtime.Session do
     s
   end
 
-  defp interpret({:shrink, bytes}, s) do
-    :ok = Ledger.shrink(self(), s.grant, %{s.client.snapshot | retained_bytes: bytes})
+  defp interpret({:shrink, proof}, s) do
+    :ok = Ledger.shrink(self(), s.grant, proof)
     s
   end
 

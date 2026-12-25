@@ -4,8 +4,15 @@ defmodule SubCore.SourceProjectionTest do
   use ExUnit.Case, async: true
   alias SubBuild.Qualification
 
-  @tag :tmp_dir
-  test "source projection uses the current worktree without changing its index", %{tmp_dir: dir} do
+  test "source projection uses the current worktree without changing its index" do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "sub-projection-" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+      )
+
+    File.mkdir!(dir)
+    on_exit(fn -> File.rm_rf!(dir) end)
     root = Path.join(dir, "checkout")
     output = Path.join(dir, "projection")
     File.mkdir_p!(Path.join(root, "project"))

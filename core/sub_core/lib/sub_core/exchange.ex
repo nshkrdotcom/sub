@@ -730,7 +730,7 @@ defmodule SubCore.Exchange do
            Observation.acknowledge(s.snapshot, channel, cursor, value["terminal_retained_bytes"]) do
       effects =
         if s.lifetime != :independent and snap.retained_bytes < s.snapshot.retained_bytes,
-          do: [{:shrink, snap.retained_bytes}],
+          do: [{:shrink, snap}],
           else: []
 
       prepend(finish(%{s | snapshot: snap}, :ok, f), effects)
@@ -874,14 +874,16 @@ defmodule SubCore.Exchange do
 
             shrink =
               if s.lifetime != :independent and snap.phase == :finalized and
-                   cleanup_confirmed?(snap), do: [{:shrink, snap.retained_bytes}], else: []
+                   cleanup_confirmed?(snap), do: [{:shrink, snap}], else: []
 
             {s, expiry} =
               if s.lifetime != :independent and snap.phase == :finalized,
                 do: direct_retention(s),
                 else: {s, []}
 
-            {:ok, s, telemetry ++ notices ++ shrink ++ expiry}
+            # Persist the exact validated proof before any external notice. A
+            # later transition (including forget) may stale the live snapshot.
+            {:ok, s, shrink ++ telemetry ++ notices ++ expiry}
         end
 
       :error ->

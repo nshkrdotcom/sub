@@ -460,7 +460,7 @@ defmodule Sub.ClientTest do
         {next, effects} = reply(s, {:ack, :stdout, 4 - remaining}, ack)
         assert next.snapshot.final == initial.snapshot.final
         assert next.snapshot.retained_bytes == remaining
-        assert {:shrink, remaining} in effects == s.snapshot.retained_bytes > remaining
+        assert {:shrink, next.snapshot} in effects == s.snapshot.retained_bytes > remaining
         {pending, [{:io, token, {:request, 1, :event_ack, %{event_seq: 1}}, _}]} = event(next, 1)
 
         {resumed, []} =
@@ -505,9 +505,21 @@ defmodule Sub.ClientTest do
     pending = good |> put_in(["cleanup"], late) |> put_in(["final", "cleanup"], late)
     {s, effects} = reply(connected(), :forget, pending)
     refute Enum.any?(effects, &match?({:shrink, _}, &1))
-    {_, effects} = reply(s, :forget, put_in(pending, ["cleanup"], good["cleanup"]))
-    assert {:shrink, 4} in effects
-    assert {:finish, :call, :ok} in effects
+    {next, effects} = reply(s, :forget, put_in(pending, ["cleanup"], good["cleanup"]))
+    assert next.snapshot.freshness == :stale
+    assert next.snapshot.final == s.snapshot.final
+
+    assert [
+             {:shrink,
+              %Status{freshness: :authoritative, cleanup: {:confirmed, :root}, retained_bytes: 4} =
+                proof},
+             {:schedule, :expire_direct, _},
+             {:close, 1},
+             :stop,
+             {:finish, :call, :ok}
+           ] = effects
+
+    assert proof.final == s.snapshot.final
   end
 
   test "acknowledged bytes come from the named interval exactly once" do
@@ -520,7 +532,13 @@ defmodule Sub.ClientTest do
         reply(s, op, bad)
     end
 
-    {s, [{:shrink, 2}, {:finish, :call, :ok}]} = reply(s, op, ack)
+    {s,
+     [
+       {:shrink, %Status{freshness: :authoritative, retained_bytes: 2} = proof},
+       {:finish, :call, :ok}
+     ]} = reply(s, op, ack)
+
+    assert proof == s.snapshot
     assert s.snapshot.final.stream_summaries["stdout"]["ack"] == "0"
     {_, [{:finish, :call, :ok}]} = reply(s, op, ack)
   end

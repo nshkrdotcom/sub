@@ -147,9 +147,27 @@ defmodule Sub.TestLedger do
     Enum.each(preceding, fn prior -> assert :ok = ask(first, prior) end)
 
     if action == :final do
-      for invalid <- [:forged_final, :forged_scope, :forged_operation, :increasing_bytes] do
+      for invalid <- [
+            :forged_final,
+            :forged_scope,
+            :forged_operation,
+            :increasing_bytes,
+            :stale_proof,
+            :forged_frozen_scope
+          ] do
         assert {:error, %Error{code: :invalid_spec}} = ask(first, invalid)
       end
+
+      late = actor()
+      assert :ok = ask(late, :reserve)
+      assert :ok = ask(late, :engage)
+      assert :ok = ask(late, :late_final)
+      assert Enum.any?(:sys.get_state(Ledger).records, fn {_, row} ->
+               row.actor == late and row.phase == :inactive and row.bytes == 1
+             end)
+
+      assert :ok = ask(late, :forget)
+      Process.exit(late, :kill)
     end
 
     cut(first, action, phase)
@@ -314,6 +332,18 @@ defmodule Sub.TestLedger do
 
             :increasing_bytes ->
               Ledger.shrink(self(), grant, %{proof | retained_bytes: 3})
+
+            :stale_proof ->
+              Ledger.shrink(self(), grant, %{proof | freshness: :stale})
+
+            action when action in [:late_final, :forged_frozen_scope] ->
+              scope = if action == :late_final, do: "root", else: "group"
+
+              frozen =
+                {:unconfirmed, :cleanup_timeout,
+                 %{"scope" => scope, "reason" => "cleanup_budget_elapsed"}}
+
+              Ledger.shrink(self(), grant, %{proof | final: %{proof.final | cleanup: frozen}})
 
             :forget ->
               Ledger.release_terminal(self(), grant)
