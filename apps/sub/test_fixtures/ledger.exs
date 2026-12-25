@@ -162,6 +162,7 @@ defmodule Sub.TestLedger do
       assert :ok = ask(late, :reserve)
       assert :ok = ask(late, :engage)
       assert :ok = ask(late, :late_final)
+
       assert Enum.any?(:sys.get_state(Ledger).records, fn {_, row} ->
                row.actor == late and row.phase == :inactive and row.bytes == 1
              end)
