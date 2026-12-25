@@ -1,5 +1,7 @@
 # Explicit two-host test. The launcher owns the disposable PKI, service,
 # private namespace and marker. Never point this at a deployed namespace.
+# The approved worker profile must supply SUB_STARTUP_TOKEN to the fixture.
+# On "retire", wait for the native lifetime lock before replying "continue".
 # Mix prunes optional OTP application paths from the local-only build.
 Mix.ensure_application!(:ssl)
 
@@ -206,8 +208,15 @@ defmodule RemoteWitness do
 
     true = claim_id == k.attach_id
     operation = [operation_id: a.operation_id, reason: "terminal transfer witness"]
-    {:ok, receipt} = I.reclaim(c, ns, a.handle.id, a.handle.incarnation, operation)
+    {:ok, %{"disposition" => "never_started", "record_held" => true} = receipt} =
+      I.reclaim(c, ns, a.handle.id, a.handle.incarnation, operation)
+
     {:ok, ^receipt} = I.reclaim(c, ns, a.handle.id, a.handle.incarnation, operation)
+
+    # This is the first record in the namespace. The target waits on its
+    # native lifetime lock, rather than assuming reclaim retired the owner.
+    IO.puts("retire")
+    "continue" = String.trim(IO.gets(""))
 
     {:ok,
      %{
@@ -290,6 +299,15 @@ defmodule RemoteWitness do
 
     {:ok, %{"capacity" => %{"resident" => 0}}} = I.admission(c, ns)
     IO.puts("policy verified")
+
+    lease_opts =
+      Keyword.merge(opts,
+        detach_policy: :terminate_on_lease_expiry,
+        lease_ms: 2500,
+        output: %{bytes: 4096, overflow: :block, retention_ms: 30000}
+      )
+
+    transfer_cut(c, ns, lease_opts, marker <> ".transfer")
     deadline_cuts(c, a, raw)
     cut(c, a, "prepare", %{raw_start_b64: Base.encode64(raw)})
     portable = RecoveryAnchor.portable(a)
@@ -365,26 +383,12 @@ defmodule RemoteWitness do
 
     :ok = I.forget(h)
 
-    {:ok,
-     %{
-       "record" => %{"phase" => "settled", "locked" => false},
-       "anchor" => nil,
-       "attachment_epoch" => nil,
-       "attach_id" => nil
-     }} =
-      I.inspect(c, ns, sid)
+    # Forget awaits durable settlement, not expiry of final retention.
+    {:ok, %{"record" => %{"phase" => "settled"}}} = I.inspect(c, ns, sid)
 
     IO.puts("retained #{pid} bytes 65536 exit 42 #{scope}")
 
-    opts =
-      Keyword.merge(opts,
-        session_id: id(),
-        operation_id: id(),
-        detach_policy: :terminate_on_lease_expiry,
-        lease_ms: 2500,
-        output: %{bytes: 4096, overflow: :block, retention_ms: 30000}
-      )
-
+    opts = Keyword.merge(lease_opts, session_id: id(), operation_id: id())
     {:ok, b, bytes} = I.plan(c, ns, {:profile, "worker"}, ["flood", marker <> ".flood"], opts)
     {:ok, ^b} = I.prepare(c, b, bytes)
     {:ok, f} = I.connect(c, b, attach_id: id())
@@ -399,9 +403,8 @@ defmodule RemoteWitness do
     {:ok, %{lease: :expired}} = I.status(f)
     {:error, _} = I.renew(f, 1)
     {:error, _} = I.write(f, "x", op_id: id(), expected_offset: 0)
-    {:ok, %{"count" => 2}} = I.list(c, ns)
+    {:ok, %{"count" => 3}} = I.list(c, ns)
     IO.puts("expiry confirmed #{scope}")
-    transfer_cut(c, ns, opts, marker <> ".transfer")
   end
 end
 
