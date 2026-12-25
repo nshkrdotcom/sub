@@ -208,6 +208,7 @@ defmodule RemoteWitness do
 
     true = claim_id == k.attach_id
     operation = [operation_id: a.operation_id, reason: "terminal transfer witness"]
+
     {:ok, %{"disposition" => "never_started", "record_held" => true} = receipt} =
       I.reclaim(c, ns, a.handle.id, a.handle.incarnation, operation)
 
