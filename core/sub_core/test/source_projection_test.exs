@@ -31,9 +31,11 @@ defmodule SubCore.SourceProjectionTest do
     if match?({:unix, _}, :os.type()) do
       File.ln_s!("kept.ex", Path.join(root, "project/link.ex"))
 
-      assert_raise RuntimeError, "source projection requires a regular file: project/link.ex", fn ->
-        Qualification.copy_sources!(root, Path.join(dir, "unsupported"), ["project"])
-      end
+      assert_raise RuntimeError,
+                   "source projection requires a regular file: project/link.ex",
+                   fn ->
+                     Qualification.copy_sources!(root, Path.join(dir, "unsupported"), ["project"])
+                   end
 
       assert File.read!(Path.join(root, ".git/index")) == index
     end
