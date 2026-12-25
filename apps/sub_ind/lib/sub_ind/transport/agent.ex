@@ -22,10 +22,33 @@ defmodule SubInd.Transport.Agent do
       :expired -> {:error, timeout(:watchdog, :safe)}
       {:error, %Error{} = error} -> {:error, error}
     end
+    |> prepare_refusal(cmd)
     |> bind(sid, op)
   rescue
     _ -> invalid()
   end
+
+  defp prepare_refusal(
+         {:error,
+          %Error{
+            code: :invalid_spec,
+            stage: :agent,
+            retry: :never,
+            detail: %{"effect" => "not_reserved_by_attempt", "reason" => "invalid_endpoint"} = detail
+          } = error},
+         {:prepare, a, _}
+       )
+       when map_size(detail) == 2 do
+    {:error,
+     %{error | detail: %{
+         effect: :not_reserved_by_attempt,
+         reason: "invalid_endpoint",
+         namespace: a.handle.namespace,
+         incarnation: a.handle.incarnation
+       }}}
+  end
+
+  defp prepare_refusal(result, _), do: result
 
   defp identity({:prepare, a, _}, _), do: {a.handle.id, a.operation_id}
   defp identity({:plan, _, _, _}, opts), do: {opts[:session_id], opts[:operation_id]}

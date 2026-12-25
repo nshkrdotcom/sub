@@ -124,7 +124,11 @@ maps to `namespace_busy`, and `record_limit` or `resource_limit` to
 `quota_exceeded`; retry `safe` means retry of the same intent only, not proof
 that an earlier attempt had no effect. `identity_exists` and
 `metadata_unverifiable` require reconciliation (`session_exists` and
-`namespace_unverifiable` respectively). Incomplete or mismatched receipts,
+`namespace_unverifiable` respectively). `invalid_endpoint` means the native
+endpoint is unusable (for example, a Linux socket path exceeding its byte
+limit); it maps to `invalid_spec`, retry `never`, before reserving the identity.
+The agent carries this correlated refusal over authenticated transport.
+Incomplete or mismatched receipts,
 unknown reasons, generic exit errors and uncertain post-reservation publication
 or launch remain `outcome_unknown`. No stderr interpretation or implicit
 retry is used. A terminal artifact mismatch remains distinct.

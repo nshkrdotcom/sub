@@ -64,6 +64,55 @@ fn safe_busy_requires_a_matching_pre_effect_refusal() {
 fn anchor(a: &Value) -> Value {
     json!({"v":2,"host_id":a["host"],"namespace_id":a["ids"][0],"generation":a["ids"][2],"session_id":a["ids"][1],"operation_id":a["operation"],"intent_sha256":a["digest"],"artifact_sha256":a["artifact"],"profile_id":a["profile_id"],"profile_sha256":a["profile_sha256"],"retained_bytes":a["bytes"],"claim_ms":a["claim_ms"]})
 }
+#[derive(Debug)]
+pub(super) struct EndpointRefused;
+impl std::fmt::Display for EndpointRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid custody endpoint")
+    }
+}
+impl std::error::Error for EndpointRefused {}
+
+fn prepare_refusal(report: &Value, a: &Value, principal: &str, lease: &Value) -> Option<io::Error> {
+    if report.as_object()?.len() != 6
+        || report["kind"] != "prepare_refusal"
+        || report["schema"] != 1
+        || report["effect"] != "not_reserved_by_attempt"
+        || report["stage"] != "bootstrap"
+        || report["anchor"].as_object()?.len() != 11
+        || report["anchor"]["ids"].as_array()?.len() != 3
+        || anchor(&report["anchor"]) != *a
+        || report["anchor"]["principal"] != principal
+        || report["anchor"].get("lease_ms") != Some(lease)
+    {
+        return None;
+    }
+    Some(match report["reason"].as_str() {
+        Some("guard_busy") => io::ErrorKind::WouldBlock.into(),
+        Some("record_limit" | "resource_limit") => io::ErrorKind::QuotaExceeded.into(),
+        Some("invalid_endpoint") => io::Error::new(io::ErrorKind::InvalidInput, EndpointRefused),
+        _ => invalid(),
+    })
+}
+
+#[test]
+fn endpoint_refusal_requires_exact_native_anchor() {
+    let raw = json!({"ids":["ns","sid","gen"],"operation":"op","digest":"digest",
+        "bytes":65536,"claim_ms":1000,"artifact":"artifact","host":"host",
+        "profile_id":"worker","profile_sha256":"profile","principal":"operator","lease_ms":3000});
+    let requested = anchor(&raw);
+    let report = json!({"schema":1,"kind":"prepare_refusal","stage":"bootstrap",
+        "effect":"not_reserved_by_attempt","reason":"invalid_endpoint","anchor":raw});
+    let result = prepare_refusal(&report, &requested, "operator", &json!(3000)).unwrap();
+    assert!(result.get_ref().unwrap().is::<EndpointRefused>());
+    for (key, value) in [("operation", json!("other")), ("principal", json!("other")),
+        ("lease_ms", json!(4000)), ("ids", json!(["ns", "sid", "gen", "extra"])), ("extra", json!(true))] {
+        let mut bad = report.clone();
+        bad["anchor"][key] = value;
+        assert!(prepare_refusal(&bad, &requested, "operator", &json!(3000)).is_none());
+    }
+}
+
 pub(crate) fn check_spec(p: &Profile, v: &Value) -> io::Result<()> {
     keys(
         v,
@@ -176,8 +225,10 @@ impl Agent {
                 .stderr(Stdio::null())
                 .stdout(Stdio::piped())
                 .kill_on_drop(true)
-                .spawn()?;
-            let v = command_result(&mut child, deadline).await?;
+                .spawn()
+                .map_err(io::Error::other)?;
+            // Only a validated report may establish a definite refusal.
+            let v = command_result(&mut child, deadline).await.map_err(io::Error::other)?;
             if matches!(cmd, "independent-manage" | "independent-generation")
                 || v["namespace"].is_string()
             {
@@ -279,21 +330,8 @@ impl Agent {
                     ],
                 )
                 .await?;
-                if report["kind"] == "prepare_refusal"
-                    && report["schema"] == 1
-                    && report["effect"] == "not_reserved_by_attempt"
-                    && report["stage"] == "bootstrap"
-                    && anchor(&report["anchor"]) == *a
-                    && report["anchor"]["principal"] == access.principal
-                    && report["anchor"]["lease_ms"] == v["lease_ms"]
-                {
-                    return Err(match report["reason"].as_str() {
-                        Some("guard_busy") => io::ErrorKind::WouldBlock.into(),
-                        Some("record_limit" | "resource_limit") => {
-                            io::ErrorKind::QuotaExceeded.into()
-                        }
-                        _ => invalid(),
-                    });
+                if let Some(error) = prepare_refusal(&report, a, &access.principal, &v["lease_ms"]) {
+                    return Err(error);
                 }
                 if report["record"]["phase"] != "prepared"
                     || report["lifetime_locked"] != true

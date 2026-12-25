@@ -268,6 +268,7 @@ defmodule SubInd.Transport.Independent do
   defp refusal_reason("record_limit"), do: {:quota_exceeded, :safe}
   defp refusal_reason("resource_limit"), do: {:quota_exceeded, :safe}
   defp refusal_reason("identity_exists"), do: {:session_exists, :reconcile}
+  defp refusal_reason("invalid_endpoint"), do: {:invalid_spec, :never}
   defp refusal_reason("metadata_unverifiable"), do: {:namespace_unverifiable, :reconcile}
   defp refusal_reason("generation_retired"), do: {:generation_retired, :never}
   defp refusal_reason("generation_retiring"), do: {:generation_retiring, :reconcile}

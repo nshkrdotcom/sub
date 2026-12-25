@@ -108,6 +108,28 @@ defmodule SubInd.AdmissionRefusalTest do
     assert File.read!(Path.join(SubInd.TestFixture.dir(existing), "generation")) == original
   end
 
+  if match?({:unix, :linux}, :os.type()) do
+    test "unusable socket path refuses the original identity before reserving custody" do
+      parent = SubInd.TestFixture.private_dir!(:installation)
+      path = Path.join(parent, Base.encode16(fresh(), case: :lower))
+      File.mkdir!(path)
+      File.chmod!(path, 0o700)
+      SubInd.TestFixture.bind!(path)
+      requested = anchor(namespace(path))
+      assert byte_size(Path.join(directory(requested), "socket")) >= 108
+      generation = Path.join(path, "generation")
+      before = File.read!(generation)
+
+      refused!(requested, :invalid_spec, :never, "invalid_endpoint")
+
+      assert File.read!(generation) == before
+      refute File.exists?(directory(requested))
+
+      assert {:ok, %{"count" => 0, "rows" => [], "capacity" => %{"records" => 0, "bytes" => 0}}} =
+               SubInd.list(SubInd.TestFixture.client(), requested.handle.namespace)
+    end
+  end
+
   defp refused!(anchor, code, retry, reason) do
     assert {:error, %Error{code: ^code, stage: :bootstrap, retry: ^retry} = error} =
              SubInd.Transport.Independent.prepare(
@@ -126,8 +148,7 @@ defmodule SubInd.AdmissionRefusalTest do
            }
   end
 
-  defp namespace do
-    path = SubInd.TestFixture.private_dir!()
+  defp namespace(path \\ SubInd.TestFixture.private_dir!()) do
     {:ok, %{sha256: digest}} = Artifacts.verified()
     {:ok, ns} = Base.decode16(Path.basename(path), case: :lower)
     {:ok, ^digest, incarnation} = SubInd.Transport.Independent.generation(path, ns)

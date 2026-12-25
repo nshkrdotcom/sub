@@ -50,6 +50,7 @@ enum ReserveRefusal {
     RecordLimit,
     ResourceLimit,
     IdentityExists,
+    InvalidEndpoint,
     MetadataUnverifiable,
     GenerationRetired,
     GenerationRetiring,
@@ -64,6 +65,7 @@ impl std::fmt::Display for ReserveRefusal {
             Self::RecordLimit => "namespace record limit",
             Self::ResourceLimit => "namespace resident or retained-byte limit",
             Self::IdentityExists => "session identity reserved",
+            Self::InvalidEndpoint => "invalid custody endpoint",
             Self::MetadataUnverifiable => "namespace metadata unverifiable",
             Self::GenerationRetired => "namespace generation retired or unknown",
             Self::GenerationRetiring => "namespace generation retirement pending",
@@ -79,7 +81,7 @@ impl ReserveRefusal {
         let kind = match self {
             Self::GuardBusy | Self::RecordLimit | Self::ResourceLimit => io::ErrorKind::WouldBlock,
             Self::IdentityExists => io::ErrorKind::AlreadyExists,
-            Self::MetadataUnverifiable => io::ErrorKind::InvalidData,
+            Self::InvalidEndpoint | Self::MetadataUnverifiable => io::ErrorKind::InvalidData,
             Self::GenerationRetired | Self::BuildMismatch => io::ErrorKind::PermissionDenied,
             Self::GenerationRetiring | Self::NotQuiescent => io::ErrorKind::WouldBlock,
         };
@@ -1015,6 +1017,8 @@ impl Namespace {
         ) {
             return Err(ReserveRefusal::ResourceLimit.error());
         }
+        platform::endpoint(&dir, &commitment)
+            .map_err(|_| ReserveRefusal::InvalidEndpoint.error())?;
         // No typed pre-effect refusal may originate past this boundary.
 
         let mut state = self.read_generation(false)?;
@@ -1310,7 +1314,6 @@ fn prepare(
 ) -> io::Result<()> {
     let launch = local::random()?;
     let key = local::random()?;
-    platform::endpoint(&ns.root.join(&anchor.ids[1]), &local::digest(&launch))?;
     if let Err(error) = ns.reserve(anchor, &launch, &key) {
         if let Some(reason) = ReserveRefusal::from_error(&error) {
             return refusal_receipt(anchor, reason, await_receipt);
