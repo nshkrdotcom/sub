@@ -12,7 +12,7 @@ Keep containment and system policy enabled.
 
 ## Independent services
 
-Configure a [private namespace](../../docs/maintenance.md) first. Use fresh 16-byte
+Configure a [private namespace](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md) first. Use fresh 16-byte
 IDs. The caller supplies `persist`, which durably stores the anchor, exact
 sensitive launch bytes and claim ID together before any reservation.
 
@@ -90,7 +90,7 @@ reconnect and management. Bind the returned handle once per attachment with
 
 Declare `extra_applications: [:ssl]` in the remote controller Mix application
 so the runtime includes the TLS client modules.
-Configure the [native service](../../docs/maintenance.md#native-agent) separately.
+Configure the [native service](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md#native-agent) separately.
 
 ```elixir
 {:ok, _} = Application.ensure_all_started(:ssl)

@@ -10,6 +10,7 @@ defmodule SubCore.AdmissionTest do
     assert {:noreply, ^state} = Slots.consume(state, 61, wake, nil)
     opts = [timeout: 60_000]
     for _ <- 1..60, do: assert({:ok, _} = Slots.async({self(), table}, :status, opts))
+
     assert {:error, %Error{code: :busy, retry: :safe}} =
              Slots.async({self(), table}, :status, opts)
 
@@ -17,6 +18,7 @@ defmodule SubCore.AdmissionTest do
         do: assert({:ok, _} = Slots.async({self(), table}, :disconnect_independent, opts))
 
     assert_receive {:admitted, 61, ^wake}
+
     assert {:error, %Error{code: :busy, retry: :safe}} =
              Slots.async({self(), table}, :disconnect_independent, opts)
 
@@ -32,6 +34,7 @@ defmodule SubCore.AdmissionTest do
 
     rows = :ets.tab2list(table) |> Enum.sort()
     assert length(rows) == 64
+
     assert {:error, %Error{code: :busy, stage: :request, retry: :safe}} =
              Slots.async({self(), table}, {:control, :kill, []}, opts)
 
