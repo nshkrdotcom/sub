@@ -68,10 +68,11 @@ Read the [Independent guide](apps/sub_ind/README.md) before recovery or remote u
 Never replay an uncertain START. Keep the original artifact and identity.
 
 Finite workloads allow blocking capture up to a 24-hour runtime. Indefinite
-operation requires explicit infinity and either the stderr tail above or full
-discard with blocking overflow. Loss is reported through gaps. Final retention
-is 1-60,000 ms. Full discard reserves zero output bytes for either lifetime,
-while every live session still occupies a slot.
+operation requires explicit infinity and either a bounded drop-oldest stderr
+tail with discarded stdout or full discard with blocking overflow. Loss is
+reported through gaps. Final retention is 1-60,000 ms. Full discard reserves
+zero output bytes for either lifetime, while every live session still occupies
+a slot.
 
 ## Bounded asynchronous commands
 
@@ -201,13 +202,17 @@ Namespace custody/output quotas remain separate from these transient slots.
 Per session, request admission has 60 ordinary slots, three progress slots and
 one stop-only slot. Progress and stop requests may also use ordinary capacity.
 A request rejected with `:busy` has not been submitted. A bounded request is
-stored in the session's ETS table before a small notification is sent; dead or
-expired unclaimed submissions are reclaimed on demand. Once claimed, only the
-session releases the slot, including after caller loss. One cancellation or kill request can pass
-queued work and reach the owner while an ordinary reply is pending. Both
-replies are checked in order. Startup, implicit write offset discovery,
-forget and successive stop requests stay serialized. A missing receipt
-still requires reconciliation.
+stored in the session's ETS table before a small notification is sent; dead
+unclaimed submissions are reclaimed on demand. If the caller remains alive,
+an expired unclaimed request can occupy its slot until the session consumes
+and rejects it. Once claimed, only the session releases the slot, including
+after caller loss. One cancellation or kill request can pass queued work and
+reach the owner while an ordinary reply is pending. Both replies are checked
+in order. Startup, implicit write offset discovery, forget and successive
+stop requests stay serialized. An earlier cancellation or kill can still
+occupy the reserved stop slot. A later stop request can
+return `:busy` when all eligible slots are full; `:busy` means the request has
+not been submitted. A missing receipt still requires reconciliation.
 
 ### Native transport
 
