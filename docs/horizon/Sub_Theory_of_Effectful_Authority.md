@@ -52,7 +52,7 @@ flowchart LR
 
 The two execution profiles are different compositions of the same owner semantics. Direct adds the original VM as a lifetime dependency and keeps admission local to that VM. Independent adds persistent native admission and an authenticated replaceable attachment. This is not replication: there is one authority over the workload, not two parties attempting to converge on a jointly written process state.
 
-**Repository anchor.** `native/core/src/{owner,lifecycle,input,retention,admission}.rs`, `native/platform/src/workload.rs`, `core/sub_core/lib/sub_core/exchange.ex`, `docs/foundation.md`, `docs/maintenance.md`. The current owner policy is already pure in important respects; the proposal moves the composition of its decisions into one transition authority.
+**Repository anchor.** `native/core/src/{owner,lifecycle,input,retention}.rs`, `native/independent/src/admission.rs`, `native/platform/src/workload.rs`, `core/sub_core/lib/sub_core/exchange.ex`, `docs/foundation.md`, `docs/maintenance.md`. The current owner policy is already pure in important respects; the proposal moves the composition of its decisions into one transition authority.
 
 ## 2. From functions to labelled transition systems
 
@@ -107,7 +107,7 @@ For example, `launch_entries <= 1` is a desired theorem. It may not be inductive
 
 A trace-level property can often become a state invariant using *ghost state*: a mathematical counter or history that records prior actions but is absent from production memory. Auxiliary variables used in this way must not constrain the real system to convenient executions [2, 3]. An infinite proof history does not imply an infinite runtime log.
 
-**Current seam.** `SubCore.Exchange.step/3` already reduces inputs and pumps pending effects. The native `OwnerPolicy` and independent core modules contain rules, but `native/platform/src/workload.rs::Owner`, `next`, `apply_next`, and `dispatch` currently compose them with shell state. The goal is to make the semantic transition system complete, not to prove a small helper while omitting the effects it authorizes.
+**Current seam.** `SubCore.Exchange.step/3` already reduces inputs and pumps pending effects. The native `OwnerPolicy` and independent core modules contain rules, but `native/platform/src/workload.rs::Workload`, `next`, `apply_next`, and `dispatch` currently compose them with shell state. The goal is to make the semantic transition system complete, not to prove a small helper while omitting the effects it authorizes.
 
 ## 3. Effects as an algebra of authorized requests
 
@@ -163,7 +163,7 @@ The proof-level resource need not be exposed as an elaborate runtime trait. Rust
 
 **Design corollary.** A permit identity must be allocated at the decision boundary, or injected as a unique fact and recorded there. No driver may synthesize a fresh permit on retry. On the completion path a correlation check is required before policy mutation, not after it.
 
-**Existing anchor.** `Owner::register`, `acquire_with`, `acquire_inner`, `finalize` in `native/platform/src/workload.rs`; `OwnerPolicy::enter_launch`, `complete_launch` and `freeze` in `native/core/src/owner.rs`. The important acquisition regression in `native/independent/src/startup/tests.rs` is `acquisition_evidence_failure_after_acquisition_settles_real_root`.
+**Existing anchor.** `Workload::register`, `acquire_with`, `acquire_inner`, `finalize` in `native/platform/src/workload.rs`; `OwnerPolicy::enter_launch`, `complete_launch` and `freeze` in `native/core/src/owner.rs`. The important acquisition regression in `native/independent/src/startup/tests.rs` is `acquisition_evidence_failure_after_acquisition_settles_real_root`.
 
 ## 4. Acquisition: at-most-once entry, not exactly-once execution
 
@@ -233,7 +233,7 @@ Recovery is a relation $Recover(d,w)$ returning allowed logical states from pers
 
 Crash Hoare logic [6] is an instructive conceptual framework: a specification has both a normal postcondition and a crash postcondition, together with a recovery procedure. For Sub, the crash postcondition must explicitly retain debt where physical acquisition cannot be excluded. This is why a transactional catalog is useful but not sufficient.
 
-**Code anchors.** `native/core/src/admission.rs::Phase`, `native/independent/src/bootstrap.rs::Reservation::seal`, `Owner::acquire_inner`; `native/independent/src/bootstrap/tests.rs`, `native/independent/src/startup/tests.rs`, Independent recovery conformance. A catalog redesign can delete inventory-publication machinery while preserving this law verbatim.
+**Code anchors.** `native/independent/src/admission.rs::Phase`, `native/independent/src/bootstrap.rs::Reservation::seal`, `Workload::acquire_inner`; `native/independent/src/bootstrap/tests.rs`, `native/independent/src/startup/tests.rs`, Independent recovery conformance. A catalog redesign can delete inventory-publication machinery while preserving this law verbatim.
 
 ## 5. Epistemic semantics: what does the Elixir side actually know?
 
@@ -436,7 +436,7 @@ $$
 
 Each term needs a declared bound and measurement or proof at the appropriate layer. Total process RSS is not exactly the sum of logical payload sizes. Checked arithmetic and fixed-width conversions belong here: use natural numbers in the abstract proof, then show each representable runtime update respects machine-width bounds. Elixir's arbitrary precision integers must not cause the wire contract to accept values outside native widths.
 
-**Code anchors.** `native/core/src/admission.rs`, `native/independent/src/bootstrap.rs::reserve_with_byte_limit`, `Reservation::try_transition`; `apps/sub/lib/sub/runtime/namespace.ex`, `Sub.Core.Admission`; `native/core/src/retention.rs::allocation_bound`. The VM-lifetime ledger preserves exact bounded rows across its coordinator restart. Native Direct uncertainty remains charged to the original identity. Destruction of the VM ends that local storage failure domain; it does not create native cleanup proof.
+**Code anchors.** `native/independent/src/admission.rs`, `native/independent/src/bootstrap.rs::reserve_with_byte_limit`, `Reservation::try_transition`; `apps/sub/lib/sub/runtime/ledger.ex`, `Sub.Core.Admission`; `native/core/src/retention.rs::allocation_bound`. The VM-lifetime ledger preserves exact bounded rows across its coordinator restart. Native Direct uncertainty remains charged to the original identity. Destruction of the VM ends that local storage failure domain; it does not create native cleanup proof.
 
 ## 11. Stream semantics: abstract logs, interval rights and bounded replay
 
@@ -508,7 +508,7 @@ $$
 
 Unless each term is bounded in the qualified environment, the inequality cannot yield a deterministic bound. A measured percentile is performance evidence, not a universal theorem. Use monotonic sampled time in each reducer; across language/process clocks, do not compare absolute values without an explicit clock relation. In the model use logical time advance actions and separate fairness assumptions. Avoid stutter divergence (endless no-op transitions) and time that never advances.
 
-**Current evidence.** `SubCore.Exchange.pump`, `SubInd.Runtime.Connection` and `SubInd.Runtime.Connection` allow one stop request while an earlier native response remains outstanding, preserving correlation. `transport_test.exs` exercises this. The redesign should retain this property rather than introduce a second general-purpose command lane. Native `startup.rs::next`, `Outbox`, and lifecycle grace logic are the other side of the progress obligation.
+**Current evidence.** `SubCore.Exchange.pump`, `Sub.Runtime.Session` and `SubInd.Runtime.Connection` allow one stop request while an earlier native response remains outstanding, preserving correlation. `transport_test.exs` exercises this. The redesign should retain this property rather than introduce a second general-purpose command lane. Native `native/platform/src/workload.rs::next`, `native/platform/src/streaming.rs::Outbox`, and lifecycle grace logic are the other side of the progress obligation.
 
 ## 13. Composition without a monstrous global reducer
 

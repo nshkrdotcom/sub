@@ -588,6 +588,7 @@ fn detached_control_job_keeps_admission_until_its_child_is_reaped() -> io::Resul
                     .try_acquire_owned()
                     .map_err(io::Error::other)?;
                 let (started, ready) = tokio::sync::oneshot::channel();
+                let (release, resume) = tokio::sync::oneshot::channel();
                 let (settled, finished) = tokio::sync::oneshot::channel();
                 let job = tokio::spawn(async move {
                     let _permit = permit;
@@ -600,9 +601,8 @@ fn detached_control_job_keeps_admission_until_its_child_is_reaped() -> io::Resul
                         .spawn()?;
                     let _input = child.stdin.take();
                     let _ = started.send(());
-                    let result =
-                        command_result(&mut child, Instant::now() + Duration::from_millis(100))
-                            .await;
+                    resume.await.map_err(io::Error::other)?;
+                    let result = command_result(&mut child, Instant::now()).await;
                     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
                     assert!(child.try_wait()?.is_some());
                     let _ = settled.send(());
@@ -612,8 +612,12 @@ fn detached_control_job_keeps_admission_until_its_child_is_reaped() -> io::Resul
                 // Same ownership cut as serve's dropped timed-out JoinHandle.
                 drop(job);
                 assert_eq!(capacity.available_permits(), 0);
+                release.send(()).map_err(|_| invalid())?;
                 timeout(IO, finished).await?.map_err(io::Error::other)?;
-                tokio::task::yield_now().await;
+                let returned = timeout(IO, capacity.acquire())
+                    .await?
+                    .map_err(io::Error::other)?;
+                drop(returned);
                 assert_eq!(capacity.available_permits(), 1);
             }
             Ok(())

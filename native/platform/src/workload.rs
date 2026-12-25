@@ -1112,7 +1112,9 @@ mod tests {
     #[test]
     fn pid_survives_reactor_registration_failure() -> io::Result<()> {
         if std::env::var_os("SUB_REACTOR_CHILD").is_some() {
-            std::thread::park_timeout(Duration::from_secs(10));
+            // The owner retains the input pipe until explicit cleanup. Child
+            // survival must not depend on the scheduler beating a timer.
+            std::io::Read::read_exact(&mut std::io::stdin(), &mut [0])?;
             return Ok(());
         }
         tokio::runtime::Builder::new_current_thread()
@@ -1126,7 +1128,7 @@ mod tests {
                 let spec = json!({"executable":std::env::current_exe()?,
                 "args":["--exact","workload::tests::pid_survives_reactor_registration_failure"],
                 "cwd":std::env::current_dir()?,"env":[["SUB_REACTOR_CHILD","1"]],
-                "containment":"root","stdin":"closed","stdout":"capture","stderr":"discard",
+                "containment":"root","stdin":"pipe","stdout":"capture","stderr":"discard",
                 "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":100,
                 "required_capabilities":[],"overflow":"block","output_bytes":4096,
                 "retention_ms":1000,"cancel_plan":[["kill",0]]});

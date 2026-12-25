@@ -161,6 +161,88 @@ defmodule SubInd.ConnectionTest do
     assert {:error, :closed} = peer_call(c.peer, :recv)
   end
 
+  test "a correlated receipt precedes a failed rearm and its transport-down fact", c do
+    token = make_ref()
+    send(c.owner, {:run, token, {:request, 1, :ping, %{}}, now() + 5000, nil})
+    assert_receive {:io_submitted, _, ^token}, 1000
+    request = recv(c.peer)
+    passive(c.owner)
+    reply(c.peer, request, :pong, %{})
+    close_before_delivery(c.owner)
+
+    assert {:io_completed, _, ^token, {:ok, %{}, [_]}, :connected} = next_io(c.owner)
+    assert {:io_down, _, 1} = next_io(c.owner)
+    assert %{conn: nil, pending: []} = :sys.get_state(c.owner)
+    send(c.owner, {:wire_expired, token})
+    :sys.get_state(c.owner)
+    refute_received {:io_completed, _, ^token, _, _}
+    refute_received {:io_down, _, _}
+  end
+
+  test "failed rearm keeps the completed front and fails only the remaining stop", c do
+    ordinary = make_ref()
+    stop = make_ref()
+    send(c.owner, {:run, ordinary, {:request, 1, :ping, %{}}, now() + 5000, nil})
+    assert_receive {:io_submitted, _, ^ordinary}, 1000
+    request = recv(c.peer)
+    send(c.owner, {:run, stop, {:request, 1, :kill, %{}}, now() + 5000, nil})
+    assert_receive {:io_submitted, _, ^stop}, 1000
+    assert recv(c.peer).request == request.request + 1
+    passive(c.owner)
+    reply(c.peer, request, :pong, %{})
+    close_before_delivery(c.owner)
+
+    assert {:io_completed, _, ^ordinary, {:ok, %{}, [_]}, :connected} = next_io(c.owner)
+
+    assert {:io_completed, _, ^stop, {:error, %Error{code: :unreachable, retry: :reconcile}},
+            :disconnected} = next_io(c.owner)
+
+    assert %{conn: nil, pending: []} = :sys.get_state(c.owner)
+    refute_received {:io_completed, _, _, _, _}
+    refute_received {:io_down, _, _}
+  end
+
+  test "an already validated event precedes a failed rearm and transport-down", c do
+    passive(c.owner)
+    {:ok, event} = Wire.encode(:event, 0, 1, %{event_seq: 1}, :binary.copy(<<1>>, 48))
+    assert :ok = peer_call(c.peer, {:send, event})
+    close_before_delivery(c.owner)
+
+    assert {:io_event, _, 1, 1, %{"event_seq" => 1}} = next_io(c.owner)
+    assert {:io_down, _, 1} = next_io(c.owner)
+    assert %{conn: nil, pending: []} = :sys.get_state(c.owner)
+    refute_received {:io_event, _, _, _, _}
+    refute_received {:io_down, _, _}
+  end
+
+  defp passive(owner) do
+    :sys.replace_state(owner, fn state ->
+      :ok = :inet.setopts(state.conn.port, active: false)
+      state
+    end)
+  end
+
+  defp close_before_delivery(owner) do
+    # Run at the real owner's receive boundary. The actual peer frame is
+    # buffered before the local socket closes, so rearm fails deterministically.
+    :sys.replace_state(owner, fn state ->
+      socket = state.conn.port
+      {:ok, raw} = :gen_tcp.recv(socket, 0, 5000)
+      :ok = :gen_tcp.close(socket)
+      {:noreply, next} = Connection.handle_info({:tcp, socket, raw}, state)
+      next
+    end)
+  end
+
+  defp next_io(owner) do
+    receive do
+      {tag, ^owner, _, _, _} = message when tag in [:io_completed, :io_event] -> message
+      {:io_down, ^owner, _} = message -> message
+    after
+      1000 -> flunk("missing ordered connection observation")
+    end
+  end
+
   defp recv(peer) do
     {:ok, bytes} = peer_call(peer, :recv)
     {:ok, frame} = Wire.decode(bytes)

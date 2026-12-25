@@ -1,0 +1,224 @@
+# Special-case source isolation and assembled release witnesses. Normal tests
+# run in the owning checkouts; these are never part of the default suite.
+defmodule SubBuild.Qualification do
+  @moduledoc false
+  @root Path.expand("..", __DIR__)
+  @workspace """
+  [workspace]
+  resolver = "3"
+  members = ["core", "platform", "direct", "independent", "agent"]
+  default-members = ["core", "platform", "direct", "independent"]
+  """
+  @core "core/sub_core"
+  @native ~w(native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml native/core native/platform native/examples)
+
+  def sources do
+    for {project, member, paths} <- [
+          {@core, nil, ~w(native/tests/contracts/frames.json)},
+          {"apps/sub", "direct", ~w(native/direct native/tests)},
+          {"apps/sub_ind", "independent",
+           ~w(native/independent native/tests/contracts.rs native/tests/contracts native/tests/retention.rs)}
+        ] do
+      scratch(fn dir ->
+        paths =
+          [project, @core | paths] ++ if(member, do: ["scripts/sign.ps1" | @native], else: [])
+
+        copy_sources!(@root, dir, paths)
+
+        if member, do: project_lock!(Path.join(dir, "native"), member)
+
+        env = [
+          {"MIX_ENV", "prod"},
+          {"MIX_BUILD_PATH", nil},
+          {"MIX_DEPS_PATH",
+           System.get_env("MIX_DEPS_PATH") || Path.join([@root, project, "deps"])},
+          {"CARGO_TARGET_DIR",
+           System.get_env("CARGO_TARGET_DIR") || Path.join(@root, "native/target")},
+          {"CARGO_NET_OFFLINE", "true"},
+          {"HEX_OFFLINE", "1"}
+        ]
+
+        env = if member, do: env, else: [{"RUSTUP_TOOLCHAIN", "absent"} | env]
+        IO.write(cmd!("mix", ["compile", "--warnings-as-errors"], Path.join(dir, project), env))
+        IO.puts("Isolated #{project} source closure passed")
+      end)
+    end
+  end
+
+  def copy_sources!(root, destination, paths) do
+    # Git supplies the current source set; the working tree supplies bytes.
+    # Deleted paths and ignored build products do not enter the projection.
+    cmd!(
+      "git",
+      ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--" | paths],
+      root,
+      [{"GIT_OPTIONAL_LOCKS", "0"}]
+    )
+    |> String.split(<<0>>, trim: true)
+    |> Enum.uniq()
+    |> Enum.each(fn path ->
+      source = Path.join(root, path)
+
+      case File.lstat(source) do
+        {:ok, %File.Stat{type: :regular}} ->
+          target = Path.join(destination, path)
+          File.mkdir_p!(Path.dirname(target))
+          File.cp!(source, target)
+
+        {:error, reason} when reason in [:enoent, :enotdir] ->
+          :ok
+
+        _ ->
+          raise "source projection requires a regular file: #{path}"
+      end
+    end)
+  end
+
+  defp project_lock!(native, member) do
+    manifest = Path.join(native, "Cargo.toml")
+    true = String.replace(File.read!(manifest), "\r\n", "\n") == @workspace
+    lock = Path.join(native, "Cargo.lock")
+    pinned = pins(lock)
+
+    File.write!(
+      manifest,
+      "[workspace]\nresolver = \"3\"\nmembers = [\"core\", \"platform\", \"#{member}\"]\n"
+    )
+
+    # Cargo, not a second resolver, prunes the workspace. Preserve every
+    # selected package identity/checksum on both supported platforms.
+    target = if windows?(), do: "x86_64-pc-windows-msvc", else: "x86_64-unknown-linux-gnu"
+
+    cmd!(
+      "cargo",
+      ["metadata", "--offline", "--format-version", "1", "--filter-platform", target],
+      native
+    )
+
+    true = MapSet.subset?(pins(lock), pinned)
+    IO.write(cmd!("cargo", ["tree", "--locked", "--offline", "--depth", "1"], native))
+  end
+
+  defp pins(lock) do
+    [header | packages] =
+      File.read!(lock) |> String.replace("\r\n", "\n") |> String.split("\n[[package]]\n")
+
+    true = String.ends_with?(String.trim(header), "version = 4")
+    true = packages != []
+
+    MapSet.new(packages, fn package ->
+      fields =
+        Regex.scan(~r/^(name|version|source|checksum) = (.+)$/m, package, capture: :all_but_first)
+
+      identity = Map.new(fields, fn [key, value] -> {key, value} end)
+
+      true =
+        length(fields) == map_size(identity) and Map.has_key?(identity, "name") and
+          Map.has_key?(identity, "version")
+
+      identity
+    end)
+  end
+
+  def releases do
+    for {consumer, module, products} <- [
+          {"ind_only", "Independent", ["sub_ind"]},
+          {"combined", "Combined", ["sub", "sub_ind"]}
+        ] do
+      scratch(fn dir ->
+        release = Path.join(dir, "release")
+
+        env = [
+          {"MIX_ENV", "prod"},
+          {"MIX_BUILD_PATH", nil},
+          {"CARGO_NET_OFFLINE", "true"},
+          {"HEX_OFFLINE", "1"}
+        ]
+
+        IO.write(
+          cmd!(
+            "mix",
+            ["release", "--path", release],
+            Path.join([@root, "integration", consumer]),
+            env
+          )
+        )
+
+        apps = File.ls!(Path.join(release, "lib"))
+        [_] = Enum.filter(apps, &String.starts_with?(&1, "sub_core-"))
+
+        for product <- ["sub", "sub_ind"] do
+          count = if product in products, do: 1, else: 0
+          ^count = Enum.count(apps, &String.starts_with?(&1, product <> "-"))
+        end
+
+        # The existing release assembly hook verifies exact priv contents and
+        # digests. The bundled consumer verifies its own runtime closure.
+        launcher =
+          Path.join([
+            release,
+            "bin",
+            String.downcase(module) <> "_consumer" <> if(windows?(), do: ".bat", else: "")
+          ])
+
+        runtime_env =
+          System.get_env()
+          |> Enum.filter(fn {key, _} ->
+            String.starts_with?(
+              String.upcase(key),
+              ~w(SUB_ MIX_ HEX_ CARGO_ RUST ERL_ ELIXIR_ RELEASE_)
+            )
+          end)
+          |> Enum.map(fn {key, _} -> {key, nil} end)
+          |> Map.new()
+          |> Map.merge(%{"PATH" => runtime_path(), "RELEASE_DISTRIBUTION" => "none"})
+          |> Map.to_list()
+
+        IO.write(cmd!(launcher, ["eval", module <> "Consumer.verify()"], dir, runtime_env))
+        IO.puts("#{module} bundled ERTS and product closure passed")
+      end)
+    end
+  end
+
+  defp windows?, do: match?({:win32, _}, :os.type())
+
+  defp runtime_path,
+    do:
+      if(windows?(),
+        do: Path.join(System.fetch_env!("SystemRoot"), "System32"),
+        else: "/usr/bin:/bin"
+      )
+
+  defp scratch(fun) do
+    path =
+      Path.join(
+        System.tmp_dir!(),
+        "sub-qualify-" <> Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
+      )
+
+    File.mkdir!(path)
+
+    try do
+      fun.(path)
+    after
+      File.rm_rf!(path)
+    end
+  end
+
+  defp cmd!(command, args, cwd, env \\ []) do
+    exe = if Path.type(command) == :absolute, do: command, else: System.find_executable(command)
+    exe = exe || raise "missing executable #{command}"
+
+    if windows?() do
+      for value <- [exe, cwd | args], Regex.match?(~r/[%!&|<>^"\r\n]/, value) do
+        raise "unsupported Windows qualification path/argument"
+      end
+    end
+
+    case System.cmd(exe, args, cd: cwd, env: env, stderr_to_stdout: true) do
+      {output, 0} -> output
+      {output, status} -> raise "#{command} exited #{status}:\n#{output}"
+    end
+  end
+end
+

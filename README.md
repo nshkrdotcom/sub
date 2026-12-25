@@ -182,6 +182,9 @@ outstanding rows, oldest unresolved age and the safe next action. It does not
 clear a row or treat a missing actor as cleanup. Validated confirmed terminal
 proof must match the original session, incarnation and operation before shrink
 or forget. Lower limits do not erase previously acquired debt.
+Terminal replies require the ledger write to succeed. Ledger failure ends the
+actor without acknowledging an unrecorded transition; the persisted row still
+determines whether restart can retire it or must retain uncertain custody debt.
 
 ### Startup slots
 

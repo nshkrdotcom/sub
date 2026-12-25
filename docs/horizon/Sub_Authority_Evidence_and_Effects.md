@@ -167,7 +167,7 @@ Linearizability [5] makes a concurrent object behave as if each operation takes 
 
 The catalog commits logical facts; the reducer still defines when they authorize effects. Transactional storage removes survivor-file inventories and staging logic, not crash reasoning. A3 is a storage refinement contract; A4 is a custody witness contract. A committed seal does not prove acquisition.
 
-Anchors: native/core/src/admission.rs Phase; native/independent/src/bootstrap.rs; native/platform/src/workload.rs register, acquire_inner, try_settlement; docs/maintenance.md record turnover. Lawbook L2 and L8. SQLite/redb selection is intentionally outside the model.
+Anchors: native/independent/src/admission.rs Phase; native/independent/src/bootstrap.rs; native/platform/src/workload.rs register and acquire_inner; native/independent/src/startup.rs begin_settlement and queue_settlement; docs/maintenance.md record turnover. Lawbook L2 and L8. SQLite/redb selection is intentionally outside the model.
 
 ## An epoch is a revocable permission
 
@@ -247,7 +247,7 @@ The target VM-lifetime ledger retains exact local actor and worker obligations w
 
 If a catalog is corrupt or the authoritative ledger is genuinely lost, there may be no sound way to determine which obligations remain. A fail-closed admission fence is then a correct outcome, despite poor availability. Restoring the exact ledger makes more recoveries possible; forgiving unknown debt makes the model false. This is the difference between preservation of authority and preservation of a mere count.
 
-Anchors: native/core/src/admission.rs permits, Phase::charge; native/independent/src/bootstrap/management.rs; apps/sub/lib/sub/runtime/namespace.ex and core/admission.ex. Lawbook L8. Existing native limits: 256 records, 32 resident reservations, 2 GiB reserved bytes; docs/maintenance.md.
+Anchors: native/independent/src/admission.rs permits, Phase::charge; native/independent/src/bootstrap/management.rs; apps/sub/lib/sub/runtime/ledger.ex and apps/sub/lib/sub/core/admission.ex. Lawbook L8. Existing native limits: 256 records, 32 resident reservations, 2 GiB reserved bytes; docs/maintenance.md.
 
 ## The log is logical; retention is physical
 
@@ -302,7 +302,7 @@ Use a rely/guarantee-style decomposition [11]: a component may rely on another c
 
 Define a frame condition for each event: which semantic factors may change? If an ACK leaves acquisition and control untouched, its proof need not re-derive their internals. If two transitions are independent, show that executing them in either order yields equivalent projected facts; if they share a quota, a delivery right or a permit, retain both orders in the model. This is the intuition behind partial-order reduction, not permission to prune inconvenient schedules.
 
-Anchors: native/core/src/{owner,lifecycle,input,retention,admission}.rs; native/platform/src/workload.rs Owner::finalize, probe_cleanup and acquire_inner. Lawbook L1, L5, L8. The target keeps useful factorization and moves cross-factor authority into Owner.step.
+Anchors: native/core/src/{owner,lifecycle,input,retention}.rs and native/independent/src/admission.rs; native/platform/src/workload.rs Workload::finalize, probe_cleanup and acquire_inner. Lawbook L1, L5, L8. The target keeps useful factorization and moves cross-factor authority into Owner.step.
 
 ## Choose the smallest model that can fail
 
@@ -436,4 +436,4 @@ The references below are foundational works, not a claim that any of them has ve
 
 ### Repository navigation
 
-Start with docs/foundation.md and docs/maintenance.md. Then read native/core/src/{owner,lifecycle,input,retention,admission}.rs alongside native/platform/src/workload.rs and core/sub_core/lib/sub_core/{exchange,observation,delivery}.ex and apps/sub/lib/sub/core/admission.ex. Finish with their tests and native custody fixtures. These anchors identify the current product separation; proposed research changes are not implied implementation commitments.
+Start with docs/foundation.md and docs/maintenance.md. Then read native/core/src/{owner,lifecycle,input,retention}.rs and native/independent/src/admission.rs alongside native/platform/src/workload.rs and core/sub_core/lib/sub_core/{exchange,observation,delivery}.ex and apps/sub/lib/sub/core/admission.ex. Finish with their tests and native custody fixtures. These anchors identify the current product separation; proposed research changes are not implied implementation commitments.

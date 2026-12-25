@@ -17,6 +17,15 @@ defmodule Sub.LedgerRestartTest do
     assert :ok = SubTest.Peer.run(Sub.TestLedger, :unresolved, [])
   end
 
+  @tag :slow
+  @tag :tmp_dir
+  test "terminal replies never cross failed ledger persistence", %{tmp_dir: dir} do
+    for cut <- [:before_final, :after_final, :after_forget] do
+      assert :ok =
+               SubTest.Peer.run(Sub.TestLedger, :session_cut, [Sub.TestFixture.path(), dir, cut])
+    end
+  end
+
   @tag :measurement
   @tag timeout: 120_000
   test "maximum configured exact-row storage and lifecycle cost are measured" do

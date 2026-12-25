@@ -42,7 +42,7 @@ The following existing assets should be leveraged rather than replaced wholesale
 | Current asset | What it establishes or exercises |
 |---|---|
 | `native/core/src/{owner,lifecycle,input,retention}.rs`, `native/core/src/lib.rs` | Small, dependency-free native policy modules; a `no_std` boundary |
-| `core/sub_core/lib/sub_core/exchange.ex::step/3`, `core/{observation,delivery,admission}.ex` | Pure client coordination and validation; facts injected from shell |
+| `core/sub_core/lib/sub_core/exchange.ex::step/3`, `core/sub_core/lib/sub_core/{observation,delivery}.ex`, `apps/sub/lib/sub/core/admission.ex` | Pure client coordination and validation; facts injected from shell |
 | `apps/sub/test/core/purity_test.exs` | Existing Elixir core-purity check |
 | `native/tests/contracts/frames.json`, `native/tests/contracts.rs`, `core/sub_core/test/protocol_test.exs` | Shared wire-contract evidence |
 | `native/tests/retention.rs` | Native retention boundary, page/ACK tests, and flat-byte oracle |
@@ -310,7 +310,7 @@ Apply it to a few highly consequential functions:
 - Framing lengths and fixed-width conversion: reject lengths smaller than headers, oversize payloads, arithmetic overflow and invalid ranges.
 - Small bounded owner transition sequences with symbolic events to find invariant violations before the full Lean link is ready.
 
-A concrete starter harness against an existing public function, `sub_core::admission::permits` in `native/core/src/admission.rs`, is below. It can live in a separate verification/test target, keeping the core dependency-free. The intended post-redesign equivalent would use the same mathematical specification; this harness has not been compiled or executed here.
+A concrete starter harness against the crate-local `admission::permits` function in `native/independent/src/admission.rs` is below. It belongs inside the Independent crate under the verifier configuration; no public admission API or dependency in the native policy crate is required. The intended post-redesign equivalent would use the same mathematical specification; this harness has not been compiled or executed here.
 
 ```rust
 #[kani::proof]
@@ -321,7 +321,7 @@ fn admission_guard_matches_mathematical_budget() {
     let requested: u64 = kani::any();
     let budget: u64 = kani::any();
 
-    let actual = sub_core::admission::permits(
+    let actual = crate::admission::permits(
         resident, limit, charged, requested, budget,
     );
     // Widen independently: two u64 values always fit in u128.
@@ -596,7 +596,7 @@ Inject definitive failure and ambiguous outcome separately, including busy/locke
 
 ### 10.2 Privacy and physical storage
 
-Current `native/independent/src/bootstrap/{linux,windows}.rs and native/platform/src/windows_create.rs` has detailed file security invariants. Verify the selected engine opens and creates database and auxiliary objects with the required permissions/ACL, link/reparse-point policy and private directory placement. Bound physical file/journal/cache use and verify cleanup under contention; logical count/byte caps alone do not bound engine storage. Verify Windows signed-build packaging and binary dependency shape. Do not introduce a large custom storage adapter solely to retain the prior file layout. If engine integration is too complex, revisit the catalog choice before building permanent compatibility machinery.
+Current `native/independent/src/bootstrap/{linux,windows}.rs` and `native/platform/src/windows_create.rs` have detailed file security invariants. Verify the selected engine opens and creates database and auxiliary objects with the required permissions/ACL, link/reparse-point policy and private directory placement. Bound physical file/journal/cache use and verify cleanup under contention; logical count/byte caps alone do not bound engine storage. Verify Windows signed-build packaging and binary dependency shape. Do not introduce a large custom storage adapter solely to retain the prior file layout. If engine integration is too complex, revisit the catalog choice before building permanent compatibility machinery.
 
 Retain semantic witnesses from `native/independent/src/bootstrap/tests.rs` (`bootstrap_contested_byte_budget`, `foundation_turnover_two_rotations_with_live_reservation`, `operator_recovery_fences_claim_and_resumes_only_published_maintenance`); replace the old publication and survivor-inventory tests with these focused transaction and crash witnesses.
 
@@ -620,7 +620,7 @@ Inspect `native/platform/src/linux.rs` and `native/platform/src/windows.rs` for 
 
 ### 11.2 Cross-VM scenarios and resource witnesses
 
-Use the existing `apps/sub/test/conformance/independent_test.exs`, `direct_test.exs`, `transport_test.exs`, `integration/combined/test_fixtures/mutation_recovery.exs`, and native custody harness. Extend to a small matrix of meaningful faults: hard original VM loss, client actor death, transport worker death, bridge loss, owner loss, namespace coordinator loss, blocked output, pending input, in-flight native response and urgent stop. The uploaded transport test `a stop reaches a blocked peer before the first reply, then receipts arrive in order` is especially valuable. Preserve its guarantee when simplifying the protocol and scheduling; don't blindly add an out-of-band service.
+Use the existing `apps/sub_ind/test/conformance/independent_test.exs`, `apps/sub/test/conformance/{direct,transport}_test.exs`, `integration/combined/test_fixtures/mutation_recovery.exs`, and native custody harness. Extend to a small matrix of meaningful faults: hard original VM loss, client actor death, transport worker death, bridge loss, owner loss, namespace coordinator loss, blocked output, pending input, in-flight native response and urgent stop. The uploaded transport test `a stop reaches a blocked peer before the first reply, then receipts arrive in order` is especially valuable. Preserve its guarantee when simplifying the protocol and scheduling; don't blindly add an out-of-band service.
 
 Check the VM-lifetime exact ledger design by killing/restarting only the restartable coordinator/registry/session group. For Independent local credit, both actor and worker exit witnesses must be exact and order-insensitive. For Direct native debt, those same actor exits do not prove OS cleanup. Ledger restart reconstructs exact persistent rows and monitors. Tests cover reserve, engage, terminal and activation persist/reply cuts; unresolved Direct rows remain charged. This bounded model does not claim OS or runtime refinement proof.
 

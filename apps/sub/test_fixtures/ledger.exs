@@ -30,6 +30,117 @@ defmodule Sub.TestLedger do
     :ok
   end
 
+  def session_cut(fixture, directory, cut) do
+    ready = Path.join(directory, Atom.to_string(cut))
+    gate = ready <> ".go"
+
+    assert {:ok, handle} =
+             Sub.spawn(fixture, ["run-gate", ready, gate],
+               deadline_ms: 20_000,
+               cancel_plan: [kill: 0],
+               output: %{bytes: 4096, overflow: :block, retention_ms: 30_000}
+             )
+
+    SubTest.Marker.expect!(fixture, ready, "ready")
+    [{actor, _}] = Registry.lookup(Sub.Runtime.Registry, {handle.namespace, handle.id})
+    ended = Process.monitor(actor)
+    observer = self()
+    result_ref = make_ref()
+    ledger = Process.whereis(Ledger)
+    trace = :trace.session_create(:terminal_persistence, self(), [])
+
+    try do
+      if cut == :after_forget do
+        finish_fixture(gate)
+        assert {:ok, %Result{cleanup: {:confirmed, _}}} = Sub.wait(handle, timeout: 10_000)
+      end
+
+      if cut == :before_final do
+        1 = :trace.process(trace, actor, true, [:send])
+        :ok = :sys.suspend(ledger)
+      else
+        :persistent_term.put({Ledger, :cut}, fn rows ->
+          row = Enum.find_value(rows, fn {_, row} -> if row.actor == actor, do: row end)
+
+          if (cut == :after_final and match?(%{phase: :inactive}, row)) or
+               (cut == :after_forget and is_nil(row)) do
+            send(observer, {:terminal_persisted, self()})
+
+            receive do
+              :continue -> :ok
+            end
+          end
+        end)
+      end
+
+      caller =
+        spawn(fn ->
+          result =
+            if cut == :after_forget,
+              do: Sub.forget(handle),
+              else: Sub.wait(handle, timeout: 10_000)
+
+          send(observer, {result_ref, result})
+        end)
+
+      if cut != :after_forget do
+        SubTest.Signals.await(
+          actor,
+          fn ->
+            waiting = :sys.get_state(actor).client.waiting
+
+            if Enum.any?(waiting, fn {_, call} -> call.caller == caller end),
+              do: {:ok, :waiting},
+              else: false
+          end,
+          now() + 5000
+        )
+
+        finish_fixture(gate)
+      end
+
+      if cut == :before_final do
+        assert_receive {:trace, ^actor, :send,
+                        {:"$gen_call", _,
+                         {:shrink, ^actor, _,
+                          %Status{phase: :finalized, cleanup: {:confirmed, _}}}}, _},
+                       5000
+      else
+        assert_receive {:terminal_persisted, ^ledger}, 5000
+      end
+
+      :persistent_term.erase({Ledger, :cut})
+      restart(ledger)
+      assert_receive {:DOWN, ^ended, :process, ^actor, _}, 5000
+      assert_receive {^result_ref, {:error, %Error{code: :guardian_lost}}}, 5000
+
+      SubTest.Signals.await(
+        Process.whereis(Ledger),
+        fn ->
+          report = Sub.reconcile()
+
+          complete? =
+            if cut == :before_final,
+              do: report.outstanding == 1 and report.phases == %{uncertain: 1},
+              else: report.outstanding == 0
+
+          if complete?, do: {:ok, report}, else: false
+        end,
+        now() + 5000
+      )
+
+      :ok
+    after
+      :persistent_term.erase({Ledger, :cut})
+      :trace.session_destroy(trace)
+    end
+  end
+
+  defp finish_fixture(gate) do
+    File.write!(gate, "1")
+    File.write!(gate <> ".finish", "1")
+  end
+
   def cut_history(action, phase) do
     first = actor()
     preceding = Enum.take_while([:reserve, :engage, :final, :forget], &(&1 != action))

@@ -167,10 +167,10 @@ defmodule SubInd.Runtime.Connection do
         case Transport.event(s.conn, frame) do
           {:ok, value, conn} ->
             next = %{s | conn: conn}
+            send(s.owner, {:io_event, self(), s.generation, conn.epoch, value})
 
             case Transport.rearm(conn) do
               :ok ->
-                send(s.owner, {:io_event, self(), s.generation, conn.epoch, value})
                 before_reply(next)
                 {:noreply, next}
 
@@ -200,19 +200,19 @@ defmodule SubInd.Runtime.Connection do
         Process.cancel_timer(timer)
         next = %{s | pending: rest}
 
+        value =
+          case result do
+            {:ok, value, frames, _} -> {:ok, value, frames}
+            {:error, error, _} -> {:error, error}
+          end
+
+        # Preserve validated evidence at its current epoch. Failure to open
+        # the next receive window is a later fact, ordered after this receipt.
+        complete(next, token, value, :connected)
+
         case Transport.rearm(s.conn) do
-          :ok ->
-            value =
-              case result do
-                {:ok, value, frames, _} -> {:ok, value, frames}
-                {:error, error, _} -> {:error, error}
-              end
-
-            complete(next, token, value, :connected)
-            {:noreply, next}
-
-          _ ->
-            {:noreply, disconnect(s, :guardian_lost)}
+          :ok -> {:noreply, next}
+          _ -> {:noreply, disconnect(next, :guardian_lost)}
         end
     end
   end

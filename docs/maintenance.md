@@ -5,9 +5,12 @@
 This workspace supports source builds on x86-64 Linux GNU and Windows MSVC.
 Keep the relative paths of core/sub_core, scripts, native/core, native/platform,
 native/{Cargo.toml,Cargo.lock,rust-toolchain.toml} and your chosen app and native crate.
-Run `elixir scripts/qualify.exs sources` from a clean committed checkout after
+Run `elixir scripts/qualify.exs sources` from the current working tree after
 preparing the products' locked dependencies. Each source projection compiles
 without the other product's source tree.
+The projection copies modified tracked files and nonignored new source files,
+omits deleted files and ignored artifacts, and leaves Git's index untouched.
+No commit or staging step is required to qualify a correction.
 The projection prunes unused Cargo pins, reuses the downloaded dependencies and
 native target cache, and compiles into an isolated BEAM build directory even in
 offline mode. Run normal tests once in each checkout project; the isolated
@@ -108,6 +111,12 @@ reservations known never engaged may retire. Lowering configured capacity
 never discards existing obligations or silently enlarges the limit. Recover
 Independent native custody with its exact persisted anchor; an absent local
 actor or terminal row is never a substitute for physical cleanup evidence.
+
+A Direct actor requires a successful ledger write before replying to terminal
+wait, retained-byte shrink or forget. If the ledger fails during that call,
+the actor ends and callers observe loss. A final write that reached the
+VM-lifetime store remains terminal through restart; an interrupted write that
+did not reach the store retains conservative engaged debt after actor loss.
 
 An Independent client retires as soon as the local owner and last
 subscriber leave and all calls, parked readers and native operations settle.
@@ -239,6 +248,11 @@ adapter (`port`, `socket` or `tls`), wire operation, lifetime, error stage and o
 it contains no payload, credential, endpoint or raw native error details.
 Stale snapshots do not establish acceptance. Obsolete token-bearing state requests are explicitly
 rejected; there is no dual wire contract. Final results remain immutable.
+A validated Independent receipt or event is delivered at its original current
+epoch before opening the next receive window. If that rearm fails, transport
+loss follows as a separate ordered fact. Only still-pending requests fail;
+completed results and immutable final evidence remain known while connection
+freshness becomes stale.
 
 ## Native agent
 

@@ -128,3 +128,6 @@ from the caller remaining time, clamped to 5–60 seconds, before connecting.
 Each subsequent phase uses that same end. Stops have independent bounded
 ends while receipt correlation remains FIFO. An unresolved predecessor closes
 the binding even if a later stop may already have reached the guardian.
+An already validated receipt or event is delivered before a subsequent receive
+rearm failure. Transport loss then revokes freshness without erasing that
+completed result; only the remaining pending requests become unresolved.

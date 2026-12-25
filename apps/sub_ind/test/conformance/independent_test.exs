@@ -71,6 +71,32 @@ defmodule SubIndTest do
     s
   end
 
+  defp final_snapshot(epoch) do
+    final = %{
+      "id" => hex(@h.id),
+      "incarnation" => hex(@h.incarnation),
+      "root_exit" => ["code", 0],
+      "termination_reason" => "natural",
+      "started_at_wall_ms" => 1,
+      "finished_at_wall_ms" => 2,
+      "elapsed_ms" => 1,
+      "stream_summaries" => %{},
+      "output_complete" => true,
+      "containment_requested" => "root",
+      "containment_actual" => "root",
+      "cleanup" => ["confirmed", "root"],
+      "final_event_seq" => 1
+    }
+
+    Map.merge(snapshot(epoch, "running"), %{
+      "phase" => "finalized",
+      "event_seq" => 1,
+      "root_exit" => final["root_exit"],
+      "cleanup" => final["cleanup"],
+      "final" => final
+    })
+  end
+
   test "private policy requires explicit retention" do
     ctx = %{id: @h.id, owner: self(), cwd: "/tmp", env: %{}, windows: false, transport: :port}
 
@@ -218,31 +244,7 @@ defmodule SubIndTest do
   test "forget requires durable settlement before releasing the attachment" do
     s = connected(:recover, 6)
     gen = s.connection.generation
-
-    final = %{
-      "id" => hex(@h.id),
-      "incarnation" => hex(@h.incarnation),
-      "root_exit" => ["code", 0],
-      "termination_reason" => "natural",
-      "started_at_wall_ms" => 1,
-      "finished_at_wall_ms" => 2,
-      "elapsed_ms" => 1,
-      "stream_summaries" => %{},
-      "output_complete" => true,
-      "containment_requested" => "root",
-      "containment_actual" => "root",
-      "cleanup" => ["confirmed", "root"],
-      "final_event_seq" => 1
-    }
-
-    snapshot =
-      Map.merge(snapshot(6, "running"), %{
-        "phase" => "finalized",
-        "event_seq" => 1,
-        "root_exit" => final["root_exit"],
-        "cleanup" => final["cleanup"],
-        "final" => final
-      })
+    snapshot = final_snapshot(6)
 
     {s, [{:io, token, {:request, ^gen, :snapshot, %{}}, _}]} = cmd(s, :forget)
 
@@ -274,6 +276,38 @@ defmodule SubIndTest do
     assert {:close, gen} in effects
     assert {:finish, :call, :ok} in effects
     assert done.stopping?
+  end
+
+  test "validated final receipt and event remain known after ordered transport loss" do
+    for source <- [:receipt, :event] do
+      s = connected(:recover, 6)
+      gen = s.connection.generation
+      snapshot = final_snapshot(6)
+
+      {observed, effects} =
+        case source do
+          :receipt ->
+            {s, [{:io, token, {:request, ^gen, :snapshot, %{}}, _}]} = cmd(s, :status)
+            step(s, {:completed, token, {:ok, snapshot, []}, :connected})
+
+          :event ->
+            event = %{"event_seq" => 1, "tag" => "finalized", "snapshot" => snapshot}
+            step(s, {:event, gen, 6, event})
+        end
+
+      assert observed.snapshot.freshness == :authoritative
+      assert observed.snapshot.cleanup == {:confirmed, :root}
+
+      if source == :receipt do
+        assert {:finish, :call, {:ok, observed.snapshot}} in effects
+      end
+
+      {disconnected, _} = step(observed, {:down, gen})
+      assert disconnected.connection == nil
+      assert disconnected.snapshot.freshness == :stale
+      assert disconnected.snapshot.final == observed.snapshot.final
+      assert disconnected.snapshot.cleanup == {:confirmed, :root}
+    end
   end
 
   test "stale generation and epoch cannot update the replacement" do

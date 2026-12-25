@@ -416,7 +416,7 @@ defmodule Sub.Runtime.Session do
   end
 
   defp interpret({:shrink, bytes}, s) do
-    Ledger.shrink(self(), s.grant, %{s.client.snapshot | retained_bytes: bytes})
+    :ok = Ledger.shrink(self(), s.grant, %{s.client.snapshot | retained_bytes: bytes})
     s
   end
 
@@ -428,7 +428,7 @@ defmodule Sub.Runtime.Session do
 
     # The namespace monitor may not have observed this actor's exit yet.
     # Retire an already inactive direct slot before acknowledging forget.
-    Ledger.release_terminal(self(), s.grant)
+    :ok = Ledger.release_terminal(self(), s.grant)
 
     %{s | stop?: true}
   end
