@@ -16,3 +16,4 @@
 /dist/
 *.ez
 *.tar
+/.blitz/

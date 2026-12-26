@@ -257,7 +257,11 @@ launcher or namespace setup. For an external compilation cache, set
 cache with a single writer.
 
 
-Use the same commands in each project. See [deployment](docs/maintenance.md).
+Use the same commands for a focused rerun in each active project. The root
+`mix.exs` lists the active Blitz workspace and the qualification-only consumers.
+After `mix deps.get --check-locked` at the root, `mix ci` runs dependency,
+formatting and test checks for the selected projects. See
+[deployment](docs/maintenance.md).
 
 Use the locked native workspace for native/core, native/platform,
 native/direct and native/independent. The native policy crate uses `no_std`
@@ -282,7 +286,7 @@ These proposals describe future proof work. No formal verification is claimed.
 
 ## Qualification
 
-Run fast parallel checks with `cargo test --workspace --locked` in native and `mix test` in each Mix application. Run the real elapsed-time and catalog histories explicitly with `cargo test --locked -p sub-independent --lib -- --ignored --nocapture`. Include the external process witness with `cargo test --locked -p sub-native --features qualification --test custody` and run each product with `mix test --include slow` for restart, saturation and lease histories. Run the bounded-ledger measurements separately with `mix test --only measurement` in each product. Independent placement requires a host where the native placement probe succeeds. Run integration/combined for abrupt VM loss and cross-product recovery.
+Run `cargo test --workspace --locked` in native and root `mix test` for the active Blitz projects. Run the real elapsed-time and catalog histories explicitly with `cargo test --locked -p sub-independent --lib -- --ignored --nocapture`. Include the external process witness with `cargo test --locked -p sub-native --features qualification --test custody` and run each product with `mix test --include slow` for restart, saturation and lease histories. Run the bounded-ledger measurements separately with `mix test --only measurement` in each product. Independent placement requires a host where the native placement probe succeeds. For a focused rerun of abrupt VM loss and cross-product recovery, use integration/combined.
 
 Both products use SubCore.Exchange for native frame state transitions, SubCore.Session for call ownership, and SubCore.Channel for a bound subscription. Pair bind with unbind in the binding process. Installed helper verification runs at selection because development paths are mutable. A confirmed terminal is distinct from a lost caller or a disconnected attachment.
 

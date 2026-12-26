@@ -61,15 +61,10 @@ jobs:
         shell: bash
         env:
           MIX_ENV: test
+          SUB_TEST_PEER_BUILD: '1'
         run: |
-          for root in core/sub_core apps/sub apps/sub_ind integration/combined; do
-            (cd "$root" && mix deps.get --only test && mix format --check-formatted)
-            if [[ "$root" == apps/sub_ind ]]; then
-              (cd "$root" && SUB_TEST_PEER_BUILD=1 mix test --warnings-as-errors)
-            else
-              (cd "$root" && mix test --warnings-as-errors)
-            fi
-          done
+          mix deps.get --check-locked
+          mix ci
       - name: Assemble and exercise Independent and combined releases
         working-directory: .
         shell: bash
