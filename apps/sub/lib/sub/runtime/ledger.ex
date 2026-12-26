@@ -3,7 +3,7 @@ defmodule Sub.Runtime.Ledger do
   use GenServer
   alias Sub.Core
   alias SubCore.Contract.{Error, Result, Status}
-  @records {__MODULE__, :records}
+  @row_key {__MODULE__, :record}
 
   def start_link(_), do: GenServer.start_link(__MODULE__, [], name: __MODULE__)
   def reserve(actor, grant, identity, bytes), do: call({:reserve, actor, grant, identity, bytes})
@@ -26,13 +26,11 @@ defmodule Sub.Runtime.Ledger do
   def init(_) do
     case Core.capacity(Application.get_env(:sub, :direct_capacity)) do
       {:ok, capacity} ->
-        records = :persistent_term.get(@records, %{})
+        records =
+          for {{@row_key, grant}, row} <- :persistent_term.get(), into: %{}, do: {grant, row}
+
         state = %{records: records, monitors: %{}, capacity: capacity}
-
-        state =
-          Enum.reduce(records, state, &restore_monitor/2)
-
-        {:ok, persist(state)}
+        {:ok, Enum.reduce(records, state, &restore_monitor/2)}
 
       {:error, error} ->
         {:stop, %{error | detail: %{field: :direct_capacity}}}
@@ -78,8 +76,7 @@ defmodule Sub.Runtime.Ledger do
             unresolved_at: nil
           }
 
-          next =
-            %{s | records: Map.put(s.records, grant, row)} |> persist() |> monitor(grant, actor)
+          next = put(s, grant, row) |> monitor(grant, actor)
 
           {:reply, :ok, next}
         else
@@ -188,7 +185,18 @@ defmodule Sub.Runtime.Ledger do
       {:reply,
        {:error, Error.new(:invalid_spec, :spawn, :never, %{reason: :invalid_reservation})}, s}
 
-  defp put(s, grant, row), do: persist(%{s | records: Map.put(s.records, grant, row)})
+  # Each transition changes exactly one grant. Persist that row before replying,
+  # rather than allocating a new VM-global literal for the entire ledger.
+  defp put(s, grant, row) do
+    if s.records[grant] == row do
+      s
+    else
+      :persistent_term.put({@row_key, grant}, row)
+      records = Map.put(s.records, grant, row)
+      persisted(records)
+      %{s | records: records}
+    end
+  end
 
   if Application.compile_env(:sub, :ledger_cut_test_hook, false) do
     defp persisted(records) do
@@ -199,15 +207,6 @@ defmodule Sub.Runtime.Ledger do
     end
   else
     defp persisted(_), do: :ok
-  end
-
-  defp persist(s) do
-    if :persistent_term.get(@records, %{}) != s.records do
-      :persistent_term.put(@records, s.records)
-      persisted(s.records)
-    end
-
-    s
   end
 
   defp monitor(s, grant, actor),
@@ -229,7 +228,10 @@ defmodule Sub.Runtime.Ledger do
   defp retire(s, grant) do
     {removed, keep} = Enum.split_with(s.monitors, fn {_, {g, _}} -> g == grant end)
     Enum.each(removed, fn {ref, _} -> Process.demonitor(ref, [:flush]) end)
-    persist(%{s | records: Map.delete(s.records, grant), monitors: Map.new(keep)})
+    true = :persistent_term.erase({@row_key, grant})
+    records = Map.delete(s.records, grant)
+    persisted(records)
+    %{s | records: records, monitors: Map.new(keep)}
   end
 
   defp now, do: System.monotonic_time(:millisecond)

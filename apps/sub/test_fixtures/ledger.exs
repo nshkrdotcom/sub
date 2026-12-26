@@ -205,7 +205,9 @@ defmodule Sub.TestLedger do
     )
 
     before = Sub.reconcile()
+    rows = :sys.get_state(Ledger).records
     restart(Process.whereis(Ledger))
+    assert :sys.get_state(Ledger).records == rows
     after_restart = Sub.reconcile()
     assert after_restart.outstanding == before.outstanding
     assert after_restart.remaining == before.remaining
@@ -226,7 +228,9 @@ defmodule Sub.TestLedger do
     )
 
     Application.put_env(:sub, :direct_capacity, %{max_active: 1, max_records: 2, bytes: 2})
-    restart(Process.whereis(Ledger))
+    assert :ok = Application.stop(:sub)
+    assert {:ok, _} = Application.ensure_all_started(:sub)
+    assert :sys.get_state(Ledger).records == rows
     assert Sub.reconcile().remaining.active == 0
     third = actor()
     assert {:error, %Error{code: :quota_exceeded}} = ask(third, :reserve)
