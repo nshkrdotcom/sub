@@ -126,13 +126,14 @@ defmodule SubCore.Observation do
   end
 
   defp termination?(m, platform, scope) do
-    is_nil(m["root_exit"]) or (exit?(platform, m["root_exit"]) and is_nil(m["cleanup"])) or
-      cleanup?(m["cleanup"], scope)
+    (is_nil(m["root_exit"]) or exit?(platform, m["root_exit"])) and
+      (is_nil(m["cleanup"]) or cleanup?(m["cleanup"], scope))
   end
 
   defp reasons?(m) do
-    is_nil(m["stop_reason"]) or (m["stop_reason"] in @reasons and is_nil(m["startup_failure"])) or
-      m["startup_failure"] in ~w(spawn_failed unsupported_capability)
+    (is_nil(m["stop_reason"]) or m["stop_reason"] in @reasons) and
+      (is_nil(m["startup_failure"]) or
+         m["startup_failure"] in ~w(spawn_failed unsupported_capability))
   end
 
   defp scope?("windows", s), do: s == "strong"

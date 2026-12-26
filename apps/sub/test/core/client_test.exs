@@ -140,9 +140,22 @@ defmodule Sub.ClientTest do
     {s, [{:io, _, {:request, 1, :event_ack, %{event_seq: 2}}, _}]} = event(s, 2)
     assert s.snapshot == snap
 
-    for key <- ~w(root_exit stop_reason startup_failure cleanup) do
-      {bad, _} = reply(connected(), :status, Map.delete(snapshot(2, 1), key))
+    partial = snapshot(2, 1, %{"phase" => "finalizing"})
+
+    missing =
+      Enum.map(~w(root_exit stop_reason startup_failure cleanup), &Map.delete(partial, &1))
+
+    invalid = [
+      %{"cleanup" => ["confirmed", "group"]},
+      %{"root_exit" => ["code", 256], "cleanup" => ["confirmed", "root"]},
+      %{"startup_failure" => "invalid"},
+      %{"stop_reason" => "invalid", "startup_failure" => "spawn_failed"}
+    ]
+
+    for value <- missing ++ Enum.map(invalid, &Map.merge(partial, &1)) do
+      {bad, effects} = reply(connected(), :status, value)
       assert is_nil(bad.connection)
+      assert [{:close, 1}, {:finish, :call, {:error, %Error{code: :protocol_mismatch}}}] = effects
     end
   end
 
