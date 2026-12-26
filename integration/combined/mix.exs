@@ -7,7 +7,7 @@ defmodule CombinedConsumer.MixProject do
     [
       app: :combined_consumer,
       version: "0.1.0",
-      elixir: ">= 1.20.0",
+      elixir: ">= 1.18.0",
       deps: [
         {:sub, path: "../../apps/sub", env: Mix.env()},
         {:sub_ind, path: "../../apps/sub_ind", env: Mix.env()}

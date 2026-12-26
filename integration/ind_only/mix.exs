@@ -7,7 +7,7 @@ defmodule IndependentConsumer.MixProject do
     [
       app: :independent_consumer,
       version: "0.1.0",
-      elixir: ">= 1.20.0",
+      elixir: ">= 1.18.0",
       deps: [{:sub_ind, path: "../../apps/sub_ind"}],
       releases: [
         independent_consumer: [

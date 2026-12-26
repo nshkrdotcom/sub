@@ -5,7 +5,7 @@ defmodule SubInd.MixProject do
     [
       app: :sub_ind,
       version: "0.1.0",
-      elixir: ">= 1.20.0",
+      elixir: ">= 1.18.0",
       sub_source_root: Path.expand("../..", __DIR__),
       compilers: [:boundary] ++ Mix.compilers() ++ [:sub_ind_native],
       start_permanent: Mix.env() == :prod,
