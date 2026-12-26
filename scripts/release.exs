@@ -39,8 +39,8 @@ defmodule SubBuild.Release do
     source = app |> Keyword.fetch!(:path) |> to_string() |> Path.join("priv") |> Path.expand()
     %File.Stat{type: :directory} = File.lstat!(source)
 
-    artifacts = if product == :sub, do: Sub.Transport.Artifacts, else: SubInd.Transport.Artifacts
-    {:ok, %{path: helper, sha256: digest}} = artifacts.verified()
+    executable = if product == :sub, do: "subd", else: "subd_ind"
+    {:ok, %{path: helper, sha256: digest}} = SubCore.Artifact.installed(product, executable)
 
     helper = Path.expand(helper)
     true = same_path?(Path.dirname(Path.dirname(helper)), source)
