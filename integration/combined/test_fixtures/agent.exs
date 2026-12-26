@@ -58,7 +58,7 @@ defmodule RemoteWitness do
         kind: "request",
         method: method,
         call_id: hex(id()),
-        budget_ms: 10000,
+        budget_ms: 10_000,
         trace: %{
           trace_id: hex(id()),
           span_id: hex(:crypto.strong_rand_bytes(8)),
@@ -74,7 +74,7 @@ defmodule RemoteWitness do
   defp send_packet(s, bin), do: :ok = :ssl.send(s, <<byte_size(bin)::32, bin::binary>>)
 
   defp drop_body(s) do
-    {:ok, <<len::32>>} = :ssl.recv(s, 4, 10000)
+    {:ok, <<len::32>>} = :ssl.recv(s, 4, 10_000)
     true = len > 0
     :ssl.close(s, 0)
   end
@@ -85,29 +85,7 @@ defmodule RemoteWitness do
     tasks =
       for _ <- 1..2 do
         Task.async(fn ->
-          k = claim(c, epoch)
-          send(parent, {:ready, self()})
-
-          receive do
-            :go -> :ok
-          after
-            5000 -> raise "claim barrier"
-          end
-
-          case Agent.attach(
-                 a,
-                 k,
-                 System.monotonic_time(:millisecond) + 10000,
-                 System.monotonic_time(:millisecond) + 10000,
-                 self()
-               ) do
-            {:ok, _, conn} ->
-              I.Transport.close(conn)
-              [k.attach_id]
-
-            {:error, _} ->
-              []
-          end
+          race_claim(c, epoch, a, parent)
         end)
       end
 
@@ -120,7 +98,7 @@ defmodule RemoteWitness do
     end
 
     for t <- tasks, do: send(t.pid, :go)
-    receipts = List.flatten(Task.await_many(tasks, 15000))
+    receipts = List.flatten(Task.await_many(tasks, 15_000))
 
     {:ok, %{"attachment_epoch" => observed, "attach_id" => winner}} =
       I.inspect(c, a.handle.namespace, a.handle.id)
@@ -130,16 +108,42 @@ defmodule RemoteWitness do
     winner
   end
 
+  defp race_claim(c, epoch, a, parent) do
+    k = claim(c, epoch)
+    send(parent, {:ready, self()})
+
+    receive do
+      :go -> :ok
+    after
+      5000 -> raise "claim barrier"
+    end
+
+    case Agent.attach(
+           a,
+           k,
+           System.monotonic_time(:millisecond) + 10_000,
+           System.monotonic_time(:millisecond) + 10_000,
+           self()
+         ) do
+      {:ok, _, conn} ->
+        I.Transport.close(conn)
+        [k.attach_id]
+
+      {:error, _} ->
+        []
+    end
+  end
+
   # Invoke this witness from a MIX_ENV=test build, so the private boundary
   # clock is present. It never changes production clock/deadline semantics.
   defp deadline_cuts(c, a, raw) do
     key = {Agent, :clock, self()}
-    at = System.monotonic_time(:millisecond) + 10000
+    at = System.monotonic_time(:millisecond) + 10_000
 
     try do
       for boundary <- [:tls_options, :connect, :encode, :native_budget, :before_send] do
         :persistent_term.put(key, fn stage ->
-          if stage == boundary, do: at + 60000, else: System.monotonic_time(:millisecond)
+          if stage == boundary, do: at + 60_000, else: System.monotonic_time(:millisecond)
         end)
 
         {:error,
@@ -155,7 +159,7 @@ defmodule RemoteWitness do
       end
 
       :persistent_term.put(key, fn stage ->
-        if stage == :response, do: at + 60000, else: System.monotonic_time(:millisecond)
+        if stage == :response, do: at + 60_000, else: System.monotonic_time(:millisecond)
       end)
 
       {:error,
@@ -178,12 +182,12 @@ defmodule RemoteWitness do
     {:ok, a, raw} = I.plan(c, ns, {:profile, "worker"}, ["echo", marker], opts)
     {:ok, ^a} = I.prepare(c, a, raw)
     k = claim(c, 0)
-    at = System.monotonic_time(:millisecond) + 10000
+    at = System.monotonic_time(:millisecond) + 10_000
     key = {Agent, :clock, self()}
 
     :persistent_term.put(key, fn boundary ->
       if boundary == :attach_transfer,
-        do: at + 60000,
+        do: at + 60_000,
         else: System.monotonic_time(:millisecond)
     end)
 
@@ -253,11 +257,11 @@ defmodule RemoteWitness do
     opts = [
       session_id: sid,
       operation_id: id(),
-      claim_ms: 30000,
-      deadline_ms: 60000,
+      claim_ms: 30_000,
+      deadline_ms: 60_000,
       drain_timeout_ms: 2000,
       containment: scope,
-      output: %{bytes: 262_144, overflow: :block, retention_ms: 30000}
+      output: %{bytes: 262_144, overflow: :block, retention_ms: 30_000}
     ]
 
     args = ["echo", marker]
@@ -305,7 +309,7 @@ defmodule RemoteWitness do
       Keyword.merge(opts,
         detach_policy: :terminate_on_lease_expiry,
         lease_ms: 2500,
-        output: %{bytes: 4096, overflow: :block, retention_ms: 30000}
+        output: %{bytes: 4096, overflow: :block, retention_ms: 30_000}
       )
 
     transfer_cut(c, ns, lease_opts, marker <> ".transfer")
@@ -321,8 +325,8 @@ defmodule RemoteWitness do
       Agent.attach(
         a,
         claim(c, 0),
-        System.monotonic_time(:millisecond) + 10000,
-        System.monotonic_time(:millisecond) + 10000,
+        System.monotonic_time(:millisecond) + 10_000,
+        System.monotonic_time(:millisecond) + 10_000,
         self()
       )
 
@@ -330,7 +334,7 @@ defmodule RemoteWitness do
 
     payload =
       "{\"op_id\":\"" <>
-        hex(a.operation_id) <> "\",\"spec_digest\":\"" <> a.digest <> "\",\"spec\":" <> raw <> "}"
+        hex(a.operation_id) <> ~s(","spec_digest":") <> a.digest <> "\",\"spec\":" <> raw <> "}"
 
     {:ok, frame} = SubCore.Wire.encode(:start, 4, 1, {:encoded, payload}, :binary.copy(<<1>>, 48))
     send_packet(conn.port, frame)
@@ -360,7 +364,7 @@ defmodule RemoteWitness do
     {:error, _} = I.start(h, raw)
     {:ok, ref} = I.bind(h)
     op = id()
-    data = :binary.copy(<<255, 0, 172, 1>>, 16384)
+    data = :binary.copy(<<255, 0, 172, 1>>, 16_384)
     {:ok, write} = I.submit(ref, {:write, data, [op_id: op, expected_offset: 0]}, timeout: 5000)
     {:ok, _} = I.await(write, 5000)
     {:ok, _} = I.await_write(h, op, 5000)
@@ -371,10 +375,10 @@ defmodule RemoteWitness do
     true = next != instance
     {:ok, %{"attachment_epoch" => "4", "attach_id" => ^prior}} = I.inspect(c, ns, sid)
     {:ok, ^h} = I.reconnect(c, a, expected_epoch: 4, attach_id: id())
-    {:ok, %{pid: ^pid, accepted_input: 65536}} = I.reconcile_start(h)
+    {:ok, %{pid: ^pid, accepted_input: 65_536}} = I.reconcile_start(h)
     {:ok, _} = I.write_status(h, op)
     {:ok, _} = I.close_stdin(h)
-    {:ok, %{root_exit: {type, 42}, cleanup: {:confirmed, ^scope}}} = I.wait(h, timeout: 10000)
+    {:ok, %{root_exit: {type, 42}, cleanup: {:confirmed, ^scope}}} = I.wait(h, timeout: 10_000)
     true = type in [:windows_code, :code]
 
     for {ch, bin} <- [stdout: data, stderr: <<0, 255, 13, 10, "err">>] do
@@ -400,7 +404,7 @@ defmodule RemoteWitness do
     {:error, _} = I.renew(f, 3)
     :ok = I.disconnect(f)
     {:ok, ^f} = I.reconnect(c, b, expected_epoch: 1, attach_id: id())
-    {:ok, %{cleanup: {:confirmed, ^scope}}} = I.wait(f, timeout: 12000)
+    {:ok, %{cleanup: {:confirmed, ^scope}}} = I.wait(f, timeout: 12_000)
     {:ok, %{lease: :expired}} = I.status(f)
     {:error, _} = I.renew(f, 1)
     {:error, _} = I.write(f, "x", op_id: id(), expected_offset: 0)

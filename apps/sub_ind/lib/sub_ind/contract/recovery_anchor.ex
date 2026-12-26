@@ -33,18 +33,22 @@ defmodule SubInd.Contract.RecoveryAnchor do
           lease_ms: ttl
         } = a
       ) do
-    a.operation_id != <<0::128>> and a.handle.namespace != <<0::128>> and
-      a.handle.id != <<0::128>> and (profile != "local-explicit" or hash == digest) and
-      Enum.all?(
-        [host, profile],
-        &(is_binary(&1) and byte_size(&1) in 1..256 and String.valid?(&1) and
-            not String.contains?(&1, <<0>>))
-      ) and fixed_digest?(hash) and (is_nil(ttl) or ttl in 300..300_000) and fixed_digest?(digest) and
-      fixed_digest?(artifact) and
-      is_integer(bytes) and bytes in 0..67_108_864 and is_integer(claim) and claim in 100..30_000
+    <<0::128>> not in [a.operation_id, a.handle.namespace, a.handle.id] and
+      (profile != "local-explicit" or hash == digest) and
+      Enum.all?([host, profile], &valid_name?/1) and
+      Enum.all?([hash, digest, artifact], &fixed_digest?/1) and
+      limits?(ttl, bytes, claim)
   end
 
   def valid?(_), do: false
+
+  defp valid_name?(name),
+    do:
+      is_binary(name) and byte_size(name) in 1..256 and String.valid?(name) and
+        not String.contains?(name, <<0>>)
+
+  defp limits?(ttl, bytes, claim),
+    do: (is_nil(ttl) or ttl in 300..300_000) and bytes in 0..67_108_864 and claim in 100..30_000
 
   def wire(a) do
     %{

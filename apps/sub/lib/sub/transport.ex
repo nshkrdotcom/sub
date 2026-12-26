@@ -5,8 +5,8 @@ defmodule Sub.Transport do
     deps: [SubCore.Artifact, SubCore, Sub.Contract, SubCore.NativeCommand],
     exports: []
 
-  alias SubCore.Contract.Error
   alias Sub.Transport.Artifacts
+  alias SubCore.Contract.Error
   alias SubCore.Wire
   defdelegate artifact(), to: Artifacts, as: :executable
   defdelegate probe(), to: Artifacts

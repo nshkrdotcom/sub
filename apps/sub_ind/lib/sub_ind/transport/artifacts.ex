@@ -41,20 +41,29 @@ defmodule SubInd.Transport.Artifacts do
            sha256: hash,
            mode: mode
          } = entry
-       ) do
-    mode in [:current, :retained] and is_binary(hash) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash) and
-      is_binary(version) and Regex.match?(~r/\A[0-9A-Za-z.+-]{1,64}\z/, version) and
+       )
+       when mode in [:current, :retained] and is_binary(hash) and is_binary(version) do
+    Regex.match?(~r/\A[0-9a-f]{64}\z/, hash) and
+      Regex.match?(~r/\A[0-9A-Za-z.+-]{1,64}\z/, version) and
       absolute?(path) and absolute?(priv) and
       Path.basename(path) == Base.encode16(id, case: :lower) and
-      (mode == :retained or
-         (priv == Path.expand(to_string(:code.priv_dir(:sub_ind))) and
-            version == to_string(Application.spec(:sub_ind, :vsn)))) and
-      (not Map.has_key?(entry, :audit_dir) or
-         (absolute?(entry.audit_dir) and
-            not String.starts_with?(path_key(entry.audit_dir) <> "/", path_key(path) <> "/")))
+      package?(mode, priv, version) and
+      audit_path?(entry, path)
   end
 
   defp valid_entry?(_), do: false
+
+  defp package?(mode, priv, version) do
+    mode == :retained or
+      (priv == Path.expand(to_string(:code.priv_dir(:sub_ind))) and
+         version == to_string(Application.spec(:sub_ind, :vsn)))
+  end
+
+  defp audit_path?(entry, path) do
+    not Map.has_key?(entry, :audit_dir) or
+      (absolute?(entry.audit_dir) and
+         not String.starts_with?(path_key(entry.audit_dir) <> "/", path_key(path) <> "/"))
+  end
 
   defp absolute?(s),
     do:

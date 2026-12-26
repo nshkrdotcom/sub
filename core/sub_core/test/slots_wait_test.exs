@@ -1,7 +1,7 @@
 defmodule SubCore.SlotsWaitTest do
   use ExUnit.Case, async: true
-  alias SubCore.Slots
   alias SubCore.Contract.Error
+  alias SubCore.Slots
 
   test "local expiry retains the same ticket and preserves a known rejection" do
     operation = <<6::128>>

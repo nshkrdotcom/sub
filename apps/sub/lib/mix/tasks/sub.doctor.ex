@@ -1,4 +1,5 @@
 defmodule Mix.Tasks.Sub.Doctor do
+  @moduledoc "Checks native build prerequisites for Sub."
   use Mix.Task
   use Boundary, classify_to: Sub.Mix
   @shortdoc "Report direct native capabilities"

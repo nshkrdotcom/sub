@@ -1,7 +1,6 @@
 defmodule SubCore.Contract.Status do
   @moduledoc "An observed native snapshot. A stale observation is never evidence of liveness."
-  alias SubCore.Contract.{Result}
-  alias SubCore.Contract.{Capabilities}
+  alias SubCore.Contract.{Capabilities, Cursor, Result}
 
   defstruct [
     :id,
@@ -43,7 +42,7 @@ defmodule SubCore.Contract.Status do
       root_exit: Result.decode_exit(m["root_exit"]),
       final: Result.from_wire(m["final"]),
       event_seq: m["event_seq"],
-      attachment_epoch: SubCore.Contract.Cursor.parse(m["attachment_epoch"]),
+      attachment_epoch: Cursor.parse(m["attachment_epoch"]),
       attached?: m["attached"],
       lease:
         Enum.find(
@@ -52,8 +51,8 @@ defmodule SubCore.Contract.Status do
           &(Atom.to_string(&1) == m["lease"])
         ),
       freshness: if(m["freshness"] == "authoritative", do: :authoritative, else: :stale),
-      accepted_input: SubCore.Contract.Cursor.parse(m["accepted_input"]),
-      written_input: SubCore.Contract.Cursor.parse(m["written_input"]),
+      accepted_input: Cursor.parse(m["accepted_input"]),
+      written_input: Cursor.parse(m["written_input"]),
       stdin_closed?: m["stdin_closed"],
       stdin_close_requested?: m["stdin_close_requested"],
       control_request:

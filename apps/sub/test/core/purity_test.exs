@@ -126,6 +126,15 @@ defmodule Sub.PurityTest do
     )
   end
 
+  defp effect_call?(:erlang, fun), do: fun in @effect_bifs
+  defp effect_call?(:crypto, fun), do: fun != :hash
+
+  defp effect_call?(mod, fun) when mod in [DateTime, NaiveDateTime, Date, Time],
+    do: fun in [:utc_now, :local_now, :utc_today]
+
+  defp effect_call?(Path, fun), do: fun in [:expand, :absname]
+  defp effect_call?(_, _), do: false
+
   defp forbidden_imports(mod, modules) do
     {:ok, {^mod, [imports: imports]}} = :beam_lib.chunks(:code.which(mod), [:imports])
 
@@ -134,11 +143,7 @@ defmodule Sub.PurityTest do
 
       (target in modules and not pure_module?(target)) or
         target in @effect_erlang or effect_module?(name) or
-        (target == :erlang and fun in @effect_bifs) or
-        (target == :crypto and fun != :hash) or
-        (target in [DateTime, NaiveDateTime, Date, Time] and
-           fun in [:utc_now, :local_now, :utc_today]) or
-        (target == Path and fun in [:expand, :absname])
+        effect_call?(target, fun)
     end)
   end
 

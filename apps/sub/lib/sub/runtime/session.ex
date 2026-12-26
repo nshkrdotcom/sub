@@ -1,12 +1,10 @@
 defmodule Sub.Runtime.Session do
   @moduledoc false
   use GenServer, restart: :temporary
+  alias Sub.{Core, Transport}
+  alias Sub.Runtime.{Ledger, Namespace}
   alias SubCore.Contract.Error
-  alias Sub.Core
-  alias Sub.Runtime.{Namespace, Ledger}
-  alias Sub.Transport
-  alias SubCore.Wire
-  alias SubCore.Slots
+  alias SubCore.{Slots, Wire}
   defdelegate submit(pid, table, op, timeout), to: SubCore.Slots
   @registry Sub.Runtime.Registry
 
@@ -289,10 +287,7 @@ defmodule Sub.Runtime.Session do
 
   defp dispatch(s, token, kind, payload, deadline) do
     call =
-      case s.client.stop_flight do
-        {call, %{token: ^token}} -> call
-        _ -> s.client.active
-      end
+      pending_call(s, token)
 
     trace =
       case s.calls[call.id] do
@@ -304,27 +299,13 @@ defmodule Sub.Runtime.Session do
     now = System.monotonic_time(:millisecond)
 
     progress =
-      if kind in [:hello, :start] and s.startup_progress do
-        with {:ok, _} <- SubCore.Deadline.remaining(s.startup_progress, now),
-             do: {:ok, s.startup_progress}
-      else
-        SubCore.Deadline.watchdog(deadline, now)
-      end
+      watchdog(s, kind, deadline, now)
 
     admission =
       if kind == :start, do: Ledger.engage(self(), s.grant, s.client.start_operation), else: :ok
 
     result =
-      cond do
-        progress == :expired or (kind == :start and not Process.alive?(s.endpoint)) ->
-          {:error, Error.new(:timeout, :spawn, :safe, %{effect: :not_applied})}
-
-        admission != :ok ->
-          admission
-
-        true ->
-          Transport.enqueue(s.conn, kind, payload, deadline, trace)
-      end
+      enqueue(s, {kind, payload, deadline, trace}, progress, admission)
 
     case result do
       {:ok, sent} ->
@@ -345,19 +326,52 @@ defmodule Sub.Runtime.Session do
         }
 
       {:error, e} ->
-        s =
-          if e.detail[:effect] == :not_applied,
-            do: s,
-            else: %{s | client: SubCore.Calls.submitted(s.client, token)}
+        failed(s, token, kind, e)
+    end
+  end
 
-        if kind in [:hello, :cancel, :kill, :event_ack] or e.code != :busy do
-          next = fail_pending(s, close(s), Error.new(:guardian_lost, :transport, :reconcile))
-          send(self(), {:failed, token, e, :disconnected})
-          next
-        else
-          send(self(), {:failed, token, e, :connected})
-          s
-        end
+  defp failed(s, token, kind, e) do
+    s =
+      if e.detail[:effect] == :not_applied,
+        do: s,
+        else: %{s | client: SubCore.Calls.submitted(s.client, token)}
+
+    if kind in [:hello, :cancel, :kill, :event_ack] or e.code != :busy do
+      next = fail_pending(s, close(s), Error.new(:guardian_lost, :transport, :reconcile))
+      send(self(), {:failed, token, e, :disconnected})
+      next
+    else
+      send(self(), {:failed, token, e, :connected})
+      s
+    end
+  end
+
+  defp enqueue(s, {kind, payload, deadline, trace}, progress, admission) do
+    cond do
+      progress == :expired or (kind == :start and not Process.alive?(s.endpoint)) ->
+        {:error, Error.new(:timeout, :spawn, :safe, %{effect: :not_applied})}
+
+      admission != :ok ->
+        admission
+
+      true ->
+        Transport.enqueue(s.conn, kind, payload, deadline, trace)
+    end
+  end
+
+  defp watchdog(s, kind, deadline, now) do
+    if kind in [:hello, :start] and s.startup_progress do
+      with {:ok, _} <- SubCore.Deadline.remaining(s.startup_progress, now),
+           do: {:ok, s.startup_progress}
+    else
+      SubCore.Deadline.watchdog(deadline, now)
+    end
+  end
+
+  defp pending_call(s, token) do
+    case s.client.stop_flight do
+      {call, %{token: ^token}} -> call
+      _ -> s.client.active
     end
   end
 

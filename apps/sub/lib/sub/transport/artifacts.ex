@@ -1,7 +1,7 @@
 defmodule Sub.Transport.Artifacts do
   @moduledoc false
-  alias SubCore.Contract.Error
   alias SubCore.Artifact
+  alias SubCore.Contract.Error
   defdelegate target(), to: Artifact
 
   def executable do
@@ -28,12 +28,15 @@ defmodule Sub.Transport.Artifacts do
     if left > 0, do: {:ok, left}, else: {:error, Error.new(:timeout, :transport, :reconcile)}
   end
 
+  defp executable(nil), do: executable()
+  defp executable(path), do: {:ok, path}
+
   defp identity(controller, deadline, selected) do
     key = {__MODULE__, :vm_identity, System.pid()}
 
     case :persistent_term.get(key, nil) do
       nil ->
-        with {:ok, path} <- if(selected, do: {:ok, selected}, else: executable()),
+        with {:ok, path} <- executable(selected),
              {:ok, _} <- budget(controller, deadline),
              {:ok, id} <- probe_identity(path, deadline, controller),
              {:ok, _} <- budget(controller, deadline) do
@@ -58,9 +61,6 @@ defmodule Sub.Transport.Artifacts do
          true <- valid_identity?(id) do
       {:ok, id}
     else
-      {:error, %Error{} = error} ->
-        {:error, error}
-
       {:error, %{reason: reason} = detail} when is_atom(reason) ->
         {:error,
          Error.new(:unsupported_capability, :bootstrap, :never, %{

@@ -1,5 +1,6 @@
 defmodule CombinedConsumer.RuntimeTest do
   use ExUnit.Case, async: true
+  alias Sub.Runtime.Ledger
 
   test "a superseded timer cannot consume its successor in either session" do
     input = :deadline
@@ -34,7 +35,7 @@ defmodule CombinedConsumer.RuntimeTest do
               outstanding: 1,
               fenced?: false
             }, ^state} =
-             Sub.Runtime.Ledger.handle_call(:admission, nil, state)
+             Ledger.handle_call(:admission, nil, state)
 
     assert age >= 0
     assert remaining.active == capacity.max_active - 1

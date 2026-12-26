@@ -46,10 +46,7 @@ defmodule Sub.Runtime.Run do
       owner = self()
 
       readers =
-        for ch <- [:stdout, :stderr], into: %{} do
-          pid = worker(fn -> read(owner, h, ch, 0, deadline) end)
-          {pid, ch}
-        end
+        readers(owner, h, deadline)
 
       writer = worker(fn -> write(h, input, 0, deadline) end)
 
@@ -66,6 +63,13 @@ defmodule Sub.Runtime.Run do
     else
       false -> {:error, Error.new(:timeout, :run)}
       error -> error
+    end
+  end
+
+  defp readers(owner, h, deadline) do
+    for ch <- [:stdout, :stderr], into: %{} do
+      pid = worker(fn -> read(owner, h, ch, 0, deadline) end)
+      {pid, ch}
     end
   end
 

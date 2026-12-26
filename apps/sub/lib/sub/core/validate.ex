@@ -1,7 +1,7 @@
 defmodule Sub.Core.Validate do
   @moduledoc false
-  alias SubCore.Contract.{Error}
-  alias Sub.Contract.{SpawnSpec}
+  alias Sub.Contract.SpawnSpec
+  alias SubCore.Contract.Error
 
   alias SubCore.Parameters
   import SubCore.Parameters, only: [compact: 1, request_options: 2]

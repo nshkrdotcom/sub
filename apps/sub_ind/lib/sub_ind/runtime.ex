@@ -13,10 +13,10 @@ defmodule SubInd.Runtime do
     ],
     exports: []
 
-  alias SubCore.Contract.{Error}
+  alias SubCore.Contract.Error
   alias SubInd.Contract.{Handle, RecoveryAnchor}
-  alias SubInd.Runtime.{Independent, Namespace, Session}
   alias SubInd.{Core, Transport}
+  alias SubInd.Runtime.{Independent, Namespace, Session}
   @registry SubInd.Runtime.Registry
   @supervisor SubInd.Runtime.SessionSupervisor
   @timeout 5000
@@ -149,31 +149,13 @@ defmodule SubInd.Runtime do
         do: SubCore.Parameters.keys(),
         else: ~w(session_id deadline_ms drain_timeout_ms stdout stderr output containment)a
 
-    valid_launch =
-      case launch do
-        {:profile, name} when not local ->
-          Map.has_key?(c.route.profiles, name) and is_list(args) and length(args) <= 256 and
-            Enum.all?(
-              args,
-              &(is_binary(&1) and byte_size(&1) <= 65536 and String.valid?(&1) and
-                  not String.contains?(&1, <<0>>))
-            )
-
-        path when local ->
-          is_binary(path)
-
-        _ ->
-          false
-      end
-
     policy = Keyword.get(opts, :detach_policy, :retain)
 
     valid =
-      valid_launch and is_list(args) and
+      valid_launch?(c, local, launch, args) and
         Enum.all?([ns, opts[:session_id], opts[:operation_id]], &id?/1) and
         Keyword.get(opts, :claim_ms, 10_000) in 100..30_000 and
-        ((policy == :retain and is_nil(opts[:lease_ms])) or
-           (policy == :terminate_on_lease_expiry and opts[:lease_ms] in 300..300_000)) and
+        detach_policy?(policy, opts) and
         (local or remote_options?(opts)) and
         Keyword.keys(opts) --
           (@common ++ keys ++ [:operation_id, :claim_ms, :detach_policy, :lease_ms]) == []
@@ -185,31 +167,49 @@ defmodule SubInd.Runtime do
     extra = Keyword.keys(opts) -- @common
 
     valid =
-      case cmd do
-        {k, ns} when k in [:capabilities, :list, :admission] ->
-          id?(ns) and extra == []
-
-        {:inspect, ns, id} ->
-          id?(ns) and id?(id) and extra == []
-
-        {:resume_maintenance, ns, <<_::128>>} ->
-          id?(ns) and extra == []
-
-        {:retire_namespace, ns, <<_::128>>} ->
-          id?(ns) and id?(opts[:operation_id]) and extra == [:operation_id]
-
-        {:reclaim, ns, id, <<_::128>>} ->
-          reason = opts[:reason]
-
-          id?(ns) and id?(id) and id?(opts[:operation_id]) and is_binary(reason) and
-            byte_size(reason) in 1..256 and String.valid?(reason) and
-            not String.contains?(reason, <<0>>) and extra -- [:reason, :operation_id] == []
-
-        _ ->
-          false
-      end
+      management_command?(cmd, opts, extra)
 
     if valid, do: :ok, else: invalid()
+  end
+
+  defp valid_launch?(_, true, path, args), do: is_binary(path) and is_list(args)
+
+  defp valid_launch?(c, false, {:profile, name}, args) do
+    Map.has_key?(c.route.profiles, name) and is_list(args) and length(args) <= 256 and
+      Enum.all?(
+        args,
+        &(is_binary(&1) and byte_size(&1) <= 65_536 and String.valid?(&1) and
+            not String.contains?(&1, <<0>>))
+      )
+  end
+
+  defp valid_launch?(_, _, _, _), do: false
+
+  defp detach_policy?(policy, opts) do
+    (policy == :retain and is_nil(opts[:lease_ms])) or
+      (policy == :terminate_on_lease_expiry and opts[:lease_ms] in 300..300_000)
+  end
+
+  defp management_command?({k, ns}, _, []) when k in [:capabilities, :list, :admission],
+    do: id?(ns)
+
+  defp management_command?({:inspect, ns, id}, _, []), do: id?(ns) and id?(id)
+  defp management_command?({:resume_maintenance, ns, <<_::128>>}, _, []), do: id?(ns)
+
+  defp management_command?({:retire_namespace, ns, <<_::128>>}, opts, [:operation_id]),
+    do: id?(ns) and id?(opts[:operation_id])
+
+  defp management_command?({:reclaim, ns, id, <<_::128>>}, opts, extra),
+    do: reclaim?(ns, id, opts, extra)
+
+  defp management_command?(_, _, _), do: false
+
+  defp reclaim?(ns, id, opts, extra) do
+    reason = opts[:reason]
+
+    id?(ns) and id?(id) and id?(opts[:operation_id]) and is_binary(reason) and
+      byte_size(reason) in 1..256 and String.valid?(reason) and
+      not String.contains?(reason, <<0>>) and extra -- [:reason, :operation_id] == []
   end
 
   defp id?(v), do: match?(<<_::128>>, v) and v != <<0::128>>
@@ -222,7 +222,11 @@ defmodule SubInd.Runtime do
       opts[:containment] in [:strong, :root, :group] and
       Keyword.get(opts, :stdout, :capture) in [:capture, :discard] and
       Keyword.get(opts, :stderr, :capture) in [:capture, :discard] and
-      is_map(out) and map_size(out) == 3 and out[:bytes] in 0..67_108_864 and
+      remote_output?(out)
+  end
+
+  defp remote_output?(out) do
+    is_map(out) and map_size(out) == 3 and out[:bytes] in 0..67_108_864 and
       out[:overflow] in [:drop_oldest, :block] and out[:retention_ms] in 1..60_000
   end
 
@@ -337,17 +341,14 @@ defmodule SubInd.Runtime do
       [{_, {^h, _, anchor}}] ->
         case call(h, op, timeout) do
           {:error, %Error{code: code} = e}
-          when code in [:timeout, :guardian_lost, :not_found, :transport_down] ->
-            if e.operation_id do
-              {:error, e}
-            else
-              {:error,
-               %{
-                 Error.new(:outcome_unknown, :start, :reconcile)
-                 | session_id: h.id,
-                   operation_id: anchor.operation_id
-               }}
-            end
+          when code in [:timeout, :guardian_lost, :not_found, :transport_down] and
+                 e.operation_id in [nil, false] ->
+            {:error,
+             %{
+               Error.new(:outcome_unknown, :start, :reconcile)
+               | session_id: h.id,
+                 operation_id: anchor.operation_id
+             }}
 
           result ->
             result
@@ -412,7 +413,6 @@ defmodule SubInd.Runtime do
   defp start_session(ticket) do
     case DynamicSupervisor.start_child(@supervisor, {Session, ticket}) do
       {:ok, p} when is_pid(p) -> {:ok, p}
-      {:ok, :undefined} -> {:error, Error.new(:timeout, :spawn, :safe)}
       :ignore -> {:error, Error.new(:timeout, :spawn, :safe)}
       {:error, %Error{} = e} -> {:error, e}
       {:error, _} -> {:error, Error.new(:busy, :spawn, :safe)}

@@ -1,4 +1,5 @@
 defmodule SubCore.Slots do
+  @moduledoc false
   use Boundary, top_level?: true, type: :strict, deps: [SubCore], exports: []
   alias SubCore.Contract.Error
   @ordinary_slots 1..60

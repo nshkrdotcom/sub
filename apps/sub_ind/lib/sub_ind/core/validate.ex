@@ -1,7 +1,7 @@
 defmodule SubInd.Core.Validate do
   @moduledoc false
-  alias SubCore.Contract.{Error}
-  alias SubInd.Contract.{SpawnSpec}
+  alias SubCore.Contract.Error
+  alias SubInd.Contract.SpawnSpec
 
   alias SubCore.Parameters
   import SubCore.Parameters, only: [compact: 1]
@@ -34,20 +34,21 @@ defmodule SubInd.Core.Validate do
   end
 
   defp independent_policy?(opts, deadline, output, io, required) do
-    layout =
-      case {io.stdout, io.stderr, output.overflow} do
-        {:discard, :discard, :block} -> true
-        {:discard, :capture, :drop_oldest} -> true
-        {_, _, :block} -> is_integer(deadline)
-        _ -> false
-      end
-
-    layout and Keyword.has_key?(opts, :deadline_ms) and
+    layout?(io, output, deadline) and Keyword.has_key?(opts, :deadline_ms) and
       (is_nil(deadline) or deadline <= 86_400_000) and required == [] and
       match?(<<_::128>>, Keyword.get(opts, :session_id)) and
       Keyword.has_key?(opts, :drain_timeout_ms) and
       match?(%{bytes: _, overflow: _, retention_ms: _}, Keyword.get(opts, :output)) and
       output.retention_ms <= 60_000
+  end
+
+  defp layout?(io, output, deadline) do
+    case {io.stdout, io.stderr, output.overflow} do
+      {:discard, :discard, :block} -> true
+      {:discard, :capture, :drop_oldest} -> true
+      {_, _, :block} -> is_integer(deadline)
+      _ -> false
+    end
   end
 
   @max_start_bytes 245_504

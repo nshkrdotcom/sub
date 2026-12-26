@@ -153,8 +153,8 @@ end
 
 defmodule SubInd.PlacementRefusalTest do
   use ExUnit.Case, async: true
-  alias SubCore.Contract.{Error}
-  alias SubInd.Contract.{RecoveryAnchor}
+  alias SubCore.Contract.Error
+  alias SubInd.Contract.{Handle, RecoveryAnchor}
   alias SubInd.Runtime.Ledger, as: Namespace
   alias SubInd.Transport.{Artifacts, Independent}
 
@@ -271,7 +271,7 @@ defmodule SubInd.PlacementRefusalTest do
     assert {:error,
             %Error{code: :namespace_not_quiescent, stage: :bootstrap, retry: :safe} =
               retire_error} =
-             SubInd.Transport.Independent.retire(
+             Independent.retire(
                SubInd.TestFixture.dir(anchor),
                anchor.handle.incarnation,
                SubInd.TestFixture.private_dir!(:installation),
@@ -297,7 +297,7 @@ defmodule SubInd.PlacementRefusalTest do
 
   defp await_healthy_empty_ledger!, do: await_retired!(nil)
 
-  defp await_local_retired!(handle), do: await_retired!(SubInd.Contract.Handle.key(handle))
+  defp await_local_retired!(handle), do: await_retired!(Handle.key(handle))
 
   defp await_retired!(key) do
     SubTest.Signals.await(

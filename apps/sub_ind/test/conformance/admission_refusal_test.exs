@@ -2,6 +2,7 @@ defmodule SubInd.AdmissionRefusalTest do
   use ExUnit.Case, async: true
   @moduletag :slow
   alias SubCore.Contract.Error
+  alias SubInd.Transport.Independent
   import SubInd.TestRecords
   alias SubInd.Transport.Artifacts
 
@@ -15,7 +16,7 @@ defmodule SubInd.AdmissionRefusalTest do
     refute File.exists?(directory(requested))
 
     assert {:error, %Error{code: :namespace_not_quiescent, retry: :safe}} =
-             SubInd.Transport.Independent.retire(
+             Independent.retire(
                SubInd.TestFixture.dir(requested),
                requested.handle.incarnation,
                SubInd.TestFixture.private_dir!(:installation),
@@ -41,7 +42,7 @@ defmodule SubInd.AdmissionRefusalTest do
     refute File.exists?(directory(requested))
 
     assert {:ok, current} =
-             SubInd.Transport.Independent.retire(
+             Independent.retire(
                SubInd.TestFixture.dir(old),
                old.handle.incarnation,
                SubInd.TestFixture.private_dir!(:installation),
@@ -57,7 +58,7 @@ defmodule SubInd.AdmissionRefusalTest do
     refute File.exists?(directory(requested))
 
     assert {:ok, artifact, ^current} =
-             SubInd.Transport.Independent.generation(
+             Independent.generation(
                SubInd.TestFixture.dir(old),
                old.handle.namespace
              )
@@ -65,7 +66,7 @@ defmodule SubInd.AdmissionRefusalTest do
     assert artifact == old.artifact
 
     assert {:error, %Error{code: :generation_retired, retry: :never}} =
-             SubInd.Transport.Independent.retire(
+             Independent.retire(
                SubInd.TestFixture.dir(old),
                old.handle.incarnation,
                SubInd.TestFixture.private_dir!(:installation),
@@ -74,7 +75,7 @@ defmodule SubInd.AdmissionRefusalTest do
              )
 
     assert {:ok, ^artifact, ^current} =
-             SubInd.Transport.Independent.generation(
+             Independent.generation(
                SubInd.TestFixture.dir(old),
                old.handle.namespace
              )
@@ -96,7 +97,7 @@ defmodule SubInd.AdmissionRefusalTest do
     refute File.exists?(directory(requested))
 
     assert {:error, %Error{code: :outcome_unknown, retry: :reconcile}} =
-             SubInd.Transport.Independent.retire(
+             Independent.retire(
                SubInd.TestFixture.dir(existing),
                existing.handle.incarnation,
                SubInd.TestFixture.private_dir!(:installation),
@@ -132,7 +133,7 @@ defmodule SubInd.AdmissionRefusalTest do
 
   defp refused!(anchor, code, retry, reason) do
     assert {:error, %Error{code: ^code, stage: :bootstrap, retry: ^retry} = error} =
-             SubInd.Transport.Independent.prepare(
+             Independent.prepare(
                anchor,
                System.monotonic_time(:millisecond) + 30_000
              )
@@ -151,7 +152,7 @@ defmodule SubInd.AdmissionRefusalTest do
   defp namespace(path \\ SubInd.TestFixture.private_dir!()) do
     {:ok, %{sha256: digest}} = Artifacts.verified()
     {:ok, ns} = Base.decode16(Path.basename(path), case: :lower)
-    {:ok, ^digest, incarnation} = SubInd.Transport.Independent.generation(path, ns)
+    {:ok, ^digest, incarnation} = Independent.generation(path, ns)
     {path, ns, digest, incarnation}
   end
 end

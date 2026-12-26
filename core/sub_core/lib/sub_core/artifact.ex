@@ -1,4 +1,5 @@
 defmodule SubCore.Artifact do
+  @moduledoc false
   use Boundary, top_level?: true, type: :strict, deps: [SubCore], exports: []
   alias SubCore.Contract.Error
   @max_manifest 8192
@@ -102,13 +103,7 @@ defmodule SubCore.Artifact do
   defp read_regular(path, limit, kind) do
     case File.lstat(path) do
       {:ok, %File.Stat{type: :regular, size: size} = stat} when size > 0 and size <= limit ->
-        case File.open(path, [:read, :binary], &IO.binread(&1, size + 1)) do
-          {:ok, bytes} when is_binary(bytes) and byte_size(bytes) == size ->
-            {:ok, bytes, stat}
-
-          _ ->
-            integrity({kind, :read})
-        end
+        read_bytes(path, size, stat, kind)
 
       {:error, :enoent} ->
         {:error, Error.new(:artifact_missing, :artifact, :never, %{part: kind})}
@@ -124,21 +119,22 @@ defmodule SubCore.Artifact do
     end
   end
 
+  defp read_bytes(path, size, stat, kind) do
+    case File.open(path, [:read, :binary], &IO.binread(&1, size + 1)) do
+      {:ok, bytes} when is_binary(bytes) and byte_size(bytes) == size ->
+        {:ok, bytes, stat}
+
+      _ ->
+        integrity({kind, :read})
+    end
+  end
+
   # Keep the trust boundary per attempt. A full helper can be 64 MiB.
   defp verify_helper(path, size, hash) do
     case File.lstat(path) do
       {:ok, %File.Stat{type: :regular, size: ^size} = stat} when size in 1..@max_bytes ->
         if executable_mode?(stat) do
-          case File.open(
-                 path,
-                 [:read, :binary, :raw],
-                 &digest_file(&1, size, :crypto.hash_init(:sha256))
-               ) do
-            {:ok, ^hash} -> :ok
-            {:ok, :invalid} -> integrity({:helper, :read})
-            {:ok, _} -> integrity(:helper_digest)
-            _ -> integrity({:helper, :unavailable})
-          end
+          verify_digest(path, size, hash)
         else
           integrity(:helper_mode)
         end
@@ -154,6 +150,19 @@ defmodule SubCore.Artifact do
 
       _ ->
         integrity({:helper, :unavailable})
+    end
+  end
+
+  defp verify_digest(path, size, hash) do
+    case File.open(
+           path,
+           [:read, :binary, :raw],
+           &digest_file(&1, size, :crypto.hash_init(:sha256))
+         ) do
+      {:ok, ^hash} -> :ok
+      {:ok, :invalid} -> integrity({:helper, :read})
+      {:ok, _} -> integrity(:helper_digest)
+      _ -> integrity({:helper, :unavailable})
     end
   end
 

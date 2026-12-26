@@ -1,3 +1,5 @@
+Code.require_file("prerequisites.exs", __DIR__)
+
 defmodule SubBuild.Native do
   @moduledoc false
   @max_bytes 64 * 1024 * 1024
@@ -49,34 +51,18 @@ defmodule SubBuild.Native do
 
   def source! do
     mode()
-    Code.require_file("prerequisites.exs", __DIR__)
 
-    case apply(SubBuild.Prerequisites, :check, [%{}]) do
+    case SubBuild.Prerequisites.check(%{}) do
       {:ok, report} ->
-        target = target!()
-
-        if report.target != target or
-             System.get_env(
-               if(product() == :sub, do: "SUB_TARGET", else: "SUB_IND_TARGET"),
-               target
-             ) != target,
-           do: Mix.raise("source target does not match running BEAM")
+        target = source_target!(report)
 
         workspace =
           Path.join(report.workspace, if(product() == :sub, do: "direct", else: "independent"))
 
         report = %{report | workspace: workspace}
         lock = Path.expand("../Cargo.lock", workspace)
-        cargo = fn args -> cargo!(report, args) end
 
-        for path <- [
-              lock,
-              Path.join(workspace, "../core/Cargo.toml"),
-              Path.join(workspace, "../core/src/lib.rs")
-            ] do
-          unless File.regular?(path),
-            do: Mix.raise("source build requires #{Path.relative_to(path, workspace)}")
-        end
+        require_inputs!(workspace, lock)
 
         build_fixture? =
           Mix.env() == :test and
@@ -84,76 +70,21 @@ defmodule SubBuild.Native do
 
         signing = report.signing
 
-        target_dir =
-          if signing,
-            do: signing.target_dir,
-            else:
-              Path.expand(System.get_env("CARGO_TARGET_DIR", "target"), Path.dirname(workspace))
-
-        build = [
-          "build",
-          "--release",
-          "--locked",
-          "-p",
-          if(product() == :sub, do: "sub-native", else: "sub-independent"),
-          "--target-dir",
-          target_dir
-        ]
-
-        fixture_name = if product() == :sub, do: "startup_fixture", else: "startup_fixture_ind"
-        # The witness can enable Cargo dev features. Keep them out of the
-        # production helper even when building the test installation.
-        # Cargo is the linker and freshness authority; no disposable probe build.
-        cargo.(build ++ ["--bin", binary_name()])
-        if build_fixture?, do: cargo.(build ++ ["--example", fixture_name])
-        base = Path.join(target_dir, "release")
-        suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
-        guardian = Path.join(base, binary_name() <> suffix)
-        fixture_source = Path.join([base, "examples", fixture_name <> suffix])
-        verify_development_artifact!(signing, guardian)
-        if build_fixture?, do: verify_development_artifact!(signing, fixture_source)
+        {target_dir, suffix, guardian, fixture_source} = build!(report, target, build_fixture?)
         provenance = if signing, do: "source-development-signed", else: "source"
         installed = install!(File.read!(guardian), target, provenance, signing)
 
         fixture_status =
           if build_fixture? do
-            fixture = Path.join([priv(), "test-fixtures", "startup_fixture" <> suffix])
-            File.mkdir_p!(Path.dirname(fixture))
-            bytes = File.read!(fixture_source)
-            copied = write_if_changed!(fixture, bytes)
-
-            unless same_file?(fixture, bytes), do: Mix.raise("native fixture copy mismatch")
-            verify_development_artifact!(signing, fixture)
-            mode = executable!(fixture)
-
-            peers =
-              if product() == :sub_ind and System.get_env("SUB_TEST_PEER_BUILD") == "1" do
-                # Only the debug binary depends on the fixture package version.
-                # Share the native library, dependency cache and signing session.
-                for {dir, label} <- [{"sub-peer", nil}, {"sub-peer-alt", version() <> "-fixture"}] do
-                  cargo!(
-                    report,
-                    ["build", "--locked", "--target-dir", target_dir, "--bin", binary_name()],
-                    label
-                  )
-
-                  peer = Path.join([target_dir, "debug", binary_name() <> suffix])
-                  verify_development_artifact!(signing, peer)
-
-                  install!(
-                    File.read!(peer),
-                    target,
-                    provenance,
-                    signing,
-                    Path.join(Mix.Project.build_path(), dir),
-                    label || version()
-                  )
-                end
-              else
-                []
-              end
-
-            status([copied, mode | peers])
+            install_fixture(
+              report,
+              fixture_source,
+              target_dir,
+              suffix,
+              target,
+              provenance,
+              signing
+            )
           else
             :noop
           end
@@ -165,10 +96,113 @@ defmodule SubBuild.Native do
     end
   end
 
+  defp build!(report, target, build_fixture?) do
+    workspace = report.workspace
+    signing = report.signing
+    cargo = fn args -> cargo!(report, args) end
+
+    target_dir =
+      if signing,
+        do: signing.target_dir,
+        else: Path.expand(System.get_env("CARGO_TARGET_DIR", "target"), Path.dirname(workspace))
+
+    build = [
+      "build",
+      "--release",
+      "--locked",
+      "-p",
+      if(product() == :sub, do: "sub-native", else: "sub-independent"),
+      "--target-dir",
+      target_dir
+    ]
+
+    fixture_name = if product() == :sub, do: "startup_fixture", else: "startup_fixture_ind"
+    # The witness can enable Cargo dev features. Keep them out of the
+    # production helper even when building the test installation.
+    # Cargo is the linker and freshness authority; no disposable probe build.
+    cargo.(build ++ ["--bin", binary_name()])
+    if build_fixture?, do: cargo.(build ++ ["--example", fixture_name])
+    base = Path.join(target_dir, "release")
+    suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
+    guardian = Path.join(base, binary_name() <> suffix)
+    fixture_source = Path.join([base, "examples", fixture_name <> suffix])
+    verify_development_artifact!(signing, guardian)
+    if build_fixture?, do: verify_development_artifact!(signing, fixture_source)
+    {target_dir, suffix, guardian, fixture_source}
+  end
+
+  defp install_fixture(report, fixture_source, target_dir, suffix, target, provenance, signing) do
+    fixture = Path.join([priv(), "test-fixtures", "startup_fixture" <> suffix])
+    File.mkdir_p!(Path.dirname(fixture))
+    bytes = File.read!(fixture_source)
+    copied = write_if_changed!(fixture, bytes)
+
+    unless same_file?(fixture, bytes), do: Mix.raise("native fixture copy mismatch")
+    verify_development_artifact!(signing, fixture)
+    mode = executable!(fixture)
+
+    peers =
+      install_peers(report, target_dir, suffix, target, provenance, signing)
+
+    status([copied, mode | peers])
+  end
+
+  defp install_peers(report, target_dir, suffix, target, provenance, signing) do
+    if product() == :sub_ind and System.get_env("SUB_TEST_PEER_BUILD") == "1" do
+      # Only the debug binary depends on the fixture package version.
+      # Share the native library, dependency cache and signing session.
+      for {dir, label} <- [{"sub-peer", nil}, {"sub-peer-alt", version() <> "-fixture"}] do
+        cargo!(
+          report,
+          ["build", "--locked", "--target-dir", target_dir, "--bin", binary_name()],
+          label
+        )
+
+        peer = Path.join([target_dir, "debug", binary_name() <> suffix])
+        verify_development_artifact!(signing, peer)
+
+        install!(
+          File.read!(peer),
+          target,
+          provenance,
+          signing,
+          Path.join(Mix.Project.build_path(), dir),
+          label || version()
+        )
+      end
+    else
+      []
+    end
+  end
+
+  defp source_target!(report) do
+    target = target!()
+
+    if report.target != target or
+         System.get_env(
+           if(product() == :sub, do: "SUB_TARGET", else: "SUB_IND_TARGET"),
+           target
+         ) != target,
+       do: Mix.raise("source target does not match running BEAM")
+
+    target
+  end
+
+  defp require_inputs!(workspace, lock) do
+    for path <- [
+          lock,
+          Path.join(workspace, "../core/Cargo.toml"),
+          Path.join(workspace, "../core/src/lib.rs")
+        ] do
+      unless File.regular?(path),
+        do: Mix.raise("source build requires #{Path.relative_to(path, workspace)}")
+    end
+  end
+
   defp verify_development_artifact!(nil, _), do: :ok
 
   defp verify_development_artifact!(signing, path) do
-    case apply(SubBuild.Prerequisites, :verify_artifact, [signing, path]) do
+    case SubBuild.Prerequisites.verify_artifact(signing, path) do
       :ok -> :ok
       {:error, reason} -> Mix.raise(reason)
     end

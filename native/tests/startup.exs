@@ -19,6 +19,7 @@ for name <- [
 end
 
 defmodule NativeStartupTest do
+  alias SubCore.Contract.WriteReceipt
   alias SubCore.Wire.Frame
   @windows match?({:win32, _}, :os.type())
   @namespace String.duplicate("01", 16)
@@ -253,20 +254,24 @@ defmodule NativeStartupTest do
       true = phase in ["finalizing", "finalized"]
 
       req =
-        if is_integer(pid) do
-          {_, next} = snapshots_until(p, 4, fn s -> s["phase"] == "finalized" end)
-          absent(helper, pid)
-          next
-        else
-          false = File.exists?(marker)
-          4
-        end
+        cancelled_request(p, helper, pid, marker)
 
       send_frame(p, :start, req, 1, start(spec(fixture, dir, marker), @other_op))
       error(p, req, "session_exists")
     end)
 
     IO.puts("STARTUP queued cancellation seals or rolls back the registered acquisition")
+  end
+
+  defp cancelled_request(p, helper, pid, marker) do
+    if is_integer(pid) do
+      {_, next} = snapshots_until(p, 4, fn s -> s["phase"] == "finalized" end)
+      absent(helper, pid)
+      next
+    else
+      false = File.exists?(marker)
+      4
+    end
   end
 
   defp watched_prepared(helper, fixture) do
@@ -395,8 +400,8 @@ defmodule NativeStartupTest do
       request = <<op::binary, 0::64, data::binary>>
       send_frame(p, :write, 4, 1, request)
 
-      {:ok, %SubCore.Contract.WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: n}} =
-        SubCore.Contract.WriteReceipt.decode(ok(p, 4), op)
+      {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: n}} =
+        WriteReceipt.decode(ok(p, 4), op)
 
       true = n == byte_size(data)
       send_frame(p, :write, 5, 1, request)
@@ -416,8 +421,8 @@ defmodule NativeStartupTest do
 
       send_frame(p, :op_status, req, 1, %{op_id: Base.encode16(op, case: :lower)})
 
-      {:ok, %SubCore.Contract.WriteReceipt{state: :written, written_bytes: ^n}} =
-        SubCore.Contract.WriteReceipt.decode(ok(p, req), op)
+      {:ok, %WriteReceipt{state: :written, written_bytes: ^n}} =
+        WriteReceipt.decode(ok(p, req), op)
 
       snap = wait_snapshot(p, req + 1, System.monotonic_time(:millisecond) + 5000)
       exit_kind = if @windows, do: "windows_code", else: "code"
@@ -695,31 +700,35 @@ defmodule NativeStartupTest do
       %{"containment_available" => scopes} = JSON.decode!(line(helper, ["probe"]))
 
       if "group" in scopes do
-        marker = Path.join(dir, "orphan-burst")
-        profile = %{spec(fixture, dir, marker, "orphan-root") | containment: "group"}
-
-        attached(helper, owner, identity, fn port ->
-          send_frame(port, :start, 2, 1, start(profile))
-          %{"pid" => root} = ok(port, 2)
-          # The original root publishes only after pinned pidfds report
-          # reaping, while it is still alive and awaiting our release.
-          SubTest.Marker.expect!(fixture, marker <> ".ready", "ready", 12_000)
-          deadline = System.monotonic_time(:millisecond) + 5000
-          # Root status remains owned by Child, and ordinary progress continues.
-          send_frame(port, :snapshot, 3, 1, %{})
-
-          %{kind: :snapshot_reply, request: 3, payload: %{"pid" => ^root, "root_exit" => nil}} =
-            frame(port)
-
-          File.write!(marker <> ".release", "1")
-
-          %{"root_exit" => ["code", 42], "cleanup" => ["confirmed", "group"]} =
-            wait_snapshot(port, 4, deadline)
-        end)
-
-        IO.puts("LIFECYCLE adopted orphan burst reaped while original root is live")
+        orphan_burst(helper, fixture, dir, owner, identity)
       end
     end
+  end
+
+  defp orphan_burst(helper, fixture, dir, owner, identity) do
+    marker = Path.join(dir, "orphan-burst")
+    profile = %{spec(fixture, dir, marker, "orphan-root") | containment: "group"}
+
+    attached(helper, owner, identity, fn port ->
+      send_frame(port, :start, 2, 1, start(profile))
+      %{"pid" => root} = ok(port, 2)
+      # The original root publishes only after pinned pidfds report
+      # reaping, while it is still alive and awaiting our release.
+      SubTest.Marker.expect!(fixture, marker <> ".ready", "ready", 12_000)
+      deadline = System.monotonic_time(:millisecond) + 5000
+      # Root status remains owned by Child, and ordinary progress continues.
+      send_frame(port, :snapshot, 3, 1, %{})
+
+      %{kind: :snapshot_reply, request: 3, payload: %{"pid" => ^root, "root_exit" => nil}} =
+        frame(port)
+
+      File.write!(marker <> ".release", "1")
+
+      %{"root_exit" => ["code", 42], "cleanup" => ["confirmed", "group"]} =
+        wait_snapshot(port, 4, deadline)
+    end)
+
+    IO.puts("LIFECYCLE adopted orphan burst reaped while original root is live")
   end
 
   defp staged_cancel(helper, fixture, dir, owner, identity) do
@@ -764,51 +773,55 @@ defmodule NativeStartupTest do
     end)
 
     if match?({:unix, :linux}, :os.type()) do
-      marker = Path.join(dir, "preempt")
-
-      profile = %{
-        spec(fixture, dir, marker)
-        | executable: "/bin/sh",
-          args: ["-c", "trap '' INT TERM; exec \"$1\" hold \"$2\"", "sh", fixture, marker],
-          cancel_plan: [["interrupt", 6000], ["terminate", 6000], ["kill", 0]]
-      }
-
-      attached(helper, owner, identity, fn p ->
-        send_frame(p, :start, 2, 1, start(profile))
-        %{"pid" => pid} = ok(p, 2)
-        expect_marker!(fixture, marker, pid)
-        started = System.monotonic_time(:millisecond)
-
-        for req <- [3, 4] do
-          send_frame(p, :cancel, req, 1, @cancel)
-
-          %{"phase" => "finalizing", "root_exit" => nil, "control_request" => "cancel"} =
-            ok(p, req)
-        end
-
-        send_frame(p, :snapshot, 5, 1, %{})
-        %{kind: :snapshot_reply, request: 5, payload: %{"root_exit" => nil}} = frame(p)
-        send_frame(p, :kill, 6, 1, @cancel)
-        %{"stop_reason" => "cancelled", "control_request" => "kill"} = ok(p, 6)
-        true = System.monotonic_time(:millisecond) - started < 6000
-        snap = wait_snapshot(p, 7, System.monotonic_time(:millisecond) + 10_000)
-
-        %{
-          "final" => %{
-            "termination_reason" => "cancelled",
-            "root_exit" => ["signal", 9, nil, false]
-          },
-          "cleanup" => cleanup
-        } = snap
-
-        expected_cleanup(cleanup)
-        absent(helper, pid)
-      end)
+      preempt(helper, fixture, dir, owner, identity)
     end
 
     IO.puts(
       "LIFECYCLE staged cancel, unsupported Windows stages skipped; Linux explicit kill preempts grace"
     )
+  end
+
+  defp preempt(helper, fixture, dir, owner, identity) do
+    marker = Path.join(dir, "preempt")
+
+    profile = %{
+      spec(fixture, dir, marker)
+      | executable: "/bin/sh",
+        args: ["-c", "trap '' INT TERM; exec \"$1\" hold \"$2\"", "sh", fixture, marker],
+        cancel_plan: [["interrupt", 6000], ["terminate", 6000], ["kill", 0]]
+    }
+
+    attached(helper, owner, identity, fn p ->
+      send_frame(p, :start, 2, 1, start(profile))
+      %{"pid" => pid} = ok(p, 2)
+      expect_marker!(fixture, marker, pid)
+      started = System.monotonic_time(:millisecond)
+
+      for req <- [3, 4] do
+        send_frame(p, :cancel, req, 1, @cancel)
+
+        %{"phase" => "finalizing", "root_exit" => nil, "control_request" => "cancel"} =
+          ok(p, req)
+      end
+
+      send_frame(p, :snapshot, 5, 1, %{})
+      %{kind: :snapshot_reply, request: 5, payload: %{"root_exit" => nil}} = frame(p)
+      send_frame(p, :kill, 6, 1, @cancel)
+      %{"stop_reason" => "cancelled", "control_request" => "kill"} = ok(p, 6)
+      true = System.monotonic_time(:millisecond) - started < 6000
+      snap = wait_snapshot(p, 7, System.monotonic_time(:millisecond) + 10_000)
+
+      %{
+        "final" => %{
+          "termination_reason" => "cancelled",
+          "root_exit" => ["signal", 9, nil, false]
+        },
+        "cleanup" => cleanup
+      } = snap
+
+      expected_cleanup(cleanup)
+      absent(helper, pid)
+    end)
   end
 
   defp ready(p, acc) do

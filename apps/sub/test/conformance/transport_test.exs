@@ -1,8 +1,8 @@
 defmodule Sub.TransportTest do
   use ExUnit.Case, async: true
+  alias Sub.Transport
   alias SubCore.Contract.Error
   alias SubCore.NativeCommand
-  alias Sub.Transport
 
   defp peer(fault, fun) do
     Process.flag(:trap_exit, true)

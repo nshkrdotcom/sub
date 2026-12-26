@@ -12,7 +12,7 @@ defmodule Sub.TestFixture do
 
     ExUnit.after_suite(fn stats ->
       if stats.failures == 0 do
-        for {_, path} <- Agent.get(__MODULE__, & &1), do: File.rm_rf!(path)
+        Enum.each(Agent.get(__MODULE__, & &1), &File.rm_rf!(elem(&1, 1)))
       end
     end)
   end

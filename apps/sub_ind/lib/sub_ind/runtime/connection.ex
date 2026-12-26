@@ -1,9 +1,10 @@
 defmodule SubInd.Runtime.Connection do
   @moduledoc false
   use GenServer
-  alias SubInd.Transport
-  alias SubCore.{Deadline, Wire}
   alias SubCore.Contract.Error
+  alias SubCore.{Deadline, Wire}
+  alias SubInd.Runtime.Ledger
+  alias SubInd.Transport
 
   def start_link(owner, grant, config),
     do: GenServer.start_link(__MODULE__, {owner, grant, config})
@@ -30,7 +31,7 @@ defmodule SubInd.Runtime.Connection do
   @impl true
   def handle_call({:activate, grant}, {owner, _}, %{owner: owner, grant: grant} = s) do
     if Process.alive?(owner) and
-         SubInd.Runtime.Ledger.activated?(owner, grant, self()) == true,
+         Ledger.activated?(owner, grant, self()) == true,
        do: {:reply, :ok, %{s | active?: true}},
        else: {:reply, {:error, :invalid_activation}, s}
   end
@@ -52,17 +53,7 @@ defmodule SubInd.Runtime.Connection do
         s = disconnect(s, :guardian_lost)
         result = Transport.connect_independent(s.config.anchor, claim, at, progress, s.owner)
 
-        case result do
-          {:ok, snapshot, conn} ->
-            send(s.owner, {:io_completed, self(), token, {:ok, snapshot, conn.epoch}, :connected})
-            {initial, conn} = Map.pop(conn, :initial_event)
-            if initial, do: send(s.owner, {:io_event, self(), generation, conn.epoch, initial})
-            {:noreply, %{s | conn: conn, generation: generation}}
-
-          {:error, error} ->
-            complete(s, token, {:error, error}, :disconnected)
-            {:noreply, s}
-        end
+        connected(s, token, generation, result)
 
       _ ->
         complete(s, token, {:error, local_timeout()}, :disconnected)
@@ -101,25 +92,7 @@ defmodule SubInd.Runtime.Connection do
             {:noreply, s}
 
           {:ok, progress} ->
-            case Transport.enqueue(conn, kind, payload, at, trace) do
-              {:ok, sent} ->
-                timer =
-                  Process.send_after(self(), {:wire_expired, token}, max(0, progress - now()))
-
-                next = %{s | conn: sent, pending: s.pending ++ [{token, kind, sent, timer}]}
-                send(s.owner, {:io_submitted, self(), token})
-                Transport.before_receive(sent, kind, progress)
-                {:noreply, next}
-
-              {:error, %{detail: %{effect: :not_applied}} = error} ->
-                complete(s, token, {:error, error}, :connected)
-                {:noreply, s}
-
-              {:error, error} ->
-                send(s.owner, {:io_submitted, self(), token})
-                complete(s, token, {:error, error}, :disconnected)
-                {:noreply, disconnect(s, :guardian_lost)}
-            end
+            enqueue(s, token, {kind, payload}, at, trace, progress)
         end
     end
   end
@@ -161,29 +134,69 @@ defmodule SubInd.Runtime.Connection do
   # Old ports, sockets, timer tokens and generations have no authority.
   def handle_info(_, s), do: {:noreply, s}
 
+  defp connected(s, token, generation, result) do
+    case result do
+      {:ok, snapshot, conn} ->
+        send(s.owner, {:io_completed, self(), token, {:ok, snapshot, conn.epoch}, :connected})
+        {initial, conn} = Map.pop(conn, :initial_event)
+        if initial, do: send(s.owner, {:io_event, self(), generation, conn.epoch, initial})
+        {:noreply, %{s | conn: conn, generation: generation}}
+
+      {:error, error} ->
+        complete(s, token, {:error, error}, :disconnected)
+        {:noreply, s}
+    end
+  end
+
+  defp enqueue(s, token, {kind, payload}, at, trace, progress) do
+    case Transport.enqueue(s.conn, kind, payload, at, trace) do
+      {:ok, sent} ->
+        timer =
+          Process.send_after(self(), {:wire_expired, token}, max(0, progress - now()))
+
+        next = %{s | conn: sent, pending: s.pending ++ [{token, kind, sent, timer}]}
+        send(s.owner, {:io_submitted, self(), token})
+        Transport.before_receive(sent, kind, progress)
+        {:noreply, next}
+
+      {:error, %{detail: %{effect: :not_applied}} = error} ->
+        complete(s, token, {:error, error}, :connected)
+        {:noreply, s}
+
+      {:error, error} ->
+        send(s.owner, {:io_submitted, self(), token})
+        complete(s, token, {:error, error}, :disconnected)
+        {:noreply, disconnect(s, :guardian_lost)}
+    end
+  end
+
   defp packet(s, raw) do
     case Wire.decode(raw) do
       {:ok, %{kind: :event} = frame} ->
-        case Transport.event(s.conn, frame) do
-          {:ok, value, conn} ->
-            next = %{s | conn: conn}
-            send(s.owner, {:io_event, self(), s.generation, conn.epoch, value})
-
-            case Transport.rearm(conn) do
-              :ok ->
-                before_reply(next)
-                {:noreply, next}
-
-              _ ->
-                {:noreply, disconnect(next, :guardian_lost)}
-            end
-
-          _ ->
-            {:noreply, disconnect(s, :protocol_mismatch)}
-        end
+        event(s, frame)
 
       {:ok, frame} ->
         reply(s, frame)
+
+      _ ->
+        {:noreply, disconnect(s, :protocol_mismatch)}
+    end
+  end
+
+  defp event(s, frame) do
+    case Transport.event(s.conn, frame) do
+      {:ok, value, conn} ->
+        next = %{s | conn: conn}
+        send(s.owner, {:io_event, self(), s.generation, conn.epoch, value})
+
+        case Transport.rearm(conn) do
+          :ok ->
+            before_reply(next)
+            {:noreply, next}
+
+          _ ->
+            {:noreply, disconnect(next, :guardian_lost)}
+        end
 
       _ ->
         {:noreply, disconnect(s, :protocol_mismatch)}
@@ -244,7 +257,7 @@ defmodule SubInd.Runtime.Connection do
     end
 
     Transport.close(s.conn)
-    public = if code in [:guardian_lost, :transport_down], do: :unreachable, else: code
+    public = if code == :guardian_lost, do: :unreachable, else: code
 
     for {token, _, _, timer} <- s.pending do
       Process.cancel_timer(timer)

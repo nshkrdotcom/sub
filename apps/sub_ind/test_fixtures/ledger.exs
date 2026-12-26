@@ -1,8 +1,7 @@
 defmodule SubInd.TestLedger do
   import ExUnit.Assertions
-  alias SubInd.Runtime.Ledger
-  alias SubInd.Runtime.Connection
   alias SubCore.Contract.Error
+  alias SubInd.Runtime.{Connection, Ledger}
 
   def dormant do
     observer = self()
@@ -101,11 +100,7 @@ defmodule SubInd.TestLedger do
     {activation_us, actors} =
       :timer.tc(fn ->
         for _ <- 1..64 do
-          actor = spawn(fn -> actor(observer) end)
-          assert_receive {:actor, ^actor, _}, 5000
-          send(actor, :initialize)
-          assert_receive {:initialized, ^actor, :ok, owner}, 5000
-          {actor, owner}
+          activate_actor(observer)
         end
       end)
 
@@ -130,6 +125,14 @@ defmodule SubInd.TestLedger do
 
     IO.puts("SUB_IND_LEDGER_MEASURE " <> inspect(report))
     report
+  end
+
+  defp activate_actor(observer) do
+    actor = spawn(fn -> actor(observer) end)
+    assert_receive {:actor, ^actor, _}, 5000
+    send(actor, :initialize)
+    assert_receive {:initialized, ^actor, :ok, owner}, 5000
+    {actor, owner}
   end
 
   defp actor(observer) do

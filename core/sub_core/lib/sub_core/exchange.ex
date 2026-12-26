@@ -5,7 +5,7 @@ defmodule SubCore.Exchange do
 
   alias SubCore.{Delivery, Monitors, Observation}
   import SubCore.Calls
-  @max_cursor 18_446_744_073_709_551_615
+
   @control_fields ~w(lease namespace_id session_id incarnation phase pid containment_actual root_exit final startup_operation startup_failure cleanup accepted_input written_input stdin_closed event_seq stdin_close_requested control_request stop_reason attachment_epoch attached freshness streams retained_bytes capabilities)
   @event_tags ~w(snapshot finalized monitor_overrun)a
 
@@ -118,14 +118,7 @@ defmodule SubCore.Exchange do
         connected(s, token, result, next, f)
 
       {:request, generation, _, _} ->
-        current? = match?(%{generation: ^generation}, s.connection)
-
-        result =
-          if not current? and match?({:ok, _, _}, result),
-            do: error(:stale_attachment, :transport, :reconcile),
-            else: result
-
-        {s, effects} = if link == :disconnected, do: disconnected_waiters(stale(s)), else: {s, []}
+        {s, effects, result} = complete_request(s, generation, result, link)
         prepend(continue(s, next, result, f), effects)
 
       _ ->
@@ -200,6 +193,18 @@ defmodule SubCore.Exchange do
   defp reduce(s, {:monitor_down, ref, pid}, _f) do
     {monitors, effects} = Monitors.remove(s.monitors, ref, pid)
     {%{s | monitors: monitors}, effects}
+  end
+
+  defp complete_request(s, generation, result, link) do
+    current? = match?(%{generation: ^generation}, s.connection)
+
+    result =
+      if not current? and match?({:ok, _, _}, result),
+        do: error(:stale_attachment, :transport, :reconcile),
+        else: result
+
+    {s, effects} = if link == :disconnected, do: disconnected_waiters(stale(s)), else: {s, []}
+    {s, effects, result}
   end
 
   defp connected(s, generation, {:ok, snapshot, epoch}, next, f)
@@ -325,7 +330,7 @@ defmodule SubCore.Exchange do
         payload =
           "{\"op_id\":\"" <>
             hex(a.operation_id) <>
-            "\",\"spec_digest\":\"" <>
+            ~s(","spec_digest":") <>
             a.digest <> "\",\"spec\":" <> raw <> "}"
 
         request(
@@ -569,8 +574,11 @@ defmodule SubCore.Exchange do
   defp continue(s, {:state_request, :close_stdin}, {:ok, value, _}, f) do
     valid =
       try do
-        is_map(value) and value["stdin_close_requested"] == true and
-          is_boolean(value["stdin_closed"]) and cursor?(Cursor.parse(value["accepted_input"]))
+        %{"stdin_close_requested" => true, "stdin_closed" => closed, "accepted_input" => offset} =
+          value
+
+        Cursor.parse(offset)
+        is_boolean(closed)
       rescue
         _ -> false
       end
@@ -586,10 +594,12 @@ defmodule SubCore.Exchange do
   end
 
   defp continue(s, {:state_request, kind}, {:ok, value, _}, f) when kind in [:cancel, :kill] do
-    with {:ok, s, effects} <- accept_snapshot(s, value, kind) do
-      prepend(finish(s, {:ok, Map.take(value, @control_fields)}, f), effects)
-    else
-      _ -> finish(s, error(:protocol_mismatch, :control, :reconcile), f)
+    case accept_snapshot(s, value, kind) do
+      {:ok, s, effects} ->
+        prepend(finish(s, {:ok, Map.take(value, @control_fields)}, f), effects)
+
+      _ ->
+        finish(s, error(:protocol_mismatch, :control, :reconcile), f)
     end
   end
 
@@ -630,36 +640,7 @@ defmodule SubCore.Exchange do
     # Classify custody before constructing the public error. A live failed
     # launch still owns cleanup; transport ambiguity never becomes rejection.
     disposition =
-      case e do
-        %Error{detail: %{effect: :not_applied}} ->
-          :not_acquired
-
-        %Error{
-          stage: :start,
-          retry: :never,
-          detail: %{"operation" => op, "outcome" => outcome, "reason" => reason}
-        } ->
-          cond do
-            op != hex(s.start_operation) ->
-              :unknown
-
-            {code, reason, outcome} in [
-              {:unsupported_capability, "startup_profile", "refused"},
-              {:spawn_failed, "no_root_acquired", "refused"},
-              {:spawn_failed, "no_root_acquired", "no_execution"}
-            ] ->
-              :not_acquired
-
-            outcome in ["acquired", "uncertain"] and not is_nil(s.connection) ->
-              :acquired_or_pending
-
-            true ->
-              :unknown
-          end
-
-        _ ->
-          :unknown
-      end
+      acquisition(s, e, code)
 
     s = %{s | spec: nil, acquisition: disposition}
     effects = if disposition == :not_acquired, do: [:release_rejected], else: []
@@ -760,6 +741,39 @@ defmodule SubCore.Exchange do
   defp continue(s, _, {:error, _} = e, f), do: finish(s, e, f)
   defp continue(s, _, _, f), do: finish(s, error(:protocol_mismatch, :transport, :reconcile), f)
 
+  defp acquisition(s, e, code) do
+    case e do
+      %Error{detail: %{effect: :not_applied}} ->
+        :not_acquired
+
+      %Error{
+        stage: :start,
+        retry: :never,
+        detail: %{"operation" => op, "outcome" => outcome, "reason" => reason}
+      } ->
+        cond do
+          op != hex(s.start_operation) ->
+            :unknown
+
+          {code, reason, outcome} in [
+            {:unsupported_capability, "startup_profile", "refused"},
+            {:spawn_failed, "no_root_acquired", "refused"},
+            {:spawn_failed, "no_root_acquired", "no_execution"}
+          ] ->
+            :not_acquired
+
+          outcome in ["acquired", "uncertain"] and not is_nil(s.connection) ->
+            :acquired_or_pending
+
+          true ->
+            :unknown
+        end
+
+      _ ->
+        :unknown
+    end
+  end
+
   defp write_request(s, op, offset, bytes, f) do
     request(
       s,
@@ -841,53 +855,47 @@ defmodule SubCore.Exchange do
       {:ok, raw} ->
         snap = Status.from_wire(raw)
 
-        cond do
-          s.snapshot != nil and s.snapshot.event_seq > snap.event_seq ->
-            :stale
-
-          control_rank(snap.control_request) < control_rank(required) ->
-            :error
-
-          s.snapshot != nil and
-              control_rank(snap.control_request) < control_rank(s.snapshot.control_request) ->
-            :error
-
-          not Observation.advances?(s.snapshot, snap) ->
-            :error
-
-          true ->
-            s = %{s | snapshot: snap}
-            {s, telemetry} = final_telemetry(s, snap)
-
-            {s, notices} =
-              if s.lifetime != :independent and snap.phase == :finalized do
-                {monitors, effects} =
-                  Monitors.notify(s.monitors, snap.event_seq, %Event{
-                    tag: :finalized,
-                    snapshot: snap
-                  })
-
-                {%{s | monitors: monitors}, effects}
-              else
-                {s, []}
-              end
-
-            shrink =
-              if s.lifetime != :independent and snap.phase == :finalized and
-                   cleanup_confirmed?(snap), do: [{:shrink, snap}], else: []
-
-            {s, expiry} =
-              if s.lifetime != :independent and snap.phase == :finalized,
-                do: direct_retention(s),
-                else: {s, []}
-
-            # Persist the exact validated proof before any external notice. A
-            # later transition (including forget) may stale the live snapshot.
-            {:ok, s, shrink ++ telemetry ++ notices ++ expiry}
-        end
+        advance(s, snap, required)
 
       :error ->
         :error
+    end
+  end
+
+  defp advance(s, snap, required) do
+    cond do
+      s.snapshot != nil and s.snapshot.event_seq > snap.event_seq ->
+        :stale
+
+      control_rank(snap.control_request) < control_rank(required) ->
+        :error
+
+      s.snapshot != nil and
+          control_rank(snap.control_request) < control_rank(s.snapshot.control_request) ->
+        :error
+
+      not Observation.advances?(s.snapshot, snap) ->
+        :error
+
+      true ->
+        publish_snapshot(s, snap)
+    end
+  end
+
+  defp publish_snapshot(s, snap) do
+    s = %{s | snapshot: snap}
+    {s, telemetry} = final_telemetry(s, snap)
+
+    if s.lifetime != :independent and snap.phase == :finalized do
+      {monitors, notices} =
+        Monitors.notify(s.monitors, snap.event_seq, %Event{tag: :finalized, snapshot: snap})
+
+      shrink = if cleanup_confirmed?(snap), do: [{:shrink, snap}], else: []
+      {s, expiry} = direct_retention(%{s | monitors: monitors})
+      # Persist the exact validated proof before any external notice.
+      {:ok, s, shrink ++ telemetry ++ notices ++ expiry}
+    else
+      {:ok, s, telemetry}
     end
   end
 
@@ -958,15 +966,17 @@ defmodule SubCore.Exchange do
 
   defp finish_call(s, result, f, stop?) do
     call = s.active
+    expired = expired?(s, f)
 
-    retain_custody? = s.acquisition == :acquired_or_pending and s.connection != nil
+    retain_custody? =
+      match?(%{acquisition: :acquired_or_pending, connection: conn} when not is_nil(conn), s)
 
     stop? =
-      stop? or (match?({:independent_connect, _}, call.op) and call.sent? and expired?(s, f)) or
+      stop? or (match?({:independent_connect, _}, call.op) and call.sent? and expired) or
         (call.op == :start and not retain_custody? and
-           (expired?(s, f) or match?({:error, _}, result)))
+           (expired or match?({:error, _}, result)))
 
-    finish_call(s, result, f, stop?, if(expired?(s, f), do: timeout_result(s)))
+    finish_call(s, result, f, stop?, if(expired, do: timeout_result(s)))
   end
 
   defp timeout_result(%{active: %{op: {:independent_start, _}, sent_start?: true}} = s),
@@ -1010,8 +1020,6 @@ defmodule SubCore.Exchange do
     do: error(:unreachable, :transport, :reconcile)
 
   defp connection_error(_), do: error(:guardian_lost, :transport, :reconcile)
-
-  defp cursor?(n), do: is_integer(n) and n >= 0 and n <= @max_cursor
 
   defp expected(%{lifetime: :independent} = config) do
     a = config[:anchor]

@@ -35,26 +35,33 @@ defmodule SubCore.Wire do
 
   def response(conn, kind, %{request: req, epoch: epoch} = f)
       when req == conn.request do
+    decode_response(conn, kind, f, epoch)
+  end
+
+  def response(conn, _, _), do: mismatch(conn)
+
+  defp decode_response(conn, :hello, %{kind: :attached, payload: value} = f, 1)
+       when is_map(value),
+       do: {:ok, value, [f], conn}
+
+  defp decode_response(%{epoch: epoch} = conn, kind, f, epoch) do
     case {kind, f.kind, f.payload} do
-      {:hello, :attached, value} when epoch == 1 and is_map(value) ->
+      {:snapshot, :snapshot_reply, value} when is_map(value) ->
         {:ok, value, [f], conn}
 
-      {:snapshot, :snapshot_reply, value} when epoch == conn.epoch and is_map(value) ->
-        {:ok, value, [f], conn}
-
-      {:ping, :pong, value} when epoch == conn.epoch ->
+      {:ping, :pong, value} ->
         {:ok, value, [f], conn}
 
       {:credit, delivery, value}
-      when epoch == conn.epoch and delivery in [:output, :gap, :stream_end] ->
+      when delivery in [:output, :gap, :stream_end] ->
         {:ok, value, [f], conn}
 
       {_, :reply, %{"status" => "error", "error" => error}}
-      when epoch == conn.epoch and is_map(error) ->
+      when is_map(error) ->
         {:error, Error.from_wire(error), conn}
 
       {kind, :reply, %{"status" => "ok", "result" => value}}
-      when kind not in [:hello, :snapshot, :ping, :credit] and epoch == conn.epoch and
+      when kind not in [:hello, :snapshot, :ping, :credit] and
              is_map(value) ->
         {:ok, value, [f], conn}
 
@@ -63,6 +70,7 @@ defmodule SubCore.Wire do
     end
   end
 
-  def response(conn, _, _), do: mismatch(conn)
+  defp decode_response(conn, _, _, _), do: mismatch(conn)
+
   defp mismatch(conn), do: {:error, Error.new(:protocol_mismatch, :transport, :reconcile), conn}
 end

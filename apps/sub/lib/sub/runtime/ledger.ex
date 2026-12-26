@@ -1,8 +1,8 @@
 defmodule Sub.Runtime.Ledger do
   @moduledoc false
   use GenServer
-  alias SubCore.Contract.{Error, Status, Result}
   alias Sub.Core
+  alias SubCore.Contract.{Error, Result, Status}
   @records {__MODULE__, :records}
 
   def start_link(_), do: GenServer.start_link(__MODULE__, [], name: __MODULE__)
@@ -24,19 +24,23 @@ defmodule Sub.Runtime.Ledger do
 
   @impl true
   def init(_) do
-    with {:ok, capacity} <- Core.capacity(Application.get_env(:sub, :direct_capacity)) do
-      records = :persistent_term.get(@records, %{})
-      state = %{records: records, monitors: %{}, capacity: capacity}
+    case Core.capacity(Application.get_env(:sub, :direct_capacity)) do
+      {:ok, capacity} ->
+        records = :persistent_term.get(@records, %{})
+        state = %{records: records, monitors: %{}, capacity: capacity}
 
-      state =
-        Enum.reduce(records, state, fn {grant, row}, s ->
-          if Process.alive?(row.actor), do: monitor(s, grant, row.actor), else: ended(s, grant)
-        end)
+        state =
+          Enum.reduce(records, state, &restore_monitor/2)
 
-      {:ok, persist(state)}
-    else
-      {:error, error} -> {:stop, %{error | detail: %{field: :direct_capacity}}}
+        {:ok, persist(state)}
+
+      {:error, error} ->
+        {:stop, %{error | detail: %{field: :direct_capacity}}}
     end
+  end
+
+  defp restore_monitor({grant, row}, s) do
+    if Process.alive?(row.actor), do: monitor(s, grant, row.actor), else: ended(s, grant)
   end
 
   @impl true

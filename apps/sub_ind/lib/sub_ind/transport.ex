@@ -8,8 +8,8 @@ defmodule SubInd.Transport do
     exports: []
 
   alias SubCore.Contract.Error
-  alias SubInd.Transport.Artifacts
   alias SubCore.Wire
+  alias SubInd.Transport.Artifacts
   defdelegate artifact(), to: Artifacts, as: :executable
   defdelegate remote(client, cmd, opts, at), to: SubInd.Transport.Agent, as: :call
   defdelegate target(), to: Artifacts
@@ -185,30 +185,38 @@ defmodule SubInd.Transport do
   defp handshake_response(conn, kind, deadline) do
     with {:ok, raw} <- receive_frame(conn, deadline),
          {:ok, frame} <- Wire.decode(raw) do
-      case frame do
-        %{kind: :event} when conn.adapter == :tls and conn.request == 3 and kind == :snapshot ->
-          with {:ok, value, next} <- event(conn, frame),
-               :ok <- rearm(next) do
-            handshake_response(Map.put(next, :initial_event, value), kind, deadline)
-          else
-            _ -> failure(conn, :protocol_mismatch)
-          end
-
-        _ ->
-          case Wire.response(conn, kind, frame) do
-            {:ok, value, frames, next} ->
-              case rearm(next) do
-                :ok -> {:ok, value, frames, next}
-                _ -> failure(conn, :guardian_lost)
-              end
-
-            error ->
-              error
-          end
-      end
+      handshake_frame(conn, kind, deadline, frame)
     else
       {:error, :timeout} -> failure(conn, :timeout)
       _ -> failure(conn, :protocol_mismatch)
+    end
+  end
+
+  defp handshake_frame(conn, kind, deadline, frame) do
+    case frame do
+      %{kind: :event} when conn.adapter == :tls and conn.request == 3 and kind == :snapshot ->
+        with {:ok, value, next} <- event(conn, frame),
+             :ok <- rearm(next) do
+          handshake_response(Map.put(next, :initial_event, value), kind, deadline)
+        else
+          _ -> failure(conn, :protocol_mismatch)
+        end
+
+      _ ->
+        handshake_reply(conn, kind, frame)
+    end
+  end
+
+  defp handshake_reply(conn, kind, frame) do
+    case Wire.response(conn, kind, frame) do
+      {:ok, value, frames, next} ->
+        case rearm(next) do
+          :ok -> {:ok, value, frames, next}
+          _ -> failure(conn, :guardian_lost)
+        end
+
+      error ->
+        error
     end
   end
 

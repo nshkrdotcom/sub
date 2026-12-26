@@ -196,28 +196,32 @@ defmodule SubInd.Transport.Management do
   # Local CLI and SA1 have different envelopes but the same evidence.
   def validate(action, b) do
     ok =
-      case action do
-        k when k in [:list, :admission] ->
-          map_size(b) == 10 and inventory?(b) and
-            if(k == :list, do: census?(b), else: b["count"] == 0)
-
-        {:inspect, id} ->
-          map_size(b) == 8 and valid_id?(b["generation"]) and b["session_id"] == hex(id) and
-            inspection?(b)
-
-        {:reclaim, sid, gen, op, _} ->
-          map_size(b) == 9 and b["session_id"] == hex(sid) and b["generation"] == hex(gen) and
-            b["operation_id"] == hex(op) and
-            b["disposition"] in ["settled", "never_started"] and is_boolean(b["resident_held"]) and
-            b["record_held"] == true and decimal?(b["observed_at"], 0)
-
-        {:resume, gen} ->
-          map_size(b) == 4 and b["generation"] == hex(gen) and b["disposition"] == "resumed"
-      end
+      valid_reply?(action, b)
 
     if ok, do: {:ok, b}, else: failure(action)
   rescue
     _ -> failure(action)
+  end
+
+  defp valid_reply?(k, b) when k in [:list, :admission] do
+    map_size(b) == 10 and inventory?(b) and
+      if(k == :list, do: census?(b), else: b["count"] == 0)
+  end
+
+  defp valid_reply?({:inspect, id}, b) do
+    map_size(b) == 8 and valid_id?(b["generation"]) and b["session_id"] == hex(id) and
+      inspection?(b)
+  end
+
+  defp valid_reply?({:reclaim, sid, gen, op, _}, b) do
+    map_size(b) == 9 and b["session_id"] == hex(sid) and b["generation"] == hex(gen) and
+      b["operation_id"] == hex(op) and
+      b["disposition"] in ["settled", "never_started"] and is_boolean(b["resident_held"]) and
+      b["record_held"] == true and decimal?(b["observed_at"], 0)
+  end
+
+  defp valid_reply?({:resume, gen}, b) do
+    map_size(b) == 4 and b["generation"] == hex(gen) and b["disposition"] == "resumed"
   end
 
   defp inspection?(%{
@@ -243,20 +247,32 @@ defmodule SubInd.Transport.Management do
          %{"anchor" => a, "record" => row, "attachment_epoch" => epoch, "attach_id" => claim} = b
        ) do
     valid_row?(row) and row["locked"] and row["session"] == b["session_id"] and
-      map_size(a) == 12 and a["v"] == 2 and valid_id?(a["operation_id"]) and
-      a["operation_id"] != String.duplicate("0", 32) and
-      Enum.all?(~w(host_id namespace_id session_id), &(a[&1] == b[&1])) and
-      a["generation"] == row["incarnation"] and a["retained_bytes"] == row["bytes"] and
-      a["claim_ms"] in 100..30000 and byte_size(a["profile_id"]) in 1..256 and
-      Enum.all?(
-        ~w(intent_sha256 artifact_sha256 profile_sha256),
-        &Regex.match?(~r/\A[0-9a-f]{64}\z/, a[&1])
-      ) and
-      ((is_nil(epoch) and is_nil(claim)) or
-         (decimal?(epoch, 1) and valid_id?(claim) and claim != String.duplicate("0", 32)))
+      anchor_identity?(a, row, b) and
+      anchor_policy?(a) and
+      attachment?(epoch, claim)
   end
 
   defp inspection?(_), do: false
+
+  defp attachment?(nil, nil), do: true
+
+  defp attachment?(epoch, claim),
+    do: decimal?(epoch, 1) and valid_id?(claim) and claim != String.duplicate("0", 32)
+
+  defp anchor_identity?(a, row, b) do
+    map_size(a) == 12 and a["v"] == 2 and valid_id?(a["operation_id"]) and
+      a["operation_id"] != String.duplicate("0", 32) and
+      Enum.all?(~w(host_id namespace_id session_id), &(a[&1] == b[&1])) and
+      a["generation"] == row["incarnation"] and a["retained_bytes"] == row["bytes"]
+  end
+
+  defp anchor_policy?(a) do
+    a["claim_ms"] in 100..30_000 and byte_size(a["profile_id"]) in 1..256 and
+      Enum.all?(
+        ~w(intent_sha256 artifact_sha256 profile_sha256),
+        &Regex.match?(~r/\A[0-9a-f]{64}\z/, a[&1])
+      )
+  end
 
   defp decimal?(v, min) do
     is_binary(v) and byte_size(v) in 1..20 and
@@ -272,16 +288,20 @@ defmodule SubInd.Transport.Management do
     valid_id?(b["generation"]) and Enum.all?(~w(pending retiring maintenance), &is_boolean(b[&1])) and
       b["count"] in 0..256 and length(rows) == b["count"] and Enum.all?(rows, &valid_row?/1) and
       Enum.uniq_by(rows, & &1["session"]) == rows and
-      map_size(c) == 12 and
+      capacity?(c, b["deleting"])
+  end
+
+  defp capacity?(c, deleting) do
+    map_size(c) == 12 and
       Enum.all?(
         @phases ++ ~w(records locked unlocked_debt reclaimable_prepared tombstones),
         &(c[&1] in 0..256)
       ) and
-      c["resident"] in 0..32 and c["bytes"] in 0..2_147_483_648 and b["deleting"] in 0..256 and
+      c["resident"] in 0..32 and c["bytes"] in 0..2_147_483_648 and deleting in 0..256 and
       c["locked"] + c["unlocked_debt"] == c["resident"] and
       c["reclaimable_prepared"] <= c["unlocked_debt"] and
-      c["resident"] + c["tombstones"] + b["deleting"] == c["records"] and
-      Enum.sum(Enum.map(@phases, &c[&1])) + b["deleting"] == c["records"]
+      c["resident"] + c["tombstones"] + deleting == c["records"] and
+      Enum.sum(Enum.map(@phases, &c[&1])) + deleting == c["records"]
   end
 
   defp census?(b) do

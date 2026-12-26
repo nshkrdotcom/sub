@@ -1,14 +1,15 @@
 defmodule SubInd.TestRecords do
   @moduledoc false
   alias SubInd.Contract.{Handle, RecoveryAnchor}
+  alias SubInd.Transport.Independent
   @windows match?({:win32, _}, :os.type())
 
   def rotate!(path) do
     ns = Base.decode16!(Path.basename(path), case: :lower)
-    {:ok, digest, old} = SubInd.Transport.Independent.generation(path, ns)
+    {:ok, digest, old} = Independent.generation(path, ns)
     context = {path, ns, digest, old}
     records(Enum.map(1..255, fn _ -> anchor(context) end), "never_started")
-    {:ok, ^digest, current} = SubInd.Transport.Independent.generation(path, ns)
+    {:ok, ^digest, current} = Independent.generation(path, ns)
     <<prior::128>> = old
     true = current == <<prior + 1::128>>
     :ok

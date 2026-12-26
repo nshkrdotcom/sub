@@ -2,6 +2,7 @@ defmodule SubCore.NativeCommand do
   @moduledoc false
   use Boundary, top_level?: true, type: :strict, deps: [SubCore], exports: []
   alias SubCore.Contract.Error
+  alias SubCore.Wire.Frame
 
   def context(nil), do: context()
 
@@ -25,7 +26,7 @@ defmodule SubCore.NativeCommand do
 
     # A legal request can fill the default 8 KiB port queue before a stop
     # or event ACK is submitted. Allow two framed packets, keeping :nosuspend.
-    packet = SubCore.Wire.Frame.packet_limit() + 4
+    packet = Frame.packet_limit() + 4
     limits = {packet, 2 * packet}
 
     port =

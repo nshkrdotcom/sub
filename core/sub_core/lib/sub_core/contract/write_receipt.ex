@@ -1,5 +1,6 @@
 defmodule SubCore.Contract.WriteReceipt do
   @moduledoc "Native acceptance of bounded stdin bytes, not application consumption."
+  alias SubCore.Contract.Cursor
   defstruct [:op_id, :input_offset, :accepted_bytes, :written_bytes, :state]
   @type t :: %__MODULE__{}
 
@@ -15,7 +16,7 @@ defmodule SubCore.Contract.WriteReceipt do
          true <-
            Base.encode16(op, case: :lower) == id and n in 1..65_536 and is_integer(k) and k >= 0 and
              k <= n,
-         offset = SubCore.Contract.Cursor.parse(offset),
+         offset = Cursor.parse(offset),
          true <- offset + n <= 18_446_744_073_709_551_615,
          state when not is_nil(state) <- progress(state, k == n, flag) do
       {:ok,

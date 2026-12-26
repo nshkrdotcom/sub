@@ -35,8 +35,7 @@ defmodule SubCore.Channel do
       lane == :unsupported ->
         {:error, :unsupported}
 
-      (lane == :disconnect and map_size(pending) != 0) or
-        Map.has_key?(pending, :disconnect) or Map.has_key?(pending, lane) ->
+      busy?(pending, lane) ->
         {:error, :busy}
 
       true ->
@@ -54,6 +53,11 @@ defmodule SubCore.Channel do
   end
 
   def submit(%__MODULE__{}, _, _, _), do: {:error, :unavailable}
+
+  defp busy?(pending, lane) do
+    (lane == :disconnect and map_size(pending) != 0) or
+      Map.has_key?(pending, :disconnect) or Map.has_key?(pending, lane)
+  end
 
   def receive_reply(
         %__MODULE__{owner: owner, pending: pending} = state,

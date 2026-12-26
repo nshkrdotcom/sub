@@ -1,8 +1,8 @@
 defmodule SubCore.ProtocolTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
-  alias SubCore.Wire.Frame
-  alias SubCore.Wire.Codec
+  alias SubCore.Contract.WriteReceipt
+  alias SubCore.Wire.{Codec, Frame}
 
   test "native frame vectors agree across native and BEAM decoders" do
     path = Path.expand("../../../native/tests/contracts/frames.json", __DIR__)
@@ -68,7 +68,7 @@ defmodule SubCore.ProtocolTest do
         "completion_unconfirmed" => c["uncertain"]
       }
 
-      assert match?({:ok, _}, SubCore.Contract.WriteReceipt.decode(r, <<0::128>>)) == c["accept"],
+      assert match?({:ok, _}, WriteReceipt.decode(r, <<0::128>>)) == c["accept"],
              c["id"]
     end
   end

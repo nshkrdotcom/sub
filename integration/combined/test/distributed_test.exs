@@ -67,17 +67,17 @@ defmodule SubIndMutationTest do
 
       if SubInd.TestFixture.evidence?(),
         do:
-          IO.inspect(
-            %{
+          IO.puts([
+            "external VM and direct-root death witnesses: ",
+            inspect(%{
               vm_pid: cut.vm_pid,
               direct_pid: cut.direct_pid,
               independent_pid: cut.pid,
               exact_vm_exited: true,
               exact_direct_root_exited: true,
               independent_root_identity_preserved: true
-            },
-            label: "external VM and direct-root death witnesses"
-          )
+            })
+          ])
 
       if wave == 2 do
         for _ <- 1..2, do: :ok = SubInd.TestRecords.rotate!(ns)
@@ -99,14 +99,14 @@ defmodule SubIndMutationTest do
 
         if SubInd.TestFixture.evidence?(),
           do:
-            IO.inspect(
-              %{
+            IO.puts([
+              "external independent-root death witness: ",
+              inspect(%{
                 independent_pid: cut.pid,
                 exact_root_exited: true,
                 cancel_go_to_observed_exit_ms: elapsed
-              },
-              label: "external independent-root death witness"
-            )
+              })
+            ])
       after
         close_witness(independent)
       end

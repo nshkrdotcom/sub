@@ -1,6 +1,6 @@
 defmodule SubCore.Delivery do
   @moduledoc false
-  alias SubCore.Contract.{Cursor, Channel, ReadResult, Error}
+  alias SubCore.Contract.{Channel, Cursor, Error, ReadResult}
 
   def parse(channel, cursor, limit, [%{kind: kind, payload: payload}]) do
     code = Channel.code(channel)

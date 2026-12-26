@@ -1,8 +1,8 @@
 defmodule Sub.LookupIdentityTest do
   use ExUnit.Case, async: true
-  alias SubCore.Contract.{Error}
-  alias Sub.Contract.{Handle}
+  alias Sub.Contract.Handle
   alias Sub.Runtime.Namespace
+  alias SubCore.Contract.Error
 
   @registry Sub.Runtime.Registry
   test "key and full direct handle shape must agree" do

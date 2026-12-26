@@ -1,7 +1,7 @@
 defmodule Sub.TestLedger do
   import ExUnit.Assertions
   alias Sub.Runtime.Ledger
-  alias SubCore.Contract.{Error, Status, Result}
+  alias SubCore.Contract.{Error, Result, Status}
 
   def live(fixture, directory) do
     id = :crypto.strong_rand_bytes(16)
@@ -12,7 +12,7 @@ defmodule Sub.TestLedger do
         env: %{"SUB_STARTUP_TOKEN" => Base.encode16(id, case: :lower)},
         deadline_ms: 20_000,
         cancel_plan: [kill: 0],
-        output: %{bytes: 65536, overflow: :block, retention_ms: 1000}
+        output: %{bytes: 65_536, overflow: :block, retention_ms: 1000}
       )
 
     [{actor, _}] = Registry.lookup(Sub.Runtime.Registry, {handle.namespace, handle.id})
@@ -60,16 +60,7 @@ defmodule Sub.TestLedger do
         :ok = :sys.suspend(ledger)
       else
         :persistent_term.put({Ledger, :cut}, fn rows ->
-          row = Enum.find_value(rows, fn {_, row} -> if row.actor == actor, do: row end)
-
-          if (cut == :after_final and match?(%{phase: :inactive}, row)) or
-               (cut == :after_forget and is_nil(row)) do
-            send(observer, {:terminal_persisted, self()})
-
-            receive do
-              :continue -> :ok
-            end
-          end
+          terminal_cut(rows, actor, cut, observer)
         end)
       end
 
@@ -84,17 +75,7 @@ defmodule Sub.TestLedger do
         end)
 
       if cut != :after_forget do
-        SubTest.Signals.await(
-          actor,
-          fn ->
-            waiting = :sys.get_state(actor).client.waiting
-
-            if Enum.any?(waiting, fn {_, call} -> call.caller == caller end),
-              do: {:ok, :waiting},
-              else: false
-          end,
-          now() + 5000
-        )
+        await_waiter(actor, caller)
 
         finish_fixture(gate)
       end
@@ -117,14 +98,7 @@ defmodule Sub.TestLedger do
       SubTest.Signals.await(
         Process.whereis(Ledger),
         fn ->
-          report = Sub.reconcile()
-
-          complete? =
-            if cut == :before_final,
-              do: report.outstanding == 1 and report.phases == %{uncertain: 1},
-              else: report.outstanding == 0
-
-          if complete?, do: {:ok, report}, else: false
+          reconciled(cut)
         end,
         now() + 5000
       )
@@ -133,6 +107,44 @@ defmodule Sub.TestLedger do
     after
       :persistent_term.erase({Ledger, :cut})
       :trace.session_destroy(trace)
+    end
+  end
+
+  defp reconciled(cut) do
+    report = Sub.reconcile()
+
+    complete? =
+      if cut == :before_final,
+        do: report.outstanding == 1 and report.phases == %{uncertain: 1},
+        else: report.outstanding == 0
+
+    if complete?, do: {:ok, report}, else: false
+  end
+
+  defp await_waiter(actor, caller) do
+    SubTest.Signals.await(
+      actor,
+      fn ->
+        waiting = :sys.get_state(actor).client.waiting
+
+        if Enum.any?(waiting, &(elem(&1, 1).caller == caller)),
+          do: {:ok, :waiting},
+          else: false
+      end,
+      now() + 5000
+    )
+  end
+
+  defp terminal_cut(rows, actor, cut, observer) do
+    row = Enum.find_value(rows, fn {_, row} -> if row.actor == actor, do: row end)
+
+    if (cut == :after_final and match?(%{phase: :inactive}, row)) or
+         (cut == :after_forget and is_nil(row)) do
+      send(observer, {:terminal_persisted, self()})
+
+      receive do
+        :continue -> :ok
+      end
     end
   end
 
@@ -305,53 +317,52 @@ defmodule Sub.TestLedger do
         }
 
         result =
-          case action do
-            :reserve ->
-              Ledger.reserve(self(), grant, identity, 2)
-
-            :engage ->
-              Ledger.engage(self(), grant, <<7::128>>)
-
-            :final ->
-              Ledger.shrink(self(), grant, proof)
-
-            :forged_final ->
-              Ledger.shrink(self(), grant, %{proof | incarnation: <<9::128>>})
-
-            :forged_scope ->
-              Ledger.shrink(self(), grant, %{
-                proof
-                | cleanup: {:confirmed, :group},
-                  final: %{proof.final | cleanup: {:confirmed, :group}}
-              })
-
-            :forged_operation ->
-              Ledger.shrink(self(), grant, %{
-                proof
-                | startup_operation: Base.encode16(<<8::128>>, case: :lower)
-              })
-
-            :increasing_bytes ->
-              Ledger.shrink(self(), grant, %{proof | retained_bytes: 3})
-
-            :stale_proof ->
-              Ledger.shrink(self(), grant, %{proof | freshness: :stale})
-
-            action when action in [:late_final, :forged_frozen_scope] ->
-              scope = if action == :late_final, do: "root", else: "group"
-
-              frozen =
-                {:unconfirmed, :cleanup_timeout,
-                 %{"scope" => scope, "reason" => "cleanup_budget_elapsed"}}
-
-              Ledger.shrink(self(), grant, %{proof | final: %{proof.final | cleanup: frozen}})
-
-            :forget ->
-              Ledger.release_terminal(self(), grant)
-          end
+          ledger_action(action, grant, identity, proof)
 
         send(from, {ref, result})
         loop(grant, identity)
+    end
+  end
+
+  defp ledger_action(:reserve, grant, identity, _), do: Ledger.reserve(self(), grant, identity, 2)
+  defp ledger_action(:engage, grant, _, _), do: Ledger.engage(self(), grant, <<7::128>>)
+  defp ledger_action(:forget, grant, _, _), do: Ledger.release_terminal(self(), grant)
+
+  defp ledger_action(action, grant, _, proof) do
+    case action do
+      :final ->
+        Ledger.shrink(self(), grant, proof)
+
+      :forged_final ->
+        Ledger.shrink(self(), grant, %{proof | incarnation: <<9::128>>})
+
+      :forged_scope ->
+        Ledger.shrink(self(), grant, %{
+          proof
+          | cleanup: {:confirmed, :group},
+            final: %{proof.final | cleanup: {:confirmed, :group}}
+        })
+
+      :forged_operation ->
+        Ledger.shrink(self(), grant, %{
+          proof
+          | startup_operation: Base.encode16(<<8::128>>, case: :lower)
+        })
+
+      :increasing_bytes ->
+        Ledger.shrink(self(), grant, %{proof | retained_bytes: 3})
+
+      :stale_proof ->
+        Ledger.shrink(self(), grant, %{proof | freshness: :stale})
+
+      action when action in [:late_final, :forged_frozen_scope] ->
+        scope = if action == :late_final, do: "root", else: "group"
+
+        frozen =
+          {:unconfirmed, :cleanup_timeout,
+           %{"scope" => scope, "reason" => "cleanup_budget_elapsed"}}
+
+        Ledger.shrink(self(), grant, %{proof | final: %{proof.final | cleanup: frozen}})
     end
   end
 

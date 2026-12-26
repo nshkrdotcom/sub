@@ -1,5 +1,7 @@
 defmodule SubInd.TestFixture do
   @moduledoc false
+  alias SubInd.Contract.RecoveryAnchor
+  alias SubInd.Transport.Artifacts
   import ExUnit.Assertions
 
   @policy_env "SUB_TEST_PLACEMENT_POLICY"
@@ -11,7 +13,7 @@ defmodule SubInd.TestFixture do
   end
 
   def dir(a) do
-    {:ok, entry} = SubInd.Transport.Artifacts.binding_for(a.handle.namespace, :recover)
+    {:ok, entry} = Artifacts.binding_for(a.handle.namespace, :recover)
     entry.path
   end
 
@@ -295,8 +297,8 @@ defmodule SubInd.TestFixture do
   end
 
   def inspect_independent!(anchor) do
-    {:ok, %{path: exe}} = SubInd.Transport.Artifacts.verified()
-    [ns, sid, _inc] = SubInd.Contract.RecoveryAnchor.wire(anchor)["ids"]
+    {:ok, %{path: exe}} = Artifacts.verified()
+    [ns, sid, _inc] = RecoveryAnchor.wire(anchor)["ids"]
 
     assert {:ok, raw} =
              SubCore.NativeCommand.run(
@@ -311,8 +313,8 @@ defmodule SubInd.TestFixture do
   end
 
   def admission_census!(anchor) do
-    {:ok, %{path: exe}} = SubInd.Transport.Artifacts.verified()
-    [ns, _sid, _inc] = SubInd.Contract.RecoveryAnchor.wire(anchor)["ids"]
+    {:ok, %{path: exe}} = Artifacts.verified()
+    [ns, _sid, _inc] = RecoveryAnchor.wire(anchor)["ids"]
 
     assert {:ok, raw} =
              SubCore.NativeCommand.run(

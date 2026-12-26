@@ -1,6 +1,7 @@
 defmodule SubInd.Runtime.Independent do
   @moduledoc false
-  alias SubCore.Contract.{Error}
+  alias SubCore.Contract.Error
+  alias SubCore.Wire.Codec
   alias SubInd.Contract.{Handle, RecoveryAnchor}
   alias SubInd.{Core, Transport}
 
@@ -51,7 +52,7 @@ defmodule SubInd.Runtime.Independent do
   # Revalidate decoded intent without replacing the caller's exact bytes.
   def validate_local(a, raw) do
     with true <- a.profile_id == "local-explicit" and RecoveryAnchor.matches?(a, raw),
-         {:ok, m} <- SubCore.Wire.Codec.decode(raw),
+         {:ok, m} <- Codec.decode(raw),
          true <- m["output_bytes"] == a.bytes and m["lease_ms"] == a.lease_ms,
          true <-
            m["detach_policy"] == if(a.lease_ms, do: "terminate_on_lease_expiry", else: "retain"),

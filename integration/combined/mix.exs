@@ -1,3 +1,5 @@
+Code.require_file("../../scripts/release.exs", __DIR__)
+
 defmodule CombinedConsumer.MixProject do
   use Mix.Project
 
@@ -11,17 +13,12 @@ defmodule CombinedConsumer.MixProject do
         {:sub_ind, path: "../../apps/sub_ind", env: Mix.env()}
       ],
       releases: [
-        combined_consumer: [steps: [&prepare_native/1, :assemble, &finish_native/1]]
+        combined_consumer: [
+          steps: [&SubBuild.Release.prepare!/1, :assemble, &SubBuild.Release.finish!/1]
+        ]
       ]
     ]
   end
 
   def application, do: [extra_applications: [:logger]]
-
-  defp prepare_native(release) do
-    Code.require_file("../../scripts/release.exs", __DIR__)
-    apply(SubBuild.Release, :prepare!, [release])
-  end
-
-  defp finish_native(release), do: apply(SubBuild.Release, :finish!, [release])
 end

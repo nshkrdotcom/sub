@@ -1,13 +1,14 @@
 defmodule Sub.NativeInstallTest do
   use ExUnit.Case, async: true
+  alias Sub.Transport.Artifacts
   @moduletag :slow
+  Code.require_file("build/native.exs", Mix.Project.deps_paths()[:sub_core])
 
   test "unchanged verified install is noop but missing or corrupt evidence is observed" do
     dir = Sub.TestFixture.private_dir!(:installation)
-    Code.require_file("build/native.exs", Mix.Project.deps_paths()[:sub_core])
-    assert {:ok, %{path: source}} = Sub.Transport.Artifacts.verified()
+    assert {:ok, %{path: source}} = Artifacts.verified()
     bytes = File.read!(source)
-    target = apply(SubBuild.Native, :target!, [])
+    target = SubBuild.Native.target!()
     args = [bytes, target, "source", nil, dir, Mix.Project.config()[:version]]
     assert :ok = apply(SubBuild.Native, :install!, args)
     manifest = Path.join(dir, "installed-native.json")

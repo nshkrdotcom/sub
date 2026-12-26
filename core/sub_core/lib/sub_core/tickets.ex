@@ -1,4 +1,5 @@
 defmodule SubCore.Tickets do
+  @moduledoc false
   use Boundary, top_level?: true, type: :strict, deps: [SubCore, SubCore.Slots], exports: []
   alias SubCore.Contract.Error
   @start_slots 1..32

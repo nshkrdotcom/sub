@@ -3,6 +3,7 @@ defmodule SubInd.ResidentTest do
   @moduletag :slow
   alias SubInd, as: Independent
   alias SubInd.TestFixture
+  alias SubInd.Transport.Artifacts
   @moduletag :requires_independent_placement
 
   test "the guardian expires a disconnected lease and never renews a recovered final" do
@@ -35,7 +36,7 @@ defmodule SubInd.ResidentTest do
     assert {:ok, ^h} = TestFixture.recover(a)
 
     assert {:ok, %{cleanup: {:confirmed, _}, termination_reason: :owner_down}} =
-             Independent.wait(h, timeout: 10000)
+             Independent.wait(h, timeout: 10_000)
 
     assert {:ok, %{lease: :expired, cleanup: :confirmed}} = Independent.observation(h)
     assert {:error, %{code: :stale_attachment}} = Independent.renew(h, 1)
@@ -129,7 +130,7 @@ defmodule SubInd.ResidentTest do
   @tag timeout: 90_000
   test "disconnected finite and indefinite residents preserve a bounded diagnostic tail" do
     TestFixture.require_live_placement!()
-    {:ok, %{sha256: current}} = SubInd.Transport.Artifacts.verified()
+    {:ok, %{sha256: current}} = Artifacts.verified()
 
     peers =
       if System.get_env("SUB_TEST_PEER_BUILD") == "1",

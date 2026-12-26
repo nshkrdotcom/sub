@@ -117,10 +117,16 @@ defmodule NativeWireTest do
       {^request, ^expected_epoch, ^expected_code} = {req, epoch, code}
     end
 
+    reject_bad_frames(exe)
+
+    IO.puts("native frame golden, codec, HELLO/START validation, receipt and framed EOF passed")
+  end
+
+  defp reject_bad_frames(exe) do
     bad_frames = [
       <<>>,
       <<2, 48, 0::176, "{}">>,
-      raw_json("{\"x\":1,\"x\":2}"),
+      raw_json(~s({"x":1,"x":2})),
       raw_json("1.0"),
       raw_json(String.duplicate("[", 17) <> "0" <> String.duplicate("]", 17)),
       <<2, 32, 1::16, 1::64, 1::64, 0::32, :binary.copy(<<1>>, 48)::binary, 1, 0::64, 0::32>>,
@@ -139,8 +145,6 @@ defmodule NativeWireTest do
         close(port)
       end
     end
-
-    IO.puts("native frame golden, codec, HELLO/START validation, receipt and framed EOF passed")
   end
 
   defp fragmented(exe) do

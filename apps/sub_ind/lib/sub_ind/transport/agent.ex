@@ -2,11 +2,11 @@ defmodule SubInd.Transport.Agent do
   @moduledoc false
   # SSL is explicitly started by the remote host application.
   @compile {:no_warn_undefined, :ssl}
+  alias SubCore.Contract.Error
+  alias SubCore.Wire.Codec
   alias SubInd.Contract.{Handle, RecoveryAnchor}
   alias SubInd.Transport
   alias SubInd.Transport.Management
-  alias SubCore.Contract.Error
-  alias SubCore.Wire.Codec
 
   def call(client, cmd, opts, at) do
     {sid, op} = identity(cmd, opts)
@@ -62,6 +62,7 @@ defmodule SubInd.Transport.Agent do
 
   def attach(anchor, claim, at, progress, owner) do
     a = RecoveryAnchor.portable(anchor)
+    policy = if anchor.lease_ms, do: "terminate_on_lease_expiry", else: "retain"
 
     fields = %{
       anchor: a,
@@ -87,12 +88,9 @@ defmodule SubInd.Transport.Agent do
                "snapshot" => row
              } <- reply,
              true <-
-               map_size(reply) == 9 and Management.valid_row?(row) and row["locked"] and
-                 row["bytes"] == anchor.bytes and
-                 reply["detach_policy"] ==
-                   if(anchor.lease_ms, do: "terminate_on_lease_expiry", else: "retain") and
-                 id == claim.attach_id and row["session"] == a["session_id"] and
-                 row["incarnation"] == a["generation"] and reply["lease_ms"] == anchor.lease_ms,
+               map_size(reply) == 9 and attached_record?(row, anchor, a) and
+                 reply["detach_policy"] == policy and
+                 id == claim.attach_id and reply["lease_ms"] == anchor.lease_ms,
              n = 1 + String.to_integer(claim.expected_epoch || "0"),
              true <- Integer.to_string(n) == epoch,
              {:ok, _} <- budget(progress, :attach_transfer, :reconcile),
@@ -116,6 +114,11 @@ defmodule SubInd.Transport.Agent do
       end
     )
     |> bind(anchor.handle.id, anchor.operation_id)
+  end
+
+  defp attached_record?(row, anchor, a) do
+    Management.valid_row?(row) and row["locked"] and row["bytes"] == anchor.bytes and
+      row["session"] == a["session_id"] and row["incarnation"] == a["generation"]
   end
 
   defp exchange(c, method, ns, fields, trace, at, progress, done) do
@@ -164,15 +167,7 @@ defmodule SubInd.Transport.Agent do
          {:ok, connect_left} <- budget(at, :connect, :safe) do
       case :ssl.connect(String.to_charlist(route.address), route.port, tls, connect_left) do
         {:ok, socket} ->
-          result =
-            try do
-              request(socket, c, method, id, trace, body, at, progress, done)
-            rescue
-              _ -> unknown()
-            end
-
-          unless match?({:ok, _, %{adapter: :tls}}, result), do: :ssl.close(socket, 0)
-          result
+          transfer(socket, c, method, id, trace, body, {at, progress}, done)
 
         {:error, :timeout} ->
           {:error, timeout(:connect, :safe)}
@@ -183,7 +178,19 @@ defmodule SubInd.Transport.Agent do
     end
   end
 
-  defp request(socket, c, method, id, trace, body, at, progress, done) do
+  defp transfer(socket, c, method, id, trace, body, {at, progress}, done) do
+    result =
+      try do
+        request(socket, c, method, id, trace, body, {at, progress}, done)
+      rescue
+        _ -> unknown()
+      end
+
+    unless match?({:ok, _, %{adapter: :tls}}, result), do: :ssl.close(socket, 0)
+    result
+  end
+
+  defp request(socket, c, method, id, trace, body, {at, progress}, done) do
     with {:ok, "sub-agent/1"} <- :ssl.negotiated_protocol(socket),
          {:ok, _} <- budget(at, :encode, :safe),
          {:ok, native_budget} <- budget(progress, :native_budget, :safe),
@@ -219,37 +226,41 @@ defmodule SubInd.Transport.Agent do
          true <-
            echo == Map.new(trace, fn {k, v} -> {Atom.to_string(k), v} end) and
              map_size(reply) == 7 do
-      case reply do
-        %{"status" => "ok", "body" => %{"host_id" => host, "namespace_id" => ns} = value}
-        when host == c.host and ns == body.namespace_id ->
-          done.(socket, value, progress)
-
-        %{
-          "status" => "rejected",
-          "error" =>
-            %{"stage" => ^method, "retry" => retry, "detail" => detail, "code" => code} = error
-        }
-        when map_size(error) == 4 and is_map(detail) and map_size(detail) <= 32 and
-               byte_size(raw) <= 8192 and retry in ["never", "safe"] and
-               code in [
-                 "busy",
-                 "unauthorized",
-                 "profile_mismatch",
-                 "invalid_spec",
-                 "version_mismatch",
-                 "capacity_conflict",
-                 "quota_exceeded",
-                 "stale_attachment"
-               ] ->
-          {:error, Error.from_wire(error) |> Map.put(:stage, :agent)}
-
-        _ ->
-          unknown()
-      end
+      dispatch_reply(reply, raw, c, method, body, socket, progress, done)
     else
       {:error, %Error{} = error} -> {:error, error}
       {:error, :timeout} -> {:error, timeout(:response, :reconcile)}
       _ -> unknown()
+    end
+  end
+
+  defp dispatch_reply(reply, raw, c, method, body, socket, progress, done) do
+    case reply do
+      %{"status" => "ok", "body" => %{"host_id" => host, "namespace_id" => ns} = value}
+      when host == c.host and ns == body.namespace_id ->
+        done.(socket, value, progress)
+
+      %{
+        "status" => "rejected",
+        "error" =>
+          %{"stage" => ^method, "retry" => retry, "detail" => detail, "code" => code} = error
+      }
+      when map_size(error) == 4 and map_size(detail) <= 32 and
+             byte_size(raw) <= 8192 and retry in ["never", "safe"] and
+             code in [
+               "busy",
+               "unauthorized",
+               "profile_mismatch",
+               "invalid_spec",
+               "version_mismatch",
+               "capacity_conflict",
+               "quota_exceeded",
+               "stale_attachment"
+             ] ->
+        {:error, Error.from_wire(error) |> Map.put(:stage, :agent)}
+
+      _ ->
+        unknown()
     end
   end
 
@@ -387,14 +398,22 @@ defmodule SubInd.Transport.Agent do
          b["recoverable"] == true and
          Regex.match?(~r/\A[0-9a-f]{32}\z/, b["generation"]) and
          Regex.match?(~r/\A(?!0{32}$)[0-9a-f]{32}\z/, b["agent_instance_id"]) and
-         length(b["containment_available"]) in 1..3 and
-         Enum.all?(b["containment_available"], &(&1 in ~w(root group strong))) and
-         length(b["native_artifacts"]) in 1..256 and
-         Enum.all?(b["native_artifacts"], &Regex.match?(~r/\A[0-9a-f]{64}\z/, &1)) and
-         map_size(limits) == 4 and limits["resident"] in 1..32 and limits["records"] in 1..256 and
-         limits["relay_slots"] in 1..64 and limits["retained_bytes"] in 0..2_147_483_648,
+         capability_inventory?(b) and
+         limits?(limits),
        do: {:ok, b},
        else: unknown()
+  end
+
+  defp capability_inventory?(b) do
+    length(b["containment_available"]) in 1..3 and
+      Enum.all?(b["containment_available"], &(&1 in ~w(root group strong))) and
+      length(b["native_artifacts"]) in 1..256 and
+      Enum.all?(b["native_artifacts"], &Regex.match?(~r/\A[0-9a-f]{64}\z/, &1))
+  end
+
+  defp limits?(limits) do
+    map_size(limits) == 4 and limits["resident"] in 1..32 and limits["records"] in 1..256 and
+      limits["relay_slots"] in 1..64 and limits["retained_bytes"] in 0..2_147_483_648
   end
 
   defp now, do: System.monotonic_time(:millisecond)

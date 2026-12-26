@@ -1,9 +1,9 @@
 defmodule Sub.StartAdmissionTest do
   use ExUnit.Case, async: true
 
-  alias SubCore.Contract.{Error}
-  alias Sub.Contract.{Handle}
+  alias Sub.Contract.Handle
   alias Sub.Runtime.{Namespace, Session}
+  alias SubCore.Contract.Error
 
   test "a refused admission releases its registry key before the actor exits" do
     handle = %Handle{

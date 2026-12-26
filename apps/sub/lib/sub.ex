@@ -23,9 +23,17 @@ defmodule Sub do
       Contract.SpawnSpec
     ]
 
-  alias SubCore.Contract.{Error, ReadResult, Result, WriteReceipt, WriteStatus}
-  alias SubCore.Contract.{Capabilities, Status}
-  alias Sub.Contract.{Handle}
+  alias Sub.Contract.Handle
+
+  alias SubCore.Contract.{
+    Capabilities,
+    Error,
+    ReadResult,
+    Result,
+    Status,
+    WriteReceipt,
+    WriteStatus
+  }
 
   alias Sub.{Core, Runtime}
   @doc "Bounded local admission diagnostics; this never clears original custody debt."
@@ -176,16 +184,12 @@ defmodule Sub do
               do: ack(handle, channel, previous),
               else: :ok
 
-          case ack_result do
-            :ok ->
-              case read(handle, channel, cursor, opts) do
-                {:ok, %ReadResult{eof?: true} = r} -> {[r], :done}
-                {:ok, %ReadResult{next_cursor: next} = r} -> {[r], {:next, next, next}}
-                {:error, _} = error -> {[error], :done}
-              end
+          result = with :ok <- ack_result, do: read(handle, channel, cursor, opts)
 
-            {:error, _} = error ->
-              {[error], :done}
+          case result do
+            {:ok, %ReadResult{eof?: true} = r} -> {[r], :done}
+            {:ok, %ReadResult{next_cursor: next} = r} -> {[r], {:next, next, next}}
+            {:error, _} = error -> {[error], :done}
           end
       end,
       fn _ -> :ok end

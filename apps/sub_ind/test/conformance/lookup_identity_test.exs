@@ -1,7 +1,7 @@
 defmodule SubInd.LookupIdentityTest do
   use ExUnit.Case, async: true
-  alias SubCore.Contract.{Error, Result, WriteStatus}
-  alias SubCore.Contract.{Status}
+  alias SubCore.Contract.{Error, Result, Status, WriteStatus}
+  alias SubInd.Contract.Handle
   alias SubInd.Runtime
   @registry SubInd.Runtime.Registry
 
@@ -93,7 +93,7 @@ defmodule SubInd.LookupIdentityTest do
     assert Enum.sort(File.ls!(ns)) == initial
     assert {:ok, anchor, raw} = plan.(opts)
     h = anchor.handle
-    key = SubInd.Contract.Handle.key(h)
+    key = Handle.key(h)
     reservation = Path.join(ns, Base.encode16(id, case: :lower))
 
     for bad <- invalid_independent_opts() do
@@ -132,7 +132,7 @@ defmodule SubInd.LookupIdentityTest do
              )
 
     h = anchor.handle
-    key = SubInd.Contract.Handle.key(h)
+    key = Handle.key(h)
     reservation = Path.join(ns, Base.encode16(id, case: :lower))
     invalid = invalid_independent_opts()
 
@@ -259,7 +259,7 @@ defmodule SubInd.LookupIdentityTest do
   end
 
   defp disconnect!(h) do
-    key = SubInd.Contract.Handle.key(h)
+    key = Handle.key(h)
     [{actor, _}] = Registry.lookup(@registry, key)
     ref = Process.monitor(actor)
     assert :ok = Runtime.disconnect_independent(h)

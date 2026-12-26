@@ -2,9 +2,10 @@ defmodule SubInd.Runtime.Session do
   @moduledoc false
   use GenServer, restart: :temporary
   alias SubCore.Contract.Error
-  alias SubInd.Core
-  alias SubInd.Runtime.{Namespace, Ledger, Connection}
   alias SubCore.Slots
+  alias SubInd.Contract.Handle
+  alias SubInd.Core
+  alias SubInd.Runtime.{Connection, Ledger, Namespace}
   defdelegate submit(pid, table, op, timeout), to: SubCore.Slots
   @registry SubInd.Runtime.Registry
   @independent_idle_ms 2000
@@ -21,7 +22,7 @@ defmodule SubInd.Runtime.Session do
 
   defp initialize(config) do
     handle = config.handle
-    key = SubInd.Contract.Handle.key(handle)
+    key = Handle.key(handle)
     admission = Slots.new()
 
     with {:ok, _} <- Registry.register(@registry, key, registry_value(config, admission)),
@@ -79,10 +80,7 @@ defmodule SubInd.Runtime.Session do
 
     with :ok <- Ledger.reserve(self(), grant),
          {:ok, worker} <- Connection.start_link(self(), grant, Map.drop(config, [:spec])) do
-      case with :ok <- Ledger.register(self(), grant, worker),
-                :ok <- Ledger.activate(self(), grant, worker),
-                :ok <- Connection.activate(worker, grant),
-                do: :ok do
+      case activate(worker, grant) do
         :ok ->
           {:ok, worker, grant}
 
@@ -92,6 +90,12 @@ defmodule SubInd.Runtime.Session do
           error
       end
     end
+  end
+
+  defp activate(worker, grant) do
+    with :ok <- Ledger.register(self(), grant, worker),
+         :ok <- Ledger.activate(self(), grant, worker),
+         do: Connection.activate(worker, grant)
   end
 
   defp admit(
@@ -254,7 +258,7 @@ defmodule SubInd.Runtime.Session do
     # Normal explicit stop can leave admitted calls queued behind it. They
     # must not receive success or disappear without an operational outcome.
     h = s.client.handle
-    Registry.unregister(@registry, SubInd.Contract.Handle.key(h))
+    Registry.unregister(@registry, Handle.key(h))
     error = {:error, Error.new(:guardian_lost, :request, :reconcile)}
 
     Enum.reduce(Map.keys(s.calls), s, fn id, acc ->
@@ -294,7 +298,7 @@ defmodule SubInd.Runtime.Session do
     # A successful forget must not leave a discoverable actor between replying
     # and the asynchronous Registry cleanup on process exit.
     h = s.client.handle
-    Registry.unregister(@registry, SubInd.Contract.Handle.key(h))
+    Registry.unregister(@registry, Handle.key(h))
 
     %{s | stop?: true}
   end

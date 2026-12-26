@@ -1,11 +1,10 @@
 defmodule SubInd.Transport.Independent do
   @moduledoc false
-  alias SubCore.Contract.{Error}
-  alias SubInd.Contract.{RecoveryAnchor}
+  alias SubCore.Contract.Error
+  alias SubCore.{NativeCommand, Wire}
+  alias SubInd.Contract.RecoveryAnchor
   alias SubInd.Transport
   alias SubInd.Transport.Artifacts
-  alias SubCore.NativeCommand
-  alias SubCore.Wire
 
   def generation(path, <<_::128>> = namespace, at \\ now() + 30_000) do
     ns = hex(namespace)
@@ -16,33 +15,41 @@ defmodule SubInd.Transport.Independent do
          {:ok, raw} <-
            NativeCommand.run(exe, ["independent-generation", path, ns], at, max_bytes: 1024),
          {:ok, receipt} <- JSON.decode(raw) do
-      case receipt do
-        %{"schema" => 1, "namespace" => ^ns, "artifact" => ^digest, "incarnation" => inc}
-        when map_size(receipt) == 4 and is_binary(inc) ->
-          case Base.decode16(inc, case: :lower) do
-            {:ok, <<_::128>> = incarnation} -> {:ok, digest, incarnation}
-            _ -> {:error, Error.new(:namespace_unverifiable, :bootstrap, :reconcile)}
-          end
-
-        %{"schema" => 1, "namespace" => ^ns, "artifact" => ^digest, "reason" => reason}
-        when map_size(receipt) == 4 ->
-          {code, retry} =
-            case reason do
-              "guard_busy" -> {:namespace_busy, :safe}
-              "record_limit" -> {:quota_exceeded, :safe}
-              "generation_retiring" -> {:generation_retiring, :reconcile}
-              "build_mismatch" -> {:build_mismatch, :never}
-              _ -> {:namespace_unverifiable, :reconcile}
-            end
-
-          {:error, Error.new(code, :bootstrap, retry, %{reason: reason})}
-
-        _ ->
-          {:error, Error.new(:namespace_unverifiable, :bootstrap, :reconcile)}
-      end
+      generation_receipt(receipt, ns, digest)
     else
       {:error, %Error{} = error} -> {:error, error}
       _ -> {:error, Error.new(:namespace_unverifiable, :bootstrap, :reconcile)}
+    end
+  end
+
+  defp generation_receipt(receipt, ns, digest) do
+    case receipt do
+      %{"schema" => 1, "namespace" => ^ns, "artifact" => ^digest, "incarnation" => inc}
+      when map_size(receipt) == 4 and is_binary(inc) ->
+        case Base.decode16(inc, case: :lower) do
+          {:ok, <<_::128>> = incarnation} -> {:ok, digest, incarnation}
+          _ -> {:error, Error.new(:namespace_unverifiable, :bootstrap, :reconcile)}
+        end
+
+      %{"schema" => 1, "namespace" => ^ns, "artifact" => ^digest, "reason" => reason}
+      when map_size(receipt) == 4 ->
+        {code, retry} =
+          generation_error(reason)
+
+        {:error, Error.new(code, :bootstrap, retry, %{reason: reason})}
+
+      _ ->
+        {:error, Error.new(:namespace_unverifiable, :bootstrap, :reconcile)}
+    end
+  end
+
+  defp generation_error(reason) do
+    case reason do
+      "guard_busy" -> {:namespace_busy, :safe}
+      "record_limit" -> {:quota_exceeded, :safe}
+      "generation_retiring" -> {:generation_retiring, :reconcile}
+      "build_mismatch" -> {:build_mismatch, :never}
+      _ -> {:namespace_unverifiable, :reconcile}
     end
   end
 
@@ -62,47 +69,7 @@ defmodule SubInd.Transport.Independent do
              max_bytes: 1024
            ),
          {:ok, receipt} <- JSON.decode(raw) do
-      case receipt do
-        %{
-          "schema" => 1,
-          "namespace" => ^ns,
-          "artifact" => ^digest,
-          "retired" => ^inc,
-          "operation_id" => ^op,
-          "incarnation" => current
-        }
-        when map_size(receipt) == 6 ->
-          with {:ok, <<next::128>> = generation} <- Base.decode16(current, case: :lower),
-               <<previous::128>> <- incarnation,
-               true <- next == previous + 1 do
-            {:ok, generation}
-          else
-            _ -> {:error, Error.new(:outcome_unknown, :bootstrap, :reconcile)}
-          end
-
-        %{
-          "schema" => 1,
-          "namespace" => ^ns,
-          "artifact" => ^digest,
-          "incarnation" => ^inc,
-          "reason" => reason
-        }
-        when map_size(receipt) == 5 ->
-          {code, retry} =
-            case reason do
-              "guard_busy" -> {:namespace_busy, :safe}
-              "generation_retired" -> {:generation_retired, :never}
-              "build_mismatch" -> {:build_mismatch, :never}
-              "not_quiescent" -> {:namespace_not_quiescent, :safe}
-              _ -> {:outcome_unknown, :reconcile}
-            end
-
-          {:error,
-           Error.new(code, :bootstrap, retry, %{reason: reason, incarnation: incarnation})}
-
-        _ ->
-          {:error, Error.new(:outcome_unknown, :bootstrap, :reconcile)}
-      end
+      retirement_receipt(receipt, ns, digest, inc, op, incarnation)
     else
       {:error, %Error{} = error} -> {:error, error}
       _ -> {:error, Error.new(:outcome_unknown, :bootstrap, :reconcile)}
@@ -112,6 +79,49 @@ defmodule SubInd.Transport.Independent do
   end
 
   def retire(_, _, _, _, _), do: {:error, Error.new(:invalid_spec, :validation)}
+
+  defp retirement_receipt(receipt, ns, digest, inc, op, incarnation) do
+    case receipt do
+      %{
+        "schema" => 1,
+        "namespace" => ^ns,
+        "artifact" => ^digest,
+        "retired" => ^inc,
+        "operation_id" => ^op,
+        "incarnation" => current
+      }
+      when map_size(receipt) == 6 ->
+        with {:ok, <<next::128>> = generation} <- Base.decode16(current, case: :lower),
+             <<previous::128>> <- incarnation,
+             true <- next == previous + 1 do
+          {:ok, generation}
+        else
+          _ -> {:error, Error.new(:outcome_unknown, :bootstrap, :reconcile)}
+        end
+
+      %{
+        "schema" => 1,
+        "namespace" => ^ns,
+        "artifact" => ^digest,
+        "incarnation" => ^inc,
+        "reason" => reason
+      }
+      when map_size(receipt) == 5 ->
+        {code, retry} =
+          case reason do
+            "guard_busy" -> {:namespace_busy, :safe}
+            "generation_retired" -> {:generation_retired, :never}
+            "build_mismatch" -> {:build_mismatch, :never}
+            "not_quiescent" -> {:namespace_not_quiescent, :safe}
+            _ -> {:outcome_unknown, :reconcile}
+          end
+
+        {:error, Error.new(code, :bootstrap, retry, %{reason: reason, incarnation: incarnation})}
+
+      _ ->
+        {:error, Error.new(:outcome_unknown, :bootstrap, :reconcile)}
+    end
+  end
 
   defp bound_artifact(anchor, access) do
     with {:ok, %{path: path, sha256: digest, binding: binding}} <-
@@ -311,20 +321,7 @@ defmodule SubInd.Transport.Independent do
     if match?({:win32, _}, :os.type()) do
       with {:ok, _} <- remaining(deadline),
            {:ok, conn} <- NativeCommand.open_port(path, ["independent-bridge" | ids], controller) do
-        with {:ok, raw} when byte_size(raw) <= 8192 <- Transport.receive_frame(conn, deadline),
-             {:ok, report} <- JSON.decode(raw),
-             {:ok, record} <- decode_receipt(report, [], anchor),
-             {:ok, key} <- credential(anchor, record, hd(ids)) do
-          {:ok, conn, key}
-        else
-          result ->
-            Transport.close(conn)
-
-            case result do
-              {:error, %Error{}} = error -> error
-              _ -> {:error, Error.new(:unreachable, :attach, :reconcile)}
-            end
-        end
+        bridge_receipt(conn, deadline, anchor, ids)
       end
     else
       with {:ok, record} <-
@@ -333,6 +330,23 @@ defmodule SubInd.Transport.Independent do
            {:ok, left} <- remaining(deadline),
            {:ok, conn} <- Transport.open_socket(record["endpoint"], left, controller),
            do: {:ok, conn, key}
+    end
+  end
+
+  defp bridge_receipt(conn, deadline, anchor, ids) do
+    with {:ok, raw} when byte_size(raw) <= 8192 <- Transport.receive_frame(conn, deadline),
+         {:ok, report} <- JSON.decode(raw),
+         {:ok, record} <- decode_receipt(report, [], anchor),
+         {:ok, key} <- credential(anchor, record, hd(ids)) do
+      {:ok, conn, key}
+    else
+      result ->
+        Transport.close(conn)
+
+        case result do
+          {:error, %Error{}} = error -> error
+          _ -> {:error, Error.new(:unreachable, :attach, :reconcile)}
+        end
     end
   end
 

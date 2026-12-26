@@ -2,16 +2,14 @@ defmodule SubCore.Wire.Codec do
   @moduledoc false
   @max 245_760
   def encode(value) do
-    try do
-      binary = JSON.encode!(value)
+    binary = JSON.encode!(value)
 
-      case decode(binary) do
-        {:ok, _} -> {:ok, binary}
-        error -> error
-      end
-    rescue
-      _ -> {:error, :invalid_json}
+    case decode(binary) do
+      {:ok, _} -> {:ok, binary}
+      error -> error
     end
+  rescue
+    _ -> {:error, :invalid_json}
   end
 
   def decode(binary) when is_binary(binary) and byte_size(binary) <= @max, do: parse(binary, 16)

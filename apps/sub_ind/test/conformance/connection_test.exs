@@ -1,9 +1,9 @@
 defmodule SubInd.ConnectionTest do
   use ExUnit.Case, async: true
   @moduletag :network
-  alias SubInd.Runtime.{Connection, Ledger}
-  alias SubCore.Wire
   alias SubCore.Contract.Error
+  alias SubCore.Wire
+  alias SubInd.Runtime.{Connection, Ledger}
 
   setup do
     Process.flag(:trap_exit, true)

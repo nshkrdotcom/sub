@@ -1,6 +1,6 @@
 defmodule SubCore.Observation do
   @moduledoc false
-  alias SubCore.Contract.{Cursor}
+  alias SubCore.Contract.Cursor
 
   @reasons ~w(natural deadline cancelled vm_down owner_down unknown spawn_error output_quota spool_failure)
   @channels ~w(stdout stderr)
@@ -16,21 +16,10 @@ defmodule SubCore.Observation do
       end
 
     phase =
-      case status.phase do
-        :prepared -> :planned
-        :starting -> :starting
-        :running when status.control_request == :none -> :running
-        p when p in [:running, :finalizing] -> :stopping
-        :finalized -> :exited
-        _ -> :unknown
-      end
+      custody_phase(status)
 
     cleanup =
-      case status.cleanup do
-        {:confirmed, _} when phase == :exited and scope != :unknown -> :confirmed
-        nil -> :not_requested
-        _ -> :unresolved
-      end
+      custody_cleanup(status, phase, scope)
 
     %{
       v: 1,
@@ -51,6 +40,25 @@ defmodule SubCore.Observation do
     }
   end
 
+  defp custody_cleanup(status, phase, scope) do
+    case status.cleanup do
+      {:confirmed, _} when phase == :exited and scope != :unknown -> :confirmed
+      nil -> :not_requested
+      _ -> :unresolved
+    end
+  end
+
+  defp custody_phase(status) do
+    case status.phase do
+      :prepared -> :planned
+      :starting -> :starting
+      :running when status.control_request == :none -> :running
+      p when p in [:running, :finalizing] -> :stopping
+      :finalized -> :exited
+      _ -> :unknown
+    end
+  end
+
   def decode(%{connection: %{epoch: epoch}, expected: e} = s, m, transport) when is_map(m) do
     cap = m["capabilities"]
     platform = cap["platform"]
@@ -66,34 +74,20 @@ defmodule SubCore.Observation do
              ~w(pid containment_actual startup_operation startup_failure cleanup root_exit stop_reason),
              &Map.has_key?(m, &1)
            ),
-         true <- is_nil(m["stop_reason"]) or m["stop_reason"] in @reasons,
+         true <- reasons?(m),
          true <-
-           is_nil(m["startup_failure"]) or
-             m["startup_failure"] in ~w(spawn_failed unsupported_capability),
-         true <-
-           m["namespace_id"] == hex(s.handle.namespace) and m["session_id"] == hex(s.handle.id) and
-             m["incarnation"] == hex(s.handle.incarnation),
-         true <-
-           m["attached"] == true and m["freshness"] == "authoritative" and
-             Cursor.parse(m["attachment_epoch"]) == epoch,
+           attached?(s.handle, m, epoch),
          true <- platform in ["linux", "windows"] and e.platform in [nil, platform],
          true <- cap["transport"] == transport,
          true <- is_boolean(m["stdin_closed"]) and is_boolean(m["stdin_close_requested"]),
          true <- m["control_request"] in ~w(none cancel kill) and uint?(m["event_seq"]),
          true <- Cursor.parse(m["written_input"]) <= Cursor.parse(m["accepted_input"]),
          true <-
-           (is_nil(op) and phase in ~w(prepared finalizing) and is_nil(pid)) or
-             (not is_nil(e.operation) and op == e.operation),
+           operation?(op, phase, pid, e),
          true <- phase?(phase, pid, m),
          true <-
-           if(is_nil(pid),
-             do: is_nil(scope) and streams == %{},
-             else:
-               pid in 1..4_294_967_295 and scope?(platform, scope) and e.scope in [nil, scope] and
-                 cap["containment_actual"] == scope
-           ),
-         true <- is_nil(m["root_exit"]) or exit?(platform, m["root_exit"]),
-         true <- is_nil(m["cleanup"]) or cleanup?(m["cleanup"], scope),
+           containment?(pid, scope, streams, platform, e, cap),
+         true <- termination?(m, platform, scope),
          bytes when is_integer(bytes) and bytes <= e.limit <- total(streams),
          true <- bytes === m["retained_bytes"],
          true <-
@@ -109,6 +103,37 @@ defmodule SubCore.Observation do
   end
 
   def decode(_, _, _), do: :error
+
+  defp attached?(handle, m, epoch) do
+    m["namespace_id"] == hex(handle.namespace) and m["session_id"] == hex(handle.id) and
+      m["incarnation"] == hex(handle.incarnation) and m["attached"] == true and
+      m["freshness"] == "authoritative" and
+      Cursor.parse(m["attachment_epoch"]) == epoch
+  end
+
+  defp operation?(op, phase, pid, e) do
+    (is_nil(op) and phase in ~w(prepared finalizing) and is_nil(pid)) or
+      (not is_nil(e.operation) and op == e.operation)
+  end
+
+  defp containment?(pid, scope, streams, platform, e, cap) do
+    if(is_nil(pid),
+      do: is_nil(scope) and streams == %{},
+      else:
+        pid in 1..4_294_967_295 and scope?(platform, scope) and e.scope in [nil, scope] and
+          cap["containment_actual"] == scope
+    )
+  end
+
+  defp termination?(m, platform, scope) do
+    is_nil(m["root_exit"]) or (exit?(platform, m["root_exit"]) and is_nil(m["cleanup"])) or
+      cleanup?(m["cleanup"], scope)
+  end
+
+  defp reasons?(m) do
+    is_nil(m["stop_reason"]) or (m["stop_reason"] in @reasons and is_nil(m["startup_failure"])) or
+      m["startup_failure"] in ~w(spawn_failed unsupported_capability)
+  end
 
   defp scope?("windows", s), do: s == "strong"
   defp scope?("linux", s), do: s in ~w(root group)
@@ -165,24 +190,40 @@ defmodule SubCore.Observation do
     live = m["streams"]
 
     r["id"] == m["session_id"] and r["incarnation"] == m["incarnation"] and
-      r["root_exit"] === m["root_exit"] and exit?(platform, r["root_exit"]) and
+      final_exit?(r, m, platform) and
+      final_times?(r, m) and
+      final_cleanup?(r, m, scope) and
+      final_streams?(frozen, live, r, limit)
+  end
+
+  defp final?(%{"phase" => p, "final" => nil}, _, _, _) when p != "finalized", do: true
+  defp final?(_, _, _, _), do: false
+
+  defp final_exit?(r, m, platform) do
+    r["root_exit"] === m["root_exit"] and exit?(platform, r["root_exit"]) and
       r["termination_reason"] in @reasons and
-      r["termination_reason"] == (m["stop_reason"] || "natural") and
-      uint?(r["started_at_wall_ms"]) and uint?(r["finished_at_wall_ms"]) and
+      r["termination_reason"] == (m["stop_reason"] || "natural")
+  end
+
+  defp final_times?(r, m) do
+    uint?(r["started_at_wall_ms"]) and uint?(r["finished_at_wall_ms"]) and
       uint?(r["elapsed_ms"]) and
-      uint?(r["final_event_seq"]) and r["final_event_seq"] <= m["event_seq"] and
-      r["containment_requested"] == scope and r["containment_actual"] == scope and
+      uint?(r["final_event_seq"]) and r["final_event_seq"] <= m["event_seq"]
+  end
+
+  defp final_cleanup?(r, m, scope) do
+    r["containment_requested"] == scope and r["containment_actual"] == scope and
       cleanup?(r["cleanup"], scope) and
-      (r["cleanup"] == m["cleanup"] or m["cleanup"] == ["confirmed", scope]) and
-      total(frozen) <= limit and map_size(frozen) == map_size(live) and
+      (r["cleanup"] == m["cleanup"] or m["cleanup"] == ["confirmed", scope])
+  end
+
+  defp final_streams?(frozen, live, r, limit) do
+    total(frozen) <= limit and map_size(frozen) == map_size(live) and
       Enum.all?(frozen, fn {ch, v} ->
         v["closed"] and trim(v, Cursor.parse(live[ch]["ack"])) == live[ch]
       end) and
       r["output_complete"] == Enum.all?(frozen, fn {_, v} -> v["complete"] end)
   end
-
-  defp final?(%{"phase" => p, "final" => nil}, _, _, _) when p != "finalized", do: true
-  defp final?(_, _, _, _), do: false
 
   defp total(streams) when is_map(streams) do
     Enum.reduce(streams, 0, fn {ch, v}, n ->
@@ -197,20 +238,24 @@ defmodule SubCore.Observation do
         is_boolean(dropped) and is_boolean(discarded) and (first == ack or dropped) and
           (last == next or discarded)
 
-      true =
-        {Map.fetch!(v, "end"), Map.fetch!(v, "reason")} in [
-          {nil, nil},
-          {"eof", nil},
-          {"truncated", "read_failure"},
-          {"truncated", "drain_timeout"}
-        ]
-
-      true =
-        v["closed"] == (v["end"] != nil) and
-          v["complete"] == (v["end"] == "eof" and not dropped and not discarded)
+      validate_end!(v, dropped, discarded)
 
       n + last - first
     end)
+  end
+
+  defp validate_end!(v, dropped, discarded) do
+    true =
+      {Map.fetch!(v, "end"), Map.fetch!(v, "reason")} in [
+        {nil, nil},
+        {"eof", nil},
+        {"truncated", "read_failure"},
+        {"truncated", "drain_timeout"}
+      ]
+
+    true =
+      v["closed"] == (v["end"] != nil) and
+        v["complete"] == (v["end"] == "eof" and not dropped and not discarded)
   end
 
   defp trim(v, cursor) do
@@ -240,23 +285,35 @@ defmodule SubCore.Observation do
 
   def advances?(old, new) do
     phase_rank(old.phase) <= phase_rank(new.phase) and
-      old.startup_operation in [nil, new.startup_operation] and old.pid in [nil, new.pid] and
-      old.root_exit in [nil, new.root_exit] and old.final in [nil, new.final] and
-      old.containment_actual in [:unknown, new.containment_actual] and
+      same_execution?(old, new) and
       (not match?({:confirmed, _}, old.cleanup) or old.cleanup == new.cleanup) and
-      (not old.stdin_close_requested? or new.stdin_close_requested?) and
-      (is_nil(old.pid) or not old.stdin_closed? or new.stdin_closed?) and
-      old.accepted_input <= new.accepted_input and old.written_input <= new.written_input and
-      Enum.all?(old.streams, fn {ch, v} ->
-        current = new.streams[ch]
+      input_advances?(old, new) and
+      streams_advance?(old, new)
+  end
 
-        is_map(current) and
-          Enum.all?(
-            ~w(ack earliest next retained_end),
-            &(Cursor.parse(v[&1]) <= Cursor.parse(current[&1]))
-          ) and
-          (not v["closed"] or v["end"] == current["end"])
-      end)
+  defp same_execution?(old, new) do
+    old.startup_operation in [nil, new.startup_operation] and old.pid in [nil, new.pid] and
+      old.root_exit in [nil, new.root_exit] and old.final in [nil, new.final] and
+      old.containment_actual in [:unknown, new.containment_actual]
+  end
+
+  defp streams_advance?(old, new) do
+    Enum.all?(old.streams, fn {ch, v} ->
+      current = new.streams[ch]
+
+      is_map(current) and
+        Enum.all?(
+          ~w(ack earliest next retained_end),
+          &(Cursor.parse(v[&1]) <= Cursor.parse(current[&1]))
+        ) and
+        (not v["closed"] or v["end"] == current["end"])
+    end)
+  end
+
+  defp input_advances?(old, new) do
+    (not old.stdin_close_requested? or new.stdin_close_requested?) and
+      (is_nil(old.pid) or not old.stdin_closed? or new.stdin_closed?) and
+      old.accepted_input <= new.accepted_input and old.written_input <= new.written_input
   end
 
   defp phase_rank(:prepared), do: 0

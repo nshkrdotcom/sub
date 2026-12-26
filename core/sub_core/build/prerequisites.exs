@@ -156,17 +156,8 @@ defmodule SubBuild.Prerequisites do
             "System32/WindowsPowerShell/v1.0/powershell.exe"
           )
 
-        if is_binary(script) and Path.type(script) == :absolute and File.regular?(script) and
-             File.regular?(expected) and File.read!(script) == File.read!(expected) and
-             Path.type(powershell) == :absolute and
-             File.regular?(powershell) and
-             is_binary(target) and Path.type(target) == :absolute and
-             same_path?(Path.dirname(target), signed_root) and
-             Regex.match?(~r/^[a-f0-9]{32}$/, Path.basename(target)) and
-             same_path?(System.get_env("CARGO_BUILD_TARGET_DIR"), target) and
-             same_path?(System.get_env("CARGO_BUILD_BUILD_DIR"), target) and
-             same_path?(wrapper, Path.join(target, "rustc-sign-wrapper.exe")) and
-             File.regular?(wrapper) and is_binary(thumb) and
+        if signer?(script, expected, powershell) and
+             signed_cache?(target, signed_root, wrapper) and is_binary(thumb) and
              Regex.match?(~r/^[0-9A-F]{40}$/, thumb) do
           {:ok,
            %{
@@ -187,6 +178,23 @@ defmodule SubBuild.Prerequisites do
   end
 
   defp signing_context(_, _), do: {:ok, nil}
+
+  defp signer?(script, expected, powershell) do
+    is_binary(script) and Path.type(script) == :absolute and File.regular?(script) and
+      File.regular?(expected) and File.read!(script) == File.read!(expected) and
+      Path.type(powershell) == :absolute and
+      File.regular?(powershell)
+  end
+
+  defp signed_cache?(target, signed_root, wrapper) do
+    is_binary(target) and Path.type(target) == :absolute and
+      same_path?(Path.dirname(target), signed_root) and
+      Regex.match?(~r/^[a-f0-9]{32}$/, Path.basename(target)) and
+      same_path?(System.get_env("CARGO_BUILD_TARGET_DIR"), target) and
+      same_path?(System.get_env("CARGO_BUILD_BUILD_DIR"), target) and
+      same_path?(wrapper, Path.join(target, "rustc-sign-wrapper.exe")) and
+      File.regular?(wrapper)
+  end
 
   defp same_path?(a, b) when is_binary(a) and is_binary(b),
     do: String.downcase(Path.expand(a)) == String.downcase(Path.expand(b))

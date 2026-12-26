@@ -20,29 +20,32 @@ defmodule SubBuild.Qualification do
            ~w(native/independent native/tests/contracts.rs native/tests/contracts native/tests/retention.rs)}
         ] do
       scratch(fn dir ->
-        paths =
-          [project, @core | paths] ++ if(member, do: ["scripts/sign.ps1" | @native], else: [])
-
-        copy_sources!(@root, dir, paths)
-
-        if member, do: project_lock!(Path.join(dir, "native"), member)
-
-        env = [
-          {"MIX_ENV", "prod"},
-          {"MIX_BUILD_PATH", nil},
-          {"MIX_DEPS_PATH",
-           System.get_env("MIX_DEPS_PATH") || Path.join([@root, project, "deps"])},
-          {"CARGO_TARGET_DIR",
-           System.get_env("CARGO_TARGET_DIR") || Path.join(@root, "native/target")},
-          {"CARGO_NET_OFFLINE", "true"},
-          {"HEX_OFFLINE", "1"}
-        ]
-
-        env = if member, do: env, else: [{"RUSTUP_TOOLCHAIN", "absent"} | env]
-        IO.write(cmd!("mix", ["compile", "--warnings-as-errors"], Path.join(dir, project), env))
-        IO.puts("Isolated #{project} source closure passed")
+        compile_source(project, member, paths, dir)
       end)
     end
+  end
+
+  defp compile_source(project, member, paths, dir) do
+    paths =
+      [project, @core | paths] ++ if(member, do: ["scripts/sign.ps1" | @native], else: [])
+
+    copy_sources!(@root, dir, paths)
+
+    if member, do: project_lock!(Path.join(dir, "native"), member)
+
+    env = [
+      {"MIX_ENV", "prod"},
+      {"MIX_BUILD_PATH", nil},
+      {"MIX_DEPS_PATH", System.get_env("MIX_DEPS_PATH") || Path.join([@root, project, "deps"])},
+      {"CARGO_TARGET_DIR",
+       System.get_env("CARGO_TARGET_DIR") || Path.join(@root, "native/target")},
+      {"CARGO_NET_OFFLINE", "true"},
+      {"HEX_OFFLINE", "1"}
+    ]
+
+    env = if member, do: env, else: [{"RUSTUP_TOOLCHAIN", "absent"} | env]
+    IO.write(cmd!("mix", ["compile", "--warnings-as-errors"], Path.join(dir, project), env))
+    IO.puts("Isolated #{project} source closure passed")
   end
 
   def copy_sources!(root, destination, paths) do
@@ -147,10 +150,7 @@ defmodule SubBuild.Qualification do
         apps = File.ls!(Path.join(release, "lib"))
         [_] = Enum.filter(apps, &String.starts_with?(&1, "sub_core-"))
 
-        for product <- ["sub", "sub_ind"] do
-          count = if product in products, do: 1, else: 0
-          ^count = Enum.count(apps, &String.starts_with?(&1, product <> "-"))
-        end
+        verify_providers(apps, products)
 
         # The existing release assembly hook verifies exact priv contents and
         # digests. The bundled consumer verifies its own runtime closure.
@@ -162,21 +162,32 @@ defmodule SubBuild.Qualification do
           ])
 
         runtime_env =
-          System.get_env()
-          |> Enum.filter(fn {key, _} ->
-            String.starts_with?(
-              String.upcase(key),
-              ~w(SUB_ MIX_ HEX_ CARGO_ RUST ERL_ ELIXIR_ RELEASE_)
-            )
-          end)
-          |> Enum.map(fn {key, _} -> {key, nil} end)
-          |> Map.new()
-          |> Map.merge(%{"PATH" => runtime_path(), "RELEASE_DISTRIBUTION" => "none"})
-          |> Map.to_list()
+          release_environment()
 
         IO.write(cmd!(launcher, ["eval", module <> "Consumer.verify()"], dir, runtime_env))
         IO.puts("#{module} bundled ERTS and product closure passed")
       end)
+    end
+  end
+
+  defp release_environment do
+    System.get_env()
+    |> Enum.filter(fn {key, _} ->
+      String.starts_with?(
+        String.upcase(key),
+        ~w(SUB_ MIX_ HEX_ CARGO_ RUST ERL_ ELIXIR_ RELEASE_)
+      )
+    end)
+    |> Enum.map(fn {key, _} -> {key, nil} end)
+    |> Map.new()
+    |> Map.merge(%{"PATH" => runtime_path(), "RELEASE_DISTRIBUTION" => "none"})
+    |> Map.to_list()
+  end
+
+  defp verify_providers(apps, products) do
+    for product <- ["sub", "sub_ind"] do
+      count = if product in products, do: 1, else: 0
+      ^count = Enum.count(apps, &String.starts_with?(&1, product <> "-"))
     end
   end
 

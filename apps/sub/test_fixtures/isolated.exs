@@ -66,101 +66,113 @@ defmodule Sub.IsolatedAdmission do
     observer = self()
 
     for fault <- [:worker, :caller, :ack, :lost] do
-      ready = Path.join(dir, Atom.to_string(fault))
-      gate = ready <> ".go"
-      timeout = 15_000
-      opts = [timeout: timeout, max_input_bytes: 0, max_output_bytes: 1]
-
-      {caller, ref} =
-        spawn_monitor(fn ->
-          send(observer, {:outcome, fault, Sub.run(fixture, ["run-gate", ready, gate], opts)})
-        end)
-
-      SubTest.Marker.expect!(fixture, ready, "ready")
-      [{_, session, :worker, _}] = DynamicSupervisor.which_children(@supervisor)
-      retired = Process.monitor(session)
-      deadline = System.monotonic_time(:millisecond) + 10_000
-
-      state =
-        SubTest.Signals.await(
-          session,
-          fn ->
-            s = :sys.get_state(session)
-            if map_size(s.client.waiting) == 2, do: {:ok, s}, else: false
-          end,
-          deadline
-        )
-
-      [reader | _] = Map.values(state.client.waiting)
-      executor = session
-
-      case fault do
-        :worker ->
-          Process.exit(reader.caller, :kill)
-          assert_receive {:outcome, :worker, {:error, %Error{code: :worker_failed}}}, 10_000
-
-        :caller ->
-          Process.exit(caller, :kill)
-
-        mode when mode in [:ack, :lost] ->
-          key = {Sub.Transport, executor}
-
-          closed = Process.monitor(executor)
-
-          :persistent_term.put(key, observer)
-
-          try do
-            File.write!(gate, "1")
-            assert_receive {:ack, ^executor}, 5000
-
-            if mode == :lost do
-              Process.exit(session, :kill)
-              id = state.client.handle.id
-
-              assert_receive {:outcome, :lost,
-                              {:error,
-                               %Error{
-                                 session_id: ^id,
-                                 retry: :reconcile,
-                                 detail: %{handle: %{id: ^id}}
-                               }}},
-                             10_000
-            else
-              %{caller: sender, op: {:ack, :stdout, 1}} = :sys.get_state(session).client.active
-              SubTest.Signals.expire_call!(session, sender)
-
-              SubTest.Signals.await(
-                session,
-                fn ->
-                  case :sys.get_state(session).client.active do
-                    %{op: {:ack, :stdout, 1}, deadline: expires, abandoned?: true} ->
-                      assert expires == reader.deadline and expires == state.start_deadline
-                      {:ok, :expired}
-
-                    _ ->
-                      false
-                  end
-                end,
-                deadline
-              )
-
-              :persistent_term.erase(key)
-              send(executor, :resume_input)
-              assert_receive {:outcome, :ack, {:error, %Error{code: :timeout}}}, 10_000
-            end
-
-            assert_receive {:DOWN, ^closed, :process, ^executor, _}, 10_000
-            refute_received {:ack, ^executor}
-          after
-            :persistent_term.erase(key)
-          end
-      end
-
-      assert_receive {:DOWN, ^ref, :process, ^caller, _}, 10_000
-      assert_receive {:DOWN, ^retired, :process, ^session, _}, 10_000
+      run_failure(fixture, dir, fault, observer)
     end
 
     :ok
+  end
+
+  defp run_failure(fixture, dir, fault, observer) do
+    ready = Path.join(dir, Atom.to_string(fault))
+    gate = ready <> ".go"
+    timeout = 15_000
+    opts = [timeout: timeout, max_input_bytes: 0, max_output_bytes: 1]
+
+    {caller, ref} =
+      spawn_monitor(fn ->
+        send(observer, {:outcome, fault, Sub.run(fixture, ["run-gate", ready, gate], opts)})
+      end)
+
+    SubTest.Marker.expect!(fixture, ready, "ready")
+    [{_, session, :worker, _}] = DynamicSupervisor.which_children(@supervisor)
+    retired = Process.monitor(session)
+    deadline = System.monotonic_time(:millisecond) + 10_000
+
+    state =
+      SubTest.Signals.await(
+        session,
+        fn ->
+          s = :sys.get_state(session)
+          if map_size(s.client.waiting) == 2, do: {:ok, s}, else: false
+        end,
+        deadline
+      )
+
+    [reader | _] = Map.values(state.client.waiting)
+    executor = session
+
+    case fault do
+      :worker ->
+        Process.exit(reader.caller, :kill)
+        assert_receive {:outcome, :worker, {:error, %Error{code: :worker_failed}}}, 10_000
+
+      :caller ->
+        Process.exit(caller, :kill)
+
+      mode when mode in [:ack, :lost] ->
+        key = {Sub.Transport, executor}
+
+        closed = Process.monitor(executor)
+
+        :persistent_term.put(key, observer)
+
+        try do
+          File.write!(gate, "1")
+          assert_receive {:ack, ^executor}, 5000
+
+          ack_cut(mode, session, state, reader, deadline, key)
+
+          assert_receive {:DOWN, ^closed, :process, ^executor, _}, 10_000
+          refute_received {:ack, ^executor}
+        after
+          :persistent_term.erase(key)
+        end
+    end
+
+    assert_receive {:DOWN, ^ref, :process, ^caller, _}, 10_000
+    assert_receive {:DOWN, ^retired, :process, ^session, _}, 10_000
+  end
+
+  defp ack_cut(mode, session, state, reader, deadline, key) do
+    if mode == :lost do
+      Process.exit(session, :kill)
+      id = state.client.handle.id
+
+      assert_receive {:outcome, :lost,
+                      {:error,
+                       %Error{
+                         session_id: ^id,
+                         retry: :reconcile,
+                         detail: %{handle: %{id: ^id}}
+                       }}},
+                     10_000
+    else
+      %{caller: sender, op: {:ack, :stdout, 1}} = :sys.get_state(session).client.active
+      SubTest.Signals.expire_call!(session, sender)
+
+      SubTest.Signals.await(
+        session,
+        fn ->
+          ack_expired?(session, reader, state)
+        end,
+        deadline
+      )
+
+      :persistent_term.erase(key)
+      send(session, :resume_input)
+      assert_receive {:outcome, :ack, {:error, %Error{code: :timeout}}}, 10_000
+    end
+  end
+
+  defp ack_expired?(session, reader, state) do
+    case :sys.get_state(session).client.active do
+      %{op: {:ack, :stdout, 1}, deadline: expires, abandoned?: true} ->
+        assert expires == reader.deadline and expires == state.start_deadline
+        {:ok, :expired}
+
+      _ ->
+        false
+    end
   end
 
   def saturation(fixture, dir) do
@@ -307,8 +319,8 @@ end
 
 defmodule Sub.IsolatedArtifacts do
   import ExUnit.Assertions
-  alias SubCore.Contract.{Error}
   alias Sub.Transport.Artifacts
+  alias SubCore.Contract.Error
 
   @windows match?({:win32, _}, :os.type())
   @suffix if(@windows, do: ".exe", else: "")
@@ -389,7 +401,7 @@ defmodule Sub.IsolatedArtifacts do
   def trace([:sub, _, action], _, data, caller),
     do: send(caller, {action, Map.get(data, :outcome, :ok)})
 
-  def manifest() do
+  def manifest do
     {manifest, original, current} = installed()
     assert {:ok, %{path: path, sha256: digest}} = Artifacts.verified()
     assert path == helper(current)
@@ -496,11 +508,11 @@ end
 
 defmodule Sub.IsolatedNamespace do
   import ExUnit.Assertions
-  alias SubCore.Contract.{Error}
-  alias Sub.Contract.{Handle}
+  alias Sub.Contract.Handle
   alias Sub.Runtime.Namespace
+  alias SubCore.Contract.Error
   @registry Sub.Runtime.Registry
-  def restart() do
+  def restart do
     s = :sys.get_state(Sub.Runtime.Ledger)
     assert map_size(s.records) == 0
 

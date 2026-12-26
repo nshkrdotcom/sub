@@ -14,11 +14,10 @@ defmodule Sub.Runtime do
     ],
     exports: []
 
-  alias SubCore.Contract.{Error}
-  alias SubCore.Contract.{Capabilities}
-  alias Sub.Contract.{Handle}
-  alias Sub.Runtime.{Namespace, Session}
+  alias Sub.Contract.Handle
   alias Sub.{Core, Transport}
+  alias Sub.Runtime.{Namespace, Session}
+  alias SubCore.Contract.{Capabilities, Error}
   @registry Sub.Runtime.Registry
   @supervisor Sub.Runtime.SessionSupervisor
   @timeout 5000
@@ -177,7 +176,6 @@ defmodule Sub.Runtime do
   defp start_session(ticket) do
     case DynamicSupervisor.start_child(@supervisor, {Session, ticket}) do
       {:ok, p} when is_pid(p) -> {:ok, p}
-      {:ok, :undefined} -> {:error, Error.new(:timeout, :spawn, :safe)}
       :ignore -> {:error, Error.new(:timeout, :spawn, :safe)}
       {:error, %Error{} = e} -> {:error, e}
       {:error, _} -> {:error, Error.new(:busy, :spawn, :safe)}
@@ -226,17 +224,7 @@ defmodule Sub.Runtime do
     with {:ok, op} <- Core.operation(op) do
       case Registry.lookup(@registry, {h.namespace, h.id}) do
         [{pid, {^h, slots}}] ->
-          op =
-            case op do
-              {:write, bytes, opts} ->
-                {:write, bytes,
-                 Keyword.put_new_lazy(opts, :op_id, fn -> :crypto.strong_rand_bytes(16) end)}
-
-              other ->
-                other
-            end
-
-          Session.submit(pid, slots, op, timeout)
+          Session.submit(pid, slots, identify_write(op), timeout)
 
         [{_, _}] ->
           {:error, Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
@@ -252,6 +240,12 @@ defmodule Sub.Runtime do
   end
 
   def call(_, _, _), do: {:error, Error.new(:invalid_spec, :request)}
+
+  defp identify_write({:write, bytes, opts}) do
+    {:write, bytes, Keyword.put_new_lazy(opts, :op_id, fn -> :crypto.strong_rand_bytes(16) end)}
+  end
+
+  defp identify_write(op), do: op
 
   defp unavailable, do: {:error, Error.new(:guardian_lost, :request, :reconcile)}
 

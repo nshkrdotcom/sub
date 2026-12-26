@@ -1,11 +1,12 @@
 defmodule SubInd.TestMutationRecovery do
   @moduledoc false
   import ExUnit.Assertions
-  alias SubCore.Contract.{Error, ReadResult, Result, WriteReceipt, WriteStatus}
-  alias SubCore.Contract.{Status}
-  alias SubInd.{Runtime, Transport}
+  alias SubCore.Contract.{Error, ReadResult, Result, Status, WriteReceipt, WriteStatus}
   alias SubCore.Wire
+  alias SubInd.Contract.Handle
+  alias SubInd.{Runtime, Transport}
   alias SubInd.Runtime.Ledger, as: Namespace
+  alias SubInd.Transport.{Artifacts, Independent}
   import SubTest.Signals, only: [await: 3]
 
   def main do
@@ -17,7 +18,7 @@ defmodule SubInd.TestMutationRecovery do
     {:ok, _} = Application.ensure_all_started(:sub)
     ^priv = Path.expand(to_string(:code.priv_dir(:sub_ind)))
     entry = SubInd.TestFixture.bind!(ns)
-    {:ok, selected} = SubInd.Transport.Artifacts.verified()
+    {:ok, selected} = Artifacts.verified()
     assert selected.sha256 == entry.sha256
     run(phase, ns, dir, fixture)
     System.halt(0)
@@ -132,19 +133,21 @@ defmodule SubInd.TestMutationRecovery do
 
     save(dir, "cut", %{vm: vm, vm_pid: System.pid(), pid: pid, root: root, writes: writes})
 
-    IO.inspect(
-      Map.merge(facts(anchor, writes, vm, pid, root), %{
-        request: request,
-        epoch: 1,
-        reply_sha256: reply_hash,
-        accepted_input: accepted,
-        written_before_close: written,
-        stdin_close_requested: true,
-        stdin_closed: false,
-        caller_retry: :reconcile
-      }),
-      label: "CLOSE cut"
-    )
+    IO.puts([
+      "CLOSE cut: ",
+      inspect(
+        Map.merge(facts(anchor, writes, vm, pid, root), %{
+          request: request,
+          epoch: 1,
+          reply_sha256: reply_hash,
+          accepted_input: accepted,
+          written_before_close: written,
+          stdin_close_requested: true,
+          stdin_closed: false,
+          caller_retry: :reconcile
+        })
+      )
+    ])
 
     # run_vm observes the actual child VM exit before starting recovery.
   end
@@ -272,22 +275,24 @@ defmodule SubInd.TestMutationRecovery do
     assert File.read!(marker) == "#{pid} #{hex(id)}\n"
     assert :ok = SubInd.forget(h)
 
-    IO.inspect(
-      Map.merge(facts(anchor, writes, vm, pid, root), %{
-        original_vm_pid: original_vm_pid,
-        epoch: 2,
-        accepted_input: accepted,
-        written_before_release: written,
-        written_input: accepted,
-        stdout_bytes: accepted,
-        stderr_bytes: accepted,
-        each_stream_sha256: hash(expected),
-        root_exit: exit,
-        cleanup: scope,
-        final_elapsed_ms: final.elapsed_ms
-      }),
-      label: "CLOSE recovered"
-    )
+    IO.puts([
+      "CLOSE recovered: ",
+      inspect(
+        Map.merge(facts(anchor, writes, vm, pid, root), %{
+          original_vm_pid: original_vm_pid,
+          epoch: 2,
+          accepted_input: accepted,
+          written_before_release: written,
+          written_input: accepted,
+          stdout_bytes: accepted,
+          stderr_bytes: accepted,
+          each_stream_sha256: hash(expected),
+          root_exit: exit,
+          cleanup: scope,
+          final_elapsed_ms: final.elapsed_ms
+        })
+      )
+    ])
   end
 
   @grace_ms 12_000
@@ -402,23 +407,25 @@ defmodule SubInd.TestMutationRecovery do
       status: cut
     })
 
-    IO.inspect(
-      Map.merge(facts(anchor, writes, vm, pid, root), %{
-        request: frame.request,
-        epoch: 1,
-        reply_sha256: reply_hash,
-        control_request: :cancel,
-        caller_retry: :reconcile,
-        phase: cut.phase,
-        root_exit: cut.root_exit,
-        cleanup: cut.cleanup,
-        event_seq: cut.event_seq,
-        accepted_input: cut.accepted_input,
-        written_input: cut.written_input,
-        final_observed: not is_nil(cut.final)
-      }),
-      label: "CANCEL cut"
-    )
+    IO.puts([
+      "CANCEL cut: ",
+      inspect(
+        Map.merge(facts(anchor, writes, vm, pid, root), %{
+          request: frame.request,
+          epoch: 1,
+          reply_sha256: reply_hash,
+          control_request: :cancel,
+          caller_retry: :reconcile,
+          phase: cut.phase,
+          root_exit: cut.root_exit,
+          cleanup: cut.cleanup,
+          event_seq: cut.event_seq,
+          accepted_input: cut.accepted_input,
+          written_input: cut.written_input,
+          final_observed: not is_nil(cut.final)
+        })
+      )
+    ])
   end
 
   def run("recover_cancel", _ns, dir, _fixture) do
@@ -538,27 +545,29 @@ defmodule SubInd.TestMutationRecovery do
     refute File.exists?(marker <> ".release")
     assert :ok = SubInd.forget(h)
 
-    IO.inspect(
-      Map.merge(facts(anchor, writes, vm, pid, root), %{
-        original_vm_pid: old_vm_pid,
-        epoch: 2,
-        cut_seq: cut.event_seq,
-        retry_seq: seq,
-        final_seq: final_seq,
-        control_request: :kill,
-        root_exit: exit,
-        cleanup: scope,
-        final_elapsed_ms: final.elapsed_ms,
-        accepted_input: @dialogue_bytes,
-        written_input: @dialogue_bytes,
-        stdout_bytes: @dialogue_bytes,
-        stderr_bytes: @dialogue_bytes,
-        each_stream_sha256: hash(expected),
-        live_force: not windows?(),
-        final_preserved: true
-      }),
-      label: "CANCEL recovered"
-    )
+    IO.puts([
+      "CANCEL recovered: ",
+      inspect(
+        Map.merge(facts(anchor, writes, vm, pid, root), %{
+          original_vm_pid: old_vm_pid,
+          epoch: 2,
+          cut_seq: cut.event_seq,
+          retry_seq: seq,
+          final_seq: final_seq,
+          control_request: :kill,
+          root_exit: exit,
+          cleanup: scope,
+          final_elapsed_ms: final.elapsed_ms,
+          accepted_input: @dialogue_bytes,
+          written_input: @dialogue_bytes,
+          stdout_bytes: @dialogue_bytes,
+          stderr_bytes: @dialogue_bytes,
+          each_stream_sha256: hash(expected),
+          live_force: not windows?(),
+          final_preserved: true
+        })
+      )
+    ])
   end
 
   def run("stall_write", ns, dir, fixture) do
@@ -600,7 +609,7 @@ defmodule SubInd.TestMutationRecovery do
     assert {:ok, vm} = Sub.Transport.vm_identity(self())
     assert %Status{accepted_input: 0, control_request: :none} = status(h)
     assert {:ok, subscription} = SubInd.monitor(h)
-    [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, SubInd.Contract.Handle.key(h))
+    [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, Handle.key(h))
     worker = :sys.get_state(actor).worker
     observer = self()
     adapter = if windows?(), do: :port, else: :socket
@@ -664,7 +673,7 @@ defmodule SubInd.TestMutationRecovery do
       inc = h.incarnation
 
       assert [{^actor, {^h, _, ^anchor}}] =
-               Registry.lookup(@registry, SubInd.Contract.Handle.key(h))
+               Registry.lookup(@registry, Handle.key(h))
 
       # Deliver the real previously armed idle token after native takeover.
       # The subsequent synchronous state read is a mailbox-order barrier.
@@ -762,27 +771,29 @@ defmodule SubInd.TestMutationRecovery do
       assert {:ok, ^final} = SubInd.wait(h)
       assert :ok = SubInd.forget(h)
 
-      IO.inspect(
-        Map.merge(facts(anchor, [{op, 0}, {second, 256}], vm, pid, root), %{
-          request: request,
-          cut_epoch: 1,
-          recovered_epoch: 3,
-          reply_sha256: reply_hash,
-          retry_cancel_ms: retry_ms,
-          write_retry: :reconcile,
-          queued_close_retry: :safe,
-          transport_failure: metadata,
-          accepted_input: @dialogue_bytes,
-          written_input: @dialogue_bytes,
-          each_stream_sha256: hash(expected),
-          stale_idle_token_delivered_after_takeover: true,
-          subscriber_preserved_across_recovery: true,
-          actual_eof_before_cancel: true,
-          root_exit: exit,
-          cleanup: scope
-        }),
-        label: "stalled WRITE and fenced connection"
-      )
+      IO.puts([
+        "stalled WRITE and fenced connection: ",
+        inspect(
+          Map.merge(facts(anchor, [{op, 0}, {second, 256}], vm, pid, root), %{
+            request: request,
+            cut_epoch: 1,
+            recovered_epoch: 3,
+            reply_sha256: reply_hash,
+            retry_cancel_ms: retry_ms,
+            write_retry: :reconcile,
+            queued_close_retry: :safe,
+            transport_failure: metadata,
+            accepted_input: @dialogue_bytes,
+            written_input: @dialogue_bytes,
+            each_stream_sha256: hash(expected),
+            stale_idle_token_delivered_after_takeover: true,
+            subscriber_preserved_across_recovery: true,
+            actual_eof_before_cancel: true,
+            root_exit: exit,
+            cleanup: scope
+          })
+        )
+      ])
     after
       :persistent_term.erase({Transport, worker})
       :telemetry.detach(handler)
@@ -804,70 +815,7 @@ defmodule SubInd.TestMutationRecovery do
 
     records =
       for mode <- modes do
-        id = fresh()
-        marker = Path.join(dir, Atom.to_string(mode))
-        op = fresh()
-
-        assert {:ok, anchor, raw} =
-                 SubInd.TestFixture.plan(
-                   ns,
-                   fixture,
-                   ["gated_echo", marker],
-                   ledger_options(id, dir),
-                   fresh(),
-                   15_000
-                 )
-
-        assert {:ok, ^anchor} =
-                 SubInd.prepare(SubInd.TestFixture.client(), anchor, raw, timeout: 10_000)
-
-        {owner, owner_ref, {:ok, h}} =
-          if mode == :detached do
-            held_client(fn -> SubInd.TestFixture.connect(anchor) end)
-          else
-            {self(), nil, SubInd.TestFixture.connect(anchor)}
-          end
-
-        assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
-                 Runtime.start_independent(h, raw)
-
-        await_marker(marker, "#{pid} #{hex(id)}\n")
-        root = identity(pid)
-
-        assert {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256}} =
-                 SubInd.write(h, data, op_id: op, expected_offset: 0)
-
-        assert {:ok, %WriteStatus{state: :written, written_bytes: 256}} =
-                 SubInd.await_write(h, op, 5000)
-
-        [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, SubInd.Contract.Handle.key(h))
-        worker = :sys.get_state(actor).worker
-
-        if mode == :detached do
-          # Detach the local owner but keep a real subscriber, so this is
-          # a detached live client, not an already retired record.
-          assert {:ok, ref} = SubInd.monitor(h)
-          release_client(owner, owner_ref)
-          await_local(actor, &is_nil(&1.client.owner))
-
-          assert %{client: %{owner: nil, connection: %{epoch: 1}, monitors: monitors}} =
-                   :sys.get_state(actor)
-
-          assert Map.has_key?(monitors, ref)
-        else
-          assert %{client: %{owner: %{pid: ^caller}, connection: %{epoch: 1}}} =
-                   :sys.get_state(actor)
-        end
-
-        %{
-          mode: mode,
-          anchor: anchor,
-          pid: pid,
-          root: root,
-          write: op,
-          actor: actor,
-          worker: worker
-        }
+        ledger_client(mode, ns, dir, fixture, data, caller)
       end
 
     assert %{records: clients} = :sys.get_state(Namespace)
@@ -900,90 +848,23 @@ defmodule SubInd.TestMutationRecovery do
     # The same binary ID can be live in both products. Restarting Direct
     # must leave the blocked Independent client and its worker untouched.
     if class == "coordinator" do
-      id = blocked.anchor.handle.id
-
-      assert {:ok, d} =
-               Sub.spawn(
-                 fixture,
-                 ["dialogue", Path.join(dir, "same-id")],
-                 ledger_options(id, dir)
-               )
-
-      assert {:ok, ^d} = Sub.lookup(id)
-      assert {:ok, _} = Sub.kill(d)
-      assert {:ok, %Result{cleanup: {:confirmed, _}}} = Sub.wait(d, timeout: 10_000)
-      assert :ok = Sub.forget(d)
-      SubTest.Signals.restart_child!(Sub.Runtime, Process.whereis(Sub.Runtime.Namespace))
-      assert Process.alive?(blocked.actor) and Process.alive?(blocked.worker)
-      assert identity(blocked.pid) == blocked.root
+      restart_direct(blocked, fixture, dir)
     end
 
-    failed =
-      case class do
-        "ledger" -> old_namespace
-        "coordinator" -> Process.whereis(SubInd.Runtime.Namespace)
-        "registry" -> old_registry
-        "supervisor" -> old_supervisor
-      end
-
-    # This crash is the stimulus. Limit capture to the isolated VM.
-    if class == "registry" do
-      {_, log} =
-        ExUnit.CaptureLog.with_log(fn ->
-          SubTest.Signals.restart_child!(SubInd.Runtime, failed)
-        end)
-
-      if SubInd.TestFixture.evidence?(), do: IO.write(log)
-    else
-      SubTest.Signals.restart_child!(SubInd.Runtime, failed)
-    end
+    restart_runtime(class, old_namespace, old_registry, old_supervisor)
 
     assert Process.whereis(Namespace) != old_namespace == (class == "ledger")
     IO.puts("SUB_FAILURE_DOMAIN " <> class)
 
     if class == "ledger" do
-      assert Process.whereis(@registry) == old_registry
-      assert Process.whereis(SubInd.Runtime.SessionSupervisor) == old_supervisor
-      assert %{records: ^clients} = :sys.get_state(Namespace)
-      assert %{outstanding: 3, remaining: 61, fenced?: false} = SubInd.reconcile()
-
-      for record <- records do
-        assert Process.alive?(record.actor) and Process.alive?(record.worker)
-        assert identity(record.pid) == record.root
-
-        unless record.mode == :blocked do
-          assert {:ok, %Status{attachment_epoch: 1, freshness: :authoritative}} =
-                   SubInd.status(record.anchor.handle)
-        end
-      end
-
-      # The restart itself preserves both local owners and real progress.
-      # End those owners explicitly for the subsequent fresh-VM takeover cut.
-      for record <- records, do: Process.exit(record.actor, :kill)
+      assert_rebuilt(records, clients, old_registry, old_supervisor)
     end
 
     for {pid, ref} <- monitors do
       assert_receive {:DOWN, ^ref, :process, ^pid, _}, 10_000
     end
 
-    registry = Process.whereis(@registry)
-    supervisor = Process.whereis(SubInd.Runtime.SessionSupervisor)
-    assert is_pid(registry) and is_pid(supervisor)
-    assert registry != old_registry == (class != "ledger")
-    assert supervisor != old_supervisor == (class != "ledger")
-    await_local_empty()
-    assert %{records: remaining} = :sys.get_state(Namespace)
-    assert remaining == %{}
-    assert %{outstanding: 0, remaining: 64, fenced?: false} = SubInd.reconcile()
-
-    for record <- records do
-      h = record.anchor.handle
-      assert Registry.lookup(@registry, SubInd.Contract.Handle.key(h)) == []
-      assert {:error, %Error{code: :not_found}} = SubInd.status(h)
-
-      assert Registry.lookup(@registry, SubInd.Contract.Handle.key(h)) == []
-      assert identity(record.pid) == record.root
-    end
+    assert_retired(class, records, old_registry, old_supervisor)
 
     # Reconstructing Independent local rows never consumes Direct capacity.
     # Prove real public admission and confirmed retirement in this VM.
@@ -1006,21 +887,7 @@ defmodule SubInd.TestMutationRecovery do
       records: Enum.map(records, &Map.drop(&1, [:actor, :worker]))
     })
 
-    for record <- records do
-      IO.inspect(
-        Map.merge(facts(record.anchor, [{record.write, 0}], vm, record.pid, record.root), %{
-          local_state: record.mode,
-          epoch: 1,
-          actor_and_worker_down: true,
-          local_outstanding: 0,
-          ledger_reconstructed?: class == "ledger",
-          direct_admission: :ok,
-          blocked_request: if(record.mode == :blocked, do: frame.request),
-          blocked_reply_sha256: if(record.mode == :blocked, do: reply_hash)
-        }),
-        label: "local ledger restart and owner retirement"
-      )
-    end
+    report_restart(records, vm, class, frame, reply_hash)
   end
 
   def run("recover_ledger", _ns, dir, _fixture) do
@@ -1094,20 +961,22 @@ defmodule SubInd.TestMutationRecovery do
       assert {:ok, ^final} = SubInd.wait(h)
       assert :ok = SubInd.forget(h)
 
-      IO.inspect(
-        Map.merge(facts(anchor, [{op, 0}], vm, pid, root), %{
-          local_state: mode,
-          original_vm_identity_sha256: hash(old_vm),
-          epoch: 2,
-          close_requested_before_retry: close_requested,
-          accepted_input: 256,
-          written_input: 256,
-          each_stream_sha256: hash(data),
-          root_exit: exit,
-          cleanup: scope
-        }),
-        label: "local ledger fresh VM recovery"
-      )
+      IO.puts([
+        "local ledger fresh VM recovery: ",
+        inspect(
+          Map.merge(facts(anchor, [{op, 0}], vm, pid, root), %{
+            local_state: mode,
+            original_vm_identity_sha256: hash(old_vm),
+            epoch: 2,
+            close_requested_before_retry: close_requested,
+            accepted_input: 256,
+            written_input: 256,
+            each_stream_sha256: hash(data),
+            root_exit: exit,
+            cleanup: scope
+          })
+        )
+      ])
     end
 
     await(
@@ -1172,7 +1041,7 @@ defmodule SubInd.TestMutationRecovery do
       assert {:ok, %WriteStatus{state: :written, written_bytes: 256}} =
                SubInd.await_write(h, op, 5000)
 
-      [{actor, {^h, table, ^anchor}}] = Registry.lookup(@registry, SubInd.Contract.Handle.key(h))
+      [{actor, {^h, table, ^anchor}}] = Registry.lookup(@registry, Handle.key(h))
       worker = :sys.get_state(actor).worker
       actor_down = Process.monitor(actor)
       worker_down = Process.monitor(worker)
@@ -1196,60 +1065,27 @@ defmodule SubInd.TestMutationRecovery do
 
       case mode do
         failure when failure in [:actor_loss, :worker_loss] ->
-          assert Process.exit(if(failure == :actor_loss, do: actor, else: worker), :kill)
-          assert_receive {:parked_reader, ^reader, {:error, %Error{}}}, 5000
-          assert_receive {:DOWN, ^reader_down, :process, ^reader, :normal}, 5000
+          lose_client(failure, actor, worker, reader, reader_down)
 
         :owner_and_subscriber ->
-          release_client(owner, owner_down)
-
-          await_local(actor, fn s ->
-            s.client.owner == nil and Map.has_key?(s.client.monitors, subscription) and
-              map_size(s.client.waiting) == 1 and s.idle_timer == nil
-          end)
-
-          release_client(subscriber, subscriber_down)
-
-          await_local(actor, fn s ->
-            s.client.owner == nil and map_size(s.client.monitors) == 0 and
-              map_size(s.client.waiting) == 1 and s.idle_timer == nil
-          end)
-
-          Process.exit(reader, :kill)
-          assert_receive {:DOWN, ^reader_down, :process, ^reader, :killed}, 5000
-          refute_receive {:parked_reader, ^reader, _}, 0
+          release_monitored(
+            actor,
+            {owner, owner_down},
+            {subscriber, subscriber_down},
+            subscription,
+            {reader, reader_down}
+          )
 
         :disconnected_monitor ->
-          # Use a real accepted CLOSE and its unread reply to lose only the
-          # connection. A live owner and subscriber cannot retain a stale
-          # disconnected local actor forever.
-          {frame, _} =
-            lose_reply(
-              h,
-              anchor,
-              :close_stdin,
-              fn -> SubInd.close_stdin(h, timeout: 10_000) end,
-              :takeover
-            )
-
-          assert %{"stdin_close_requested" => true, "accepted_input" => "256"} =
-                   frame.payload["result"]
-
-          assert_receive {:parked_reader, ^reader,
-                          {:error,
-                           %Error{code: :unreachable, stage: :transport, retry: :reconcile}}},
-                         10_000
-
-          assert_receive {:DOWN, ^reader_down, :process, ^reader, :normal}, 5000
-
-          await_local(actor, fn s ->
-            s.client.connection == nil and match?(%{pid: ^owner}, s.client.owner) and
-              Map.has_key?(s.client.monitors, subscription) and
-              map_size(s.client.waiting) == 0 and map_size(s.calls) == 0 and
-              match?({_, _}, s.idle_timer)
-          end)
-
-          assert Process.alive?(owner) and Process.alive?(subscriber)
+          disconnect_monitored(
+            h,
+            anchor,
+            actor,
+            {reader, reader_down},
+            owner,
+            subscriber,
+            subscription
+          )
       end
 
       assert_receive {:DOWN, ^actor_down, :process, ^actor, _}, 10_000
@@ -1257,70 +1093,17 @@ defmodule SubInd.TestMutationRecovery do
       :persistent_term.erase({Transport, worker})
       assert :ets.info(table) == :undefined
       await_local_empty()
-      assert Registry.lookup(@registry, SubInd.Contract.Handle.key(h)) == []
+      assert Registry.lookup(@registry, Handle.key(h)) == []
       assert identity(pid) == root
 
       if mode != :owner_and_subscriber do
-        assert Process.alive?(owner) and Process.alive?(subscriber)
+        assert Process.alive?(owner)
+        assert Process.alive?(subscriber)
         release_client(owner, owner_down)
         release_client(subscriber, subscriber_down)
       end
 
-      assert {:ok, ^h} = SubInd.TestFixture.recover(anchor)
-      close_requested = mode == :disconnected_monitor
-      epoch = if close_requested, do: 3, else: 2
-
-      assert %Status{
-               phase: :running,
-               pid: ^pid,
-               attachment_epoch: ^epoch,
-               accepted_input: 256,
-               written_input: 256,
-               stdin_close_requested?: ^close_requested,
-               control_request: :none
-             } = status(h)
-
-      assert identity(pid) == root
-      assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
-
-      assert {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256}} =
-               SubInd.write(h, data, op_id: op, expected_offset: 0)
-
-      assert {:ok, %{"stdin_close_requested" => true}} = SubInd.close_stdin(h)
-      File.write!(marker <> ".read-go", "go", [:exclusive])
-
-      assert {:ok,
-              %Result{
-                termination_reason: :natural,
-                cleanup: {:confirmed, scope},
-                root_exit: exit,
-                output_complete?: true
-              } = final} = SubInd.wait(h, timeout: 10_000)
-
-      assert scope == if(windows?(), do: :strong, else: :root)
-      assert exit == if(windows?(), do: {:windows_code, 42}, else: {:code, 42})
-
-      for channel <- [:stdout, :stderr], do: assert(read_all(h, channel, 0, [], 256) == data)
-      assert {:ok, ^final} = SubInd.wait(h)
-      assert :ok = SubInd.forget(h)
-      await_local_empty()
-
-      IO.inspect(
-        Map.merge(facts(anchor, [{op, 0}], vm, pid, root), %{
-          wave: wave,
-          mode: mode,
-          actor_worker_and_table_retired: true,
-          parked_reader_outcome: mode,
-          credits_after_retirement: 0,
-          recovered_epoch: epoch,
-          close_requested_before_retry: close_requested,
-          each_stream_sha256: hash(data),
-          cleanup: scope,
-          root_exit: exit,
-          credits_after_forget: 0
-        }),
-        label: "local lifecycle wave"
-      )
+      recover_wave(anchor, {id, op, pid, root}, {mode, wave}, marker, data, vm)
     end
   end
 
@@ -1354,7 +1137,7 @@ defmodule SubInd.TestMutationRecovery do
     await_marker(marker, "#{pid} #{hex(id)}\n")
     await_marker(marker <> ".seeded", "#{pid} 32768\n")
 
-    [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, SubInd.Contract.Handle.key(h))
+    [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, Handle.key(h))
     await_local(actor, &match?(%Status{retained_bytes: @chunk}, &1.client.snapshot))
 
     seeded = status(h)
@@ -1420,20 +1203,22 @@ defmodule SubInd.TestMutationRecovery do
       streams: pressure.streams
     })
 
-    IO.inspect(
-      Map.merge(facts(anchor, writes, vm, pid, root), %{
-        epoch: 1,
-        direct_pid: direct_pid,
-        direct_identity_sha256: hash(direct_root),
-        retained_bytes: pressure.retained_bytes,
-        streams: pressure.streams,
-        pending: pending,
-        accepted_input: accepted,
-        written_input: written,
-        both_writers_attempted: true
-      }),
-      label: "pressure VM before external termination"
-    )
+    IO.puts([
+      "pressure VM before external termination: ",
+      inspect(
+        Map.merge(facts(anchor, writes, vm, pid, root), %{
+          epoch: 1,
+          direct_pid: direct_pid,
+          direct_identity_sha256: hash(direct_root),
+          retained_bytes: pressure.retained_bytes,
+          streams: pressure.streams,
+          pending: pending,
+          accepted_input: accepted,
+          written_input: written,
+          both_writers_attempted: true
+        })
+      )
+    ])
 
     # Publish only after the cut record is complete. The parent must pin
     # the VM and direct root before terminating the VM, not send a message
@@ -1468,7 +1253,7 @@ defmodule SubInd.TestMutationRecovery do
 
     try do
       assert {:ok, snapshot, %{epoch: 2} = conn} =
-               SubInd.Transport.Independent.connect(
+               Independent.connect(
                  anchor,
                  SubInd.TestFixture.claim(true),
                  System.monotonic_time(:millisecond) + 10_000,
@@ -1555,23 +1340,328 @@ defmodule SubInd.TestMutationRecovery do
     assert :ok = SubInd.forget(h)
     await_local_empty()
 
-    IO.inspect(
-      Map.merge(facts(anchor, cut.writes, vm, pid, cut.root), %{
-        original_vm_identity_sha256: hash(cut.vm),
-        stale_request_epoch: 1,
-        rejected_peer_epoch: 2,
-        recovered_epoch: 3,
-        retained_bytes_before_cancel: recovered.retained_bytes,
-        accepted_input: accepted,
-        written_before_cancel: written,
-        pending: pending,
-        terminal: terminal,
-        cancel_to_confirmed_final_ms: elapsed,
-        cleanup: scope,
-        root_exit: final.root_exit
-      }),
-      label: "pressure recovery after external VM death"
-    )
+    IO.puts([
+      "pressure recovery after external VM death: ",
+      inspect(
+        Map.merge(facts(anchor, cut.writes, vm, pid, cut.root), %{
+          original_vm_identity_sha256: hash(cut.vm),
+          stale_request_epoch: 1,
+          rejected_peer_epoch: 2,
+          recovered_epoch: 3,
+          retained_bytes_before_cancel: recovered.retained_bytes,
+          accepted_input: accepted,
+          written_before_cancel: written,
+          pending: pending,
+          terminal: terminal,
+          cancel_to_confirmed_final_ms: elapsed,
+          cleanup: scope,
+          root_exit: final.root_exit
+        })
+      )
+    ])
+  end
+
+  defp ledger_client(mode, ns, dir, fixture, data, caller) do
+    id = fresh()
+    marker = Path.join(dir, Atom.to_string(mode))
+    op = fresh()
+
+    assert {:ok, anchor, raw} =
+             SubInd.TestFixture.plan(
+               ns,
+               fixture,
+               ["gated_echo", marker],
+               ledger_options(id, dir),
+               fresh(),
+               15_000
+             )
+
+    assert {:ok, ^anchor} =
+             SubInd.prepare(SubInd.TestFixture.client(), anchor, raw, timeout: 10_000)
+
+    {owner, owner_ref, {:ok, h}} =
+      if mode == :detached do
+        held_client(fn -> SubInd.TestFixture.connect(anchor) end)
+      else
+        {self(), nil, SubInd.TestFixture.connect(anchor)}
+      end
+
+    assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
+             Runtime.start_independent(h, raw)
+
+    await_marker(marker, "#{pid} #{hex(id)}\n")
+    root = identity(pid)
+
+    assert {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256}} =
+             SubInd.write(h, data, op_id: op, expected_offset: 0)
+
+    assert {:ok, %WriteStatus{state: :written, written_bytes: 256}} =
+             SubInd.await_write(h, op, 5000)
+
+    [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, Handle.key(h))
+    worker = :sys.get_state(actor).worker
+
+    if mode == :detached do
+      # Detach the local owner but keep a real subscriber, so this is
+      # a detached live client, not an already retired record.
+      assert {:ok, ref} = SubInd.monitor(h)
+      release_client(owner, owner_ref)
+      await_local(actor, &is_nil(&1.client.owner))
+
+      assert %{client: %{owner: nil, connection: %{epoch: 1}, monitors: monitors}} =
+               :sys.get_state(actor)
+
+      assert Map.has_key?(monitors, ref)
+    else
+      assert %{client: %{owner: %{pid: ^caller}, connection: %{epoch: 1}}} =
+               :sys.get_state(actor)
+    end
+
+    %{
+      mode: mode,
+      anchor: anchor,
+      pid: pid,
+      root: root,
+      write: op,
+      actor: actor,
+      worker: worker
+    }
+  end
+
+  defp restart_direct(blocked, fixture, dir) do
+    id = blocked.anchor.handle.id
+
+    assert {:ok, d} =
+             Sub.spawn(
+               fixture,
+               ["dialogue", Path.join(dir, "same-id")],
+               ledger_options(id, dir)
+             )
+
+    assert {:ok, ^d} = Sub.lookup(id)
+    assert {:ok, _} = Sub.kill(d)
+    assert {:ok, %Result{cleanup: {:confirmed, _}}} = Sub.wait(d, timeout: 10_000)
+    assert :ok = Sub.forget(d)
+    SubTest.Signals.restart_child!(Sub.Runtime, Process.whereis(Sub.Runtime.Namespace))
+    assert Process.alive?(blocked.actor) and Process.alive?(blocked.worker)
+    assert identity(blocked.pid) == blocked.root
+  end
+
+  defp restart_runtime(class, old_namespace, old_registry, old_supervisor) do
+    failed =
+      case class do
+        "ledger" -> old_namespace
+        "coordinator" -> Process.whereis(SubInd.Runtime.Namespace)
+        "registry" -> old_registry
+        "supervisor" -> old_supervisor
+      end
+
+    # This crash is the stimulus. Limit capture to the isolated VM.
+    if class == "registry" do
+      {_, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          SubTest.Signals.restart_child!(SubInd.Runtime, failed)
+        end)
+
+      if SubInd.TestFixture.evidence?(), do: IO.write(log)
+    else
+      SubTest.Signals.restart_child!(SubInd.Runtime, failed)
+    end
+  end
+
+  defp assert_rebuilt(records, clients, old_registry, old_supervisor) do
+    assert Process.whereis(@registry) == old_registry
+    assert Process.whereis(SubInd.Runtime.SessionSupervisor) == old_supervisor
+    assert %{records: ^clients} = :sys.get_state(Namespace)
+    assert %{outstanding: 3, remaining: 61, fenced?: false} = SubInd.reconcile()
+
+    for record <- records do
+      assert Process.alive?(record.actor) and Process.alive?(record.worker)
+      assert identity(record.pid) == record.root
+
+      unless record.mode == :blocked do
+        assert {:ok, %Status{attachment_epoch: 1, freshness: :authoritative}} =
+                 SubInd.status(record.anchor.handle)
+      end
+    end
+
+    # The restart itself preserves both local owners and real progress.
+    # End those owners explicitly for the subsequent fresh-VM takeover cut.
+    for record <- records, do: Process.exit(record.actor, :kill)
+  end
+
+  defp assert_retired(class, records, old_registry, old_supervisor) do
+    registry = Process.whereis(@registry)
+    supervisor = Process.whereis(SubInd.Runtime.SessionSupervisor)
+    assert is_pid(registry) and is_pid(supervisor)
+    assert registry != old_registry == (class != "ledger")
+    assert supervisor != old_supervisor == (class != "ledger")
+    await_local_empty()
+    assert %{records: remaining} = :sys.get_state(Namespace)
+    assert remaining == %{}
+    assert %{outstanding: 0, remaining: 64, fenced?: false} = SubInd.reconcile()
+
+    for record <- records do
+      h = record.anchor.handle
+      assert Registry.lookup(@registry, Handle.key(h)) == []
+      assert {:error, %Error{code: :not_found}} = SubInd.status(h)
+
+      assert Registry.lookup(@registry, Handle.key(h)) == []
+      assert identity(record.pid) == record.root
+    end
+  end
+
+  defp disconnect_monitored(
+         h,
+         anchor,
+         actor,
+         {reader, reader_down},
+         owner,
+         subscriber,
+         subscription
+       ) do
+    # Use a real accepted CLOSE and its unread reply to lose only the
+    # connection. A live owner and subscriber cannot retain a stale
+    # disconnected local actor forever.
+    {frame, _} =
+      lose_reply(
+        h,
+        anchor,
+        :close_stdin,
+        fn -> SubInd.close_stdin(h, timeout: 10_000) end,
+        :takeover
+      )
+
+    assert %{"stdin_close_requested" => true, "accepted_input" => "256"} =
+             frame.payload["result"]
+
+    assert_receive {:parked_reader, ^reader,
+                    {:error, %Error{code: :unreachable, stage: :transport, retry: :reconcile}}},
+                   10_000
+
+    assert_receive {:DOWN, ^reader_down, :process, ^reader, :normal}, 5000
+
+    await_local(actor, fn s ->
+      s.client.connection == nil and match?(%{pid: ^owner}, s.client.owner) and
+        Map.has_key?(s.client.monitors, subscription) and
+        map_size(s.client.waiting) == 0 and map_size(s.calls) == 0 and
+        match?({_, _}, s.idle_timer)
+    end)
+
+    assert Process.alive?(owner) and Process.alive?(subscriber)
+  end
+
+  defp release_monitored(
+         actor,
+         {owner, owner_down},
+         {subscriber, subscriber_down},
+         subscription,
+         {reader, reader_down}
+       ) do
+    release_client(owner, owner_down)
+
+    await_local(actor, fn s ->
+      s.client.owner == nil and Map.has_key?(s.client.monitors, subscription) and
+        map_size(s.client.waiting) == 1 and s.idle_timer == nil
+    end)
+
+    release_client(subscriber, subscriber_down)
+
+    await_local(actor, fn s ->
+      s.client.owner == nil and map_size(s.client.monitors) == 0 and
+        map_size(s.client.waiting) == 1 and s.idle_timer == nil
+    end)
+
+    Process.exit(reader, :kill)
+    assert_receive {:DOWN, ^reader_down, :process, ^reader, :killed}, 5000
+    refute_receive {:parked_reader, ^reader, _}, 0
+  end
+
+  defp recover_wave(anchor, {id, op, pid, root}, {mode, wave}, marker, data, vm) do
+    h = anchor.handle
+    assert {:ok, ^h} = SubInd.TestFixture.recover(anchor)
+    close_requested = mode == :disconnected_monitor
+    epoch = if close_requested, do: 3, else: 2
+
+    assert %Status{
+             phase: :running,
+             pid: ^pid,
+             attachment_epoch: ^epoch,
+             accepted_input: 256,
+             written_input: 256,
+             stdin_close_requested?: ^close_requested,
+             control_request: :none
+           } = status(h)
+
+    assert identity(pid) == root
+    assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
+
+    assert {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256}} =
+             SubInd.write(h, data, op_id: op, expected_offset: 0)
+
+    assert {:ok, %{"stdin_close_requested" => true}} = SubInd.close_stdin(h)
+    File.write!(marker <> ".read-go", "go", [:exclusive])
+
+    assert {:ok,
+            %Result{
+              termination_reason: :natural,
+              cleanup: {:confirmed, scope},
+              root_exit: exit,
+              output_complete?: true
+            } = final} = SubInd.wait(h, timeout: 10_000)
+
+    assert scope == if(windows?(), do: :strong, else: :root)
+    assert exit == if(windows?(), do: {:windows_code, 42}, else: {:code, 42})
+
+    for channel <- [:stdout, :stderr], do: assert(read_all(h, channel, 0, [], 256) == data)
+    assert {:ok, ^final} = SubInd.wait(h)
+    assert :ok = SubInd.forget(h)
+    await_local_empty()
+
+    IO.puts([
+      "local lifecycle wave: ",
+      inspect(
+        Map.merge(facts(anchor, [{op, 0}], vm, pid, root), %{
+          wave: wave,
+          mode: mode,
+          actor_worker_and_table_retired: true,
+          parked_reader_outcome: mode,
+          credits_after_retirement: 0,
+          recovered_epoch: epoch,
+          close_requested_before_retry: close_requested,
+          each_stream_sha256: hash(data),
+          cleanup: scope,
+          root_exit: exit,
+          credits_after_forget: 0
+        })
+      )
+    ])
+  end
+
+  defp report_restart(records, vm, class, frame, reply_hash) do
+    for record <- records do
+      IO.puts([
+        "local ledger restart and owner retirement: ",
+        inspect(
+          Map.merge(facts(record.anchor, [{record.write, 0}], vm, record.pid, record.root), %{
+            local_state: record.mode,
+            epoch: 1,
+            actor_and_worker_down: true,
+            local_outstanding: 0,
+            ledger_reconstructed?: class == "ledger",
+            direct_admission: :ok,
+            blocked_request: if(record.mode == :blocked, do: frame.request),
+            blocked_reply_sha256: if(record.mode == :blocked, do: reply_hash)
+          })
+        )
+      ])
+    end
+  end
+
+  defp lose_client(failure, actor, worker, reader, reader_down) do
+    assert Process.exit(if(failure == :actor_loss, do: actor, else: worker), :kill)
+    assert_receive {:parked_reader, ^reader, {:error, %Error{}}}, 5000
+    assert_receive {:DOWN, ^reader_down, :process, ^reader, :normal}, 5000
   end
 
   defp full_pressure!(%Status{phase: :running, retained_bytes: @chunk, streams: streams}) do
@@ -1690,32 +1780,13 @@ defmodule SubInd.TestMutationRecovery do
   # is parked; the normal transport still consumes any preceding event.
   defp lose_reply(h, anchor, kind, command, hold \\ :vm_exit) do
     id = h.id
-    [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, SubInd.Contract.Handle.key(h))
+    [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, Handle.key(h))
     worker = :sys.get_state(actor).worker
     observer = self()
 
     :persistent_term.put({Transport, worker}, fn conn, request_kind, deadline ->
       if request_kind == kind do
-        case queued_reply(conn) do
-          :event ->
-            :ok
-
-          {frame, bytes} ->
-            send(observer, {:mutation_reply, self(), conn.port, frame, hash(bytes)})
-
-            receive do
-              {:EXIT, ^actor, _} ->
-                exit(:shutdown)
-
-              :discard_reply ->
-                # Consume the exact accepted frame, leaving normal transport
-                # code to observe loss of the socket or relay on takeover.
-                assert {:ok, ^bytes} = Transport.receive_frame(conn, deadline)
-                assert :ok = Transport.rearm(conn)
-            after
-              15_000 -> flunk("reply-loss barrier expired")
-            end
-        end
+        park_reply(conn, observer, actor, deadline)
       end
     end)
 
@@ -1743,7 +1814,8 @@ defmodule SubInd.TestMutationRecovery do
             %Error{code: ^code, retry: :reconcile, operation_id: ^expected_op, session_id: ^id}} =
              Task.await(caller, 5000)
 
-    assert Process.alive?(actor) and Process.alive?(worker)
+    assert Process.alive?(actor)
+    assert Process.alive?(worker)
     assert {^frame, bytes} = matching_reply(worker, request, 1, port)
     assert hash(bytes) == reply_hash
 
@@ -1761,7 +1833,7 @@ defmodule SubInd.TestMutationRecovery do
 
       try do
         assert {:ok, _, %{epoch: 2} = replacement} =
-                 SubInd.Transport.Independent.connect(
+                 Independent.connect(
                    anchor,
                    SubInd.TestFixture.claim(true),
                    System.monotonic_time(:millisecond) + 10_000,
@@ -1776,6 +1848,29 @@ defmodule SubInd.TestMutationRecovery do
     end
 
     {frame, reply_hash}
+  end
+
+  defp park_reply(conn, observer, actor, deadline) do
+    case queued_reply(conn) do
+      :event ->
+        :ok
+
+      {frame, bytes} ->
+        send(observer, {:mutation_reply, self(), conn.port, frame, hash(bytes)})
+
+        receive do
+          {:EXIT, ^actor, _} ->
+            exit(:shutdown)
+
+          :discard_reply ->
+            # Consume the exact accepted frame, leaving normal transport
+            # code to observe loss of the socket or relay on takeover.
+            assert {:ok, ^bytes} = Transport.receive_frame(conn, deadline)
+            assert :ok = Transport.rearm(conn)
+        after
+          15_000 -> flunk("reply-loss barrier expired")
+        end
+    end
   end
 
   defp fill(h, writes) do
@@ -1810,15 +1905,19 @@ defmodule SubInd.TestMutationRecovery do
       await(
         worker,
         fn ->
-          case matching_reply(worker, conn.request, conn.epoch, conn.port) do
-            nil -> false
-            reply -> {:ok, reply}
-          end
+          queued_frame(worker, conn)
         end,
         deadline
       )
     end)
     |> Task.await()
+  end
+
+  defp queued_frame(worker, conn) do
+    case matching_reply(worker, conn.request, conn.epoch, conn.port) do
+      nil -> false
+      reply -> {:ok, reply}
+    end
   end
 
   defp matching_reply(worker, request, epoch, port) do

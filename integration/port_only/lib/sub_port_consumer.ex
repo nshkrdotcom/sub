@@ -84,7 +84,12 @@ defmodule SubPortConsumer do
     started = Application.started_applications() |> Enum.map(&elem(&1, 0))
     apps = Application.spec(:sub, :applications)
     false = Enum.any?([:ssl, :public_key, :inets, :sub_ind], &(&1 in started or &1 in apps))
-    IO.inspect({apps, started -- before}, label: "Direct dependencies and started applications")
+
+    IO.puts([
+      "Direct dependencies and started applications: ",
+      inspect({apps, started -- before})
+    ])
+
     # A durable success receipt avoids the Windows stdout/exit ordering race.
     if receipt = System.get_env("SUB_CONSUMER_SMOKE_RECEIPT") do
       File.write!(receipt, JSON.encode!(artifact), [:exclusive])

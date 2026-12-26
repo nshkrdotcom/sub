@@ -1,10 +1,8 @@
 defmodule SubInd.IsolatedArtifacts do
   import ExUnit.Assertions
-  alias SubCore.Contract.{Error, Result}
-  alias SubCore.Contract.{Status}
+  alias SubCore.Contract.{Error, Result, Status}
   alias SubInd.Runtime
-  alias SubInd.Transport.Artifacts
-  alias SubInd.Transport.Independent
+  alias SubInd.Transport.{Artifacts, Independent}
 
   @windows match?({:win32, _}, :os.type())
   @suffix if(@windows, do: ".exe", else: "")
@@ -39,7 +37,7 @@ defmodule SubInd.IsolatedArtifacts do
     {a, pid}
   end
 
-  def obsolete() do
+  def obsolete do
     {manifest, original, current} = installed()
     {obsolete, receipt, fake} = inert_artifact(current)
     anchor = synthetic_anchor(fake["sha256"])

@@ -1,6 +1,6 @@
 defmodule SubIndTest do
   use ExUnit.Case, async: true
-  alias SubCore.Contract.{Error}
+  alias SubCore.Contract.Error
   alias SubInd.Contract.{Handle, RecoveryAnchor}
   alias SubInd.Core
 
@@ -13,8 +13,8 @@ defmodule SubIndTest do
     digest: Base.encode16(:crypto.hash(:sha256, @raw), case: :lower),
     profile_sha256: Base.encode16(:crypto.hash(:sha256, @raw), case: :lower),
     artifact: String.duplicate("a", 64),
-    bytes: 65536,
-    claim_ms: 10000
+    bytes: 65_536,
+    claim_ms: 10_000
   }
 
   defp new, do: Core.client(%{handle: @h, anchor: @anchor, lifetime: :independent})
@@ -107,7 +107,7 @@ defmodule SubIndTest do
       session_id: @h.id,
       deadline_ms: 5000,
       drain_timeout_ms: 1000,
-      output: %{bytes: 65536, overflow: :block, retention_ms: 4000}
+      output: %{bytes: 65_536, overflow: :block, retention_ms: 4000}
     ]
 
     assert {:ok, %SubInd.Contract.SpawnSpec{}, _} =

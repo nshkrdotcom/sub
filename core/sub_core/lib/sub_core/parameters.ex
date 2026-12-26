@@ -1,6 +1,7 @@
 defmodule SubCore.Parameters do
   @moduledoc false
   alias SubCore.Contract.Error
+  alias SubCore.Wire.Codec
 
   @common_options ~w(session_id cwd env env_mode launcher stdin stdout stderr containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output required_capabilities)a
   def keys, do: @common_options
@@ -65,7 +66,7 @@ defmodule SubCore.Parameters do
   @max_start_bytes 245_504
   defp bounded_native(native) do
     if text_bytes(native) <= @max_start_bytes do
-      case SubCore.Wire.Codec.encode(native) do
+      case Codec.encode(native) do
         {:ok, encoded} when byte_size(encoded) <= @max_start_bytes ->
           digest = :crypto.hash(:sha256, encoded) |> Base.encode16(case: :lower)
           {:ok, compact(native), digest, encoded}
@@ -221,37 +222,50 @@ defmodule SubCore.Parameters do
     norm = fn k -> if windows, do: String.upcase(k), else: k end
 
     valid =
-      Enum.all?(env, fn {k, v} ->
-        environment_key?(k) and (is_nil(v) or text?(v))
-      end)
+      valid_environment?(env)
 
-    if valid and length(Enum.uniq(Enum.map(Map.keys(env), norm))) == map_size(env) and
+    if valid and length(Enum.uniq_by(Map.keys(env), norm)) == map_size(env) and
          (mode != :inherit or map_size(env) == 0) do
-      base =
-        cond do
-          mode == :replace -> %{}
-          windows -> Map.reject(inherited, fn {k, _} -> k == "" or String.contains?(k, "=") end)
-          true -> inherited
-        end
-
-      result =
-        Enum.reduce(env, base, fn {k, v}, acc ->
-          acc = Map.reject(acc, fn {key, _} -> norm.(key) == norm.(k) end)
-          if is_nil(v), do: acc, else: Map.put(acc, k, v)
-        end)
-
-      if map_size(result) <= 4096 and
-           Enum.all?(result, fn {k, v} -> environment_key?(k) and text?(v) end) do
-        {:ok, result}
-      else
-        {:error, Error.new(:invalid_spec, :validation, :never, %{field: :env})}
-      end
+      build_environment(mode, env, inherited, windows, norm)
     else
       :error
     end
   end
 
   defp environment(_, _, _, _), do: :error
+
+  defp build_environment(mode, env, inherited, windows, norm) do
+    base =
+      base_environment(mode, inherited, windows)
+
+    result =
+      Enum.reduce(env, base, fn {k, v}, acc ->
+        acc = Map.reject(acc, fn {key, _} -> norm.(key) == norm.(k) end)
+        if is_nil(v), do: acc, else: Map.put(acc, k, v)
+      end)
+
+    if map_size(result) <= 4096 and
+         Enum.all?(result, fn {k, v} -> environment_key?(k) and text?(v) end) do
+      {:ok, result}
+    else
+      {:error, Error.new(:invalid_spec, :validation, :never, %{field: :env})}
+    end
+  end
+
+  defp base_environment(mode, inherited, windows) do
+    cond do
+      mode == :replace -> %{}
+      windows -> Map.reject(inherited, fn {k, _} -> k == "" or String.contains?(k, "=") end)
+      true -> inherited
+    end
+  end
+
+  defp valid_environment?(env) do
+    Enum.all?(env, fn {k, v} ->
+      environment_key?(k) and (is_nil(v) or text?(v))
+    end)
+  end
+
   defp environment_key?(k), do: text?(k) and k != "" and not String.contains?(k, "=")
 
   # One ordered representation, independent of the control object key limit.
@@ -298,9 +312,9 @@ defmodule SubCore.Parameters do
     retention_ms = Map.get(m, :retention_ms, 86_400_000)
 
     if Enum.all?(Map.keys(m), &(&1 in [:bytes, :overflow, :retention_ms])) and
-         is_integer(bytes) and bytes in 0..@reservation and (bytes > 0 or discard) and
+         bytes in 0..@reservation and (bytes > 0 or discard) and
          overflow in [:terminate, :block, :drop_oldest] and
-         is_integer(retention_ms) and retention_ms in 1..2_592_000_000,
+         retention_ms in 1..2_592_000_000,
        do:
          {:ok,
           %{
