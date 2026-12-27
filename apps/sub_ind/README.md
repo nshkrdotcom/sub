@@ -3,7 +3,6 @@
 </p>
 <p align="center">
   <a href="https://github.com/nshkrdotcom/sub"><img src="https://img.shields.io/badge/GitHub-sub-30363d?logo=github" alt="GitHub repository" /></a>
-  <img src="https://img.shields.io/badge/Elixir-1.18%2B-63338b?logo=elixir" alt="Elixir 1.18+" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
 </p>
 
