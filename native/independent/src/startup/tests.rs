@@ -386,7 +386,9 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
 async fn acquire(owner: &mut Owner, a: &mut TestAttachment, spec: &Value) -> io::Result<()> {
     let f = start(2, a.epoch, spec, START_OP)?;
     assert!(dispatch(owner, a, &f).await?.is_some());
-    assert!(owner.admitted_spec.as_ref().is_some_and(supported));
+    let admitted = owner.admitted_spec.as_ref().unwrap();
+    assert!(admitted.required_capabilities.is_empty());
+    assert!(scopes().contains(&admitted.containment.as_str()));
     owner.acquire().await?;
     a.tx.push(start_reply(owner, &f)?, None)?;
     let r = receive(owner, a, 2).await?;
@@ -1421,6 +1423,31 @@ fn state_request_cancel_lost_reply_force_is_monotonic() -> io::Result<()> {
         assert_eq!(owner.pid, pid);
         assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
         assert_eq!(initial["pid"], owner.snapshot()["pid"]);
+        Ok(())
+    })
+}
+
+#[test]
+fn independent_admission_requires_available_scope_and_no_predicates() -> io::Result<()> {
+    isolated_namespace!();
+    run(async {
+        for scope in ["root", "group", "strong"] {
+            for requirement in [None, Some(true), Some(false)] {
+                let mut value = spec("hold", Some(3000))?;
+                value["containment"] = json!(scope);
+                if let Some(want) = requirement {
+                    value["required_capabilities"] = json!([["pipe_binary", want]]);
+                }
+                let f = independent_fixture(&value, 30_000)?;
+                let owner = Owner::independent(f.reserve_and_claim()?)?;
+                let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
+                assert_eq!(
+                    owner.admits(&intent),
+                    requirement.is_none() && scopes().contains(&scope),
+                    "scope={scope}, pipe_binary={requirement:?}"
+                );
+            }
+        }
         Ok(())
     })
 }

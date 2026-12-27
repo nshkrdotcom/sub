@@ -48,18 +48,6 @@ pub fn capabilities() -> Value {
  "limitations":["private_local_independent","trusted_principal","ram_only"]})
 }
 
-fn supported(spec: &Spec) -> bool {
-    let mut cap = capabilities();
-    cap["containment_actual"] = json!(spec.containment);
-    let containment = scopes().contains(&spec.containment.as_str());
-    containment
-        && spec.required_capabilities.iter().all(|(key, want)| {
-            cap.get(key).is_some_and(|got| {
-                got == want || got.as_array().is_some_and(|items| items.contains(want))
-            })
-        })
-}
-
 pub fn independent_policy(spec: &Spec) -> bool {
     spec.deadline_ms.is_none_or(|ms| ms <= 86_400_000)
         && spec.retention_ms <= 60_000
@@ -242,7 +230,7 @@ impl Owner {
                         "retain"
                     })
                 && independent_policy(&start.spec)
-                && supported(&start.spec)
+                && scopes().contains(&start.spec.containment.as_str())
         })
     }
     async fn register(&mut self, start: Start) -> io::Result<bool> {
