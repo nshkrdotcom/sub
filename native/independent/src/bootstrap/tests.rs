@@ -181,14 +181,23 @@ fn bootstrap_anchor_and_exclusion() -> io::Result<()> {
     let f = fixture()?;
     f.namespace.reserve(&f.anchor, &[1; 32], &[2; 32])?;
     f.assert_state("reserved", false)?;
-    for field in 0..4 {
+    for field in 0..11 {
         let mut other = f.anchor.clone();
         match field {
             0 => other.ids[2] = "ee".repeat(16),
             1 => other.operation = "ee".repeat(16),
             2 => other.digest = "ee".repeat(32),
-            _ => other.artifact = "ee".repeat(32),
+            3 => other.artifact = "ee".repeat(32),
+            4 => other.host = "other".into(),
+            5 => other.profile_id = "other".into(),
+            6 => other.profile_sha256 = "ee".repeat(32),
+            7 => other.bytes -= 1,
+            8 => other.claim_ms -= 1,
+            9 => other.principal = "other".into(),
+            _ => other.lease_ms = Some(3000),
         }
+        // Lease and principal are checked independently of portable identity.
+        assert_eq!(other.hash() == f.anchor.hash(), field >= 9);
         assert!(f.namespace.claim(&other, &[1; 32]).is_err());
     }
     let mut owner = f.namespace.claim(&f.anchor, &[1; 32])?;
@@ -1328,9 +1337,13 @@ fn unlocked_prepared_is_not_terminal_inspection_evidence() -> io::Result<()> {
 fn terminal_inspection_keeps_never_started_distinct_from_absence() -> io::Result<()> {
     isolated_namespace!();
     let f = fixture()?;
-    let mut owner = f.reserve_and_claim()?;
+    let launch = local::random()?;
+    f.namespace.reserve(&f.anchor, &launch, &[2; 32])?;
+    let mut owner = f.namespace.claim(&f.anchor, &launch)?;
     assert!(owner.never_started()?);
     drop(owner);
+    assert!(f.namespace.claim(&f.anchor, &launch).is_err());
+    assert!(f.namespace.reserve(&f.anchor, &launch, &[2; 32]).is_err());
     let proof = inspect_terminal(
         &f.namespace.root,
         &f.anchor.artifact,
