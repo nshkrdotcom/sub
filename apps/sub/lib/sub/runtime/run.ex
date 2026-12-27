@@ -40,72 +40,92 @@ defmodule Sub.Runtime.Run do
 
   def stream!(command, opts) do
     used = :atomics.new(1, [])
-
-    Stream.resource(
-      fn ->
-        if :atomics.exchange(used, 1, 1) != 0,
-          do: raise(ArgumentError, "command stream already consumed")
-
-        tag = make_ref()
-        caller = self()
-
-        deliver = fn data, _ ->
-          send(caller, {tag, self(), data})
-
-          receive do
-            {^tag, :next} -> {:cont, nil}
-            {^tag, :halt} -> {:halt, nil}
-          end
-        end
-
-        case start(command, opts, deliver, nil) do
-          {:ok, worker} -> {caller, worker, tag, nil}
-          {:error, error} -> raise error
-        end
-      end,
-      &next/1,
-      &finish_stream/1
-    )
+    fn acc, reducer -> demand(acc, reducer, {:new, used, command, opts}) end
   end
 
-  # The reader returns credit only on the next demand. Finalization owns
-  # settlement even when the downstream reducer raises or takes one item.
-  defp next({caller, {pid, ref} = worker, tag, reader}) when caller == self() do
-    if reader, do: send(reader, {tag, :next})
+  # Even suspension before the first chunk is observable (for example in zip).
+  # Tie acquisition to demand, and keep the reader's ACK behind the next demand.
+  defp demand({:halt, acc}, _, {:new, _, _, _}), do: {:halted, acc}
 
+  defp demand(_, _, {:live, caller, _, _, _}) when caller != self(),
+    do: raise(ArgumentError, "resume the command stream in its original process")
+
+  defp demand({:suspend, acc}, reducer, state),
+    do: {:suspended, acc, &demand(&1, reducer, state)}
+
+  defp demand({:cont, acc}, reducer, {:new, used, command, opts}) do
+    if :atomics.exchange(used, 1, 1) != 0,
+      do: raise(ArgumentError, "command stream already consumed")
+
+    tag = make_ref()
+    caller = self()
+
+    deliver = fn data, _ ->
+      send(caller, {tag, self(), data})
+
+      receive do
+        {^tag, :next} -> {:cont, nil}
+        {^tag, :halt} -> {:halt, nil}
+      end
+    end
+
+    case start(command, opts, deliver, nil) do
+      {:ok, worker} -> next(worker, tag, acc, reducer)
+      {:error, error} -> raise error
+    end
+  end
+
+  defp demand({:cont, acc}, reducer, {:live, _, worker, tag, reader}) do
+    send(reader, {tag, :next})
+    next(worker, tag, acc, reducer)
+  end
+
+  defp demand({:halt, acc}, _, state) do
+    case halt(state) do
+      {:error, %Error{code: :consumer_halted, detail: %{result: _}}} -> :ok
+      result -> finish_stream(result)
+    end
+
+    {:halted, acc}
+  end
+
+  defp halt({:live, _, worker, tag, reader}) do
+    send(reader, {tag, :halt})
+    await(worker)
+  end
+
+  defp next({pid, ref} = worker, tag, acc, reducer) do
     receive do
-      {^tag, from, data} ->
-        {[data], {caller, worker, tag, from}}
+      {^tag, reader, data} ->
+        state = {:live, self(), worker, tag, reader}
+
+        step =
+          try do
+            reducer.(data, acc)
+          catch
+            kind, reason ->
+              halt(state)
+              :erlang.raise(kind, reason, __STACKTRACE__)
+          end
+
+        demand(step, reducer, state)
 
       {^pid, result} ->
         Process.demonitor(ref, [:flush])
-        {:halt, {:done, result}}
+        finish_stream(result)
+        {:done, acc}
 
       {:DOWN, ^ref, :process, ^pid, _} ->
-        {:halt, {:done, {:error, Error.new(:worker_failed, :run, :reconcile)}}}
+        raise Error.new(:worker_failed, :run, :reconcile)
     end
   end
 
-  defp next(_), do: raise(ArgumentError, "resume the command stream in its original process")
+  defp finish_stream({:error, error}), do: raise(error)
 
-  defp finish_stream({caller, _, _, _}) when caller != self(),
-    do: raise(ArgumentError, "halt the command stream in its original process")
-
-  defp finish_stream({_, worker, tag, reader}) do
-    send(reader, {tag, :halt})
-
-    case await(worker) do
-      {:error, %Error{code: :consumer_halted, detail: %{result: _}}} -> :ok
-      result -> finish_stream({:done, result})
-    end
-  end
-
-  defp finish_stream({:done, {:error, error}}), do: raise(error)
-
-  defp finish_stream({:done, {:ok, %{result: %{root_exit: exit}}}})
+  defp finish_stream({:ok, %{result: %{root_exit: exit}}})
        when exit in [{:code, 0}, {:windows_code, 0}], do: :ok
 
-  defp finish_stream({:done, {:ok, output}}),
+  defp finish_stream({:ok, output}),
     do: raise(Error.new(:nonzero_exit, :run, :never, Map.take(output, [:result, :stderr])))
 
   defp coordinate(exe, args, spec, input, cap, deadline, sink) do
@@ -136,13 +156,13 @@ defmodule Sub.Runtime.Run do
     opts =
       [
         owner_death: :terminate,
-        timeout: left,
+        timeout: min(left, 60_000),
         deadline_ms: left,
         output: %{bytes: 4 * @block, overflow: :block, retention_ms: 60_000}
       ] ++ spec
 
     with true <- left > 0,
-         {:ok, h} <- Runtime.spawn_until(exe, args, opts, deadline) do
+         {:ok, h} <- Runtime.spawn_until(exe, args, opts, min(deadline, now() + 60_000)) do
       owner = self()
 
       readers =
@@ -451,6 +471,15 @@ defmodule Sub.Runtime.Run do
       {:error, e} ->
         unresolved(s, e)
     end
+  end
+
+  defp outcome(
+         %{reducing: true, error: %Error{stage: :write, code: code} = e},
+         %Result{termination_reason: :natural} = result
+       )
+       when code in [:stdin_closed, :outcome_unknown] do
+    detail = Map.merge(e.detail, %{input_error: code, result: result})
+    {:error, %{e | code: :stdin_closed, detail: detail}}
   end
 
   defp outcome(%{reducing: true, error: %Error{} = e}, result),

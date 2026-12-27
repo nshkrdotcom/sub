@@ -91,7 +91,14 @@ defmodule Sub do
   environments. No shell is involved. Pass a binary or an enumerable of binaries
   as `:input`. Input ends at exhaustion. Stderr drains concurrently with a
   default `:max_stderr_bytes` of 1 MiB. The default `:timeout` is 60 seconds
-  including consumption. The launch options of `run/3` also apply.
+  including consumption, adjustable up to 24 hours. Startup is limited to the
+  first 60 seconds or the remaining budget, whichever is shorter. The launch
+  options of `run/3` also apply.
+
+  If a child exits naturally before all input is delivered, a failed write
+  raises `:stdin_closed` with the original write status in `detail.input_error`
+  and the final result in `detail.result`. An unknown delivery must not be replayed.
+  A downstream exception is re-raised after settlement.
 
   Consume in one process. Early halt cancels and waits for cleanup. Full
   consumption raises on nonzero exit (see exception detail for result and

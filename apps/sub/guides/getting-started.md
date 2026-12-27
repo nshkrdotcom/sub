@@ -24,6 +24,14 @@ Taking an item and stopping cancels the command and waits for cleanup.
 Nonzero exit raises with the final result and stderr in the exception's
 `detail`. The defaults are 60 seconds including consumption and 1 MiB of
 stderr, adjustable with `timeout:` and `max_stderr_bytes:`.
+The timeout can extend to 24 hours. Startup gets at most 60 seconds of that
+budget. Suspending and halting before first demand starts no child. If your
+sink raises, Sub waits for settlement and preserves that exception.
+
+A program can exit successfully without reading all input. If a write fails
+on natural exit, inspect `detail.result` and `detail.input_error` on the
+`:stdin_closed` error. An uncertain write may have reached the child. Never
+replay it on the assumption that a successful exit proves delivery.
 
 ## Keep the exit status and stderr
 

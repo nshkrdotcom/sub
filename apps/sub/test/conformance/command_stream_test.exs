@@ -66,4 +66,65 @@ defmodule Sub.CommandStreamTest do
       refute Process.alive?(pid)
     end
   end
+
+  test "suspension and zip before first demand never acquire the command" do
+    stream = Sub.stream!([TestFixture.path(), "run-eof"])
+
+    assert {:suspended, :acc, continue} =
+             Enumerable.reduce(stream, {:suspend, :acc}, fn _, a -> {:cont, a} end)
+
+    assert {:halted, :acc} = continue.({:halt, :acc})
+    assert [] == Enum.to_list(Stream.zip([], stream))
+
+    assert_raise RuntimeError, "upstream", fn ->
+      Stream.zip(Stream.map([1], fn _ -> raise "upstream" end), stream) |> Enum.to_list()
+    end
+
+    assert [] == Enum.to_list(stream)
+  end
+
+  test "a sink failure survives a concurrent source failure" do
+    parent = self()
+
+    source =
+      Stream.map([:first, :second], fn
+        :first ->
+          send(parent, {:source, self()})
+          "one"
+
+        :second ->
+          receive do
+            :fail -> raise "source"
+          end
+      end)
+
+    assert_raise RuntimeError, "sink", fn ->
+      Sub.stream!([TestFixture.path(), "run-copy-ok"], input: source)
+      |> Enum.each(fn _ ->
+        assert_received {:source, producer}
+        ref = Process.monitor(producer)
+        send(producer, :fail)
+        assert_receive {:DOWN, ^ref, :process, ^producer, _}, 5000
+        raise "sink"
+      end)
+    end
+  end
+
+  test "consumption deadline can exceed startup timeout" do
+    assert [] == Enum.to_list(Sub.stream!([TestFixture.path(), "run-eof"], timeout: 60_001))
+    assert_raise Error, fn -> Enum.to_list(Sub.stream!(["git"], timeout: 86_400_001)) end
+  end
+
+  test "an early exit preserves both the root result and incomplete input" do
+    input = Stream.cycle([:binary.copy("x", 65536)])
+
+    error =
+      assert_raise Error, fn -> Sub.stream!(["git", "--version"], input: input) |> Enum.join() end
+
+    assert error.code == :stdin_closed
+    assert error.detail.input_error in [:stdin_closed, :outcome_unknown]
+    assert error.detail.result.root_exit in [{:code, 0}, {:windows_code, 0}]
+    assert {:confirmed, _} = error.detail.result.cleanup
+    assert {:error, %{code: :not_found}} = Sub.lookup(error.detail.result.id)
+  end
 end

@@ -69,6 +69,9 @@ input ends. A slow destination applies backpressure automatically. Sub waits
 for the next demand before acknowledging the previous stdout chunk and drains
 stderr concurrently. The defaults are `timeout: 60_000` milliseconds including
 consumption and `max_stderr_bytes: 1_048_576`. Exceeding either cancels the run.
+For a longer stream, set `timeout:` up to 86,400,000 ms. Startup remains
+limited to 60 seconds. A child can exit successfully with incomplete input.
+See [input and cleanup behavior](guides/getting-started.md#stream-a-command).
 
 Halting early with `Enum.take/2` cancels the command and waits for cleanup.
 On full consumption, a nonzero exit raises with the result and stderr in the
