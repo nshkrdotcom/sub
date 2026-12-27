@@ -8,6 +8,18 @@ defmodule Sub.ClientTest do
   @handle %Handle{namespace: <<1::128>>, id: <<2::128>>, incarnation: <<3::128>>}
   @op_id <<4::128>>
 
+  test "run and request options reject duplicate, malformed and unknown keys" do
+    opts = [max_input_bytes: 1, max_output_bytes: 1, timeout: 10]
+    assert {:ok, _, _, _, _} = Core.run_options(opts)
+
+    for extra <- [[timeout: 11], [:bad], [other: true]] do
+      assert {:error, %Error{stage: :validation}} = Core.run_options(opts ++ extra)
+
+      assert {:error, %Error{stage: :wait}} =
+               SubCore.Parameters.options(:wait, [timeout: 10] ++ extra)
+    end
+  end
+
   defp facts(now),
     do: %{
       now: now,

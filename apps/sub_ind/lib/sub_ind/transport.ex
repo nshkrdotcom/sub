@@ -44,7 +44,7 @@ defmodule SubInd.Transport do
     opts = [
       :binary,
       {:packet, 4},
-      {:packet_size, 262_144},
+      {:packet_size, SubCore.Wire.Frame.packet_limit()},
       {:active, :once},
       {:send_timeout, timeout},
       {:send_timeout_close, true}

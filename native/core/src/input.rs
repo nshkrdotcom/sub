@@ -84,7 +84,7 @@ impl Input {
         if offset.0 < self.accepted {
             return Err(Refusal::Expired);
         }
-        if offset.0 != self.accepted || !(1..=65536).contains(&len) {
+        if offset.0 != self.accepted || !(1..=crate::CHUNK).contains(&len) {
             return Err(Refusal::Offset);
         }
         if !open || self.closing {

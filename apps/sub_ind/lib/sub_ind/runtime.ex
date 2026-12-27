@@ -281,7 +281,7 @@ defmodule SubInd.Runtime do
          "sp_major" => 2,
          "recoverable" => true,
          "native_artifacts" => [digest],
-         "max_frame_bytes" => 262_144,
+         "max_frame_bytes" => SubCore.Wire.Frame.packet_limit(),
          "containment_available" =>
            if(match?({:win32, _}, :os.type()), do: ["strong"], else: ["root", "group"]),
          "limits" => %{

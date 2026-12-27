@@ -261,7 +261,7 @@ impl Agent {
         let mut result = match method {
             "capabilities" => {
                 let inventory = manage(&["admission"]).await?;
-                json!({"generation":inventory["generation"],"agent_instance_id":self.id,"sp_major":2,"containment_available":startup::capabilities()["containment_available"],"recoverable":true,"max_frame_bytes":262144,"native_artifacts":[guardian.sha256],"limits":{"resident":32,"records":256,"retained_bytes":2147483648u64,"relay_slots":64}})
+                json!({"generation":inventory["generation"],"agent_instance_id":self.id,"sp_major":2,"containment_available":startup::capabilities()["containment_available"],"recoverable":true,"max_frame_bytes":sub_platform::MAX_PACKET,"native_artifacts":[guardian.sha256],"limits":{"resident":32,"records":256,"retained_bytes":2147483648u64,"relay_slots":64}})
             }
             "plan" => {
                 id(&b["session_id"])?;

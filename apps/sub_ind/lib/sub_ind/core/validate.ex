@@ -12,20 +12,9 @@ defmodule SubInd.Core.Validate do
   end
 
   def encode_spec(executable, args, opts, ctx) do
-    keys = Parameters.keys()
-
-    with true <- Keyword.keyword?(opts) and length(opts) <= length(keys),
-         true <- Enum.uniq(Keyword.keys(opts)) == Keyword.keys(opts),
-         true <- Enum.all?(Keyword.keys(opts), &(&1 in keys)),
+    with true <- Parameters.valid_keys?(opts, Parameters.keys()),
          {:ok, native, digest, encoded} <- Parameters.native(executable, args, opts, ctx),
-         true <-
-           independent_policy?(
-             opts,
-             native.deadline_ms,
-             %{overflow: native.overflow, retention_ms: native.retention_ms},
-             native,
-             native.required_capabilities
-           ) do
+         true <- independent_policy?(opts, native) do
       {:ok, %SpawnSpec{session_id: compact(opts[:session_id]), native: native}, digest, encoded}
     else
       {:error, %Error{} = error} -> {:error, error}
@@ -33,20 +22,20 @@ defmodule SubInd.Core.Validate do
     end
   end
 
-  defp independent_policy?(opts, deadline, output, io, required) do
-    layout?(io, output, deadline) and Keyword.has_key?(opts, :deadline_ms) and
-      (is_nil(deadline) or deadline <= 86_400_000) and required == [] and
-      match?(<<_::128>>, Keyword.get(opts, :session_id)) and
+  defp independent_policy?(opts, native) do
+    layout?(native) and Keyword.has_key?(opts, :deadline_ms) and
+      (is_nil(native.deadline_ms) or native.deadline_ms <= 86_400_000) and
+      native.required_capabilities == [] and match?(<<_::128>>, opts[:session_id]) and
       Keyword.has_key?(opts, :drain_timeout_ms) and
-      match?(%{bytes: _, overflow: _, retention_ms: _}, Keyword.get(opts, :output)) and
-      output.retention_ms <= 60_000
+      match?(%{bytes: _, overflow: _, retention_ms: _}, opts[:output]) and
+      native.retention_ms <= 60_000
   end
 
-  defp layout?(io, output, deadline) do
-    case {io.stdout, io.stderr, output.overflow} do
+  defp layout?(native) do
+    case {native.stdout, native.stderr, native.overflow} do
       {:discard, :discard, :block} -> true
       {:discard, :capture, :drop_oldest} -> true
-      {_, _, :block} -> is_integer(deadline)
+      {_, _, :block} -> is_integer(native.deadline_ms)
       _ -> false
     end
   end

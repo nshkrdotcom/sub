@@ -4,7 +4,7 @@ use alloc::{collections::VecDeque, vec::Vec};
 use core::mem::size_of;
 
 pub const MAX_RETAINED: usize = 64 * 1024 * 1024;
-pub const CHUNK: usize = 64 * 1024;
+pub use crate::CHUNK;
 pub const MAX_CREDIT: usize = 2 * CHUNK;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,6 +493,10 @@ mod tests {
         let flushed = r.prepare(Stdout, 0, 4, &mut out).unwrap().unwrap();
         r.settle(flushed, true).unwrap();
         r.acknowledge(Stdout, 2).unwrap();
+        let before = (r.retained(), r.allocated(), r.read_allowance());
+        r.acknowledge(Stdout, 2).unwrap();
+        assert_eq!(before, (r.retained(), r.allocated(), r.read_allowance()));
+        assert_eq!(r.acknowledge(Stdout, 1), Err(Error::Invalid));
         let old_out = r.prepare(Stdout, 2, 4, &mut out).unwrap().unwrap();
         let old_err = r.prepare(Stderr, 0, 3, &mut out).unwrap().unwrap();
         // The old connection really has both pending tickets and flushed

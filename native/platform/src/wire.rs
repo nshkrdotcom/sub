@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use std::{fmt, io};
 
 pub const MAX_CONTROL: usize = 245_760;
-pub const CHUNK: usize = 65_536;
+pub use sub_core::CHUNK;
 pub const HELLO: u8 = 1;
 pub const ATTACHED: u8 = 4;
 pub const SNAPSHOT: u8 = 5;
@@ -87,7 +87,8 @@ impl Frame {
             CREDIT => {
                 p.len() == 13 && (1..=2).contains(&p[0]) && {
                     let n = u32::from_be_bytes(p[9..13].try_into().unwrap());
-                    (1..=131_072).contains(&n) && fits(1, u64::from(n))
+                    (1..=sub_core::retention::MAX_CREDIT).contains(&(n as usize))
+                        && fits(1, u64::from(n))
                 }
             }
             ACK => p.len() == 9 && (1..=2).contains(&p[0]),

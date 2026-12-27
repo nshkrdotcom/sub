@@ -399,7 +399,7 @@ impl Agent {
                         .map_err(|_| io::ErrorKind::WouldBlock)?,
                     self.bytes
                         .clone()
-                        .try_acquire_many_owned(4 * (262144 + 4) + 8192)
+                        .try_acquire_many_owned(4 * (sub_platform::MAX_PACKET as u32 + 4) + 8192)
                         .map_err(|_| io::ErrorKind::WouldBlock)?,
                 ))
             } else {

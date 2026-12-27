@@ -82,7 +82,10 @@ defmodule SubInd.ResidentTest do
         )
 
     client = SubInd.TestFixture.client()
-    assert {:ok, %{"generation" => generation}} = Independent.capabilities(client, id)
+
+    assert {:ok, %{"generation" => generation, "max_frame_bytes" => 262_144}} =
+             Independent.capabilities(client, id)
+
     assert byte_size(generation) == 32
     assert generation == Base.encode16(anchor.handle.incarnation, case: :lower)
     assert {:ok, %{"generation" => ^generation}} = Independent.admission(client, id)

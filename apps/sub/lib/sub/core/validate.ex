@@ -8,10 +8,11 @@ defmodule Sub.Core.Validate do
   @direct_options Parameters.keys() ++ ~w(owner owner_death transport timeout)a
   @run_keys ~w(cwd env env_mode launcher containment)a
   def run_options(opts) do
-    with true <- Keyword.keyword?(opts),
-         keys = Keyword.keys(opts),
-         true <- Enum.uniq(keys) == keys,
-         [] <- keys -- (@run_keys ++ [:input, :timeout, :max_input_bytes, :max_output_bytes]),
+    with true <-
+           Parameters.valid_keys?(
+             opts,
+             @run_keys ++ [:input, :timeout, :max_input_bytes, :max_output_bytes]
+           ),
          limit when limit in 0..67_108_864 <- opts[:max_input_bytes],
          cap when cap in 0..67_108_864 <- opts[:max_output_bytes],
          timeout when timeout in 1..60_000 <- opts[:timeout],
@@ -30,11 +31,8 @@ defmodule Sub.Core.Validate do
 
   def encode_spec(executable, args, opts, ctx) do
     owner = ctx.owner
-    keys = @direct_options
 
-    with true <- Keyword.keyword?(opts) and length(opts) <= length(keys),
-         true <- Enum.uniq(Keyword.keys(opts)) == Keyword.keys(opts),
-         true <- Enum.all?(Keyword.keys(opts), &(&1 in keys)),
+    with true <- Parameters.valid_keys?(opts, @direct_options),
          {:ok, :port} <- transport(Keyword.get(opts, :transport, ctx.transport)),
          owner_death = Keyword.get(opts, :owner_death, :terminate),
          true <- owner_death in [:detach, :terminate],

@@ -6,6 +6,12 @@ defmodule SubCore.Parameters do
   @common_options ~w(session_id cwd env env_mode launcher stdin stdout stderr containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output required_capabilities)a
   def keys, do: @common_options
 
+  # Each allowed key is consumed once. A repeated or unknown key remains.
+  def valid_keys?(opts, allowed) do
+    Keyword.keyword?(opts) and length(opts) <= length(allowed) and
+      Keyword.keys(opts) -- allowed == []
+  end
+
   def native(executable, args, opts, ctx) do
     with true <-
            text?(executable) and executable != "" and is_list(args) and length(args) <= 4096 and
@@ -139,11 +145,10 @@ defmodule SubCore.Parameters do
   def options(:wait, opts), do: request_options(opts, [:timeout, :scope], :wait)
 
   def request_options(opts, keys, stage \\ :request) do
-    if Keyword.keyword?(opts) and length(opts) <= length(keys) and
-         Enum.uniq(Keyword.keys(opts)) == Keyword.keys(opts) and
+    if valid_keys?(opts, keys) and
          Enum.all?(opts, fn
            {:scope, value} when stage == :wait -> value in [:root, :final]
-           {key, value} -> key in keys and request_value?(key, value)
+           {key, value} -> request_value?(key, value)
          end) do
       {:ok,
        Enum.map(opts, fn

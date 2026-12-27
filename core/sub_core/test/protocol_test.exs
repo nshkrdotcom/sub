@@ -106,6 +106,7 @@ defmodule SubCore.ProtocolTest do
           {:output, 0x21, <<2, max::64, 0>>, false},
           {:output, 0x21, <<2, last::64, 0>>, true},
           {:credit, 0x20, <<0, last::64, 1::32>>, false},
+          {:credit, 0x20, <<1, 0::64, 131_072::32>>, true},
           {:credit, 0x20, <<1, 0::64, 131_073::32>>, false},
           {:credit, 0x20, <<1, 0::64, 0::32>>, false},
           {:credit, 0x20, <<1, max::64, 1::32>>, false},

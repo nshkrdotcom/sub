@@ -3,6 +3,10 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+
+/// Maximum data bytes per native input or output frame.
+pub const CHUNK: usize = 64 * 1024;
+
 pub mod input;
 pub mod lifecycle;
 pub mod owner;

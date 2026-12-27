@@ -94,7 +94,8 @@ defmodule SubInd.Transport.Agent do
              n = 1 + String.to_integer(claim.expected_epoch || "0"),
              true <- Integer.to_string(n) == epoch,
              {:ok, _} <- budget(progress, :attach_transfer, :reconcile),
-             :ok <- :ssl.setopts(socket, packet_size: 262_144, active: :once),
+             :ok <-
+               :ssl.setopts(socket, packet_size: SubCore.Wire.Frame.packet_limit(), active: :once),
              conn = %{
                adapter: :tls,
                port: socket,
@@ -394,7 +395,8 @@ defmodule SubInd.Transport.Agent do
   defp decode({:capabilities, _}, _, b, _) do
     limits = b["limits"]
 
-    if map_size(b) == 10 and b["sp_major"] == 2 and b["max_frame_bytes"] == 262_144 and
+    if map_size(b) == 10 and b["sp_major"] == 2 and
+         b["max_frame_bytes"] == SubCore.Wire.Frame.packet_limit() and
          b["recoverable"] == true and
          Regex.match?(~r/\A[0-9a-f]{32}\z/, b["generation"]) and
          Regex.match?(~r/\A(?!0{32}$)[0-9a-f]{32}\z/, b["agent_instance_id"]) and
