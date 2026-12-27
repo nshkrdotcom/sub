@@ -32,7 +32,7 @@ fn main() -> io::Result<()> {
                 Duration::from_millis(timeout),
             );
         }
-        [mode] if mode == "run-copy" => {
+        [mode] if mode == "run-copy" || mode == "run-copy-ok" => {
             io::stderr().write_all(&vec![0xab; 300_000])?;
             let mut input = io::stdin().lock();
             let mut output = io::stdout().lock();
@@ -40,7 +40,7 @@ fn main() -> io::Result<()> {
             loop {
                 let n = input.read(&mut block)?;
                 if n == 0 {
-                    std::process::exit(7);
+                    std::process::exit(if mode == "run-copy" { 7 } else { 0 });
                 }
                 output.write_all(&block[..n])?;
                 output.flush()?;

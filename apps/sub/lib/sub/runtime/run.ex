@@ -9,33 +9,117 @@ defmodule Sub.Runtime.Run do
     start = now()
 
     with {:ok, spec, input, cap, timeout} <- Core.run_options(opts) do
-      coordinate(exe, args, spec, input, cap, start + timeout, :capture)
+      coordinate(exe, args, spec, input, cap, start + timeout, :capture) |> await()
     end
   end
 
-  def reduce(exe, args, input, acc, fun, opts) do
+  def reduce(command, acc, fun, opts) do
+    with {:ok, worker} <- start(command, opts, fun, acc), do: await(worker)
+  end
+
+  defp start([exe | args], opts, fun, acc) when is_binary(exe) and exe != "" and is_list(args) do
     start = now()
 
-    with {:ok, spec, cap, timeout} <- Core.reduce_options(opts),
-         true <- is_function(fun, 2) and not is_nil(Enumerable.impl_for(input)) do
-      coordinate(exe, args, spec, input, cap, start + timeout, {fun, acc})
+    with {:ok, spec, input, cap, timeout} <- Core.reduce_options(opts),
+         true <- is_function(fun, 2) and not is_nil(Enumerable.impl_for(input)),
+         true <- String.valid?(exe) and not String.contains?(exe, <<0>>),
+         path when is_binary(path) <- resolve(exe) do
+      {:ok, coordinate(path, args, spec, input, cap, start + timeout, {fun, acc})}
     else
-      false -> {:error, Error.new(:invalid_spec, :validation)}
-      error -> error
+      {:error, _} = error -> error
+      nil -> {:error, Error.new(:not_found, :spawn)}
+      _ -> {:error, Error.new(:invalid_spec, :validation)}
     end
   end
+
+  defp start(_, _, _, _), do: {:error, Error.new(:invalid_spec, :validation)}
+
+  defp resolve(exe) do
+    if String.contains?(exe, ["/", "\\", ":"]), do: exe, else: System.find_executable(exe)
+  end
+
+  def stream!(command, opts) do
+    used = :atomics.new(1, [])
+
+    Stream.resource(
+      fn ->
+        if :atomics.exchange(used, 1, 1) != 0,
+          do: raise(ArgumentError, "command stream already consumed")
+
+        tag = make_ref()
+        caller = self()
+
+        deliver = fn data, _ ->
+          send(caller, {tag, self(), data})
+
+          receive do
+            {^tag, :next} -> {:cont, nil}
+            {^tag, :halt} -> {:halt, nil}
+          end
+        end
+
+        case start(command, opts, deliver, nil) do
+          {:ok, worker} -> {caller, worker, tag, nil}
+          {:error, error} -> raise error
+        end
+      end,
+      &next/1,
+      &finish_stream/1
+    )
+  end
+
+  # The reader returns credit only on the next demand. Finalization owns
+  # settlement even when the downstream reducer raises or takes one item.
+  defp next({caller, {pid, ref} = worker, tag, reader}) when caller == self() do
+    if reader, do: send(reader, {tag, :next})
+
+    receive do
+      {^tag, from, data} ->
+        {[data], {caller, worker, tag, from}}
+
+      {^pid, result} ->
+        Process.demonitor(ref, [:flush])
+        {:halt, {:done, result}}
+
+      {:DOWN, ^ref, :process, ^pid, _} ->
+        {:halt, {:done, {:error, Error.new(:worker_failed, :run, :reconcile)}}}
+    end
+  end
+
+  defp next(_), do: raise(ArgumentError, "resume the command stream in its original process")
+
+  defp finish_stream({caller, _, _, _}) when caller != self(),
+    do: raise(ArgumentError, "halt the command stream in its original process")
+
+  defp finish_stream({_, worker, tag, reader}) do
+    send(reader, {tag, :halt})
+
+    case await(worker) do
+      {:error, %Error{code: :consumer_halted, detail: %{result: _}}} -> :ok
+      result -> finish_stream({:done, result})
+    end
+  end
+
+  defp finish_stream({:done, {:error, error}}), do: raise(error)
+
+  defp finish_stream({:done, {:ok, %{result: %{root_exit: exit}}}})
+       when exit in [{:code, 0}, {:windows_code, 0}], do: :ok
+
+  defp finish_stream({:done, {:ok, output}}),
+    do: raise(Error.new(:nonzero_exit, :run, :never, Map.take(output, [:result, :stderr])))
 
   defp coordinate(exe, args, spec, input, cap, deadline, sink) do
     caller = self()
 
-    {pid, ref} =
-      spawn_monitor(fn ->
-        Process.flag(:trap_exit, true)
-        monitor = Process.monitor(caller)
-        result = execute(exe, args, spec, input, cap, deadline, monitor, sink)
-        send(caller, {self(), result})
-      end)
+    spawn_monitor(fn ->
+      Process.flag(:trap_exit, true)
+      monitor = Process.monitor(caller)
+      result = execute(exe, args, spec, input, cap, deadline, monitor, sink)
+      send(caller, {self(), result})
+    end)
+  end
 
+  defp await({pid, ref}) do
     receive do
       {^pid, result} ->
         Process.demonitor(ref, [:flush])
@@ -185,7 +269,7 @@ defmodule Sub.Runtime.Run do
   defp consume({fun, acc}, _, data, deadline) do
     case fun.(data, acc) do
       {:cont, next} -> {:ok, {fun, next}, deadline}
-      {:halt, _} -> {:error, Error.new(:consumer_halted, :read)}
+      {:halt, partial} -> {:error, Error.new(:consumer_halted, :read, :never, %{stdout: partial})}
       _ -> {:error, Error.new(:sink_failed, :read)}
     end
   catch

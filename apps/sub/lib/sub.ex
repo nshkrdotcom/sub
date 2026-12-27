@@ -82,6 +82,43 @@ defmodule Sub do
           outcome(%{result: Result.t(), stdout: binary(), stderr: binary()})
   defdelegate run(executable, args, opts), to: Runtime
 
+  @doc """
+  Stream a command's stdout as binary chunks. Starts on first demand and runs once.
+
+      Sub.stream!(["git", "--version"]) |> Enum.join()
+
+  A bare name uses the caller's PATH. Prefer absolute paths outside trusted
+  environments. No shell is involved. Pass a binary or an enumerable of binaries
+  as `:input`. Input ends at exhaustion. Stderr drains concurrently with a
+  default `:max_stderr_bytes` of 1 MiB. The default `:timeout` is 60 seconds
+  including consumption. The launch options of `run/3` also apply.
+
+  Consume in one process. Early halt cancels and waits for cleanup. Full
+  consumption raises on nonzero exit (see exception detail for result and
+  stderr). Output already consumed cannot be rolled back. Use `reduce/4`
+  for an explicit final result, or `stream/3` to read an existing session.
+  """
+  @spec stream!([binary()], keyword()) :: Enumerable.t()
+  def stream!(command, opts \\ []), do: Runtime.stream!(command, opts)
+
+  @doc """
+  Process stdout one chunk at a time. Returns the accumulator as `:stdout`
+  together with stderr and the final result, even for a nonzero exit.
+
+      Sub.reduce(["git", "--version"], 0, fn bytes, n -> {:cont, n + byte_size(bytes)} end)
+
+  Options match `stream!/2`. Return `{:cont, next}` to accept a chunk or
+  `{:halt, partial}` to cancel. A deliberate halt returns a `:consumer_halted`
+  error with the partial accumulator in detail.stdout and the settled result
+  in detail.result when confirmed. Unconfirmed cleanup takes precedence.
+  The producer and reducer run in separate workers. Forced cancellation can
+  terminate them without running finalizers. Keep resource ownership outside
+  those workers where necessary.
+  """
+  @spec reduce([binary()], term(), (binary(), term() -> {:cont | :halt, term()}), keyword()) ::
+          outcome(%{result: Result.t(), stdout: term(), stderr: binary()})
+  def reduce(command, acc, fun, opts \\ []), do: Runtime.reduce(command, acc, fun, opts)
+
   @doc "Admit startup and deliver the spawn result to the submitting process."
   @spec spawn_async(binary(), [binary()], keyword()) :: outcome(ticket())
   defdelegate spawn_async(executable, args, opts), to: Runtime

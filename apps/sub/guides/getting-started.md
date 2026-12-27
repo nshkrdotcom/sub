@@ -4,6 +4,44 @@ Start IEx with `iex -S mix` in the configured Direct project. Run these blocks
 in order. They use Git on PATH on Linux and Windows. Only resolve a name this
 way on a trusted host. Sub passes the absolute executable and argv directly.
 
+## Stream a command
+
+```elixir
+version = Sub.stream!(["git", "--version"]) |> Enum.join()
+hash = Sub.stream!(["git", "hash-object", "--stdin"], input: ["hello", "\n"]) |> Enum.join()
+IO.inspect({version, hash})
+```
+
+Use `Enum.join/1` for small answers. To hash a large file, pass
+`input: File.stream!("input.bin", 65_536)`. For large **output**, pipe the
+command into `Stream.into(File.stream!("output.bin")) |> Stream.run()`.
+Chunks can split lines and characters. A file can contain partial output if
+the command fails. Use a temporary file and rename it on success when needed.
+
+A bare executable name uses the caller's PATH. The command runs once, on first
+demand. A second enumeration raises. Keep consumption in one process.
+Taking an item and stopping cancels the command and waits for cleanup.
+Nonzero exit raises with the final result and stderr in the exception's
+`detail`. The defaults are 60 seconds including consumption and 1 MiB of
+stderr, adjustable with `timeout:` and `max_stderr_bytes:`.
+
+## Keep the exit status and stderr
+
+```elixir
+{:ok, output} =
+  Sub.reduce(["git", "--version"], 0, fn chunk, bytes ->
+    {:cont, bytes + byte_size(chunk)}
+  end)
+IO.inspect({output.stdout, output.stderr, output.result.root_exit})
+```
+
+The reducer runs in the stdout worker. Return `{:halt, partial}` to cancel.
+After confirmed cleanup the error has code `:consumer_halted` with
+`detail.stdout` and `detail.result`. On uncertain cleanup preserve the
+returned handle for reconciliation. Forced stops can terminate a blocked
+worker without executing its finalizers. Keep critical resources in the
+calling process.
+
 ## Capture a small result
 
 ```elixir

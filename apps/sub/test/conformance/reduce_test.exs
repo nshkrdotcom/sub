@@ -1,11 +1,10 @@
 defmodule Sub.ReduceTest do
   use ExUnit.Case, async: true
-  alias Sub.Runtime.Run
   alias Sub.TestFixture
 
   defp run(input, fun, opts \\ []) do
     opts = Keyword.merge([max_stderr_bytes: 300_000, timeout: 15_000], opts)
-    Run.reduce(TestFixture.path(), ["run-copy"], input, 0, fun, opts)
+    Sub.reduce([TestFixture.path(), "run-copy"], 0, fun, [input: input] ++ opts)
   end
 
   defp count(data, n), do: {:cont, n + byte_size(data)}
@@ -26,6 +25,15 @@ defmodule Sub.ReduceTest do
     assert {:error, %{code: :not_found}} = Sub.lookup(result.id)
     for _ <- 1..3, do: assert_received(:pull)
     refute_received :pull
+  end
+
+  test "halt preserves the caller accumulator and confirmed result" do
+    assert {:error,
+            %{
+              code: :consumer_halted,
+              detail: %{stdout: :partial, result: %{cleanup: {:confirmed, _}}}
+            }} =
+             run(["some data"], fn _, _ -> {:halt, :partial} end)
   end
 
   test "invalid sources and options fail before launch" do

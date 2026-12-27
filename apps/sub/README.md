@@ -17,7 +17,16 @@ Sub lets Elixir applications start a subprocess, send it binary input and
 read stdout and stderr independently. Direct sessions follow the BEAM VM.
 Source builds support x86-64 Linux and Windows.
 
-[Try three commands](guides/getting-started.md) with Git on Linux or Windows.
+```elixir
+Sub.stream!(["git", "--version"]) |> Enum.join()
+Sub.stream!(["git", "hash-object", "--stdin"], input: ["hello", "\n"]) |> Enum.join()
+```
+
+Pass a file stream as `input:` for large inputs. Each command starts on first
+demand and runs once. Halting early cancels it and waits for cleanup. Use
+`Sub.reduce/4` when you want the exit status and stderr alongside your answer.
+
+[Try the examples](guides/getting-started.md) with Git on Linux or Windows.
 
 - Use `Sub.run/3` for small answers and a final exit status.
 - Use `Sub.stream/3` on a session to process a patch larger than its output window.

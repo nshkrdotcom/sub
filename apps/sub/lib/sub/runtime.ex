@@ -120,6 +120,8 @@ defmodule Sub.Runtime do
     result
   end
 
+  defdelegate stream!(command, opts), to: Sub.Runtime.Run
+  defdelegate reduce(command, acc, fun, opts), to: Sub.Runtime.Run
   defdelegate run(exe, args, opts), to: Sub.Runtime.Run
 
   defp prepare_start(ticket, exe, args, opts, deadline, caller) do
