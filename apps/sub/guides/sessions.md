@@ -1,0 +1,143 @@
+# Direct sessions and recovery within a VM
+
+Use this reference when your application owns the session and manages its
+own reads and writes. The [examples](getting-started.md) show the common
+synchronous calls. For recovery after VM loss, choose SubInd before launch.
+
+## Launch and demand rules
+
+Use absolute executable and working directory paths for the execution host.
+Linux paths start with a slash. Windows accepts drive-rooted paths and ordinary
+UNC server/share paths. Device paths and drive-relative paths are unsupported.
+Use an explicit interpreter executable for scripts. The interpreter template
+expands `:executable` and `:args` literally, without shell interpolation by Sub.
+Cancellation takes an ordered subset of interrupt then terminate, followed
+by `kill: 0`. Windows skips unsupported signal stages.
+
+Use `Sub.stream/3` with a cursor and optional `:timeout` and `:max_bytes`.
+The default `ack: :manual` leaves acknowledgement to the caller.
+With `ack: :on_next`, asking for another item acknowledges the preceding
+data or gap. Early halt leaves the last item outstanding. An invalid option
+or failed operation yields one error and stops. Do not advance a second
+reader's ACK concurrently unless you coordinate their cursors.
+
+## Bounded asynchronous commands
+
+```elixir
+deadline = System.monotonic_time(:millisecond) + 5000
+{:ok, ticket} = Sub.spawn_async(executable, args, owner: self(), owner_death: :terminate,
+                               deadline: deadline)
+{:ok, handle} = Sub.await(ticket, 5000)
+{:ok, session} = Sub.bind(handle)
+{:ok, request} = Sub.submit(session, :status, deadline: deadline)
+receive do
+  {:sub_reply, ^request, result} -> result
+after
+  max(0, deadline - System.monotonic_time(:millisecond)) -> :reconcile
+end
+```
+
+Bind once in the long-lived endpoint. Pair it with `Sub.unbind/1` in the same process when done. Track its monitor and outstanding tickets
+until reply or binding loss. Immediate refusal produces no message. Keep a
+write's original 16-byte ID and offset when submitting
+`{:write, bytes, [op_id: id, expected_offset: offset]}`. A timeout can follow
+delivery. Reconcile through `{:write_status, id}`. Use `{:read, channel, cursor,
+size}` and acknowledge contiguous consumption with `{:ack, channel, next}`.
+The session owns one Port to one guardian watching this VM. Direct has no
+remote route. Across both products use either a local monotonic millisecond
+deadline or a relative timeout. Optional trace fields are a 16-byte trace_id,
+8-byte span_id and nil or 8-byte parent_span_id. IDs must be nonzero.
+
+## Launch diagnostics
+
+For `:spawn_failed` at `:start`, inspect `error.detail["launch"]` when present.
+Its string keys `phase`, `cause` and `os_code` identify the failed operation
+without exposing arguments. For example, a missing cwd reports `cwd` and
+`not_found`. A missing executable or its interpreter reports `launch` and
+`not_found`. Permission failures use `permission_denied`. Cleanup evidence
+and retry policy remain separate from diagnostics.
+
+A descendant can keep an inherited pipe open after the root exits. If the
+drain deadline expires, output may be truncated even after a successful exit.
+
+## Session limits and cleanup
+
+Use `Sub.observation/1` to check the actual scope (`:root`, `:group` or
+`:strong`). A Windows Job reports `:strong`. Only a fresh final status with
+matching cleanup can yield `:confirmed`. Its `proof_id` correlates that
+observation and can change after reconnect or a later revision. Keep the
+original handle for control.
+
+Direct sessions have no persistent recovery. The namespace reserves retained-output capacity,
+not total RSS. Unknown acquisition/custody can retain admission debt until VM
+restart. A lost controller is not a confirmed cleanup.
+
+### Admission failures
+
+The ledger survives registry, coordinator and session supervisor restarts.
+Its own restart restores bounded VM-lifetime rows and original monitors while
+live sessions keep progressing. An engaged row with unavailable proof remains
+charged. Unrelated verified capacity is still available. A reservation that
+never received START can retire after its original actor ends. A post-launch
+START failure with an available guardian retains that session for observation
+and cleanup, even if its caller stopped waiting. Use the original session ID
+with `Sub.lookup/1`. Never issue a new START to reconcile an unknown result.
+
+`Sub.reconcile/0` returns configured capacity, remaining capacity, phase counts,
+outstanding rows, oldest unresolved age and the safe next action. It does not
+clear a row or treat a missing actor as cleanup. Validated confirmed terminal
+proof must match the original session, incarnation and operation before shrink
+or forget. Lower limits do not erase previously acquired debt.
+Terminal replies require the ledger write to succeed. Ledger failure ends the
+actor without acknowledging an unrecorded transition. The persisted row still
+determines whether restart can retire it or must retain uncertain custody debt.
+
+### Startup slots
+
+Before validation, spawn acquires one of 32 transient startup slots. Only a
+bounded validated configuration can enter its slot. The supervisor receives
+an identity ticket instead of the configuration. Dead callers are reclaimed
+on demand, and stale tickets cannot launch a replacement caller's workload.
+Expired tickets cannot start a new workload. A stalled OTP supervisor can
+still delay the caller returning. The deadline does not interrupt its call.
+Namespace custody/output quotas remain separate from these transient slots.
+
+### Request slots
+
+Per session, request admission has 60 ordinary slots, three progress slots and
+one stop-only slot. Progress and stop requests may also use ordinary capacity.
+A request rejected with `:busy` has not been submitted. A bounded request is
+stored in the session's ETS table before a small notification is sent. dead
+unclaimed submissions are reclaimed on demand. If the caller remains alive,
+an expired unclaimed request can occupy its slot until the session consumes
+and rejects it. Once claimed, only the session releases the slot, including
+after caller loss. One cancellation or kill request can pass queued work and
+reach the owner while an ordinary reply is pending. Both replies are checked
+in order. Startup, implicit write offset discovery, forget and successive
+stop requests stay serialized. An earlier cancellation or kill can still
+occupy the reserved stop slot. A later stop request can
+return `:busy` when all eligible slots are full. `:busy` means the request has
+not been submitted. A missing receipt still requires reconciliation.
+
+### Native transport
+
+A correlated native exchange fixes a progress deadline at submission:
+now plus the caller remaining time, clamped to 5–60 seconds. Expired callers
+cannot begin an effect. Connect, send and response share that absolute end;
+unsolicited events do not reset it. A pipelined stop has its own bounded end. A missing or invalid receipt closes that connection rather
+than resending a possibly committed operation. The linked I/O executor directly
+owns the linked OTP port. There is no separate forwarding actor. Native
+transport loss does not prove cleanup and cannot release uncertain custody.
+The local BEAM is a trusted boundary. These limits bound
+admitted payloads, not arbitrary BEAM mailboxes, stale ticket traffic,
+caller memory, or total RSS.
+
+### Local wait outcomes
+
+`Sub.await(ticket, timeout)` only observes that ticket. A local wait expiry is
+`:timeout` at `:await`, retry `:reconcile`, with `detail.scope == :local_wait`
+and the original operation ID. It does not release the ticket or dispatch
+again. Await the same ticket to observe its later result. An already queued
+native rejection stays that rejection. Run's `:worker_failed`, `:cancelled`
+and `:output_limit` are local orchestration outcomes, not native wire codes.
+Run consumes only its own helper monitor and result signals.

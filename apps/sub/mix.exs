@@ -14,6 +14,7 @@ defmodule Sub.MixProject do
       source_url: "https://github.com/nshkrdotcom/sub",
       package: [
         licenses: ["MIT"],
+        files: ~w(lib assets guides mix.exs README.md CHANGELOG.md LICENSE NOTICE),
         links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"}
       ],
       boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],

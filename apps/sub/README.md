@@ -1,25 +1,55 @@
 <p align="center">
-  <a href="apps/sub"><img src="assets/sub.svg" width="200" height="200" alt="Sub" /></a>
+  <a href="https://github.com/nshkrdotcom/sub/tree/main/apps/sub"><img src="assets/sub.svg" width="200" height="200" alt="Sub" /></a>
 </p>
 <p align="center">
-  <a href="https://github.com/nshkrdotcom/sub"><img alt="GitHub" src="https://img.shields.io/badge/GitHub-sub-30363d?logo=github" /></a>
-  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-64748b" /></a>
+  <a href="https://github.com/nshkrdotcom/sub/tree/main/apps/sub"><img alt="GitHub" src="https://img.shields.io/badge/GitHub-Sub-30363d?logo=github" /></a>
+  <a href="https://github.com/nshkrdotcom/sub/blob/main/.tool-versions"><img alt="Elixir 1.18 or later" src="https://img.shields.io/badge/Elixir-1.18%2B-63338b?logo=elixir" /></a>
+  <a href="https://github.com/nshkrdotcom/sub/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-64748b" /></a>
 </p>
 
-# Sub
+# Sub · Direct
 
-**Development API.** Keep the session on the VM that launched it. A bound
-reference belongs to its endpoint. A write receipt describes delivery to
-the pipe. The workload protocol determines whether a request completed.
-Check the final containment result before releasing capacity.
+Sub runs external programs for the lifetime of an Elixir VM. Use it for
+one command, a pipeline that processes large files, or a worker that exchanges
+messages with your application. A native guardian monitors the VM and manages
+the subprocess according to the session’s owner policy.
 
-Sub lets Elixir applications start a subprocess, send it binary input and
-read stdout and stderr independently. Direct sessions follow the BEAM VM.
-Source builds support x86-64 Linux and Windows.
+For services that need to survive a VM restart, use
+[SubInd](https://github.com/nshkrdotcom/sub/tree/main/apps/sub_ind).
 
-## Stream a command
+## Run a command
 
-For a small answer, join the stdout chunks into a string.
+`Sub.run/3` passes the argument list directly to an absolute executable. This
+example asks Git for the object ID of a short message.
+
+```elixir
+git = System.find_executable("git") || raise "Install Git first"
+
+{:ok, output} =
+  Sub.run(git, ["hash-object", "--stdin"],
+    input: "hello\n",
+    max_input_bytes: 1_024,
+    max_output_bytes: 8_192,
+    timeout: 5_000
+  )
+
+IO.inspect({output.result.root_exit, output.stdout, output.stderr})
+```
+
+Sub closes stdin when the input ends and drains stdout and stderr concurrently.
+A nonzero exit is a completed command. Inspect `root_exit` to decide whether
+the program succeeded.
+
+Set each byte limit between 0 and 64 MiB. The output limit covers both streams
+together. The command timeout is 1–60,000 ms. Overflow or timeout triggers
+cancellation, with up to 15 seconds for cleanup. A failed run returns no
+partial bytes. If the outcome is uncertain, reconcile the original session
+before deciding whether another attempt is safe.
+
+## Stream large inputs and outputs
+
+Use `Sub.stream!/2` for a single pass over stdout. Bare executable names use
+the caller's PATH. Prefer absolute paths outside a trusted environment.
 
 ```elixir
 Sub.stream!(["git", "--version"]) |> Enum.join()
@@ -46,28 +76,25 @@ On full consumption, a nonzero exit raises with the result and stderr in the
 exception’s `detail`. A failed run can leave a partial file. Use `Sub.reduce/4`
 to keep the exit status and stderr alongside your accumulated answer.
 
-[Try the examples](guides/getting-started.md) with Git on Linux or Windows.
-
-- Use `Sub.run/3` for small answers and a final exit status.
-- Use `Sub.stream/3` on a session to process a patch larger than its output window.
-- Use `Sub.write/3` and `Sub.close_stdin/2` when you control when input ends.
-
-## One-shot commands
-
 ```elixir
-Sub.run("/usr/bin/sort", [],
-  input: "z\na\n", max_input_bytes: 4096, max_output_bytes: 8192, timeout: 5000)
+{:ok, output} =
+  Sub.reduce(["git", "--version"], 0, fn chunk, count ->
+    {:cont, count + byte_size(chunk)}
+  end)
+
+IO.inspect({output.stdout, output.result.root_exit})
 ```
 
-Run closes stdin and drains both pipes concurrently. Each required byte limit
-is 0-64 MiB. Both binaries share the output cap. A separate 256 KiB native window
-bounds unacknowledged output. Completion returns
-`{:ok, %{result: result, stdout: out, stderr: err}}` even on nonzero exit.
-Execution gets 1-60,000 ms and cleanup gets up to 15 seconds. Overflow or
-timeout triggers cancellation. Errors preserve uncertainty and return no partial
-bytes. Never automatically replay a command.
+Here `output.stdout` is the byte count. The reducer can also return
+`{:halt, partial}` to cancel. The [getting started guide](guides/getting-started.md)
+covers partial results, cleanup and handling large output.
 
-## Working with a session
+## Manage a session
+
+Choose `Sub.spawn/3` when you need to send multiple requests, inspect a live
+worker or decide when to close stdin. By default the session stops when
+its owner dies. Set `owner_death: :detach` to leave it available within the
+same VM.
 
 1. Call `Sub.spawn/3` with an absolute executable path and a list of binary
    arguments. Sub passes the arguments directly to the executable without a shell.
@@ -86,22 +113,8 @@ escalate with `Sub.kill/2`. Repeating a cancellation preserves the original
 grace deadline. Start and ordered writes use operation IDs. Closing stdin,
 cancelling and killing request changes to session state.
 
-### Launch and demand rules
-
-Use absolute executable and working directory paths for the execution host.
-Linux paths start with a slash. Windows accepts drive-rooted paths and ordinary
-UNC server/share paths. Device paths and drive-relative paths are unsupported.
-Use an explicit interpreter executable for scripts. The interpreter template
-expands `:executable` and `:args` literally, without shell interpolation by Sub.
-Cancellation takes an ordered subset of interrupt then terminate, followed
-by `kill: 0`. Windows skips unsupported signal stages.
-
-Use `Sub.stream/3` with a cursor and optional `:timeout` and `:max_bytes`.
-The default `ack: :manual` leaves acknowledgement to the caller.
-With `ack: :on_next`, asking for another item acknowledges the preceding
-data or gap. Early halt leaves the last item outstanding. An invalid option
-or failed operation yields one error and stops. Do not advance a second
-reader's ACK concurrently unless you coordinate their cursors.
+`Sub.stream/3` reads a session you already own. Halting that view leaves the
+session running. In contrast, `Sub.stream!/2` starts and manages its own command.
 
 ## Process ownership
 
@@ -117,108 +130,24 @@ starting cancellation. Success means submission, and lost replies must
 not be retried automatically. Windows pipe sessions report
 `:unsupported_capability`. Write protocol interrupt bytes with `Sub.write/3`.
 
-For `:spawn_failed` at `:start`, inspect `error.detail["launch"]` when present.
-Its string keys `phase`, `cause` and `os_code` identify the failed operation
-without exposing arguments. For example, a missing cwd reports `cwd` and
-`not_found`. A missing executable or its interpreter reports `launch` and
-`not_found`. Permission failures use `permission_denied`. Cleanup evidence
-and retry policy remain separate from diagnostics.
+A descendant can hold a pipe open after the root exits. Check output
+completeness as well as cleanup scope. The [session reference](guides/sessions.md)
+covers launch errors, asynchronous requests, output credit, capacity and
+reconciliation after a lost reply.
 
-A descendant can keep an inherited pipe open after the root exits. If the
-drain deadline expires, output may be truncated even after a successful exit.
+## Build from source
 
-## Session limits and cleanup
+Source builds support x86-64 Linux (GNU) and Windows (MSVC). Use Elixir 1.18
+or later, compiled for OTP 28 or later. The running OTP version must be at
+least as new as the one used to build Elixir. The repository pins the Elixir,
+OTP and Rust toolchains in `.tool-versions` and `native/rust-toolchain.toml`.
+On Windows, use the signed development session in `scripts/dev.ps1` with
+your approved signing certificate.
 
-Use `Sub.observation/1` to check the actual scope (`:root`, `:group` or
-`:strong`). A Windows Job reports `:strong`. Only a fresh final status with
-matching cleanup can yield `:confirmed`. Its `proof_id` correlates that
-observation and can change after reconnect or a later revision. Keep the
-original handle for control.
-
-Direct sessions have no persistent recovery. The namespace reserves retained-output capacity,
-not total RSS. Unknown acquisition/custody can retain admission debt until VM
-restart. A lost controller is not a confirmed cleanup.
-
-### Admission failures
-
-The ledger survives registry, coordinator and session supervisor restarts.
-Its own restart restores bounded VM-lifetime rows and original monitors while
-live sessions keep progressing. An engaged row with unavailable proof remains
-charged; unrelated verified capacity is still available. A reservation that
-never received START can retire after its original actor ends. A post-launch
-START failure with an available guardian retains that session for observation
-and cleanup, even if its caller stopped waiting. Use the original session ID
-with `Sub.lookup/1`; never issue a new START to reconcile an unknown result.
-
-`Sub.reconcile/0` returns configured capacity, remaining capacity, phase counts,
-outstanding rows, oldest unresolved age and the safe next action. It does not
-clear a row or treat a missing actor as cleanup. Validated confirmed terminal
-proof must match the original session, incarnation and operation before shrink
-or forget. Lower limits do not erase previously acquired debt.
-Terminal replies require the ledger write to succeed. Ledger failure ends the
-actor without acknowledging an unrecorded transition; the persisted row still
-determines whether restart can retire it or must retain uncertain custody debt.
-
-### Startup slots
-
-Before validation, spawn acquires one of 32 transient startup slots. Only a
-bounded validated configuration can enter its slot; the supervisor receives
-an identity ticket instead of the configuration. Dead callers are reclaimed
-on demand, and stale tickets cannot launch a replacement caller's workload.
-Expired tickets cannot start a new workload. A stalled OTP supervisor can
-still delay the caller returning; the deadline does not interrupt its call.
-Namespace custody/output quotas remain separate from these transient slots.
-
-### Request slots
-
-Per session, request admission has 60 ordinary slots, three progress slots and
-one stop-only slot. Progress and stop requests may also use ordinary capacity.
-A request rejected with `:busy` has not been submitted. A bounded request is
-stored in the session's ETS table before a small notification is sent; dead
-unclaimed submissions are reclaimed on demand. If the caller remains alive,
-an expired unclaimed request can occupy its slot until the session consumes
-and rejects it. Once claimed, only the session releases the slot, including
-after caller loss. One cancellation or kill request can pass queued work and
-reach the owner while an ordinary reply is pending. Both replies are checked
-in order. Startup, implicit write offset discovery, forget and successive
-stop requests stay serialized. An earlier cancellation or kill can still
-occupy the reserved stop slot. A later stop request can
-return `:busy` when all eligible slots are full; `:busy` means the request has
-not been submitted. A missing receipt still requires reconciliation.
-
-### Native transport
-
-A correlated native exchange fixes a progress deadline at submission:
-now plus the caller remaining time, clamped to 5–60 seconds. Expired callers
-cannot begin an effect. Connect, send and response share that absolute end;
-unsolicited events do not reset it. A pipelined stop has its own bounded end. A missing or invalid receipt closes that connection rather
-than resending a possibly committed operation. The linked I/O executor directly
-owns the linked OTP port; there is no separate forwarding actor. Native
-transport loss does not prove cleanup and cannot release uncertain custody.
-The local BEAM is a trusted boundary. These limits bound
-admitted payloads, not arbitrary BEAM mailboxes, stale ticket traffic,
-caller memory, or total RSS.
-
-### Local wait outcomes
-
-`Sub.await(ticket, timeout)` only observes that ticket. A local wait expiry is
-`:timeout` at `:await`, retry `:reconcile`, with `detail.scope == :local_wait`
-and the original operation ID. It does not release the ticket or dispatch
-again. Await the same ticket to observe its later result. An already queued
-native rejection stays that rejection. Run's `:worker_failed`, `:cancelled`
-and `:output_limit` are local orchestration outcomes, not native wire codes.
-Run consumes only its own helper monitor and result signals.
-
-## Build and test
-
-Source builds require Elixir 1.18 or later. Both the running OTP release and the
-OTP release used to compile Elixir must be at least 28. The running release must
-be at least as new as the Elixir build OTP.
-
-From the repository root, install the Elixir and OTP versions in
-`.tool-versions` and the Rust toolchain in `native/rust-toolchain.toml`.
-On Windows, first enter the signed development session with `scripts/dev.ps1`
-using your approved signing certificate. Keep Windows policy enabled.
+Keep the [workspace](https://github.com/nshkrdotcom/sub) layout intact.
+Add `{:sub, path: "../sub/apps/sub"}` to a sibling project's dependencies.
+Mix builds and verifies `subd` from the checkout. To run the app tests from
+the repository root, use the following commands.
 
 ```sh
 cd apps/sub
@@ -226,15 +155,11 @@ mix deps.get --only test
 mix test --warnings-as-errors
 ```
 
-Mix builds `subd` and the test witness from the same native package. Live
-conformance tests use isolated private directories without a separate
-launcher or namespace setup. For an external compilation cache, set
-`CARGO_TARGET_DIR` on Linux or `SUB_DEV_CACHE_ROOT` on Windows. Use a private
-cache with a single writer.
-
-
-See the repository README for release assembly and full qualification.
+Tests create isolated private directories. For a private, single-writer build
+cache, set `CARGO_TARGET_DIR` on Linux or `SUB_DEV_CACHE_ROOT` on Windows.
+See [deployment and maintenance](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md)
+for release assembly and verification.
 
 ## License
 
-MIT - Copyright (c) 2026 nshkrdotcom. See [LICENSE](LICENSE).
+Copyright © 2026 nshkrdotcom. Released under the [MIT License](LICENSE).

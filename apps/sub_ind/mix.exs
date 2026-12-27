@@ -14,11 +14,14 @@ defmodule SubInd.MixProject do
       source_url: "https://github.com/nshkrdotcom/sub",
       package: [
         licenses: ["MIT"],
+        files: ~w(lib assets guides mix.exs README.md CHANGELOG.md LICENSE NOTICE),
         links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"}
       ],
       boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],
       docs: [
         main: "readme",
+        logo: "assets/sub_ind.svg",
+        assets: %{"assets" => "assets"},
         source_ref: "main",
         source_url_pattern:
           "https://github.com/nshkrdotcom/sub/blob/main/apps/sub_ind/%{path}#L%{line}",
@@ -31,8 +34,8 @@ defmodule SubInd.MixProject do
           Project: ["CHANGELOG.md", "LICENSE"]
         ],
         groups_for_modules: [
-          "Public API": [SubInd],
-          "Session lifecycle": ~r/^SubInd\.Contract\.(Capabilities|SpawnSpec|Handle|Status)$/
+          "Public API": [SubInd, SubInd.Client],
+          "Session lifecycle": ~r/^SubInd\.Contract\.(RecoveryAnchor|SpawnSpec|Handle)$/
         ]
       ]
     ]
