@@ -5,6 +5,45 @@ defmodule SubCore.ProtocolTest do
   alias SubCore.Contract.{WriteReceipt, WriteStatus}
   alias SubCore.Wire.{Codec, Frame}
 
+  test "custody evidence is specific to its subject, actual scope and fresh revision" do
+    handle = %{id: <<1::128>>, namespace: <<2::128>>, incarnation: <<3::128>>}
+
+    status = %{
+      phase: :finalized,
+      containment_actual: :strong,
+      attachment_epoch: 2,
+      event_seq: 5,
+      freshness: :authoritative,
+      lease: :active,
+      cleanup: {:confirmed, :strong}
+    }
+
+    project = &SubCore.Observation.custody/2
+    assert %{cleanup: :confirmed, scope: :strong, proof_id: proof} = project.(handle, status)
+    assert is_binary(proof)
+    assert project.(handle, status).proof_id == proof
+
+    for other <- [
+          %{handle | namespace: <<4::128>>},
+          %{handle | incarnation: <<4::128>>},
+          Map.put(handle, :host, "other")
+        ] do
+      refute project.(other, status).proof_id == proof
+    end
+
+    for other <- [%{status | attachment_epoch: 3}, %{status | event_seq: 6}] do
+      refute project.(handle, other).proof_id == proof
+    end
+
+    for other <- [
+          %{status | freshness: :stale},
+          %{status | cleanup: {:confirmed, :group}},
+          %{status | phase: :finalizing}
+        ] do
+      assert %{cleanup: :unresolved, proof_id: nil} = project.(handle, other)
+    end
+  end
+
   test "native frame vectors agree across native and BEAM decoders" do
     path = Path.expand("../../../native/tests/contracts/frames.json", __DIR__)
     cases = JSON.decode!(File.read!(path))

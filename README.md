@@ -163,6 +163,12 @@ drain deadline expires, output may be truncated even after a successful exit.
 
 ## Session limits and cleanup
 
+Use `Sub.observation/1` to check the actual scope (`:root`, `:group` or
+`:strong`). A Windows Job reports `:strong`. Only a fresh final status with
+matching cleanup can yield `:confirmed`. Its `proof_id` correlates that
+observation and can change after reconnect or a later revision. Keep the
+original handle for control.
+
 Direct sessions have no persistent recovery. The namespace reserves retained-output capacity,
 not total RSS. Unknown acquisition/custody can retain admission debt until VM
 restart. A lost controller is not a confirmed cleanup.

@@ -10,18 +10,14 @@ defmodule SubCore.Observation do
   def custody(handle, status) do
     scope =
       case status.containment_actual do
-        :strong -> :tree
-        s when s in [:root, :group] -> s
+        s when s in [:root, :group, :strong] -> s
         _ -> :unknown
       end
 
-    phase =
-      custody_phase(status)
+    phase = custody_phase(status)
+    cleanup = custody_cleanup(status, phase, scope)
 
-    cleanup =
-      custody_cleanup(status, phase, scope)
-
-    %{
+    observation = %{
       v: 1,
       source: :custody,
       subject_id: hex(handle.id),
@@ -35,16 +31,28 @@ defmodule SubCore.Observation do
       freshness: status.freshness,
       lease: status.lease,
       scope: scope,
-      cleanup: cleanup,
-      proof_id: if(cleanup == :confirmed, do: hex(handle.id))
+      cleanup: cleanup
     }
+
+    # Correlate this observation only. A session ID can recur in another namespace.
+    proof =
+      if cleanup == :confirmed,
+        do: hex(:crypto.hash(:sha256, :erlang.term_to_binary(observation, [:deterministic])))
+
+    Map.put(observation, :proof_id, proof)
   end
 
   defp custody_cleanup(status, phase, scope) do
     case status.cleanup do
-      {:confirmed, _} when phase == :exited and scope != :unknown -> :confirmed
-      nil -> :not_requested
-      _ -> :unresolved
+      {:confirmed, ^scope}
+      when phase == :exited and scope != :unknown and status.freshness == :authoritative ->
+        :confirmed
+
+      nil ->
+        :not_requested
+
+      _ ->
+        :unresolved
     end
   end
 
