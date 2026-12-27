@@ -102,6 +102,8 @@ defmodule SubInd.Transport.Management do
                ),
              {:ok,
               %{
+                "attachment_epoch" => epoch,
+                "attach_id" => claim,
                 "anchor" =>
                   %{
                     "ids" => [^ns, ^sid, ^inc],
@@ -112,8 +114,8 @@ defmodule SubInd.Transport.Management do
                     "lease_ms" => _
                   } = a
               } = proof} <- JSON.decode(raw),
-             true <- a["profile_sha256"] == a["digest"] do
-          {:ok, inspection(base, a, proof["attachment_epoch"], proof["attach_id"])}
+             true <- map_size(proof) == 3 do
+          {:ok, inspection(base, a, epoch, claim)}
         else
           {:ok, %{"error" => "busy"} = error} -> decode(action, error)
           _ -> failure(action)
@@ -158,8 +160,7 @@ defmodule SubInd.Transport.Management do
                       "lease_ms" => _
                     } = anchor
                 }
-              }} <- JSON.decode(raw),
-             true <- anchor["profile_sha256"] == anchor["digest"] do
+              }} <- JSON.decode(raw) do
           {:ok, inspection(base, anchor, nil, nil)}
         else
           {:error, %Error{} = error} -> {:error, error}
