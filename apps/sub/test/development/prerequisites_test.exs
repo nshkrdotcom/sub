@@ -16,10 +16,10 @@ defmodule Sub.PrerequisitesTest do
 
   test "unsupported runtimes fail before executing a tool and report the observed versions" do
     for {overrides, messages} <- [
-          {%{elixir: "1.19.0"}, ["Elixir"]},
-          {%{otp: "28", otp_version: "28.5.1"},
-           ["OTP runtime >= 29", ~s(OTP runtime "28"), "28.5.1", ~s(compiled with OTP "29")]},
-          {%{compiled_otp: "28"}, [~s(OTP runtime "29"), "29.1.2", ~s(compiled with OTP "28")]},
+          {%{elixir: "1.17.9"}, ["Elixir >= 1.18.0", "1.17.9"]},
+          {%{otp: "27", otp_version: "27.5.1"},
+           ["OTP runtime >= 28", ~s(OTP runtime "27"), "27.5.1", ~s(compiled with OTP "29")]},
+          {%{compiled_otp: "27"}, [~s(OTP runtime "29"), "29.1.2", ~s(compiled with OTP "27")]},
           {%{compiled_otp: "30"}, ["newer OTP major"]}
         ] do
       context =
@@ -102,6 +102,12 @@ defmodule Sub.PrerequisitesTest do
     wrapper: "rustc-sign-wrapper.exe",
     thumbprint: String.duplicate("A", 40)
   }
+
+  test "source builds admit Elixir 1.18 on OTP 28" do
+    context = signed_context(nil, {:error, "unexpected signer"})
+    minimum = %{context | elixir: "1.18.0", otp: "28", otp_version: "28.0", compiled_otp: "28"}
+    assert {:ok, _} = P.check(minimum)
+  end
 
   test "native build preflight verifies the signed wrapper without a probe build" do
     assert {:ok, %{signing: @signing}} = P.check(signed_context(@signing, {:ok, "verified"}))

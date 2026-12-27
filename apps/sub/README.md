@@ -170,6 +170,10 @@ Run consumes only its own helper monitor and result signals.
 
 ## Build and test
 
+Source builds require Elixir 1.18 or later. Both the running OTP release and the
+OTP release used to compile Elixir must be at least 28. The running release must
+be at least as new as the Elixir build OTP.
+
 From the repository root, install the Elixir and OTP versions in
 `.tool-versions` and the Rust toolchain in `native/rust-toolchain.toml`.
 On Windows, first enter the signed development session with `scripts/dev.ps1`

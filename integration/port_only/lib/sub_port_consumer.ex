@@ -178,8 +178,8 @@ defmodule SubPortConsumer do
     hash = Base.encode16(:crypto.hash(:sha256, File.read!(path)), case: :lower)
     ^hash = manifest["sha256"]
     2 = manifest["protocol_major"]
-    "1.20.5" = System.version()
-    "29" = :erlang.system_info(:otp_release) |> List.to_string()
+    true = Version.match?(System.version(), ">= 1.18.0")
+    true = String.to_integer(System.otp_release()) >= 28
 
     {:ok, {Sub.Runtime.Session, [imports: imports]}} =
       :beam_lib.chunks(:code.which(Sub.Runtime.Session), [:imports])

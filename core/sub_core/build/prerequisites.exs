@@ -26,8 +26,8 @@ defmodule SubBuild.Prerequisites do
 
     with {:ok, target} <- target(os, arch, wordsize),
          true <-
-           Version.match?(elixir, ">= 1.20.0") or
-             {:error, "Elixir >= 1.20.0 is required; detected #{elixir}"},
+           Version.match?(elixir, ">= 1.18.0") or
+             {:error, "Elixir >= 1.18.0 is required; detected #{elixir}"},
          :ok <- check_otp(otp, otp_version, compiled_otp),
          true <- is_binary(root) or {:error, "native workspace not found"},
          {:ok, pin} <- pin(root),
@@ -88,11 +88,11 @@ defmodule SubBuild.Prerequisites do
     observed = otp_description(otp, version, compiled_otp)
 
     cond do
-      otp_major(otp) < 29 ->
-        {:error, "OTP runtime >= 29 is required; #{observed}"}
+      otp_major(otp) < 28 ->
+        {:error, "OTP runtime >= 28 is required; #{observed}"}
 
-      otp_major(compiled_otp) < 29 ->
-        {:error, "Elixir build OTP >= 29 is required by this checker; #{observed}"}
+      otp_major(compiled_otp) < 28 ->
+        {:error, "Elixir build OTP >= 28 is required by this checker; #{observed}"}
 
       otp_major(compiled_otp) > otp_major(otp) ->
         {:error, "Elixir was compiled with a newer OTP major than the running VM; #{observed}"}
