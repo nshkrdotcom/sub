@@ -18,6 +18,12 @@ Sub lets Elixir applications start a subprocess, send it binary input and
 read stdout and stderr independently. Direct sessions follow the BEAM VM.
 Source builds support x86-64 Linux and Windows.
 
+[Try three commands](apps/sub/guides/getting-started.md) with Git on Linux or Windows.
+
+- Use `Sub.run/3` for small answers and a final exit status.
+- Use `Sub.stream/3` on a session to process a patch larger than its output window.
+- Use `Sub.write/3` and `Sub.close_stdin/2` when you control when input ends.
+
 | Mix project | API | Native crate | Lifetime |
 | --- | --- | --- | --- |
 | [core/sub_core](core/sub_core) | SubCore | none | Shared values, policy, wire and mechanisms |

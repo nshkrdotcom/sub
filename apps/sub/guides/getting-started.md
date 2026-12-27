@@ -1,7 +1,96 @@
-# Getting started
+# Getting started with Direct
 
-This guide is in development. It will walk through starting a subprocess,
-reading its output and waiting for it to exit.
+Start IEx with `iex -S mix` in the configured Direct project. Run these blocks
+in order. They use Git on PATH on Linux and Windows. Only resolve a name this
+way on a trusted host. Sub passes the absolute executable and argv directly.
 
-For now, see the [README](../README.md) for build instructions and the
-direct session API.
+## Capture a small result
+
+```elixir
+git = System.find_executable("git") || raise "Install Git first"
+limits = [max_input_bytes: 0, max_output_bytes: 8192, timeout: 10_000]
+{:ok, %{stdout: version, stderr: "", result: result}} = Sub.run(git, ["--version"], limits)
+IO.puts(version)
+{:ok, %{result: rejected, stderr: diagnostic}} = Sub.run(git, ["--invalid-sub-option"], limits)
+IO.inspect({rejected.root_exit, diagnostic})
+```
+
+A completed run can have a nonzero exit. Omitted input closes stdin. Run drains
+both pipes concurrently under one output cap and retires the session on confirmed
+cleanup. On an error with retry set to `:reconcile`, preserve the returned
+identity and any handle for inspection. Never retry a command blindly.
+
+## Read more than the output window
+
+Compare two scratch files. Git exits 1 when they differ. Here we only count
+patch bytes and deliberately discard diagnostics. If diagnostics matter, drain
+them concurrently as in the next example.
+
+```elixir
+dir = Path.join(System.tmp_dir!(), "sub-" <> Base.encode16(:crypto.strong_rand_bytes(12)))
+File.mkdir!(dir)
+try do
+  File.write!(Path.join(dir, "before"), "")
+  File.write!(Path.join(dir, "after"), String.duplicate("hello\n", 30_000))
+  args = ["diff", "--no-index", "--no-color", "--no-ext-diff", "before", "after"]
+  window = %{bytes: 65_536, overflow: :block, retention_ms: 60_000}
+  {:ok, h} = Sub.spawn(git, args, cwd: dir, stderr: :discard, output: window, deadline_ms: 15_000)
+  {:ok, _} = Sub.close_stdin(h)
+  stream = Sub.stream(h, :stdout, ack: :on_next, timeout: 10_000)
+  [%{data: preview, gap: nil}] = Enum.take(stream, 1)
+  IO.inspect(byte_size(preview), label: "preview bytes")
+  count = Enum.reduce(stream, 0, fn
+    %{gap: nil, data: bytes}, n -> n + byte_size(bytes)
+    %{gap: gap}, _ -> raise "missing bytes at #{inspect(gap)}"
+    {:error, error}, _ -> raise error
+  end)
+  {:ok, %{cleanup: {:confirmed, _}, output_complete?: true} = diff} = Sub.wait(h)
+  :ok = Sub.forget(h)
+  IO.inspect({count, diff.root_exit})
+after
+  File.rm_rf!(dir)
+end
+```
+
+Asking for the next item acknowledges the previous one. Taking one item leaves
+it retained. The second traversal starts at zero on the same session, so the
+count includes that prefix once. After advancing credit, resume from your saved
+next cursor. Halting the view leaves the command running.
+
+## Send two pieces and then EOF
+
+Git prints the object ID only after the input ends. No object is stored.
+The two tiny writes fit in the pipe. For a child that produces substantial
+stdout before consuming input, start **both** readers before writing.
+
+```elixir
+{:ok, h} = Sub.spawn(git, ["hash-object", "--stdin"], deadline_ms: 15_000)
+drain = fn channel ->
+  Sub.stream(h, channel, ack: :on_next, timeout: 10_000)
+  |> Enum.map(fn
+    %{gap: nil, data: bytes} -> bytes
+    %{gap: gap} -> raise "missing bytes at #{inspect(gap)}"
+    {:error, error} -> raise error
+  end)
+  |> IO.iodata_to_binary()
+end
+errors = Task.async(fn -> drain.(:stderr) end)
+for {piece, offset} <- [{"hello", 0}, {"\n", 5}] do
+  {:ok, receipt} = Sub.write(h, piece, expected_offset: offset)
+  {:ok, %{state: :written}} = Sub.await_write(h, receipt.op_id, 10_000)
+end
+{:ok, _} = Sub.close_stdin(h)
+hash = drain.(:stdout)
+"" = Task.await(errors, 10_000)
+{:ok, %{cleanup: {:confirmed, _}, output_complete?: true} = final} = Sub.wait(h)
+:ok = Sub.forget(h)
+IO.inspect({hash, final.root_exit})
+```
+
+A written receipt proves pipe delivery. The hash is the application's response.
+This example collects only a known small answer. Use an incremental reducer for
+unbounded output. These examples match expected success in IEx and set child
+deadlines. In a service, on early abandonment request `Sub.cancel/1`, keep
+draining, inspect `Sub.wait/2` and forget only after confirmed cleanup. A wait
+timeout alone leaves the session alive. See the [Direct README](../README.md)
+for retention, reconciliation and owner loss.
