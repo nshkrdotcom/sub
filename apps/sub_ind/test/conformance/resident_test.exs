@@ -61,8 +61,13 @@ defmodule SubInd.ResidentTest do
 
     assert {:ok, a, raw} = Independent.plan(c, ns, TestFixture.path(), ["run-wait"], opts)
     original = SubInd.Contract.RecoveryAnchor.portable(a)
+    changed = %{a | lease_ms: 4000}
+    assert SubInd.Contract.RecoveryAnchor.portable(changed) == original
+    assert {:error, _} = Independent.prepare(c, changed, raw)
     assert {:ok, %{"record" => nil, "anchor" => nil}} = Independent.inspect(c, ns, sid)
     assert {:ok, ^a} = Independent.prepare(c, a, raw)
+    assert {:error, _} = TestFixture.connect(changed)
+    assert {:ok, %{"attachment_epoch" => nil}} = Independent.inspect(c, ns, sid)
     assert {:ok, h} = TestFixture.connect(a)
     assert {:ok, _} = Independent.cancel(h)
     assert {_, 0} = System.cmd(TestFixture.path(), ["wait-retired", dir])

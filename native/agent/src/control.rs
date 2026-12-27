@@ -193,8 +193,8 @@ impl Agent {
                 "launch",
                 "session_id operation_id profile_id args spawn_options claim_ms profile_sha256",
             ),
-            "prepare" => ("launch", "anchor raw_start_b64"),
-            "attach" => ("attach", "anchor mode expected_epoch attach_id"),
+            "prepare" => ("launch", "anchor lease_ms raw_start_b64"),
+            "attach" => ("attach", "anchor lease_ms mode expected_epoch attach_id"),
             "list" | "admission" | "capabilities" => ("observe", ""),
             "inspect" => ("observe", "session_id"),
             "reclaim" => ("reclaim", "session_id generation operation_id reason"),
@@ -310,6 +310,7 @@ impl Agent {
                 let v = parse_json(&raw)?;
                 check_spec(&profile, &v)?;
                 if v["output_bytes"] != a["retained_bytes"]
+                    || b["lease_ms"] != v["lease_ms"]
                     || !fixed_hex(text(&a["generation"])?, 16)
                     || !a["claim_ms"]
                         .as_u64()
@@ -435,12 +436,7 @@ impl Agent {
                     if !can("control")
                         || !can("observe")
                         || b["anchor"] != a
-                        || !access.profiles.iter().any(|p| a["profile_id"] == *p)
-                        || !self
-                            .host
-                            .profiles
-                            .get(text(&a["profile_id"])?)
-                            .is_some_and(|p| a["profile_sha256"] == p.sha256)
+                        || b["lease_ms"] != facts["lease_ms"]
                     {
                         return Err(denied());
                     }

@@ -48,6 +48,7 @@ defmodule RemoteWitness do
       Map.merge(fields, %{
         host_id: c.host,
         namespace_id: hex(a.handle.namespace),
+        lease_ms: a.lease_ms,
         anchor: RecoveryAnchor.portable(a)
       })
 
@@ -318,6 +319,8 @@ defmodule RemoteWitness do
 
     transfer_cut(c, ns, lease_opts, marker <> ".transfer")
     deadline_cuts(c, a, raw)
+    {:error, _} = I.prepare(c, %{a | lease_ms: 4000}, raw)
+    {:ok, %{"record" => nil}} = I.inspect(c, ns, sid)
     cut(c, a, "prepare", %{raw_start_b64: Base.encode64(raw)})
     portable = RecoveryAnchor.portable(a)
 
@@ -347,6 +350,9 @@ defmodule RemoteWitness do
     {:ok, %{"record" => %{"phase" => "sealed"}, "attachment_epoch" => "1"}} =
       I.inspect(c, ns, sid)
 
+    # An error returned after a native takeover would already have displaced the owner.
+    {:error, _} = I.reconnect(c, %{a | lease_ms: 4000}, expected_epoch: 1, attach_id: id())
+    {:ok, %{"attachment_epoch" => "1"}} = I.inspect(c, ns, sid)
     lost = hex(id())
     cut(c, a, "attach", %{mode: "takeover", expected_epoch: "1", attach_id: lost})
     {:ok, %{"attachment_epoch" => "2", "attach_id" => ^lost}} = I.inspect(c, ns, sid)

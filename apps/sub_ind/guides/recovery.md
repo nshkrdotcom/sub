@@ -9,6 +9,10 @@ does not write an operator audit record.
 Load the saved `anchor` and the last claim ID from storage. Compare both
 the portable identity and the lease duration. The anchor records the
 original generation even if the namespace has since advanced.
+Keep the original lease even when reconnecting after a renewal. The local
+helper and the agent check this value before transferring control. Deploy the
+controller and agent together. An absent lease field differs from an explicit
+null value for a retained workload.
 
 ```elixir
 h = anchor.handle

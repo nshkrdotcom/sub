@@ -316,6 +316,11 @@ Local and agent inspection recheck the original principal, host, artifact
 and profile. An authorized live or terminal row includes the portable v2
 anchor and a separate lease duration. A missing row has neither. Deploy
 matching controller and agent builds. The persisted v2 identity is unchanged.
+Both prepare and attach requests carry an explicit `lease_ms` (null for retain).
+The agent compares it with the validated start specification before reservation
+and with the original record before connect or takeover. A mismatch must leave
+the controller and epoch unchanged. Update both endpoints together. Older
+request shapes are rejected.
 
 An unlocked `settled` or `never_started` record has no attachment epoch or
 claim. Match the full saved anchor and lease before retiring a consumer

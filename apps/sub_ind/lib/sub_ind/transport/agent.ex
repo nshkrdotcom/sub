@@ -66,6 +66,7 @@ defmodule SubInd.Transport.Agent do
 
     fields = %{
       anchor: a,
+      lease_ms: anchor.lease_ms,
       mode: claim.mode,
       attach_id: claim.attach_id,
       expected_epoch: claim.expected_epoch
@@ -322,7 +323,11 @@ defmodule SubInd.Transport.Agent do
   defp body(_, {:prepare, a, raw}, _),
     do:
       {:prepare, a.handle.namespace,
-       %{anchor: RecoveryAnchor.portable(a), raw_start_b64: Base.encode64(raw)}}
+       %{
+         anchor: RecoveryAnchor.portable(a),
+         lease_ms: a.lease_ms,
+         raw_start_b64: Base.encode64(raw)
+       }}
 
   defp body(_, {:inspect, ns, id}, _), do: {:inspect, ns, %{session_id: hex(id)}}
 
