@@ -657,10 +657,32 @@ mod tests {
                 let retry = Frame::decode(Frame::encode(WRITE, 2, 2, &payload)?)?;
                 let receipt = Frame::decode(pipes.write(&retry, None)?)?;
                 assert_eq!(receipt.value()?["result"], known);
+                payload[24] = b'y';
+                let conflict = Frame::decode(Frame::encode(WRITE, 3, 2, &payload)?)?;
+                let receipt = Frame::decode(pipes.write(&conflict, None)?)?;
+                let error = &receipt.value()?["error"];
+                assert_eq!(error["code"], "invalid_spec");
+                assert_eq!(error["detail"]["reason"], "operation_conflict");
+                payload[24] = b'x';
                 payload[..24].fill(0);
-                let expired = Frame::decode(Frame::encode(WRITE, 3, 2, &payload)?)?;
+                let expired = Frame::decode(Frame::encode(WRITE, 4, 2, &payload)?)?;
                 let receipt = Frame::decode(pipes.write(&expired, None)?)?;
                 assert_eq!(receipt.value()?["error"]["code"], "operation_expired");
+                // Eviction protects the old offset, not the ID at a fresh offset.
+                assert!(pipes.input.status(Operation([0; 16])).is_none());
+                pipes.input.advance(Operation([0xff; 16]), 1).unwrap();
+                let next = Cursor(HISTORY as u64 + 1);
+                let (_, fresh) = pipes
+                    .input
+                    .admit(
+                        Operation([0; 16]),
+                        next,
+                        1,
+                        Sha256::digest(b"y").into(),
+                        true,
+                    )
+                    .unwrap();
+                assert!(fresh);
                 Ok(())
             })
     }

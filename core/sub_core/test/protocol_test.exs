@@ -1,7 +1,8 @@
 defmodule SubCore.ProtocolTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
-  alias SubCore.Contract.WriteReceipt
+  alias SubCore.Calls
+  alias SubCore.Contract.{WriteReceipt, WriteStatus}
   alias SubCore.Wire.{Codec, Frame}
 
   test "native frame vectors agree across native and BEAM decoders" do
@@ -70,6 +71,58 @@ defmodule SubCore.ProtocolTest do
 
       assert match?({:ok, _}, WriteReceipt.decode(r, <<0::128>>)) == c["accept"],
              c["id"]
+    end
+  end
+
+  test "write and status replies share progress but only a pending wait parks" do
+    op = <<1::128>>
+    s = %{latest_write: nil}
+
+    raw = %{
+      "op_id" => Base.encode16(op, case: :lower),
+      "input_offset" => "2",
+      "accepted_bytes" => 2,
+      "written_bytes" => 1,
+      "state" => "accepted",
+      "completion_unconfirmed" => false
+    }
+
+    assert {:error, ^op} = Calls.observe_write(s, {:write_result, op, 0, 2}, raw)
+    assert {:error, ^op} = Calls.observe_write(s, {:write_result, op, 2, 1}, raw)
+
+    assert {:ok, pending, %WriteReceipt{state: :accepted}} =
+             Calls.observe_write(s, {:write_result, op, 2, 2}, raw)
+
+    wait = {:write_status, op, :wait}
+    assert {:park, ^pending} = Calls.observe_write(s, wait, raw)
+
+    assert {:ok, ^pending, %WriteStatus{state: :accepted}} =
+             Calls.observe_write(s, {:write_status, op, :once}, raw)
+
+    assert {:error, ^op} = Calls.observe_write(pending, wait, %{raw | "written_bytes" => 0})
+
+    old = %{
+      raw
+      | "op_id" => String.duplicate("0", 32),
+        "input_offset" => "0",
+        "state" => "written",
+        "written_bytes" => 2
+    }
+
+    assert {:ok, ^pending, %WriteStatus{input_offset: 0}} =
+             Calls.observe_write(pending, {:write_status, <<0::128>>, :wait}, old)
+
+    for state <- [:partial, :unknown] do
+      final = %{
+        raw
+        | "state" => Atom.to_string(state),
+          "completion_unconfirmed" => state == :unknown
+      }
+
+      assert {:ok, closed, %WriteStatus{state: ^state, written_bytes: 1}} =
+               Calls.observe_write(pending, wait, final)
+
+      assert {:error, ^op} = Calls.observe_write(closed, wait, raw)
     end
   end
 

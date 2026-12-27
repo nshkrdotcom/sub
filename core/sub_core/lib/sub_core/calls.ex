@@ -133,24 +133,27 @@ defmodule SubCore.Calls do
 
   def submitted(s, _), do: s
 
-  def observe_write(s, {:write_result, op, offset, length}, value) do
-    with {:ok, %{input_offset: ^offset, accepted_bytes: ^length} = receipt} <-
-           WriteReceipt.decode(value, op),
-         {:ok, latest} <- WriteReceipt.observe(s.latest_write, receipt) do
-      {:ok, %{s | latest_write: latest}, receipt}
-    else
-      _ -> {:error, op}
-    end
-  end
+  def observe_write(s, step, value) do
+    op = elem(step, 1)
 
-  def observe_write(s, {:write_status, op, mode}, value) do
     with {:ok, receipt} <- WriteReceipt.decode(value, op),
          {:ok, latest} <- WriteReceipt.observe(s.latest_write, receipt) do
       s = %{s | latest_write: latest}
 
-      if mode == :wait and receipt.state == :accepted,
-        do: {:park, s},
-        else: {:ok, s, struct!(WriteStatus, Map.from_struct(receipt))}
+      case step do
+        {:write_result, _, offset, length}
+        when receipt.input_offset === offset and receipt.accepted_bytes === length ->
+          {:ok, s, receipt}
+
+        {:write_result, _, _, _} ->
+          {:error, op}
+
+        {:write_status, _, :wait} when receipt.state == :accepted ->
+          {:park, s}
+
+        {:write_status, _, _} ->
+          {:ok, s, struct!(WriteStatus, Map.from_struct(receipt))}
+      end
     else
       _ -> {:error, op}
     end
