@@ -17,14 +17,34 @@ Sub lets Elixir applications start a subprocess, send it binary input and
 read stdout and stderr independently. Direct sessions follow the BEAM VM.
 Source builds support x86-64 Linux and Windows.
 
+## Stream a command
+
+For a small answer, join the stdout chunks into a string.
+
 ```elixir
 Sub.stream!(["git", "--version"]) |> Enum.join()
 Sub.stream!(["git", "hash-object", "--stdin"], input: ["hello", "\n"]) |> Enum.join()
 ```
 
-Pass a file stream as `input:` for large inputs. Each command starts on first
-demand and runs once. Halting early cancels it and waits for cleanup. Use
-`Sub.reduce/4` when you want the exit status and stderr alongside your answer.
+For a large file, stream both directions. This example requires `gzip` on PATH
+and writes compressed bytes to `output.gz`.
+
+```elixir
+Sub.stream!(["gzip", "-c"], input: File.stream!("input.txt", 65_536))
+|> Stream.into(File.stream!("output.gz"))
+|> Stream.run()
+```
+
+Sub starts the command on first demand and runs it once. It closes stdin when
+input ends. A slow destination applies backpressure automatically. Sub waits
+for the next demand before acknowledging the previous stdout chunk and drains
+stderr concurrently. The defaults are `timeout: 60_000` milliseconds including
+consumption and `max_stderr_bytes: 1_048_576`. Exceeding either cancels the run.
+
+Halting early with `Enum.take/2` cancels the command and waits for cleanup.
+On full consumption, a nonzero exit raises with the result and stderr in the
+exception’s `detail`. A failed run can leave a partial file. Use `Sub.reduce/4`
+to keep the exit status and stderr alongside your accumulated answer.
 
 [Try the examples](guides/getting-started.md) with Git on Linux or Windows.
 
