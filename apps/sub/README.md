@@ -1,10 +1,10 @@
 <p align="center">
-  <a href="https://github.com/nshkrdotcom/sub/tree/main/apps/sub"><img src="assets/sub.svg" width="200" height="200" alt="Sub" /></a>
+  <img src="assets/sub.svg" width="200" height="200" alt="Sub" />
 </p>
 <p align="center">
-  <a href="https://github.com/nshkrdotcom/sub/tree/main/apps/sub"><img alt="GitHub" src="https://img.shields.io/badge/GitHub-Sub-30363d?logo=github" /></a>
-  <a href="https://github.com/nshkrdotcom/sub/blob/main/.tool-versions"><img alt="Elixir 1.18 or later" src="https://img.shields.io/badge/Elixir-1.18%2B-63338b?logo=elixir" /></a>
-  <a href="https://github.com/nshkrdotcom/sub/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-64748b" /></a>
+  <a href="https://github.com/nshkrdotcom/sub"><img src="https://img.shields.io/badge/GitHub-sub-30363d?logo=github" alt="GitHub repository" /></a>
+  <img src="https://img.shields.io/badge/Elixir-1.18%2B-63338b?logo=elixir" alt="Elixir 1.18+" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
 </p>
 
 # Sub · Direct
