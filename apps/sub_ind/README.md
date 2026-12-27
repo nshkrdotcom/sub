@@ -115,11 +115,25 @@ sessions. Each connection stays dormant until its original actor's grant,
 owner registration and activation are committed. The credit returns only
 after both local owners end; native Independent custody is accounted elsewhere.
 
-After confirmed cleanup, an unlocked settled or never-started original record
-has null `anchor`, `attachment_epoch` and `attach_id` fields in `I.inspect/3`.
-The authorized terminal record retains its original identity and containment.
-Unlocked prepared records are not terminal evidence. Inspect and reclaim keep
-the original host, principal, artifact and profile authorization requirements.
+Compare `I.inspect/3` against the saved plan before acting. A live or
+terminal record carries the original portable `anchor` and separate
+`lease_ms`. Compare both, including the original generation in the anchor.
+The namespace's current generation can advance while an older session survives.
+An unlocked terminal has null `attachment_epoch` and `attach_id`.
+
+- For `settled`, verify the actual scope against the original requirement.
+- For `never_started`, no domain was acquired. The reservation's default scope
+  cannot prove a process was stopped.
+- A missing row or an unlocked prepared record leaves the outcome unresolved.
+
+Inspection grants no control and performs no operator audit. A terminal row
+retains its original byte reservation in the record. Use `I.admission/2` for
+current charges. Upgrade the agent and controller together for this inspection
+shape. Older replies without complete identity fail validation.
+
+`I.observation/1` reports actual scope, including `:strong` for a Windows Job.
+A confirmed `proof_id` identifies one fresh observation of this attachment
+and revision. Keep the original plan for recovery.
 
 `I.await(ticket, timeout)` does not redispatch. Local wait expiry returns
 `:timeout` at `:await` with `detail.scope == :local_wait`; retain the ticket to

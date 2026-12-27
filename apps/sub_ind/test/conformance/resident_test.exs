@@ -42,6 +42,47 @@ defmodule SubInd.ResidentTest do
     assert {:error, %{code: :stale_attachment}} = Independent.renew(h, 1)
   end
 
+  test "a negative preserves original identity and cannot be prepared again" do
+    TestFixture.require_live_placement!()
+    dir = TestFixture.private_dir!()
+    %{id: ns} = TestFixture.bind!(dir)
+    sid = :crypto.strong_rand_bytes(16)
+    c = TestFixture.client()
+
+    opts = [
+      session_id: sid,
+      operation_id: :crypto.strong_rand_bytes(16),
+      deadline_ms: 30_000,
+      drain_timeout_ms: 2000,
+      detach_policy: :terminate_on_lease_expiry,
+      lease_ms: 5000,
+      output: %{bytes: 65_536, overflow: :block, retention_ms: 1000}
+    ]
+
+    assert {:ok, a, raw} = Independent.plan(c, ns, TestFixture.path(), ["run-wait"], opts)
+    original = SubInd.Contract.RecoveryAnchor.portable(a)
+    assert {:ok, %{"record" => nil, "anchor" => nil}} = Independent.inspect(c, ns, sid)
+    assert {:ok, ^a} = Independent.prepare(c, a, raw)
+    assert {:ok, h} = TestFixture.connect(a)
+    assert {:ok, _} = Independent.cancel(h)
+    assert {_, 0} = System.cmd(TestFixture.path(), ["wait-retired", dir])
+
+    assert {:ok,
+            %{
+              "record" => %{"locked" => false, "phase" => "never_started", "bytes" => 65_536},
+              "anchor" => ^original,
+              "lease_ms" => 5000,
+              "attachment_epoch" => nil,
+              "attach_id" => nil
+            }} =
+             Independent.inspect(c, ns, sid)
+
+    assert {:error, _} = Independent.prepare(c, a, raw)
+
+    assert {:ok, %{"capacity" => %{"resident" => 0, "bytes" => 0, "records" => 1}}} =
+             Independent.admission(c, ns)
+  end
+
   test "full discard retains custody but reserves no output bytes" do
     TestFixture.require_live_placement!()
     ns = TestFixture.private_dir!()
@@ -111,10 +152,13 @@ defmodule SubInd.ResidentTest do
 
     assert {_, 0} = System.cmd(TestFixture.path(), ["wait-retired", ns])
 
+    original = SubInd.Contract.RecoveryAnchor.portable(anchor)
+
     assert {:ok,
             %{
               "record" => %{"phase" => "settled", "locked" => false},
-              "anchor" => nil,
+              "anchor" => ^original,
+              "lease_ms" => nil,
               "attachment_epoch" => nil,
               "attach_id" => nil,
               "generation" => ^generation

@@ -312,14 +312,22 @@ A restart drops streams. Inspect the original guardian before any new claim.
 
 ### Terminal observations and transport budgets
 
-An authorized unlocked `settled` or `never_started` original record remains
-inspectable after its guardian exits. Its existing `anchor`,
-`attachment_epoch` and `attach_id` fields are null; its exact session,
-generation, containment and phase remain in `record`. Inventory alone cannot
-authorize this projection: local and agent paths recheck the sealed original
-principal, host, artifact and profile. An unlocked prepared record remains
-unsettled. Reclaim keeps its idempotent terminal catalog record; preserve the
-original operation ID through a lost receipt and local intent-retirement cut.
+Local and agent inspection recheck the original principal, host, artifact
+and profile. An authorized live or terminal row includes the portable v2
+anchor and a separate lease duration. A missing row has neither. Deploy
+matching controller and agent builds. The persisted v2 identity is unchanged.
+
+An unlocked `settled` or `never_started` record has no attachment epoch or
+claim. Match the full saved anchor and lease before retiring a consumer
+intent. Require matching acquired scope for positive cleanup. A definitive
+negative excludes START for the original reservation, even when its default
+scope differs from the request. Absence alone cannot exclude delayed dispatch.
+An unlocked prepared record remains unsettled.
+
+Operator reclaim is a separate audited action. Retry that action with the
+same operation ID and reason. A replay describes its original observation.
+Check current capacity independently. Once a generation is retired, preserve
+unresolved intents when original evidence is unavailable.
 
 Agent management envelopes admit budgets of 1–60,000 ms. A relay is a separate
 long-lived connection. Ordinary and stop descriptors have independent send

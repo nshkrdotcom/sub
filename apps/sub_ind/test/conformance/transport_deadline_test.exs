@@ -87,7 +87,21 @@ defmodule SubInd.TransportDeadlineTest do
       "generation" => String.duplicate("02", 16),
       "session_id" => sid,
       "record" => row,
-      "anchor" => nil,
+      "lease_ms" => 3000,
+      "anchor" => %{
+        "v" => 2,
+        "host_id" => "local",
+        "namespace_id" => String.duplicate("03", 16),
+        "generation" => row["incarnation"],
+        "session_id" => sid,
+        "operation_id" => String.duplicate("04", 16),
+        "intent_sha256" => String.duplicate("a", 64),
+        "artifact_sha256" => String.duplicate("b", 64),
+        "profile_id" => "local-explicit",
+        "profile_sha256" => String.duplicate("a", 64),
+        "claim_ms" => 1000,
+        "retained_bytes" => 0
+      },
       "attachment_epoch" => nil,
       "attach_id" => nil
     }
@@ -99,7 +113,13 @@ defmodule SubInd.TransportDeadlineTest do
 
     for bad <- [
           put_in(value["record"]["phase"], "prepared"),
-          put_in(value["record"]["locked"], true),
+          Map.put(value, "anchor", nil),
+          Map.delete(value, "lease_ms"),
+          Map.put(value, "lease_ms", 1),
+          put_in(value["anchor"]["generation"], String.duplicate("05", 16)),
+          put_in(value["anchor"]["retained_bytes"], 1),
+          put_in(value["anchor"]["operation_id"], String.duplicate("0", 32)),
+          put_in(value["anchor"]["profile_sha256"], String.duplicate("e", 64)),
           put_in(value["record"]["session"], String.duplicate("04", 16)),
           Map.put(value, "attachment_epoch", "1"),
           Map.put(value, "attachment_id", nil)

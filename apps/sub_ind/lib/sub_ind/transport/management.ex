@@ -83,7 +83,13 @@ defmodule SubInd.Transport.Management do
 
     case {inventory?(inv), rows} do
       {true, []} ->
-        {:ok, Map.merge(base, %{"anchor" => nil, "attachment_epoch" => nil, "attach_id" => nil})}
+        {:ok,
+         Map.merge(base, %{
+           "anchor" => nil,
+           "lease_ms" => nil,
+           "attachment_epoch" => nil,
+           "attach_id" => nil
+         })}
 
       {true, [%{"locked" => true, "session" => ^sid, "incarnation" => inc}]} ->
         with {:ok, _} <- budget(deadline),
@@ -102,26 +108,12 @@ defmodule SubInd.Transport.Management do
                     "host" => ^host,
                     "artifact" => ^digest,
                     "principal" => "local",
-                    "profile_id" => "local-explicit"
+                    "profile_id" => "local-explicit",
+                    "lease_ms" => _
                   } = a
               } = proof} <- JSON.decode(raw),
              true <- a["profile_sha256"] == a["digest"] do
-          portable = %{
-            "v" => 2,
-            "host_id" => host,
-            "namespace_id" => ns,
-            "generation" => inc,
-            "session_id" => sid,
-            "operation_id" => a["operation"],
-            "intent_sha256" => a["digest"],
-            "artifact_sha256" => digest,
-            "profile_id" => a["profile_id"],
-            "profile_sha256" => a["profile_sha256"],
-            "retained_bytes" => a["bytes"],
-            "claim_ms" => a["claim_ms"]
-          }
-
-          {:ok, Map.merge(base, Map.put(proof, "anchor", portable))}
+          {:ok, inspection(base, a, proof["attachment_epoch"], proof["attach_id"])}
         else
           {:ok, %{"error" => "busy"} = error} -> decode(action, error)
           _ -> failure(action)
@@ -162,13 +154,13 @@ defmodule SubInd.Transport.Management do
                       "host" => ^host,
                       "artifact" => ^digest,
                       "principal" => "local",
-                      "profile_id" => "local-explicit"
+                      "profile_id" => "local-explicit",
+                      "lease_ms" => _
                     } = anchor
                 }
               }} <- JSON.decode(raw),
              true <- anchor["profile_sha256"] == anchor["digest"] do
-          {:ok,
-           Map.merge(base, %{"anchor" => nil, "attachment_epoch" => nil, "attach_id" => nil})}
+          {:ok, inspection(base, anchor, nil, nil)}
         else
           {:error, %Error{} = error} -> {:error, error}
           _ -> failure(action)
@@ -183,6 +175,30 @@ defmodule SubInd.Transport.Management do
     do: {:ok, Map.put(value, "disposition", "resumed")}
 
   defp project(_, value, _, _, _, _, _, _), do: {:ok, value}
+
+  defp inspection(base, %{"ids" => [ns, sid, inc], "lease_ms" => lease} = a, epoch, claim) do
+    portable = %{
+      "v" => 2,
+      "host_id" => a["host"],
+      "namespace_id" => ns,
+      "generation" => inc,
+      "session_id" => sid,
+      "operation_id" => a["operation"],
+      "intent_sha256" => a["digest"],
+      "artifact_sha256" => a["artifact"],
+      "profile_id" => a["profile_id"],
+      "profile_sha256" => a["profile_sha256"],
+      "retained_bytes" => a["bytes"],
+      "claim_ms" => a["claim_ms"]
+    }
+
+    Map.merge(base, %{
+      "anchor" => portable,
+      "lease_ms" => lease,
+      "attachment_epoch" => epoch,
+      "attach_id" => claim
+    })
+  end
 
   defp decode(_, %{"ok" => v}) when is_map(v), do: {:ok, v}
   defp decode(_, %{"error" => "busy"}), do: {:error, Error.new(:namespace_busy, :recover, :safe)}
@@ -209,7 +225,7 @@ defmodule SubInd.Transport.Management do
   end
 
   defp valid_reply?({:inspect, id}, b) do
-    map_size(b) == 8 and valid_id?(b["generation"]) and b["session_id"] == hex(id) and
+    map_size(b) == 9 and valid_id?(b["generation"]) and b["session_id"] == hex(id) and
       inspection?(b)
   end
 
@@ -227,6 +243,7 @@ defmodule SubInd.Transport.Management do
   defp inspection?(%{
          "anchor" => nil,
          "record" => nil,
+         "lease_ms" => nil,
          "attachment_epoch" => nil,
          "attach_id" => nil
        }),
@@ -234,22 +251,21 @@ defmodule SubInd.Transport.Management do
 
   defp inspection?(
          %{
-           "anchor" => nil,
-           "attachment_epoch" => nil,
-           "attach_id" => nil,
-           "record" => %{"locked" => false, "phase" => phase} = row
+           "anchor" => a,
+           "record" => row,
+           "lease_ms" => lease,
+           "attachment_epoch" => epoch,
+           "attach_id" => claim
          } = b
-       )
-       when phase in ["settled", "never_started"],
-       do: valid_row?(row) and row["session"] == b["session_id"]
-
-  defp inspection?(
-         %{"anchor" => a, "record" => row, "attachment_epoch" => epoch, "attach_id" => claim} = b
        ) do
-    valid_row?(row) and row["locked"] and row["session"] == b["session_id"] and
-      anchor_identity?(a, row, b) and
-      anchor_policy?(a) and
-      attachment?(epoch, claim)
+    valid_row?(row) and row["session"] == b["session_id"] and
+      anchor_identity?(a, row, b) and anchor_policy?(a) and
+      (is_nil(lease) or lease in 300..300_000) and
+      if row["locked"] do
+        attachment?(epoch, claim)
+      else
+        row["phase"] in ["settled", "never_started"] and is_nil(epoch) and is_nil(claim)
+      end
   end
 
   defp inspection?(_), do: false
@@ -268,6 +284,7 @@ defmodule SubInd.Transport.Management do
 
   defp anchor_policy?(a) do
     a["claim_ms"] in 100..30_000 and byte_size(a["profile_id"]) in 1..256 and
+      (a["profile_id"] != "local-explicit" or a["profile_sha256"] == a["intent_sha256"]) and
       Enum.all?(
         ~w(intent_sha256 artifact_sha256 profile_sha256),
         &Regex.match?(~r/\A[0-9a-f]{64}\z/, a[&1])

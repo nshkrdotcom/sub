@@ -361,7 +361,7 @@ impl Agent {
                 let report = manage(&["inspect", sid]).await?;
                 if method == "inspect" && report["count"] == 0 && report["rows"] == json!([]) {
                     return Ok((
-                        json!({"host_id":self.host.host_id,"namespace_id":ns,"generation":report["generation"],"session_id":sid,"record":null,"anchor":null,"attach_id":null,"attachment_epoch":null}),
+                        json!({"host_id":self.host.host_id,"namespace_id":ns,"generation":report["generation"],"session_id":sid,"record":null,"anchor":null,"lease_ms":null,"attach_id":null,"attachment_epoch":null}),
                         None,
                     ));
                 }
@@ -400,7 +400,7 @@ impl Agent {
                         return Ok((
                             json!({"host_id":self.host.host_id,"namespace_id":ns,
                             "generation":report["generation"],"session_id":sid,"record":row,
-                            "anchor":null,"attachment_epoch":null,"attach_id":null}),
+                            "anchor":a,"lease_ms":proof["anchor"]["lease_ms"],"attachment_epoch":null,"attach_id":null}),
                             None,
                         ));
                     }
@@ -429,7 +429,7 @@ impl Agent {
                     let (_, _, proof) =
                         timeout_at(deadline, handshake(&endpoint, &auth, "inspect", None, None))
                             .await??;
-                    json!({"generation":report["generation"],"session_id":sid,"anchor":a,"record":row,"attachment_epoch":proof["attachment_epoch"],"attach_id":proof["attach_id"]})
+                    json!({"generation":report["generation"],"session_id":sid,"anchor":a,"lease_ms":facts["lease_ms"],"record":row,"attachment_epoch":proof["attachment_epoch"],"attach_id":proof["attach_id"]})
                 } else {
                     id(&b["attach_id"])?;
                     if !can("control")

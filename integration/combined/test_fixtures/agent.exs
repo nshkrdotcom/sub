@@ -223,10 +223,14 @@ defmodule RemoteWitness do
     IO.puts("retire")
     "continue" = String.trim(IO.gets(""))
 
+    original = SubInd.Contract.RecoveryAnchor.portable(a)
+    lease = a.lease_ms
+
     {:ok,
      %{
        "record" => %{"phase" => "never_started", "locked" => false},
-       "anchor" => nil,
+       "anchor" => ^original,
+       "lease_ms" => ^lease,
        "attachment_epoch" => nil,
        "attach_id" => nil
      }} =
