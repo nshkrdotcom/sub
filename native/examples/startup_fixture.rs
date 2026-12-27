@@ -32,6 +32,20 @@ fn main() -> io::Result<()> {
                 Duration::from_millis(timeout),
             );
         }
+        [mode] if mode == "run-copy" => {
+            io::stderr().write_all(&vec![0xab; 300_000])?;
+            let mut input = io::stdin().lock();
+            let mut output = io::stdout().lock();
+            let mut block = [0; 16384];
+            loop {
+                let n = input.read(&mut block)?;
+                if n == 0 {
+                    std::process::exit(7);
+                }
+                output.write_all(&block[..n])?;
+                output.flush()?;
+            }
+        }
         [mode] if mode == "run-duplex" => {
             let mut data = vec![0; 65537];
             io::stdin().read_exact(&mut data)?;

@@ -7,6 +7,16 @@ defmodule Sub.Core.Validate do
   import SubCore.Parameters, only: [compact: 1, request_options: 2]
   @direct_options Parameters.keys() ++ ~w(owner owner_death transport timeout)a
   @run_keys ~w(cwd env env_mode launcher containment)a
+  def reduce_options(opts) do
+    with true <- Parameters.valid_keys?(opts, @run_keys ++ [:timeout, :max_stderr_bytes]),
+         cap when cap in 0..67_108_864 <- opts[:max_stderr_bytes],
+         timeout when timeout in 1..60_000 <- opts[:timeout] do
+      {:ok, Keyword.take(opts, @run_keys), cap, timeout}
+    else
+      _ -> {:error, Error.new(:invalid_spec, :validation)}
+    end
+  end
+
   def run_options(opts) do
     with true <-
            Parameters.valid_keys?(

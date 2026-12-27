@@ -9,28 +9,44 @@ defmodule Sub.Runtime.Run do
     start = now()
 
     with {:ok, spec, input, cap, timeout} <- Core.run_options(opts) do
-      caller = self()
-
-      {pid, ref} =
-        spawn_monitor(fn ->
-          Process.flag(:trap_exit, true)
-          monitor = Process.monitor(caller)
-          result = execute(exe, args, spec, input, cap, start + timeout, monitor)
-          send(caller, {self(), result})
-        end)
-
-      receive do
-        {^pid, result} ->
-          Process.demonitor(ref, [:flush])
-          result
-
-        {:DOWN, ^ref, :process, ^pid, _} ->
-          {:error, Error.new(:worker_failed, :run, :reconcile)}
-      end
+      coordinate(exe, args, spec, input, cap, start + timeout, :capture)
     end
   end
 
-  defp execute(exe, args, spec, input, cap, deadline, monitor) do
+  def reduce(exe, args, input, acc, fun, opts) do
+    start = now()
+
+    with {:ok, spec, cap, timeout} <- Core.reduce_options(opts),
+         true <- is_function(fun, 2) and not is_nil(Enumerable.impl_for(input)) do
+      coordinate(exe, args, spec, input, cap, start + timeout, {fun, acc})
+    else
+      false -> {:error, Error.new(:invalid_spec, :validation)}
+      error -> error
+    end
+  end
+
+  defp coordinate(exe, args, spec, input, cap, deadline, sink) do
+    caller = self()
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        Process.flag(:trap_exit, true)
+        monitor = Process.monitor(caller)
+        result = execute(exe, args, spec, input, cap, deadline, monitor, sink)
+        send(caller, {self(), result})
+      end)
+
+    receive do
+      {^pid, result} ->
+        Process.demonitor(ref, [:flush])
+        result
+
+      {:DOWN, ^ref, :process, ^pid, _} ->
+        {:error, Error.new(:worker_failed, :run, :reconcile)}
+    end
+  end
+
+  defp execute(exe, args, spec, input, cap, deadline, monitor, sink) do
     left = deadline - now()
 
     opts =
@@ -46,9 +62,9 @@ defmodule Sub.Runtime.Run do
       owner = self()
 
       readers =
-        readers(owner, h, deadline)
+        readers(owner, h, deadline, sink)
 
-      writer = worker(fn -> write(h, input, 0, deadline) end)
+      writer = worker(fn -> produce(h, input, deadline, sink == :capture) end)
 
       collect(%{
         h: h,
@@ -56,6 +72,7 @@ defmodule Sub.Runtime.Run do
         deadline: deadline,
         error: nil,
         left: cap,
+        reducing: sink != :capture,
         stdout: {[], [], 0},
         stderr: {[], [], 0},
         workers: Map.put(readers, writer, :stdin)
@@ -66,9 +83,10 @@ defmodule Sub.Runtime.Run do
     end
   end
 
-  defp readers(owner, h, deadline) do
+  defp readers(owner, h, deadline, sink) do
     for ch <- [:stdout, :stderr], into: %{} do
-      pid = worker(fn -> read(owner, h, ch, 0, deadline) end)
+      consumer = if ch == :stdout, do: sink, else: :capture
+      pid = worker(fn -> read(owner, h, ch, 0, deadline, consumer) end)
       {pid, ch}
     end
   end
@@ -82,9 +100,33 @@ defmodule Sub.Runtime.Run do
     end)
   end
 
-  defp write(h, <<>>, _, deadline) do
+  defp produce(h, bytes, deadline, true) do
+    with {:ok, _} <- write(h, bytes, 0, deadline), do: close(h, deadline)
+  end
+
+  defp produce(h, source, deadline, false) do
+    result =
+      Enum.reduce_while(source, {:ok, 0}, fn
+        bytes, {:ok, offset} when is_binary(bytes) ->
+          case write(h, bytes, offset, deadline) do
+            {:ok, _} = ok -> {:cont, ok}
+            error -> {:halt, error}
+          end
+
+        _, _ ->
+          {:halt, {:error, Error.new(:invalid_input, :write)}}
+      end)
+
+    with {:ok, _} <- result, do: close(h, deadline)
+  catch
+    _, _ -> {:error, Error.new(:source_failed, :write)}
+  end
+
+  defp close(h, deadline) do
     with {:ok, _} <- call(h, {:close_stdin, []}, deadline), do: :ok
   end
+
+  defp write(_, <<>>, offset, _), do: {:ok, offset}
 
   defp write(h, input, offset, deadline) do
     size = min(byte_size(input), @block)
@@ -113,19 +155,16 @@ defmodule Sub.Runtime.Run do
   defp delivered(_, _, _), do: {:error, Error.new(:stdin_closed, :write)}
 
   # No next read until the coordinator has charged this chunk and ACK has returned.
-  defp read(owner, h, ch, cursor, deadline) do
+  defp read(owner, h, ch, cursor, deadline, sink) do
     case call(h, {:read, ch, cursor, @block}, deadline) do
       {:ok, %{eof?: true}} ->
+        if sink != :capture, do: send(owner, {:reduced, self(), elem(sink, 1)})
         :ok
 
       {:ok, %{gap: nil, data: data, next_cursor: next}} ->
-        send(owner, {:chunk, self(), data})
-
-        receive do
-          {:accepted, next_deadline} ->
-            with :ok <- call(h, {:ack, ch, next}, next_deadline),
-                 do: read(owner, h, ch, next, next_deadline)
-        end
+        with {:ok, sink, deadline} <- consume(sink, owner, data, deadline),
+             :ok <- call(h, {:ack, ch, next}, deadline),
+             do: read(owner, h, ch, next, deadline, sink)
 
       {:ok, _} ->
         {:error, Error.new(:output_gap, :read)}
@@ -133,6 +172,24 @@ defmodule Sub.Runtime.Run do
       error ->
         error
     end
+  end
+
+  defp consume(:capture, owner, data, _) do
+    send(owner, {:chunk, self(), data})
+
+    receive do
+      {:accepted, deadline} -> {:ok, :capture, deadline}
+    end
+  end
+
+  defp consume({fun, acc}, _, data, deadline) do
+    case fun.(data, acc) do
+      {:cont, next} -> {:ok, {fun, next}, deadline}
+      {:halt, _} -> {:error, Error.new(:consumer_halted, :read)}
+      _ -> {:error, Error.new(:sink_failed, :read)}
+    end
+  catch
+    _, _ -> {:error, Error.new(:sink_failed, :read)}
   end
 
   defp call(h, op, deadline) do
@@ -152,6 +209,9 @@ defmodule Sub.Runtime.Run do
       expire(s)
     else
       receive do
+        {:reduced, pid, value} when :erlang.map_get(pid, s.workers) == :stdout ->
+          collect(%{s | stdout: {:reduced, value}})
+
         {:chunk, pid, data} when is_map_key(s.workers, pid) ->
           next = charge(s, s.workers[pid], data)
           send(pid, {:accepted, next.deadline})
@@ -212,7 +272,11 @@ defmodule Sub.Runtime.Run do
 
   defp fail(s, e) do
     deadline = now() + @cleanup
-    for {pid, :stdin} <- s.workers, do: Process.exit(pid, :kill)
+
+    for {pid, role} <- s.workers,
+        role == :stdin or (s.reducing and role == :stdout),
+        do: Process.exit(pid, :kill)
+
     # Stop admission has its own slot. Readers continue while the request runs.
     cancel =
       worker(fn ->
@@ -305,9 +369,17 @@ defmodule Sub.Runtime.Run do
     end
   end
 
+  defp outcome(%{reducing: true, error: %Error{} = e}, result),
+    do: {:error, %{e | detail: Map.put(e.detail, :result, result)}}
+
   defp outcome(%{error: %Error{} = e}, _), do: {:error, e}
   defp outcome(_, %{termination_reason: :deadline}), do: {:error, Error.new(:timeout, :run)}
   defp outcome(_, %{output_complete?: false}), do: {:error, Error.new(:output_gap, :read)}
+
+  defp outcome(%{stdout: {:reduced, acc}} = s, result),
+    do: {:ok, %{result: result, stdout: acc, stderr: join(s.stderr)}}
+
+  defp outcome(%{reducing: true}, _), do: {:error, Error.new(:sink_failed, :read)}
 
   defp outcome(s, result),
     do: {:ok, %{result: result, stdout: join(s.stdout), stderr: join(s.stderr)}}

@@ -1,0 +1,140 @@
+defmodule Sub.ReduceTest do
+  use ExUnit.Case, async: true
+  alias Sub.Runtime.Run
+  alias Sub.TestFixture
+
+  defp run(input, fun, opts \\ []) do
+    opts = Keyword.merge([max_stderr_bytes: 300_000, timeout: 15_000], opts)
+    Run.reduce(TestFixture.path(), ["run-copy"], input, 0, fun, opts)
+  end
+
+  defp count(data, n), do: {:cont, n + byte_size(data)}
+
+  test "single traversal, oversized elements, stderr first, nonzero exit and retirement" do
+    parent = self()
+
+    input =
+      Stream.map(["", "x", :binary.copy("a", 700_000)], fn x ->
+        send(parent, :pull)
+        x
+      end)
+
+    assert {:ok, %{stdout: 700_001, stderr: err, result: result}} = run(input, &count/2)
+    assert err == :binary.copy(<<171>>, 300_000)
+    assert result.root_exit in [{:code, 7}, {:windows_code, 7}]
+    assert {:confirmed, _} = result.cleanup
+    assert {:error, %{code: :not_found}} = Sub.lookup(result.id)
+    for _ <- 1..3, do: assert_received(:pull)
+    refute_received :pull
+  end
+
+  test "invalid sources and options fail before launch" do
+    for {source, opts} <- [
+          {:bad, []},
+          {[], [timeout: 0]},
+          {[], [max_stderr_bytes: -1]},
+          {[], [owner: self()]}
+        ] do
+      assert {:error, %{code: :invalid_spec}} = run(source, &count/2, opts)
+    end
+  end
+
+  test "failure modes preserve their cause and original settlement" do
+    data = Stream.cycle([:binary.copy("b", 65536)])
+
+    for {input, reducer, opts, expected} <- [
+          {data, &count/2, [max_stderr_bytes: 299_999], :output_limit},
+          {[nil], &count/2, [], :invalid_input},
+          {Stream.map([1], fn _ -> raise "source" end), &count/2, [], :source_failed},
+          {data, fn _, _ -> raise "sink" end, [], :sink_failed},
+          {data, fn _, _ -> exit(:normal) end, [], :sink_failed},
+          {data, fn _, _ -> {:halt, :done} end, [], :consumer_halted}
+        ] do
+      assert {:error, %{code: ^expected, detail: %{result: result}}} = run(input, reducer, opts)
+      assert {:confirmed, _} = result.cleanup
+      assert {:error, %{code: :not_found}} = Sub.lookup(result.id)
+    end
+  end
+
+  test "blocked user code cannot hold the run deadline" do
+    parent = self()
+
+    block = fn ->
+      send(parent, {:blocked, self()})
+
+      receive do
+        :never -> :ok
+      end
+    end
+
+    for {source, sink} <- [
+          {Stream.map([1], fn _ -> block.() end), &count/2},
+          {Stream.cycle([:binary.copy("z", 65536)]), fn _, _ -> block.() end}
+        ] do
+      assert {:error, %{code: :timeout, detail: %{result: %{cleanup: {:confirmed, _}}}}} =
+               run(source, sink, timeout: 1500)
+
+      assert_received {:blocked, worker}
+      refute Process.alive?(worker)
+    end
+  end
+
+  test "a stopped reader propagates backpressure and a sibling still runs" do
+    parent = self()
+
+    source =
+      Stream.map(1..128, fn n ->
+        if n == 128, do: send(parent, :exhausted)
+        :binary.copy(<<n>>, 65536)
+      end)
+
+    task =
+      Task.async(fn ->
+        run(source, fn data, n ->
+          if n == 0 do
+            send(parent, {:held, self()})
+
+            receive do
+              :continue -> :ok
+            end
+          end
+
+          count(data, n)
+        end)
+      end)
+
+    assert_receive {:held, reader}, 5000
+    assert {:ok, %{stdout: 1}} = run(["s"], &count/2)
+    refute_received :exhausted
+    send(reader, :continue)
+    assert {:ok, %{stdout: 8_388_608}} = Task.await(task, 15000)
+    assert_received :exhausted
+  end
+
+  test "caller loss terminates a stalled sink and its producer" do
+    parent = self()
+
+    source =
+      Stream.map(Stream.cycle(["a"]), fn data ->
+        send(parent, {:producer, self()})
+        data
+      end)
+
+    caller =
+      spawn(fn ->
+        run(source, fn _, _ ->
+          send(parent, {:sink, self()})
+
+          receive do
+            :never -> :ok
+          end
+        end)
+      end)
+
+    assert_receive {:producer, producer}, 5000
+    assert_receive {:sink, sink}, 5000
+    refs = Enum.map([producer, sink], &Process.monitor/1)
+    Process.exit(caller, :kill)
+    for ref <- refs, do: assert_receive({:DOWN, ^ref, :process, _, _}, 5000)
+  end
+end
