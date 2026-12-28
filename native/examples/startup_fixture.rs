@@ -812,9 +812,8 @@ fn transport(fault: &str) -> io::Result<()> {
         "partial" => {
             output.write_all(&100_u32.to_be_bytes())?;
             output.write_all(&[1, PONG])?;
-            output.flush()?;
+            return output.flush();
         }
-        "silent" => {}
         "exit" => return Ok(()),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     }

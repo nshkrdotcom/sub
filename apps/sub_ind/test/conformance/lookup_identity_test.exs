@@ -10,7 +10,7 @@ defmodule SubInd.LookupIdentityTest do
     :ok
   end
 
-  @tag :requires_independent_placement
+  @tag SubInd.TestFixture.placement_tags(:requires_independent_placement)
   test "independent workload survives half-close and recovery" do
     id = fresh()
 
@@ -111,7 +111,7 @@ defmodule SubInd.LookupIdentityTest do
     assert Registry.lookup(@registry, key) == []
   end
 
-  @tag :requires_independent_placement
+  @tag SubInd.TestFixture.placement_tags(:requires_independent_placement)
   test "private option rejection precedes START and takeover" do
     ns = SubInd.TestFixture.private_dir!()
     dir = SubInd.TestFixture.private_dir!()

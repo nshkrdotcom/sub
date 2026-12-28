@@ -4,6 +4,24 @@ defmodule Sub.IsolatedAdmission do
   @supervisor Sub.Runtime.SessionSupervisor
   @table :sub_pending_starts
 
+  def late_input do
+    # In this private VM the stream owns the only session. Do not let a
+    # broken pipe trigger cancellation before the guardian observes exit.
+    input =
+      Stream.map(["late"], fn bytes ->
+        [{_, session, :worker, _}] = DynamicSupervisor.which_children(@supervisor)
+        handle = :sys.get_state(session).client.handle
+        {:ok, %Result{termination_reason: :natural}} = Sub.wait(handle)
+        bytes
+      end)
+
+    error =
+      assert_raise Error, fn -> Sub.stream!(["git", "--version"], input: input) |> Enum.join() end
+
+    assert {:error, %{code: :not_found}} = Sub.lookup(error.detail.result.id)
+    error
+  end
+
   def lost_forget(fixture) do
     key = {Sub.Runtime.Run, :observer}
 

@@ -11,7 +11,7 @@ for {name, phases} <- [
     ] do
   defmodule name do
     use ExUnit.Case, async: true
-    @moduletag :requires_independent_placement
+    @moduletag SubInd.TestFixture.placement_tags(:requires_independent_placement)
     @phases phases
     @tag timeout: 90_000
     test "preserves native ownership and reconciles #{hd(@phases)}" do
@@ -26,7 +26,7 @@ end
 defmodule SubIndMutationTest do
   use ExUnit.Case, async: true
   import SubInd.Isolated, only: [run_vm: 4]
-  @moduletag :requires_independent_placement
+  @moduletag SubInd.TestFixture.placement_tags(:requires_independent_placement)
 
   @tag timeout: 120_000
   test "hard VM death kills the direct root but preserves independent pressure and fences stale epoch" do

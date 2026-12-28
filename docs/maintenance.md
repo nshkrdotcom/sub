@@ -26,7 +26,11 @@ on its own. Oversized-packet and invalid-handle cases deliberately provoke
 native errors. Each check must still exit successfully.
 
 Read `SUB_TEST_PLACEMENT_RESULT` alongside the test totals. A restricted
-Windows Job exercises refusal and excludes live Independent placement.
+Windows Job exercises refusal and marks live Independent tests as skipped.
+A live host skips the restricted Job case. Selecting slow tests preserves
+these prerequisites. Retention tests check byte and allocation bounds.
+Use `cargo test --locked -p sub-platform --test retention -- --nocapture`
+from `native/` to inspect latency measurements separately from correctness.
 Use `SUB_TEST_PLACEMENT_POLICY=require-independent` to require live placement.
 Local network tests do not exercise a separately provisioned two-host agent.
 

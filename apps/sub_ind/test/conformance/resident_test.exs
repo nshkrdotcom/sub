@@ -4,7 +4,7 @@ defmodule SubInd.ResidentTest do
   alias SubInd, as: Independent
   alias SubInd.TestFixture
   alias SubInd.Transport.Artifacts
-  @moduletag :requires_independent_placement
+  @moduletag SubInd.TestFixture.placement_tags(:requires_independent_placement)
 
   test "the guardian expires a disconnected lease and never renews a recovered final" do
     TestFixture.require_live_placement!()

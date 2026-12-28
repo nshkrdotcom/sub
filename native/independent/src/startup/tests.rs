@@ -550,9 +550,10 @@ fn attachment_unattached_deadline_cleans_real_root() -> io::Result<()> {
     run(async {
         let mut owner = Owner::new(ids())?;
         let mut a = attach(&mut owner)?;
+        let before_start = Instant::now();
         acquire(&mut owner, &mut a, &spec("hold", Some(3000))?).await?;
         assert!(owner.policy.reason().is_none() && owner.status.is_none());
-        assert!(owner.deadline.is_some_and(|at| at > Instant::now()));
+        assert!(owner.deadline.is_some_and(|at| at > before_start));
         owner.work.retire_attachment(owner.work.epoch);
         drop(a);
         while owner.final_result.is_none() {
@@ -1165,11 +1166,11 @@ fn adverse_peer_trial(
     pending
         .recv_timeout(Duration::from_secs(5))
         .map_err(io::Error::other)?;
-    let mut silent = RawPeer::open(endpoint)?;
-    silent.challenge(anchor, &key, 1)?;
     let expected = control(PONG, 6, 1, payload)?.into_packet();
     let initial = active.unread_pong(&expected)?;
     let unread = std::time::Instant::now();
+    let mut silent = RawPeer::open(endpoint)?;
+    silent.challenge(anchor, &key, 1)?;
     silent.expect_closed(false)?;
     drop(silent);
     let last = active.unread_pong(&expected)?;
@@ -1529,6 +1530,7 @@ fn operator_interrupted_after_live_stop_preserves_intent_and_retention() -> io::
         assert!(owner.deadline.is_none());
         owner.retire_attachment(first.epoch);
         drop(first);
+        let before_stop = Instant::now();
         let operator = tokio::task::spawn_blocking(move || {
             f.interrupt_live_stop()?;
             Ok::<_, io::Error>(f)
@@ -1544,7 +1546,7 @@ fn operator_interrupted_after_live_stop_preserves_intent_and_retention() -> io::
         };
         assert_eq!(owner.policy.reason(), Some(Termination::Cancelled));
         assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
-        assert!(owner.expires.is_some_and(|at| at > Instant::now()));
+        assert!(owner.expires.is_some_and(|at| at > before_stop));
         drop(listener);
         drop(owner);
         f.assert_vacant_record()

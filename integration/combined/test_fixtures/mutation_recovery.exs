@@ -338,6 +338,7 @@ defmodule SubInd.TestMutationRecovery do
     assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
              Runtime.start_independent(h, raw)
 
+    running_at = System.monotonic_time(:millisecond)
     assert {:ok, vm} = Sub.Transport.vm_identity(self())
     await_marker(marker, "#{pid} #{hex(id)}\n")
     root = identity(pid)
@@ -369,6 +370,8 @@ defmodule SubInd.TestMutationRecovery do
              stdin_closed?: true,
              stdin_close_requested?: true
            } = status(h)
+
+    before_cancel_ms = System.monotonic_time(:millisecond) - running_at
 
     {frame, reply_hash} =
       lose_reply(h, anchor, :cancel, fn -> SubInd.cancel(h, timeout: 3000) end)
@@ -404,6 +407,7 @@ defmodule SubInd.TestMutationRecovery do
       pid: pid,
       root: root,
       writes: writes,
+      before_cancel_ms: before_cancel_ms,
       status: cut
     })
 
@@ -431,7 +435,15 @@ defmodule SubInd.TestMutationRecovery do
   def run("recover_cancel", _ns, dir, _fixture) do
     anchor = load(dir, "anchor")
 
-    %{vm: old_vm, vm_pid: old_vm_pid, pid: pid, root: root, writes: writes, status: cut} =
+    %{
+      vm: old_vm,
+      vm_pid: old_vm_pid,
+      pid: pid,
+      root: root,
+      writes: writes,
+      status: cut,
+      before_cancel_ms: before_cancel_ms
+    } =
       load(dir, "cut")
 
     h = anchor.handle
@@ -506,9 +518,10 @@ defmodule SubInd.TestMutationRecovery do
       assert final == before_force.final
     else
       assert exit == {:signal, 9, nil, false} and scope == :root
-      # elapsed_ms is native START-to-root-exit time, not cross-VM wall time.
-      # This is stronger than merely observing KILL before a later final.
-      assert final.elapsed_ms < @grace_ms, "force did not preempt the original grace"
+      # Native elapsed includes startup and dialogue. Subtract only the
+      # interval witnessed running before CANCEL in the original VM.
+      assert final.elapsed_ms - before_cancel_ms < @grace_ms,
+             "force did not preempt the original grace"
     end
 
     for {op, offset} <- writes do

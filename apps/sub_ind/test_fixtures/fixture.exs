@@ -163,13 +163,18 @@ defmodule SubInd.TestFixture do
 
   def decide_placement(_, _), do: {:error, :invalid_placement_decision}
 
-  def scope_exclusions(:linux_reference), do: [:requires_ambient_windows_restriction]
-  def scope_exclusions(:windows_live_eligible), do: [:requires_ambient_windows_restriction]
-  def scope_exclusions(:windows_restricted), do: [:requires_independent_placement]
+  # --include slow can override an exclusion. A host prerequisite must
+  # still hold when a caller selects an optional test group.
+  def placement_tags(requirement) do
+    %{scope: scope} = placement()
+    tags = [{requirement, true}]
+    if requirement == unavailable(scope), do: [{:skip, scope_label(scope)} | tags], else: tags
+  end
 
-  def scope_eligibility(:linux_reference), do: {:eligible, :excluded}
-  def scope_eligibility(:windows_live_eligible), do: {:eligible, :excluded}
-  def scope_eligibility(:windows_restricted), do: {:excluded, :eligible}
+  def unavailable(:windows_restricted), do: :requires_independent_placement
+
+  def unavailable(scope) when scope in [:linux_reference, :windows_live_eligible],
+    do: :requires_ambient_windows_restriction
 
   def scope_label(:linux_reference), do: "linux-reference"
   def scope_label(:windows_live_eligible), do: "windows-live-eligible"
@@ -220,9 +225,6 @@ defmodule SubInd.TestFixture do
         {:error, reason} ->
           raise "independent placement decision failed: #{inspect(reason)}"
       end
-
-    existing_exclude = List.wrap(Keyword.get(ExUnit.configuration(), :exclude, []))
-    ExUnit.configure(exclude: Enum.uniq(existing_exclude ++ scope_exclusions(scope)))
 
     state = %{
       policy: policy,
@@ -286,7 +288,12 @@ defmodule SubInd.TestFixture do
 
   defp log_placement(%{policy: policy, observation: obs, scope: scope}) do
     code_part = if obs.os_code, do: " os_code=#{obs.os_code}", else: ""
-    {live, ambient} = scope_eligibility(scope)
+
+    {live, ambient} =
+      case unavailable(scope) do
+        :requires_independent_placement -> {:skipped, :eligible}
+        :requires_ambient_windows_restriction -> {:eligible, :skipped}
+      end
 
     IO.puts(
       "SUB_TEST_PLACEMENT policy=#{policy_name(policy)} platform=#{obs.platform}\n" <>

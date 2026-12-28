@@ -630,6 +630,8 @@ defmodule Sub.DirectTest do
       now() + 10_000
     )
 
+    # Backpressure keeps the root live until we explicitly cancel it.
+    {:error, %Error{code: :timeout}} = Sub.wait(h, timeout: 10)
     {:ok, %Status{retained_bytes: 1024}} = Sub.status(h)
 
     {:ok, _} = Sub.cancel(h, timeout: 10_000)
@@ -648,7 +650,6 @@ defmodule Sub.DirectTest do
       spawn!(fixture, dir, "descendant", "descendant",
         stdin: :closed,
         stderr: :discard,
-        deadline_ms: 1500,
         drain_timeout_ms: 1800
       )
 
@@ -677,7 +678,6 @@ defmodule Sub.DirectTest do
 
   defp deadline(fixture, dir) do
     h = spawn!(fixture, dir, "hold", "deadline", deadline_ms: 500, stdin: :closed)
-    {:error, %Error{code: :timeout}} = Sub.wait(h, timeout: 10)
 
     {:ok, %Result{termination_reason: :deadline} = result} = Sub.wait(h, timeout: 10_000)
     check_cleanup(result.cleanup)

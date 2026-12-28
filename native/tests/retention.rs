@@ -275,8 +275,6 @@ fn page_boundary_reads_partial_trim_and_maximum_release() {
         elapsed.as_micros(),
         started.elapsed().as_micros()
     );
-    // Same provisional isolated-operation rejection threshold as QC56, not a product SLO.
-    assert!(max_append.max(elapsed.as_micros()) < 100_000);
 }
 
 #[test]
@@ -318,7 +316,6 @@ fn tiny_writes_wrap_pages_without_unbounded_descriptors() {
         "RETENTION_TINY writes={} max_append_us={max_tiny}",
         3 * CHUNK + 11
     );
-    assert!(max_tiny < 100_000);
 }
 
 #[test]

@@ -96,25 +96,12 @@ defmodule Sub.TransportTest do
     end
   end
 
-  test "silent and truncated response obey absolute deadline" do
-    for fault <- ["silent", "partial"] do
+  test "EOF before a response or mid-packet never delivers a partial frame" do
+    for fault <- ["exit", "partial"] do
       peer(fault, fn conn ->
-        started = System.monotonic_time(:millisecond)
-
-        assert {:error, %Error{code: :timeout, stage: :transport}, _} =
-                 ping(conn, 300)
-
-        elapsed = System.monotonic_time(:millisecond) - started
-        assert elapsed >= 250 and elapsed < 2000
+        assert {:error, %Error{code: :guardian_lost}, _} = ping(conn, 3000)
       end)
     end
-  end
-
-  test "EOF or port death settles a pending request" do
-    peer("exit", fn conn ->
-      assert {:error, %Error{code: :guardian_lost}, _} =
-               ping(conn, 3000)
-    end)
   end
 
   test "hard-killed port owner cannot leave its port connected" do

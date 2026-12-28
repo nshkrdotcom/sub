@@ -97,17 +97,13 @@ defmodule SubInd.PlacementPolicyTest do
       assert {:ok, :windows_live_eligible} = SubInd.TestFixture.decide_placement(policy, win_ok)
     end
 
-    assert SubInd.TestFixture.scope_exclusions(:linux_reference) == [
+    assert SubInd.TestFixture.unavailable(:linux_reference) ==
              :requires_ambient_windows_restriction
-           ]
 
-    assert SubInd.TestFixture.scope_exclusions(:windows_live_eligible) == [
+    assert SubInd.TestFixture.unavailable(:windows_live_eligible) ==
              :requires_ambient_windows_restriction
-           ]
 
-    assert SubInd.TestFixture.scope_exclusions(:windows_restricted) == [
-             :requires_independent_placement
-           ]
+    assert SubInd.TestFixture.unavailable(:windows_restricted) == :requires_independent_placement
 
     assert SubInd.TestFixture.scope_label(:linux_reference) == "linux-reference"
     assert SubInd.TestFixture.scope_label(:windows_live_eligible) == "windows-live-eligible"
@@ -160,7 +156,7 @@ defmodule SubInd.PlacementRefusalTest do
 
   @registry SubInd.Runtime.Registry
   @moduletag timeout: 60_000
-  @moduletag :requires_ambient_windows_restriction
+  @moduletag SubInd.TestFixture.placement_tags(:requires_ambient_windows_restriction)
 
   setup do
     SubInd.TestFixture.require_ambient_windows_restriction!()

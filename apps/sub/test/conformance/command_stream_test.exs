@@ -121,15 +121,11 @@ defmodule Sub.CommandStreamTest do
   end
 
   test "an early exit preserves both the root result and incomplete input" do
-    input = Stream.cycle([:binary.copy("x", 65536)])
-
-    error =
-      assert_raise Error, fn -> Sub.stream!(["git", "--version"], input: input) |> Enum.join() end
-
+    error = SubTest.Peer.run(Sub.IsolatedAdmission, :late_input, [])
     assert error.code == :stdin_closed
     assert error.detail.input_error in [:stdin_closed, :outcome_unknown]
+    assert error.detail.result.termination_reason == :natural
     assert error.detail.result.root_exit in [{:code, 0}, {:windows_code, 0}]
     assert {:confirmed, _} = error.detail.result.cleanup
-    assert {:error, %{code: :not_found}} = Sub.lookup(error.detail.result.id)
   end
 end
