@@ -5,6 +5,26 @@ checking whether a reservation can be released. For a first launch, see the
 [Direct examples](../apps/sub/guides/getting-started.md) or the
 [Independent setup guide](../apps/sub_ind/guides/getting-started.md).
 
+## Qualification
+
+Use `mix qualify` at the workspace root on each supported host. Start the
+Windows run inside `scripts/dev.ps1`. Keep the configured signed Cargo target
+directory. Finish any separate experiments using those binaries before
+rebuilding, since a running Windows process can hold its executable open.
+
+The workspace driver runs the regular Mix projects with additional test
+selectors and uses the compiled SubCore project for both native protocol
+scripts. This keeps the frame codec and its dependencies in the same build
+as the application. The bare OTP check exercises the outer executable port
+on its own. Oversized-packet and invalid-handle cases deliberately provoke
+native errors. Each check must still exit successfully.
+
+The release checks launch the installed system outside the checkout with
+an OS-only search path. The Direct consumer also observes VM death from an
+external process. The source checks compile each product without its sibling.
+Use the narrower commands below to diagnose one phase. Record the full run
+separately from those partial results.
+
 ## Supported deployment
 
 This workspace supports source builds on x86-64 Linux GNU and Windows MSVC.

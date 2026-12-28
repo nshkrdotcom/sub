@@ -1,4 +1,5 @@
 # Repository-owned source-build qualification. Execute from any directory.
+Code.require_file("../../scripts/qualification.exs", __DIR__)
 Code.require_file("lib/sub_port_consumer/witness.ex", __DIR__)
 
 defmodule SubPortConsumer.Qualification do
@@ -25,9 +26,25 @@ defmodule SubPortConsumer.Qualification do
     try do
       test_env = [{"MIX_ENV", "test"}]
       prod_env = [{"MIX_ENV", "prod"}]
-      checked!(mix, ["deps.get", "--only", "test"], @consumer, test_env, @build_ms)
+
+      checked!(
+        mix,
+        ["deps.get", "--check-locked", "--only", "test"],
+        @consumer,
+        test_env,
+        @build_ms
+      )
+
       checked!(mix, ["test", "--warnings-as-errors"], @consumer, test_env, @build_ms)
-      checked!(mix, ["deps.get", "--only", "prod"], @consumer, prod_env, @build_ms)
+
+      checked!(
+        mix,
+        ["deps.get", "--check-locked", "--only", "prod"],
+        @consumer,
+        prod_env,
+        @build_ms
+      )
+
       checked!(mix, ["release", "--path", release], @consumer, prod_env, @build_ms)
 
       launcher =
@@ -38,29 +55,7 @@ defmodule SubPortConsumer.Qualification do
 
       # Exercise the assembled launcher from outside the checkout. Avoid
       # inheritance of another release's boot/configuration identity.
-      runtime_env = [
-        {"RELEASE_ROOT", false},
-        {"RELEASE_NAME", false},
-        {"RELEASE_VSN", false},
-        {"RELEASE_NODE", false},
-        {"RELEASE_COOKIE", false},
-        {"RELEASE_SYS_CONFIG", false},
-        {"RELEASE_VM_ARGS", false},
-        {"RELEASE_BOOT_SCRIPT", false},
-        {"RELEASE_BOOT_SCRIPT_CLEAN", false},
-        {"RELEASE_TMP", false},
-        {"RELEASE_MODE", false},
-        {"RELEASE_DISTRIBUTION", "none"},
-        {"ERL_LIBS", false},
-        {"ERL_FLAGS", false},
-        {"ERL_AFLAGS", false},
-        {"ERL_ZFLAGS", false},
-        {"ERL_COMPILER_OPTIONS", false},
-        {"RELEASE_PROG", false},
-        {"BINDIR", false},
-        {"MIX_ENV", false},
-        {"PATH", runtime_path()}
-      ]
+      runtime_env = SubBuild.Qualification.release_environment()
 
       checked!(
         launcher,
@@ -300,7 +295,7 @@ defmodule SubPortConsumer.Qualification do
     ])
   end
 
-  defp env_value(false), do: false
+  defp env_value(nil), do: false
   defp env_value(value), do: String.to_charlist(value)
 
   defp await_exit!(port, deadline, budget \\ 4_194_304) do
@@ -327,17 +322,6 @@ defmodule SubPortConsumer.Qualification do
   rescue
     error ->
       IO.puts(:stderr, "Release launcher cleanup not confirmed: #{Exception.message(error)}")
-  end
-
-  defp runtime_path do
-    case :os.type() do
-      {:win32, _} ->
-        root = System.fetch_env!("SystemRoot")
-        Enum.join([Path.join(root, "System32"), root], ";")
-
-      {:unix, :linux} ->
-        "/usr/bin:/bin"
-    end
   end
 
   defp random_id, do: Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)

@@ -3,14 +3,86 @@
 defmodule SubBuild.Qualification do
   @moduledoc false
   @root Path.expand("..", __DIR__)
-  @workspace """
-  [workspace]
-  resolver = "3"
-  members = ["core", "platform", "direct", "independent", "agent"]
-  default-members = ["core", "platform", "direct", "independent"]
-  """
   @core "core/sub_core"
   @native ~w(native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml native/core native/platform native/examples)
+
+  def all do
+    native = Path.join(@root, "native")
+    target = Path.expand(System.get_env("CARGO_TARGET_DIR", "target"), native)
+    System.put_env("CARGO_TARGET_DIR", target)
+
+    bin = fn name ->
+      Path.join([target, "release", name <> if(windows?(), do: ".exe", else: "")])
+    end
+
+    fixture = bin.("examples/startup_fixture")
+
+    # Preserve the production dependency boundaries before unifying test features.
+    for {crate, excluded} <- [
+          {"sub-core", []},
+          {"sub-native", ["sub-independent"]},
+          {"sub-independent", ["sub-native"]}
+        ] do
+      graph =
+        cmd!(
+          "cargo",
+          ~w(tree --locked -p) ++ [crate] ++ ~w(--edges normal,build,dev --prefix none),
+          native
+        )
+
+      names = for row <- String.split(graph, "\n", trim: true), do: hd(String.split(row))
+
+      if (crate == "sub-core" and names != [crate]) or
+           Enum.any?(names, &(&1 in (excluded ++ ~w(sub-agent tokio-rustls rustls ring)))) do
+        raise "unexpected dependency in #{crate}: #{graph}"
+      end
+    end
+
+    for args <- [
+          ~w(fmt --all --check),
+          ~w(clippy --workspace --locked --all-targets -- -D warnings),
+          ~w(test --workspace --locked -- --include-ignored),
+          ~w(test --locked -p sub-native --features qualification --test custody),
+          ~w(build --locked --release -p sub-native --lib --bin subd --example beam --example startup_fixture),
+          ~w(build --locked --release -p sub-independent --bin subd_ind),
+          ~w(build --locked --release -p sub-agent)
+        ] do
+      run!("cargo", args, native)
+    end
+
+    run!("elixir", ["examples/beam.exs", bin.("examples/beam")], native)
+    test = [{"MIX_ENV", "test"}, {"SUB_TEST_PEER_BUILD", "1"}]
+    run!("mix", ~w(deps.get --check-locked), @root, test)
+    run!("mix", ~w(ci --include slow --include measurement --include network), @root, test)
+
+    for {script, args} <- [
+          {"wire", [bin.("subd")]},
+          {"startup", [bin.("subd"), fixture, bin.("subd_ind")]}
+        ] do
+      run!(
+        "mix",
+        ["run", "--no-start", "../../native/tests/#{script}.exs" | args],
+        Path.join(@root, @core),
+        test
+      )
+    end
+
+    run!(
+      "mix",
+      ~w(deps.get --only prod --check-locked),
+      Path.join(@root, "integration/ind_only"),
+      [{"MIX_ENV", "prod"}]
+    )
+
+    releases()
+    run!("elixir", ["qualify.exs", fixture], Path.join(@root, "integration/port_only"))
+    sources()
+  end
+
+  defp run!(command, args, cwd, env \\ []) do
+    IO.puts("==> #{Path.relative_to(cwd, @root)} #{command} #{Enum.join(args, " ")}")
+    IO.write(cmd!(command, args, cwd, env))
+  end
 
   def sources do
     for {project, member, paths} <- [
@@ -42,6 +114,19 @@ defmodule SubBuild.Qualification do
       {"CARGO_NET_OFFLINE", "true"},
       {"HEX_OFFLINE", "1"}
     ]
+
+    # A projection lives outside the checkout. Preserve the signed cache root
+    # against which the normal build validates its compiler wrapper.
+    env =
+      if System.get_env("SUB_DEV_SIGNING") == "required" do
+        [
+          {"SUB_DEV_CACHE_ROOT",
+           System.get_env("SUB_DEV_CACHE_ROOT", Path.join(@root, "native/target/dev-signed"))}
+          | env
+        ]
+      else
+        env
+      end
 
     env = if member, do: env, else: [{"RUSTUP_TOOLCHAIN", "absent"} | env]
     IO.write(cmd!("mix", ["compile", "--warnings-as-errors"], Path.join(dir, project), env))
@@ -79,16 +164,15 @@ defmodule SubBuild.Qualification do
 
   defp project_lock!(native, member) do
     manifest = Path.join(native, "Cargo.toml")
-    true = String.replace(File.read!(manifest), "\r\n", "\n") == @workspace
     lock = Path.join(native, "Cargo.lock")
     pinned = pins(lock)
 
     File.write!(
       manifest,
-      "[workspace]\nresolver = \"3\"\nmembers = [\"core\", \"platform\", \"#{member}\"]\n"
+      "[workspace]\nresolver = \"3\"\nmembers = [\"#{member}\"]\n"
     )
 
-    # Cargo, not a second resolver, prunes the workspace. Preserve every
+    # Cargo includes local path dependencies and prunes the workspace. Preserve every
     # selected package identity/checksum on both supported platforms.
     target = if windows?(), do: "x86_64-pc-windows-msvc", else: "x86_64-unknown-linux-gnu"
 
@@ -170,12 +254,12 @@ defmodule SubBuild.Qualification do
     end
   end
 
-  defp release_environment do
+  def release_environment do
     System.get_env()
     |> Enum.filter(fn {key, _} ->
       String.starts_with?(
         String.upcase(key),
-        ~w(SUB_ MIX_ HEX_ CARGO_ RUST ERL_ ELIXIR_ RELEASE_)
+        ~w(SUB_ MIX_ HEX_ CARGO_ RUST ERL_ ELIXIR_ RELEASE_ BINDIR)
       )
     end)
     |> Enum.map(fn {key, _} -> {key, nil} end)
@@ -196,7 +280,9 @@ defmodule SubBuild.Qualification do
   defp runtime_path,
     do:
       if(windows?(),
-        do: Path.join(System.fetch_env!("SystemRoot"), "System32"),
+        do:
+          Path.join(System.fetch_env!("SystemRoot"), "System32") <>
+            ";" <> System.fetch_env!("SystemRoot"),
         else: "/usr/bin:/bin"
       )
 

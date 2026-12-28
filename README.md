@@ -106,7 +106,6 @@ For a local build, run these commands from the repository root.
 
 ```sh
 mix deps.get --check-locked
-mix setup
 mix ci
 ```
 
@@ -117,23 +116,25 @@ in one release.
 
 ## Testing and qualification
 
-The root Mix project selects the active workspace. For a focused run, use
-`mix test --warnings-as-errors` in the relevant app. Each app also has
-`mix test --include slow` for lifecycle histories and `mix test --only measurement`
-for capacity measurements. Run Independent placement tests on a host that
-permits the guardian to survive a controller exit. Set `SUB_TEST_PEER_BUILD=1`
-in that project to test turnover across three helper digests.
-
-The [combined suite](integration/combined) uses real child VMs to exercise
-controller loss under backpressure, stale connections, missing replies,
-same-ID isolation and recovery. Run it for release qualification. From
-`native/`, run the following checks against the locked workspace.
+Run `mix ci` from the repository root for routine workspace checks.
+Use `mix test --warnings-as-errors` inside an app for a focused run.
+For the full Linux or Windows check, run the same command as GitHub Actions
+from the repository root.
 
 ```sh
-cargo test --workspace --locked
-cargo test --locked -p sub-independent --lib -- --ignored --nocapture
-cargo test --locked -p sub-native --features qualification --test custody
+mix qualify
 ```
+
+Use the signed development session on Windows. The command builds the native
+artifacts, checks the Rust dependency boundaries, runs the Mix and native
+suites, exercises the wire protocol and process custody, then verifies
+assembled releases and isolated source builds. It includes slow, measurement
+and network cases and enables the Independent helper turnover tests.
+
+An unrestricted Windows host can prove that an Independent guardian survives
+controller exit. A restricted host with `SUB_TEST_PLACEMENT_POLICY=allow-restricted`
+can prove safe refusal. Record which placement was exercised when reporting
+results. See [qualification details](docs/maintenance.md#qualification).
 
 The native policy crate uses `no_std` and forbids unsafe code. For the
 current architecture, see [Foundation boundaries](docs/foundation.md).

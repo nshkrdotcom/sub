@@ -9,6 +9,7 @@ defmodule Sub.Workspace.MixProject do
       elixirc_paths: [],
       deps: [{:blitz, "== 0.5.0", only: [:dev, :test], runtime: false}],
       aliases: [
+        qualify: ["cmd elixir scripts/qualify.exs all"],
         setup: ["deps.get", "blitz.workspace deps_get"],
         test: ["blitz.workspace test"],
         ci: [
@@ -25,7 +26,7 @@ defmodule Sub.Workspace.MixProject do
         # No future Mix projects are selected.
         projects: ["core/sub_core", "apps/sub", "apps/sub_ind", "integration/combined"],
         tasks: [
-          deps_get: [args: ["deps.get"], preflight?: false],
+          deps_get: [args: ["deps.get", "--check-locked"], preflight?: false],
           format: [args: ["format", "--check-formatted"]],
           test: [args: ["test", "--warnings-as-errors"], mix_env: "test"]
         ]
