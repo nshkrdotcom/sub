@@ -1063,8 +1063,11 @@ pub fn dispatch<I, O>(
                     return Ok(None);
                 }
                 _ => {
-                    owner.policy.changed();
-                    pipes.ack(f, terminal_confirmed)?
+                    let (response, advanced) = pipes.ack(f, terminal_confirmed)?;
+                    if advanced {
+                        owner.policy.changed();
+                    }
+                    response
                 }
             },
             None => f.reply_error("invalid_spec", "request", "not_started")?,

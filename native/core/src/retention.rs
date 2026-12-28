@@ -454,10 +454,14 @@ impl Retention {
         }
     }
 
-    pub fn acknowledge(&mut self, channel: Channel, cursor: u64) -> Result<(), Error> {
+    /// True only when this acknowledgement advances the channel.
+    pub fn acknowledge(&mut self, channel: Channel, cursor: u64) -> Result<bool, Error> {
         let stream = self.stream_mut(channel)?;
         if cursor < stream.summary.ack || cursor > stream.delivered {
             return Err(Error::Invalid);
+        }
+        if cursor == stream.summary.ack {
+            return Ok(false);
         }
         stream.summary.ack = cursor;
         stream.trim(cursor);
@@ -467,7 +471,7 @@ impl Retention {
             stream.summary.earliest = cursor;
             stream.summary.retained_end = cursor;
         }
-        Ok(())
+        Ok(true)
     }
 }
 

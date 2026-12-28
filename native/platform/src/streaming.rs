@@ -5,7 +5,7 @@ use crate::{
     spec::{Route, Spec},
     wire::*,
 };
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -82,6 +82,8 @@ async fn output_pair() -> io::Result<(Reader, File)> {
     Ok((r, w.into_blocking_fd()?.into()))
 }
 
+// Reserve the OUTPUT channel and cursor prefix in the reusable read buffer.
+const OUTPUT_PREFIX: usize = 9;
 const CHANNELS: [Channel; 2] = [Channel::Stdout, Channel::Stderr];
 fn name(ch: Channel) -> &'static str {
     match ch {
@@ -189,7 +191,7 @@ impl Pipes {
                 scratch: vec![
                     0;
                     if layout.stdout || layout.stderr == Route::Capture {
-                        retention::CHUNK
+                        OUTPUT_PREFIX + retention::CHUNK
                     } else {
                         0
                     }
@@ -403,7 +405,8 @@ impl Pipes {
         let ch = channel(p[0]);
         let from = cursor(&p[1..9]);
         let credit = u32::from_be_bytes(p[9..13].try_into().unwrap()) as usize;
-        let ticket = match self.retention.prepare(ch, from, credit, &mut self.scratch) {
+        let data = self.scratch.get_mut(OUTPUT_PREFIX..).unwrap_or_default();
+        let ticket = match self.retention.prepare(ch, from, credit, data) {
             Ok(Some(ticket)) => ticket,
             Ok(None) | Err(retention::Error::Busy) => return tx.push(busy(f, "read")?, None),
             Err(retention::Error::Invalid | retention::Error::Absent) => {
@@ -416,11 +419,9 @@ impl Pipes {
         };
         let packet = match ticket.read {
             Read::Data { from, to } => {
-                let mut b = BytesMut::with_capacity(9 + (to - from) as usize);
-                b.put_u8(p[0]);
-                b.put_u64(from);
-                b.extend_from_slice(&self.scratch[..(to - from) as usize]);
-                Frame::encode_context(OUTPUT, f.request, f.epoch, &b,f.context())?
+                let body = &mut self.scratch[..OUTPUT_PREFIX + (to - from) as usize];
+                body[..OUTPUT_PREFIX].copy_from_slice(&p[..OUTPUT_PREFIX]);
+                Frame::encode_context(OUTPUT, f.request, f.epoch, body, f.context())?
             }
             Read::Gap { from, to, reason } => f.respond(GAP, f.epoch,
                 json!({"channel":name(ch),"from":from.to_string(),"to":to.to_string(),"reason":gap_value(reason)}),
@@ -440,17 +441,20 @@ impl Pipes {
     pub fn settle(&mut self, ticket: Delivery) -> io::Result<()> {
         self.retention.settle(ticket, true).map_err(retention_error)
     }
-    pub fn ack(&mut self, f: &Frame, terminal: bool) -> io::Result<Bytes> {
+    pub fn ack(&mut self, f: &Frame, terminal: bool) -> io::Result<(Bytes, bool)> {
         let p = f.payload();
         let through = cursor(&p[1..]);
-        if self.retention.acknowledge(channel(p[0]), through).is_err() {
-            return f.reply_error("invalid_spec", "ack", "undelivered_cursor");
-        }
+        let Ok(advanced) = self.retention.acknowledge(channel(p[0]), through) else {
+            return Ok((
+                f.reply_error("invalid_spec", "ack", "undelivered_cursor")?,
+                false,
+            ));
+        };
         let mut value = json!({"channel":name(channel(p[0])),"ack":through.to_string()});
         if terminal {
             value["terminal_retained_bytes"] = json!(self.retained());
         }
-        reply(f, value)
+        Ok((reply(f, value)?, advanced))
     }
 }
 
