@@ -2,6 +2,7 @@ defmodule SubCore.Exchange do
   @moduledoc false
   alias SubCore.Contract.{Channel, Cursor, Error, Event, Result}
   alias SubCore.Contract.Status
+  require Cursor
 
   alias SubCore.{Delivery, Monitors, Observation}
   import SubCore.Calls
@@ -774,7 +775,7 @@ defmodule SubCore.Exchange do
     end
   end
 
-  defp write_request(s, op, offset, bytes, f) do
+  defp write_request(s, op, offset, bytes, f) when Cursor.chunk(offset, byte_size(bytes)) do
     request(
       s,
       :write,
@@ -784,6 +785,8 @@ defmodule SubCore.Exchange do
       f
     )
   end
+
+  defp write_request(s, op, _, _, f), do: write_error(s, Error.new(:invalid_spec, :write), op, f)
 
   defp invalid_write(s, op, f),
     do: write_error(s, Error.new(:protocol_mismatch, :write, :reconcile), op, f)

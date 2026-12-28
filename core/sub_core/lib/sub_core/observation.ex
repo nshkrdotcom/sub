@@ -254,13 +254,10 @@ defmodule SubCore.Observation do
   end
 
   defp validate_end!(v, dropped, discarded) do
-    true =
-      {Map.fetch!(v, "end"), Map.fetch!(v, "reason")} in [
-        {nil, nil},
-        {"eof", nil},
-        {"truncated", "read_failure"},
-        {"truncated", "drain_timeout"}
-      ]
+    case {Map.fetch!(v, "end"), Map.fetch!(v, "reason")} do
+      {nil, nil} -> true
+      {status, reason} -> SubCore.Contract.ReadResult.truncation!(status, reason)
+    end
 
     true =
       v["closed"] == (v["end"] != nil) and

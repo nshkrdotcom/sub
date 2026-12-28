@@ -1,6 +1,7 @@
 defmodule SubCore.Parameters do
   @moduledoc false
   alias SubCore.Contract.Error
+  require SubCore.Contract.Cursor, as: Cursor
   alias SubCore.Wire.Codec
 
   @common_options ~w(session_id cwd env env_mode launcher stdin stdout stderr containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output required_capabilities)a
@@ -104,8 +105,7 @@ defmodule SubCore.Parameters do
     do: {:ok, {kind, :binary.copy(id)}}
 
   def operation({:read, channel, cursor, size} = op)
-      when channel in [:stdout, :stderr] and is_integer(cursor) and cursor in 0..@max_cursor and
-             is_integer(size) and size in 1..131_072,
+      when channel in [:stdout, :stderr] and Cursor.credit(cursor, size),
       do: {:ok, op}
 
   def operation({:ack, channel, cursor} = op)
@@ -119,9 +119,14 @@ defmodule SubCore.Parameters do
   def operation({:demonitor, ref} = op) when is_reference(ref), do: {:ok, op}
 
   def operation({:write, bytes, opts})
-      when is_binary(bytes) and byte_size(bytes) in 1..65_536 do
+      when is_binary(bytes) do
     with {:ok, opts} <- request_options(opts, [:op_id, :expected_offset, :timeout]),
-         do: {:ok, {:write, compact(bytes), opts}}
+         true <- Cursor.chunk(Keyword.get(opts, :expected_offset, 0), byte_size(bytes)) do
+      {:ok, {:write, compact(bytes), opts}}
+    else
+      false -> {:error, Error.new(:invalid_spec, :write)}
+      error -> error
+    end
   end
 
   def operation({:write, _, _}), do: {:error, Error.new(:invalid_spec, :write)}
@@ -160,7 +165,7 @@ defmodule SubCore.Parameters do
     end
   end
 
-  defp request_value?(:max_bytes, v), do: is_integer(v) and v in 1..131_072
+  defp request_value?(:max_bytes, v), do: Cursor.credit(0, v)
   defp request_value?(:cursor, v), do: is_integer(v) and v in 0..@max_cursor
   defp request_value?(:ack, v), do: v in [:manual, :on_next]
   defp request_value?(:owner, v), do: is_pid(v) or is_nil(v)

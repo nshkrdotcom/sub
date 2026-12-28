@@ -91,3 +91,10 @@ but receipts stay ordered. An unresolved earlier request closes the binding
 even if a later stop reached the guardian. A validated receipt or event
 remains valid if the next receive fails. That failure revokes freshness and
 leaves outstanding requests unresolved.
+
+## Reading the last marker
+
+When a read returns `eof?: true`, inspect `truncation`. A normal end has
+`nil`. A drain deadline or native read failure yields `:drain_timeout` or
+`:read_failure`, respectively. The marker advances no bytes. Check the final
+`output_complete?` as well, since an earlier gap can precede a normal end.

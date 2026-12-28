@@ -20,13 +20,9 @@ defmodule SubCore.Delivery do
           else: invalid()
 
       {:stream_end,
-       %{"channel" => ^name, "next_offset" => offset, "status" => status, "reason" => reason}}
-      when {status, reason} in [
-             {"eof", nil},
-             {"truncated", "drain_timeout"},
-             {"truncated", "read_failure"}
-           ] ->
-        if Cursor.parse(offset) == cursor, do: {:ok, %{result | eof?: true}}, else: invalid()
+       %{"channel" => ^name, "next_offset" => offset, "status" => status, "reason" => reason}} ->
+        true = Cursor.parse(offset) == cursor
+        {:ok, %{result | eof?: true, truncation: ReadResult.truncation!(status, reason)}}
 
       _ ->
         invalid()

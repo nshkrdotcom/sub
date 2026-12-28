@@ -1,6 +1,7 @@
 defmodule SubCore.Wire.Frame do
   @moduledoc false
   alias SubCore.Wire.Codec
+  require SubCore.Contract.Cursor, as: Cursor
 
   @kinds %{
     hello: 1,
@@ -32,7 +33,6 @@ defmodule SubCore.Wire.Frame do
   @raw [:write, :credit, :output, :ack]
   @async [:event]
   @max 262_144
-  @max_cursor 18_446_744_073_709_551_615
   def packet_limit, do: @max
 
   def encode(kind, req, epoch, payload, ctx)
@@ -82,16 +82,15 @@ defmodule SubCore.Wire.Frame do
   defp payload(_, data), do: Codec.encode(data)
 
   defp decode_payload(:write, <<_::128, offset::64, data::binary>> = b)
-       when byte_size(data) in 1..65_536 and offset <= @max_cursor - byte_size(data),
+       when Cursor.chunk(offset, byte_size(data)),
        do: {:ok, b}
 
   defp decode_payload(:output, <<ch, offset::64, data::binary>> = b)
-       when ch in 1..2 and byte_size(data) in 1..65_536 and
-              offset <= @max_cursor - byte_size(data),
+       when ch in 1..2 and Cursor.chunk(offset, byte_size(data)),
        do: {:ok, b}
 
   defp decode_payload(:credit, <<ch, offset::64, n::32>> = b)
-       when ch in 1..2 and n in 1..131_072 and offset <= @max_cursor - n,
+       when ch in 1..2 and Cursor.credit(offset, n),
        do: {:ok, b}
 
   defp decode_payload(:ack, <<ch, _::64>> = b) when ch in 1..2, do: {:ok, b}

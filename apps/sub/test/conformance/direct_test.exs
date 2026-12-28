@@ -647,6 +647,10 @@ defmodule Sub.DirectTest do
     if match?({:unix, :linux}, :os.type()) do
       false = final.output_complete?
       %{"stdout" => %{"end" => "truncated", "reason" => "drain_timeout"}} = final.stream_summaries
+      cursor = String.to_integer(final.stream_summaries["stdout"]["next"])
+
+      assert {:ok, %ReadResult{eof?: true, truncation: :drain_timeout, next_cursor: ^cursor}} =
+               Sub.read(h, :stdout, cursor)
     end
 
     {:ok, _} = Sub.cancel(h)

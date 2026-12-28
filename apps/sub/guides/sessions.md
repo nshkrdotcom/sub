@@ -141,3 +141,10 @@ again. Await the same ticket to observe its later result. An already queued
 native rejection stays that rejection. Run's `:worker_failed`, `:cancelled`
 and `:output_limit` are local orchestration outcomes, not native wire codes.
 Run consumes only its own helper monitor and result signals.
+
+## Reading the last marker
+
+When a read returns `eof?: true`, inspect `truncation`. A normal end has
+`nil`. A drain deadline or native read failure yields `:drain_timeout` or
+`:read_failure`, respectively. The marker advances no bytes. Check the final
+`output_complete?` as well, since an earlier gap can precede a normal end.
