@@ -1,4 +1,6 @@
-> Research proposal. Formal proofs are deferred. See [current implementation](../../README.md).
+> This research proposal explores the invariants a guardian and its controller should preserve.
+> For the implemented contracts, see [the architecture guide](../foundation.md). Formal verification remains future work.
+
 
 # The laws of Sub
 

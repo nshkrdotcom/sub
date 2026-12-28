@@ -1,8 +1,12 @@
 # Getting started with SubInd
 
-Independent execution separates the lifetime of a subprocess from the
-lifetime of its Elixir controller. Start with a local service. The same
-launch sequence works with an [agent client](remote-agent.md).
+Start with a local worker. You’ll give it a private directory, save its
+launch record and then start it. For a worker on another host, use the
+[remote agent guide](remote-agent.md) to choose a client and approved
+profile. The steps after planning are the same.
+
+Keep the launch record somewhere the next controller can access. A PID
+alone cannot identify the installation or the original launch.
 
 ## Provision the execution host
 

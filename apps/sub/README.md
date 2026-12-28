@@ -3,18 +3,26 @@
 </p>
 <p align="center">
   <a href="https://github.com/nshkrdotcom/sub"><img src="https://img.shields.io/badge/GitHub-sub-30363d?logo=github" alt="GitHub repository" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
 </p>
 
 # Sub · Direct
 
-Sub runs external programs for the lifetime of an Elixir VM. Use it for
-one command, a pipeline that processes large files, or a worker that exchanges
-messages with your application. A native guardian monitors the VM and manages
-the subprocess according to the session’s owner policy.
+Use Sub to run a command, process a large file or talk to a worker from
+Elixir. A native guardian watches the VM and stops the workload if the VM
+exits. Within the VM, the session’s owner policy determines what happens
+when a calling process dies.
 
-For services that need to survive a VM restart, use
+For a worker that must survive a VM restart, start with
 [SubInd](https://github.com/nshkrdotcom/sub/tree/main/apps/sub_ind).
+For Direct, choose the interface that matches how you intend to read output.
+
+| Interface | Input | Who controls the lifetime? |
+| --- | --- | --- |
+| `run/3` | Absolute path, arguments and a bounded binary | Sub drains both channels and returns the result. |
+| `stream!/2` | Command list and optional input enumerable | First demand starts the child. Halting cancels it. |
+| `reduce/4` | Command list, accumulator and reducer | The reducer can finish early and request cancellation. |
+| `spawn/3` | Absolute path and arguments | You manage a session. Halting a `stream/3` reader leaves the session open. |
 
 ## Run a command
 

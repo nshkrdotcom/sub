@@ -1,12 +1,12 @@
 # Standalone port-only consumer
 
-Development check for the VM-linked product. Run it on each target with
-its own built witness. Independent custody has a separate
-[consumer](../ind_only) and must be exercised independently.
+This small application checks that a Direct release can run a real child
+using only Sub’s public API and the native port helper. Run it on each
+target with that target’s fixture. Use the [Independent consumer](../ind_only)
+for sessions that must survive the VM.
 
-This project depends on `apps/sub` and uses only Sub's public direct-session API.
-The consumer uses the native source build without a NIF companion.
-On Windows use the repository's signed development session (`scripts/dev.ps1`).
+On Windows, run the commands inside the repository’s signed development
+session with `scripts/dev.ps1`.
 
 The repository-owned qualification uses the existing native startup fixture as
 an external process witness. Build it with the pinned toolchains (on Windows,

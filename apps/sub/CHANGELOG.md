@@ -2,11 +2,14 @@
 
 ## [Unreleased]
 
-- Stream command output with `Sub.stream!/2` or keep the final result with
-  `Sub.reduce/4`. Both accept binary or enumerable input and drain stderr concurrently.
-
-- Add bounded Direct commands with concurrent stdin, stdout and stderr handling.
-- Verify once per direct launch, cache the VM identity and send explicit-offset writes immediately.
-- Randomize Windows child pipe names and remove output reservations for full discard.
-- Add resident services, bounded diagnostics, verified installation bindings,
-  read-only inventory, interrupted turnover recovery and audited reclamation.
+- Capture a bounded result with `Sub.run/3`, stream stdout with
+  `Sub.stream!/2` or accumulate a result with `Sub.reduce/4`.
+- Start a command stream on first demand. Preserve caller exceptions and
+  report incomplete input separately from the program’s exit status.
+- Verify the native helper once per launch, cache the VM identity and
+  send writes with explicit offsets immediately.
+- Randomize Windows child pipe names and reserve no output bytes when
+  both channels are discarded.
+- Report truncation on the final read. Repeated or rejected acknowledgements
+  leave the event sequence unchanged.
+- Retire each grant directly without rebuilding the other session monitors.

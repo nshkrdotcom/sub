@@ -1,4 +1,6 @@
-> Research proposal. Formal proofs are deferred. See [current implementation](../../README.md).
+> This research proposal explores which claims need a model, a fault injection or a real host.
+> For the implemented contracts, see [the architecture guide](../foundation.md). Formal verification remains future work.
+
 
 # Verifying Sub
 

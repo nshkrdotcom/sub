@@ -1,8 +1,12 @@
 # Foundation boundaries
 
-One external helper owns one root. Temporary OTP sessions correlate requests.
-The Rust policy crate owns no handles, clocks, filesystem, transport or runtime.
-The adapter supplies time. The application can run many independent sessions.
+Each workload has a native guardian. The Rust policy core decides which
+transitions are valid. The platform adapter supplies time and owns the OS
+handles. On the Elixir side, SubCore correlates requests and observations.
+Direct and Independent supply their own launch, attachment and retirement
+rules.
+
+For deployment and incident recovery, see [maintenance](maintenance.md).
 
 ## Protocol and evidence
 
@@ -26,6 +30,26 @@ operation. Lost evidence requires reconciliation. Only confirmed current
 custody permits terminal shrink or forget. Live acknowledgements and later
 cleanup leave the frozen result unchanged. A forced pending Windows write
 can have an unknown suffix. Kernel writes cannot prove application consumption.
+
+## Following one output chunk
+
+1. The guardian reads into bounded scratch space and retains bytes for the
+   channel. A read credit identifies the channel, starting cursor and limit.
+2. The guardian prepares the response in reusable scratch space, including
+   its nine-byte channel and offset prefix. The validated outgoing packet
+   owns its bytes while it waits for transport. Preparing a reply alone
+   grants no acknowledgement rights.
+3. The session reader yields the delivered interval. With `ack: :on_next`,
+   the next demand acknowledges it before reading more. A halt leaves the
+   last item available. A gap or truncated end needs an explicit decision.
+4. An advancing ACK updates the channel and its observation sequence.
+   Repeating the same ACK returns the current receipt. An invalid ACK
+   returns an error. Neither creates another snapshot event.
+
+The retention limit covers retained output bytes. Budget separately for
+transport packets, OS pipes, unused page space and data the caller keeps.
+The exchange keeps one event credit so a slow observer cannot accumulate
+a queue of snapshots.
 
 ## Effects and cancellation
 

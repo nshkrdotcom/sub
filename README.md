@@ -8,10 +8,12 @@
 
 # Sub
 
-Sub lets Elixir applications run external programs, exchange binary data with
-them and track what happens when a process exits or its controller disappears.
-A native helper owns each subprocess. Your application chooses how long that
-ownership should last.
+Sub runs external programs from Elixir. You can capture a command’s output,
+stream a large file through a program, or keep a worker running across
+controller restarts. A native guardian starts the process, manages its pipes
+and reports how it exited.
+
+The first decision is what should happen to the program if your Elixir VM stops.
 
 ## Choose a lifetime
 
@@ -52,6 +54,19 @@ when to send input, acknowledge output and close stdin.
 - [Independent setup](apps/sub_ind/guides/getting-started.md) covers private storage and the first launch.
 - [Controller recovery](apps/sub_ind/guides/recovery.md) explains what to do after losing a reply or a connection.
 - [Remote execution](apps/sub_ind/guides/remote-agent.md) uses an authenticated native agent and approved profiles on a host without Erlang.
+
+## Choose an interface
+
+| Task | Start here | What you get |
+| --- | --- | --- |
+| Capture a bounded result | `Sub.run/3` | Exit details, stdout and stderr |
+| Pipe stdout into an Elixir pipeline | `Sub.stream!/2` | Binary chunks on demand. A nonzero exit raises. |
+| Process chunks and keep the final status | `Sub.reduce/4` | Your accumulator, stderr and the final result |
+| Exchange messages with a worker | `Sub.spawn/3` | A handle for reads, writes and process control |
+| Recover a live worker after a VM restart | `SubInd.plan/5` | A launch record to save before reserving or starting the worker |
+
+Both products use binary pipes. Programs that expect a terminal, screen
+resizing or interactive job control need a PTY, which Sub does not yet provide.
 
 ## How ownership works
 

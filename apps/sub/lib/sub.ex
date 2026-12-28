@@ -1,10 +1,14 @@
 defmodule Sub do
   @moduledoc """
-  Binary-safe subprocess sessions with native process ownership.
+  Run external programs with a lifetime tied to this Elixir VM.
 
-  Direct sessions are tied to the VM. Linux owns the root by default or an explicit process group. Windows owns a private Job.
-  Handles identify sessions, not operating-system control
-  capabilities. Read and acknowledge captured channels independently.
+  Use `run/3` for a bounded result, `stream!/2` for a single pass over stdout,
+  or `reduce/4` to keep an accumulator and the exit status. For two-way I/O,
+  use `spawn/3` and read each captured channel with `stream/3` or `read/4`.
+
+  Linux tracks the root by default and also supports an explicit process
+  group. Windows uses a private Job. Check the final cleanup scope before
+  reusing resources.
   """
   import Kernel, except: [spawn: 3]
 
@@ -188,14 +192,20 @@ defmodule Sub do
     end
   end
 
-  @doc "Acknowledge a delivered contiguous cursor. Acknowledgement permits memory reclamation."
+  @doc """
+  Release delivered bytes through a contiguous channel cursor.
+
+  Repeating the current cursor succeeds without a new event. A cursor
+  behind the acknowledgement or beyond delivery is rejected.
+  """
   @spec ack(handle(), channel(), cursor()) :: :ok | {:error, error()}
   def ack(handle, channel, cursor), do: Runtime.call(handle, {:ack, channel, cursor})
 
   @doc """
-  Read lazily from :cursor (default zero) with optional :max_bytes and :timeout.
-  ACK is manual by default. With :on_next, demanding another result acknowledges
+  Read an existing session from `:cursor` (default zero) with optional `:max_bytes` and `:timeout`.
+  ACK is manual by default. With `ack: :on_next`, demanding another result acknowledges
   the preceding data or gap. Halting early leaves the last item unacknowledged.
+  Halting this reader never cancels the session. Inspect `truncation` at EOF.
   An invalid option or failed operation emits one error and stops.
   """
   @spec stream(handle(), channel(), keyword()) :: Enumerable.t()

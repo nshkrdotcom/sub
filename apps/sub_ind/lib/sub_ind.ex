@@ -1,8 +1,12 @@
 defmodule SubInd do
   @moduledoc """
-  Local and remote custody across controller restarts. Configure trusted installations
-  under :independent_namespaces. Persist the complete anchor before prepare.
-  Treat raw START bytes as sensitive and never replay an uncertain START.
+  Run a worker that can survive the loss of its Elixir controller.
+
+  Configure a local namespace or an authenticated agent route. Call `plan/5`
+  and store the anchor, exact launch bytes and attachment ID before `prepare/4`.
+  Treat launch bytes as sensitive. Use `connect/3` and `start/3` for the first
+  launch. If a reply is lost, inspect the original session before acting.
+  `reconcile_start/2` checks its outcome without launching a second worker.
   """
 
   use Boundary,
@@ -151,14 +155,20 @@ defmodule SubInd do
     end
   end
 
-  @doc "Acknowledge a delivered contiguous cursor. Acknowledgement permits memory reclamation."
+  @doc """
+  Release delivered bytes through a contiguous channel cursor.
+
+  Repeating the current cursor succeeds without a new event. A cursor
+  behind the acknowledgement or beyond delivery is rejected.
+  """
   @spec ack(handle(), channel(), cursor()) :: :ok | {:error, error()}
   def ack(handle, channel, cursor), do: Runtime.call(handle, {:ack, channel, cursor})
 
   @doc """
-  Read lazily from :cursor (default zero) with optional :max_bytes and :timeout.
-  ACK is manual by default. With :on_next, demanding another result acknowledges
+  Read an existing session from `:cursor` (default zero) with optional `:max_bytes` and `:timeout`.
+  ACK is manual by default. With `ack: :on_next`, demanding another result acknowledges
   the preceding data or gap. Halting early leaves the last item unacknowledged.
+  Halting this reader never cancels the session. Inspect `truncation` at EOF.
   An invalid option or failed operation emits one error and stops.
   """
   @spec stream(handle(), channel(), keyword()) :: Enumerable.t()

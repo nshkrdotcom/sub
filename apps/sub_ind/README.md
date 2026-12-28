@@ -3,20 +3,23 @@
 </p>
 <p align="center">
   <a href="https://github.com/nshkrdotcom/sub"><img src="https://img.shields.io/badge/GitHub-sub-30363d?logo=github" alt="GitHub repository" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
 </p>
 
 # SubInd · Independent
 
-SubInd lets an Elixir application start a subprocess and recover control of
-it after a controller restart. A native guardian holds the process and its
-I/O on the execution host. A new controller can attach to that guardian
-using the original launch record.
+Use SubInd when a worker needs to survive a deployment, a controller crash
+or a network interruption. A native guardian on the execution host keeps
+the subprocess and its pipes open. Your application saves a launch record
+so a replacement controller can find the same worker and check what happened.
 
-Use SubInd for work that should continue through a deployment, a controller
-crash or a temporary loss of connectivity. For commands that should stop
-when the VM exits, [Sub](https://github.com/nshkrdotcom/sub/tree/main/apps/sub)
-requires less setup.
+For example, a service can reconnect after a deployment, check the last
+accepted input offset and resume reading retained output. If the worker has
+already stopped, inspect the final record before deciding whether to start
+a replacement.
+
+If the program should stop with the VM, use
+[Sub](https://github.com/nshkrdotcom/sub/tree/main/apps/sub).
 
 ## How a session starts
 

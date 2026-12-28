@@ -1,8 +1,11 @@
 # Getting started with Direct
 
-Start IEx with `iex -S mix` in the configured Direct project. Run these blocks
-in order. They use Git on PATH on Linux and Windows. Only resolve a name this
-way on a trusted host. Sub passes the absolute executable and argv directly.
+Open IEx with `iex -S mix` in a project that depends on Sub. Run the
+examples in order. They use Git on Linux or Windows and require a trusted
+PATH. Sub passes each argument directly to the executable.
+
+For a small response you can [capture the result](#capture-a-small-result).
+For a worker that accepts multiple messages, see [two-way I/O](#send-two-pieces-and-then-eof).
 
 ## Stream a command
 

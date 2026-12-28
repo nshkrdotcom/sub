@@ -1,4 +1,6 @@
-> Research proposal. Formal proofs are deferred. See [current implementation](../../README.md).
+> This research proposal explores how to reason about an effect when its reply is lost.
+> For the implemented contracts, see [the architecture guide](../foundation.md). Formal verification remains future work.
+
 
 # Sub: a calculus of effectful authority
 

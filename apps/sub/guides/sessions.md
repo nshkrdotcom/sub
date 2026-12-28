@@ -4,6 +4,18 @@ Use this reference when your application owns the session and manages its
 own reads and writes. The [examples](getting-started.md) show the common
 synchronous calls. For recovery after VM loss, choose SubInd before launch.
 
+## Who stops the child?
+
+`Sub.stream!/2` starts a command on demand and cancels it when you halt
+early. `Sub.stream/3` reads an existing session. Taking one item from that
+reader leaves the session and its last chunk available to the owner.
+
+If a worker appears stuck, check both captured channels. A full stderr
+buffer can block a worker even while you are waiting for stdout. Drain
+both, acknowledge processed data and close stdin when the worker expects
+EOF. A repeated ACK at the current cursor succeeds without another event.
+An invalid ACK leaves the cursor and event sequence unchanged.
+
 ## Launch and demand rules
 
 Use absolute executable and working directory paths for the execution host.

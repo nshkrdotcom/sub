@@ -1,4 +1,6 @@
-> Research proposal. Formal proofs are deferred. See [current implementation](../../README.md).
+> This research proposal explores how a caller can tell which operation a receipt belongs to.
+> For the implemented contracts, see [the architecture guide](../foundation.md). Formal verification remains future work.
+
 
 # Authority, evidence and effects
 

@@ -1,5 +1,10 @@
 # Native ownership and maintenance
 
+Use this guide when installing helpers, recovering a disconnected worker or
+checking whether a reservation can be released. For a first launch, see the
+[Direct examples](../apps/sub/guides/getting-started.md) or the
+[Independent setup guide](../apps/sub_ind/guides/getting-started.md).
+
 ## Supported deployment
 
 This workspace supports source builds on x86-64 Linux GNU and Windows MSVC.
@@ -111,6 +116,17 @@ reservations known never engaged may retire. Lowering configured capacity
 never discards existing obligations or silently enlarges the limit. Recover
 Independent native custody with its exact persisted anchor; an absent local
 actor or terminal row is never a substitute for physical cleanup evidence.
+
+Direct indexes live monitors by grant. When an actor exits, the ledger
+checks the grant, monitor reference and actor before changing the row.
+A restart rebuilds the monitors from VM-lifetime records. Keeping those
+records outside the ledger process preserves uncertain obligations if the
+ledger itself dies. An ETS table owned solely by that process would lose
+them at precisely that point.
+
+A successful Independent forget can precede release of the native lifetime
+lock. Check the host’s admission report before counting the slot as free.
+Do not remove a reserved directory to make room for another worker.
 
 A Direct actor requires a successful ledger write before replying to terminal
 wait, retained-byte shrink or forget. If the ledger fails during that call,

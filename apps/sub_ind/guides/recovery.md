@@ -65,9 +65,13 @@ reservation cannot establish that a process stopped. A Windows Job reports
 `:strong`. A confirmed `SubInd.observation/1` proof ID identifies one fresh
 attachment and revision. Retain the original plan for future recovery.
 
-A final record can still show its original byte reservation. Check
-`SubInd.admission/2` for current native charges. Upgrade the agent and controller
-together because older inspection replies can lack required identity fields.
+After `SubInd.forget/1` succeeds, the guardian can still hold its native
+lock and byte reservation during final retention. Check `SubInd.admission/2`
+for current charges before scheduling another worker. A settled record
+proves the recorded outcome. It does not tell you when the slot became free.
+
+Upgrade the agent and controller together. Older inspection replies can
+lack the fields needed to verify the original identity.
 
 `SubInd.reconcile/0` reports local actor and connection capacity. A ledger
 restart restores the original rows and monitors. Each connection waits for
