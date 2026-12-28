@@ -62,16 +62,22 @@ defmodule SubTest.Purity do
                  ]
 
   def policy(app) do
-    view = Boundary.Mix.View.build()
-    modules = Application.spec(app, :modules) ++ Application.spec(:sub_core, :modules)
+    # Compiled declarations survive --no-compile. The compiler's ETS tables do not.
+    shared = Application.spec(:sub_core, :modules)
 
-    pure =
-      for mod <- modules,
-          %{name: name} <- [Boundary.for_module(view, mod)],
-          name in [Sub.Core, Sub.Contract, SubInd.Core, SubInd.Contract, SubCore],
-          do: mod
+    shell_roots =
+      for mod <- shared,
+          %{opts: opts} <- Keyword.get(mod.module_info(:attributes), Boundary, []),
+          opts[:top_level?],
+          do: Module.split(mod)
 
-    {pure, modules -- pure}
+    Enum.split_with(Application.spec(app, :modules) ++ shared, fn mod ->
+      case Module.split(mod) do
+        ["SubCore" | _] = path -> not Enum.any?(shell_roots, &List.starts_with?(path, &1))
+        [product, layer | _] -> product in ["Sub", "SubInd"] and layer in ["Core", "Contract"]
+        _ -> false
+      end
+    end)
   end
 
   def check_sources!(modules) do
