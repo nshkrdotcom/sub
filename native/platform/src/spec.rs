@@ -37,7 +37,22 @@ where
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Terminal {
+    revision: u8,
+    rows: u16,
+    cols: u16,
+}
+
+// Omission means pipes. An explicit null must never select them.
+fn terminal<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Terminal>, D::Error> {
+    Terminal::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Spec {
+    #[serde(default, deserialize_with = "terminal")]
+    pub terminal: Option<Terminal>,
     pub detach_policy: Option<String>,
     pub lease_ms: Option<u64>,
     pub executable: String,
@@ -123,6 +138,49 @@ pub struct Layout {
 }
 
 impl Spec {
+    /// Resolve the host offer once. Requirements and later observations use
+    /// the same facts, even if the host also supports a different I/O mode.
+    pub fn direct_profile(&self, mut cap: Value) -> Option<Value> {
+        if self.detach_policy.is_some() || self.lease_ms.is_some() || cap["supported"] != true {
+            return None;
+        }
+        if let Some(grid) = &self.terminal {
+            let backend = match cap["platform"].as_str()? {
+                "linux" => "unix_pty",
+                "windows" => "conpty",
+                _ => return None,
+            };
+            // Provisional until both implementations have resource measurements.
+            if cap["terminal"] != backend
+                || cap["terminal_revision"] != grid.revision
+                || grid.rows > 512
+                || grid.cols > 512
+                || u32::from(grid.rows).checked_mul(u32::from(grid.cols))? > 262_144
+            {
+                return None;
+            }
+            for key in ["pipe_binary", "independent_stderr", "stdin_half_close"] {
+                cap[key] = false.into();
+            }
+            let limits = cap["limitations"].as_array_mut()?;
+            limits.push("terminal_no_half_close".into());
+            limits.push("terminal_control_byte_explicit".into());
+        } else {
+            cap["terminal"] = "none".into();
+            cap["terminal_resize"] = false.into();
+            cap.as_object_mut()?.remove("terminal_revision");
+        }
+        cap["containment_actual"] = self.containment.as_str().into();
+        self.required_capabilities
+            .iter()
+            .all(|(key, want)| {
+                cap.get(key).is_some_and(|got| {
+                    got == want || got.as_array().is_some_and(|items| items.contains(want))
+                })
+            })
+            .then_some(cap)
+    }
+
     pub fn layout(&self) -> Layout {
         Layout {
             input: self.stdin == Stdin::Pipe,
@@ -132,6 +190,16 @@ impl Spec {
     }
 
     pub fn validate(&self) -> io::Result<()> {
+        if let Some(t) = &self.terminal
+            && (t.revision != 1
+                || !(1..=32767).contains(&t.rows)
+                || !(1..=32767).contains(&t.cols)
+                || self.stdin != Stdin::Pipe
+                || self.stdout != Stdout::Capture
+                || self.stderr != Route::Merge)
+        {
+            return Err(invalid());
+        }
         let text = |s: &str| !s.contains('\0');
         if !Path::new(&self.cwd).is_absolute() || !text(&self.cwd) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid cwd"));

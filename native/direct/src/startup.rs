@@ -6,7 +6,7 @@ use crate::linux::{VmWatch, vm_watch_available};
 pub use crate::windows::vm_identity;
 #[cfg(windows)]
 use crate::windows::{VmWatch, vm_watch_available};
-use crate::{spec::Spec, streaming::reply, wire::*, workload::*};
+use crate::{streaming::reply, wire::*, workload::*};
 use bytes::Bytes;
 use futures_util::{
     Sink, SinkExt, Stream, TryStreamExt,
@@ -29,20 +29,6 @@ pub fn capabilities() -> Value {
         "limitations":if cfg!(windows) { vec!["direct_pipes_only"] } else { vec!["direct_pipes_only","root_only_descendants_unowned","process_group_escape"] }})
 }
 
-fn supported(spec: &Spec) -> bool {
-    let mut cap = capabilities();
-    cap["containment_actual"] = json!(spec.containment);
-    let containment = scopes().contains(&spec.containment.as_str());
-    containment
-        && spec.detach_policy.is_none()
-        && spec.lease_ms.is_none()
-        && spec.required_capabilities.iter().all(|(key, want)| {
-            cap.get(key).is_some_and(|got| {
-                got == want || got.as_array().is_some_and(|items| items.contains(want))
-            })
-        })
-}
-
 async fn send(
     out: &mut (impl Sink<Bytes, Error = io::Error> + Unpin),
     bytes: Bytes,
@@ -61,7 +47,7 @@ async fn acquire_direct<I, O>(
 where
     I: Stream<Item = io::Result<Bytes>> + Unpin,
 {
-    if !owner.admitted_spec.as_ref().is_some_and(supported) {
+    if !owner.select_direct_profile() {
         owner.policy.abandon();
         owner.admitted_spec = None;
         owner.failure = Some(("unsupported_capability", "startup_profile"));

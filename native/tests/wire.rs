@@ -150,6 +150,36 @@ fn start() -> Value {
 }
 
 #[test]
+fn terminal_start_requires_the_exact_merged_layout_and_revision() {
+    let mut v = start();
+    let valid = json!({"revision":1,"rows":24,"cols":80});
+    v["spec"]["terminal"] = valid.clone();
+    let parse = |v: &Value| Start::parse(&frame(START, 2, 1, v));
+    assert!(parse(&v).is_err());
+    v["spec"]["stderr"] = json!("merge");
+    assert!(parse(&v).is_ok());
+    for bad in [
+        Value::Null,
+        json!({"rows":24,"cols":80}),
+        json!({"revision":1,"cols":80}),
+    ] {
+        v["spec"]["terminal"] = bad;
+        assert!(parse(&v).is_err());
+    }
+    for (field, n) in [
+        ("revision", 2),
+        ("rows", 0),
+        ("cols", 32768),
+        ("rows", -1),
+        ("extra", 1),
+    ] {
+        v["spec"]["terminal"] = valid.clone();
+        v["spec"]["terminal"][field] = json!(n);
+        assert!(parse(&v).is_err());
+    }
+}
+
+#[test]
 fn start_pairs_and_constraints() {
     let mut good = start();
     good["spec"]["env"] = json!((0..300).map(|n| (format!("K{n}"), "v")).collect::<Vec<_>>());
@@ -202,5 +232,49 @@ fn unsupported_opcode_gaps_are_rejected() {
         bytes[1] = kind;
         assert!(Frame::decode(Bytes::from(bytes)).is_err());
         assert!(Frame::encode(kind, 1, 1, b"{}").is_err());
+    }
+}
+
+#[test]
+fn requirements_match_the_selected_session() {
+    let mut v = start();
+    let parse = |v: &Value| Start::parse(&frame(START, 2, 1, v)).unwrap().spec;
+    let offer = json!({"platform":"linux","supported":true,"terminal":"unix_pty","terminal_revision":1,"terminal_resize":true,"limitations":[],"pipe_binary":true,"stdin_half_close":true,"independent_stderr":true});
+    v["spec"]["required_capabilities"] = json!([["terminal", "unix_pty"]]);
+    assert!(parse(&v).direct_profile(offer.clone()).is_none());
+    v["spec"]["stderr"] = json!("merge");
+    v["spec"]["terminal"] = json!({"revision":1,"rows":512,"cols":512});
+    let spec = parse(&v);
+    assert!(
+        spec.direct_profile(sub_native::startup::capabilities())
+            .is_none()
+    );
+    let effective = spec.direct_profile(offer.clone()).unwrap();
+    assert_eq!(effective["terminal_resize"], true);
+    assert_eq!(
+        effective["limitations"],
+        json!(["terminal_no_half_close", "terminal_control_byte_explicit"])
+    );
+    for key in ["stdin_half_close", "independent_stderr", "pipe_binary"] {
+        assert_eq!(effective[key], false);
+        v["spec"]["required_capabilities"] = json!([[key, true]]);
+        assert!(parse(&v).direct_profile(offer.clone()).is_none());
+    }
+    v["spec"]["required_capabilities"] = json!([]);
+    v["spec"]["terminal"]["cols"] = json!(1);
+    assert!(parse(&v).direct_profile(offer.clone()).is_some());
+    for key in ["cols", "rows"] {
+        let mut bad = v.clone();
+        bad["spec"]["terminal"][key] = json!(513);
+        assert!(parse(&bad).direct_profile(offer.clone()).is_none());
+    }
+    for (key, value) in [
+        ("terminal_revision", json!(2)),
+        ("terminal", json!("conpty")),
+        ("supported", json!(false)),
+    ] {
+        let mut bad = offer.clone();
+        bad[key] = value;
+        assert!(parse(&v).direct_profile(bad).is_none());
     }
 }

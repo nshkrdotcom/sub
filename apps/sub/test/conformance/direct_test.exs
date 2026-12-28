@@ -12,6 +12,19 @@ defmodule Sub.DirectTest do
   end
 
   @tag :tmp_dir
+  test "a pipe-only guardian refuses a terminal before launching the target", %{
+    fixture: fixture,
+    dir: dir
+  } do
+    marker = Path.join(dir, "terminal")
+
+    assert {:error, %Error{code: :unsupported_capability}} =
+             Sub.spawn(fixture, ["exit", marker], terminal: %{rows: 24, cols: 80})
+
+    refute File.exists?(marker)
+  end
+
+  @tag :tmp_dir
   test "direct duplex, write receipts, output acknowledgements and final monitor", %{
     fixture: fixture,
     dir: dir

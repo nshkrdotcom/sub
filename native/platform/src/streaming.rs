@@ -150,6 +150,9 @@ pub struct Pipes {
 }
 impl Pipes {
     pub async fn prepare(spec: &Spec) -> io::Result<(Self, [File; 3])> {
+        if spec.terminal.is_some() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let layout = spec.layout();
         let capture = Capture::Pipes {
@@ -624,6 +627,7 @@ mod tests {
                     deadline_ms: None,
                     idle_timeout_ms: None,
                     drain_timeout_ms: 1000,
+                    terminal: None,
                     required_capabilities: Vec::new(),
                     overflow: "block".into(),
                     output_bytes: 0,

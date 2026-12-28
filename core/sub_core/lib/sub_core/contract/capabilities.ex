@@ -9,6 +9,7 @@ defmodule SubCore.Contract.Capabilities do
     :independent_stderr,
     :stdin_half_close,
     :terminal,
+    :terminal_revision,
     :terminal_resize,
     :containment_available,
     :containment_actual,

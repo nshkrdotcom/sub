@@ -16,6 +16,24 @@ both, acknowledge processed data and close stdin when the worker expects
 EOF. A repeated ACK at the current cursor succeeds without another event.
 An invalid ACK leaves the cursor and event sequence unchanged.
 
+## Terminal requests
+
+Check `Sub.capabilities/0` before choosing an interactive program. Current
+Linux and Windows guardians report `terminal: :none` and `terminal_resize: false`.
+An explicit terminal request returns `:unsupported_capability` before the
+program starts. Sub never silently runs an interactive program on pipes.
+
+Direct session startup recognizes `terminal: %{rows: 24, cols: 80}`. Both
+dimensions must be integers from 1 through 32,767. This is the wire range.
+A future backend may impose lower resource limits. The only compatible
+routes are writable stdin, captured stdout and merged stderr. Leave those
+options out to select them automatically. Invalid geometry or conflicting
+routes return `:invalid_spec`. The command helpers only accept pipe options.
+
+The guardian confirms its terminal revision during attachment. A separate
+probe cannot authorize a launch. This keeps older helpers safe and avoids
+assuming that terminal echo, byte handling or input closure match a pipe.
+
 ## Launch and demand rules
 
 Use absolute executable and working directory paths for the execution host.

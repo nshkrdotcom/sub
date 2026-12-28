@@ -607,19 +607,20 @@ defmodule SubCore.Exchange do
   defp continue(s, {:state_request, _}, {:error, e}, f),
     do: finish(s, {:error, %{e | operation_id: nil, session_id: s.handle.id}}, f)
 
-  defp continue(s, :start_connected, {:ok, _}, f) do
-    spec = s.spec
-    payload = %{op_id: hex(s.active.op_id), spec: spec.native, spec_digest: f.spec_digest}
+  # The prepared snapshot belongs to this attachment. A separate probe can be stale.
+  defp continue(%{spec: %{native: %{terminal: grid}}} = s, :start_connected, {:ok, prepared}, f) do
+    cap = prepared.capabilities
 
-    request(
-      %{put_in(s.expected.operation, hex(s.active.op_id)) | start_operation: s.active.op_id},
-      :start,
-      payload,
-      :started,
-      :local,
-      f
-    )
+    if prepared.phase == :prepared and cap.supported == true and
+         cap.terminal_revision === grid.revision and
+         {cap.platform, cap.terminal} in [{:linux, :unix_pty}, {:windows, :conpty}] do
+      send_start(s, f)
+    else
+      prepend(finish(s, error(:unsupported_capability, :start), f), [:release_unstarted])
+    end
   end
+
+  defp continue(s, :start_connected, {:ok, _}, f), do: send_start(s, f)
 
   defp continue(s, :started, {:ok, v, _}, f) do
     case accept_snapshot(s, v) do
@@ -844,6 +845,20 @@ defmodule SubCore.Exchange do
   defp forget(s, f) do
     {s, effects} = disconnect(s)
     prepend(finish(s, :ok, f, true), effects)
+  end
+
+  defp send_start(s, f) do
+    spec = s.spec
+    payload = %{op_id: hex(s.active.op_id), spec: spec.native, spec_digest: f.spec_digest}
+
+    request(
+      %{put_in(s.expected.operation, hex(s.active.op_id)) | start_operation: s.active.op_id},
+      :start,
+      payload,
+      :started,
+      :local,
+      f
+    )
   end
 
   defp accept_snapshot(s, v, required \\ :none) do

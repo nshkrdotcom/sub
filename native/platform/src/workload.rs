@@ -179,7 +179,7 @@ pub struct Workload {
 
     pub epoch: u64,
     pub connected: bool,
-    pub capabilities: fn() -> Value,
+    capabilities: Value,
 }
 fn wall_ms() -> u64 {
     SystemTime::now()
@@ -235,7 +235,7 @@ impl Workload {
 
             epoch: 0,
             connected: false,
-            capabilities,
+            capabilities: capabilities(),
         })
     }
     pub fn attach<I, O>(
@@ -607,8 +607,21 @@ impl Workload {
             self.expires = Some(Instant::now() + Duration::from_millis(self.retention_ms));
         }
     }
+    pub fn select_direct_profile(&mut self) -> bool {
+        let Some(spec) = &self.admitted_spec else {
+            return false;
+        };
+        if !scopes().contains(&spec.containment.as_str()) {
+            return false;
+        }
+        let Some(profile) = spec.direct_profile(self.capabilities.clone()) else {
+            return false;
+        };
+        self.capabilities = profile;
+        true
+    }
     pub fn profile_capabilities(&self) -> Value {
-        let mut value = (self.capabilities)();
+        let mut value = self.capabilities.clone();
         value["containment_actual"] = json!(self.containment_requested);
         value
     }

@@ -1460,6 +1460,11 @@ fn independent_layout_and_deadline_are_bound_before_acquisition() -> io::Result<
         Ok(independent_policy(&start.spec))
     };
     assert!(!policy(&v)?);
+    let mut merged = spec("hold", Some(3000))?;
+    merged["stderr"] = json!("merge");
+    assert!(policy(&merged)?);
+    merged["terminal"] = json!({"revision":1,"rows":24,"cols":80});
+    assert!(!policy(&merged)?);
     v["stdout"] = json!("discard");
     v["overflow"] = json!("drop_oldest");
     assert!(policy(&v)?);

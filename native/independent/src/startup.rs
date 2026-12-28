@@ -49,7 +49,8 @@ pub fn capabilities() -> Value {
 }
 
 pub fn independent_policy(spec: &Spec) -> bool {
-    spec.deadline_ms.is_none_or(|ms| ms <= 86_400_000)
+    spec.terminal.is_none()
+        && spec.deadline_ms.is_none_or(|ms| ms <= 86_400_000)
         && spec.retention_ms <= 60_000
         && spec.required_capabilities.is_empty()
         && match (spec.stdout, spec.stderr, spec.overflow.as_str()) {

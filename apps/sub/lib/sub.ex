@@ -134,7 +134,12 @@ defmodule Sub do
   @spec spawn_async(binary(), [binary()], keyword()) :: outcome(ticket())
   defdelegate spawn_async(executable, args, opts), to: Runtime
 
-  @doc "Launch an executable with an argument vector, without an implicit shell."
+  @doc """
+  Launch an executable with an argument vector, without an implicit shell.
+
+  Current guardians provide pipes. A valid `terminal: %{rows: 24, cols: 80}`
+  request returns `:unsupported_capability` before the target starts.
+  """
   @spec spawn(binary(), [binary()], keyword()) :: outcome(handle())
   def spawn(executable, args, opts \\ []), do: Runtime.spawn(executable, args, opts)
 

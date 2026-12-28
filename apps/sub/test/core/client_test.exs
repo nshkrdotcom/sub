@@ -101,6 +101,109 @@ defmodule Sub.ClientTest do
   defp busy(s, token),
     do: step(s, {:completed, token, {:error, Error.new(:busy, :read, :safe)}, :connected})
 
+  test "terminal geometry binds the Direct spec without changing the pipe vector" do
+    ctx = %{
+      id: @handle.id,
+      owner: self(),
+      cwd: "/tmp",
+      env: %{},
+      windows: false,
+      transport: :port
+    }
+
+    encode = &Core.encode_spec("/bin/echo", [], &1, ctx)
+    grid = %{rows: 24, cols: 80}
+    opts = [terminal: grid]
+    assert {:ok, _, _, pipes} = encode.([])
+    assert {:ok, spec, digest, bytes} = encode.(opts)
+    assert %{stdin: :pipe, stdout: :capture, stderr: :merge} = spec.native
+    # JSON map key order depends on the VM. Compare both encodings in this VM.
+    assert pipes ==
+             JSON.encode!(spec.native |> Map.delete(:terminal) |> Map.put(:stderr, :capture))
+
+    assert JSON.decode!(bytes)["terminal"] == %{"revision" => 1, "rows" => 24, "cols" => 80}
+
+    assert {:ok, _, ^digest, ^bytes} =
+             encode.(opts ++ [stdin: :pipe, stdout: :capture, stderr: :merge])
+
+    assert {:ok, _, changed, _} = encode.(terminal: %{rows: 1, cols: 32767})
+    refute changed == digest
+
+    for bad <- [
+          nil,
+          %{},
+          %{rows: 1},
+          %{cols: 2},
+          Map.put(grid, :term, "x"),
+          %{rows: 0, cols: 1},
+          %{rows: 1, cols: -1},
+          %{rows: 1.0, cols: 1},
+          %{rows: 1, cols: 32768}
+        ] do
+      assert {:error, %Error{code: :invalid_spec}} = encode.(terminal: bad)
+    end
+
+    for conflict <- [
+          opts,
+          [stdin: :closed],
+          [stdout: :discard],
+          [stderr: :capture],
+          [stderr: :discard]
+        ] do
+      assert {:error, %Error{code: :invalid_spec}} = encode.(opts ++ conflict)
+    end
+
+    assert {:error, _} = Core.reduce_options(opts)
+
+    assert {:error, _} =
+             Core.run_options(opts ++ [max_output_bytes: 1, max_input_bytes: 1, timeout: 1])
+  end
+
+  test "only a compatible prepared guardian can receive a terminal START" do
+    for {platform, backend, revision, supported} <- [
+          {"linux", "unix_pty", 1, true},
+          {"windows", "conpty", 1, true},
+          {"linux", "unix_pty", nil, false},
+          {"linux", "unix_pty", 2, false},
+          {"linux", "conpty", 1, false},
+          {"windows", "none", 1, false}
+        ] do
+      s = %{new() | spec: %{owner: nil, native: %{terminal: %{revision: 1, rows: 24, cols: 80}}}}
+      {s, effects} = step(s, {:command, :starter, self(), :start, 100})
+      {:io, token, :connect, _} = List.last(effects)
+
+      caps = %{
+        "transport" => "port",
+        "platform" => platform,
+        "terminal" => backend,
+        "terminal_revision" => revision,
+        "supported" => true
+      }
+
+      prepared =
+        snapshot(0, 1, %{
+          "phase" => "prepared",
+          "pid" => nil,
+          "containment_actual" => nil,
+          "startup_operation" => nil,
+          "streams" => %{},
+          "capabilities" => caps
+        })
+
+      {_, effects} = step(s, {:completed, token, {:ok, prepared}, :connected})
+
+      if supported do
+        assert {:io, _, {:request, ^token, :start, _}, _} = List.last(effects)
+      else
+        assert [
+                 :release_unstarted,
+                 :stop,
+                 {:finish, :starter, {:error, %Error{code: :unsupported_capability}}}
+               ] = effects
+      end
+    end
+  end
+
   test "direct validation enforces platform paths and ownership" do
     ctx = %{
       id: @handle.id,
