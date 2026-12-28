@@ -19,7 +19,8 @@ defmodule Sub.TestLedger do
     rows = :sys.get_state(Ledger).records
     restart(Process.whereis(Ledger))
     assert :sys.get_state(Ledger).records == rows
-    send(Process.whereis(Ledger), {:DOWN, make_ref(), :process, actor, :stale})
+    [grant] = Map.keys(rows)
+    send(Process.whereis(Ledger), {{:DOWN, grant}, make_ref(), :process, actor, :stale})
     assert :sys.get_state(Ledger).records == rows
     assert Process.alive?(actor)
     assert {:ok, %Status{freshness: :authoritative}} = Sub.status(handle)

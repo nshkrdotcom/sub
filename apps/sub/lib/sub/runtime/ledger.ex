@@ -134,10 +134,13 @@ defmodule Sub.Runtime.Ledger do
   def handle_call(_, _, s), do: invalid(s)
 
   @impl true
-  def handle_info({:DOWN, ref, :process, actor, _}, s) do
-    case Map.pop(s.monitors, ref) do
-      {{grant, ^actor}, monitors} -> {:noreply, ended(%{s | monitors: monitors}, grant)}
-      _ -> {:noreply, s}
+  def handle_info({{:DOWN, grant}, ref, :process, actor, _}, s) do
+    case s.monitors do
+      %{^grant => {^ref, ^actor}} ->
+        {:noreply, ended(%{s | monitors: Map.delete(s.monitors, grant)}, grant)}
+
+      _ ->
+        {:noreply, s}
     end
   end
 
@@ -209,8 +212,10 @@ defmodule Sub.Runtime.Ledger do
     defp persisted(_), do: :ok
   end
 
-  defp monitor(s, grant, actor),
-    do: %{s | monitors: Map.put(s.monitors, Process.monitor(actor), {grant, actor})}
+  defp monitor(s, grant, actor) do
+    ref = :erlang.monitor(:process, actor, [{:tag, {:DOWN, grant}}])
+    %{s | monitors: Map.put(s.monitors, grant, {ref, actor})}
+  end
 
   defp ended(s, grant) do
     case s.records[grant] do
@@ -226,12 +231,12 @@ defmodule Sub.Runtime.Ledger do
   end
 
   defp retire(s, grant) do
-    {removed, keep} = Enum.split_with(s.monitors, fn {_, {g, _}} -> g == grant end)
-    Enum.each(removed, fn {ref, _} -> Process.demonitor(ref, [:flush]) end)
+    {monitor, keep} = Map.pop(s.monitors, grant)
+    if monitor, do: Process.demonitor(elem(monitor, 0), [:flush])
     true = :persistent_term.erase({@row_key, grant})
     records = Map.delete(s.records, grant)
     persisted(records)
-    %{s | records: records, monitors: Map.new(keep)}
+    %{s | records: records, monitors: keep}
   end
 
   defp now, do: System.monotonic_time(:millisecond)
