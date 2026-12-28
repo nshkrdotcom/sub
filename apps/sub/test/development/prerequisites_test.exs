@@ -8,9 +8,9 @@ defmodule Sub.PrerequisitesTest do
     os: {:unix, :linux},
     arch: "x86_64-unknown-linux-gnu",
     wordsize: 8,
-    elixir: "1.20.5",
+    elixir: "1.18.0",
     otp: "29",
-    otp_version: "29.1.2",
+    otp_version: "29.0",
     compiled_otp: "29"
   }
 
@@ -19,7 +19,8 @@ defmodule Sub.PrerequisitesTest do
           {%{elixir: "1.17.9"}, ["Elixir >= 1.18.0", "1.17.9"]},
           {%{otp: "27", otp_version: "27.5.1"},
            ["OTP runtime >= 28", ~s(OTP runtime "27"), "27.5.1", ~s(compiled with OTP "29")]},
-          {%{compiled_otp: "27"}, [~s(OTP runtime "29"), "29.1.2", ~s(compiled with OTP "27")]},
+          {%{compiled_otp: "27"},
+           [~s(OTP runtime "29"), @base.otp_version, ~s(compiled with OTP "27")]},
           {%{compiled_otp: "30"}, ["newer OTP major"]}
         ] do
       context =

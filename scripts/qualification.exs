@@ -4,7 +4,7 @@ defmodule SubBuild.Qualification do
   @moduledoc false
   @root Path.expand("..", __DIR__)
   @core "core/sub_core"
-  @native ~w(native/Cargo.toml native/Cargo.lock native/rust-toolchain native/core native/platform native/examples native/direct/Cargo.toml native/independent/Cargo.toml native/agent/Cargo.toml)
+  @native ~w[native/Cargo.toml native/Cargo.lock native/rust-toolchain :(glob)native/*/Cargo.toml native/core native/platform native/examples]
 
   def all do
     native = Path.join(@root, "native")
@@ -130,10 +130,9 @@ defmodule SubBuild.Qualification do
 
     copy_sources!(@root, dir, paths)
 
-    if member do
-      for excluded <- ["agent", "direct", "independent"] -- [member] do
-        false = File.exists?(Path.join([dir, "native", excluded, "src"]))
-      end
+    for src <- Path.wildcard(Path.join(dir, "native/*/src")) do
+      unless Path.basename(Path.dirname(src)) in ["core", "platform", member],
+        do: raise("unexpected native source in #{project}: #{src}")
     end
 
     env = [

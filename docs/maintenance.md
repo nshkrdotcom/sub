@@ -12,12 +12,23 @@ Windows run inside `scripts/dev.ps1`. Keep the configured signed Cargo target
 directory. Finish any separate experiments using those binaries before
 rebuilding, since a running Windows process can hold its executable open.
 
+Install rustfmt and Clippy for the toolchain pinned in `native/rust-toolchain`.
+The workflow reads that pin and the repository’s `.tool-versions`.
+Cargo metadata supplies package identities. Each helper builds separately
+so the check sees the features that actually ship. Cargo and Git diagnostics
+remain visible on stderr, separate from their machine-readable output.
+
 The workspace driver runs the regular Mix projects with additional test
 selectors and uses the compiled SubCore project for both native protocol
 scripts. This keeps the frame codec and its dependencies in the same build
 as the application. The bare OTP check exercises the outer executable port
 on its own. Oversized-packet and invalid-handle cases deliberately provoke
 native errors. Each check must still exit successfully.
+
+Read `SUB_TEST_PLACEMENT_RESULT` alongside the test totals. A restricted
+Windows Job exercises refusal and excludes live Independent placement.
+Use `SUB_TEST_PLACEMENT_POLICY=require-independent` to require live placement.
+Local network tests do not exercise a separately provisioned two-host agent.
 
 The release checks launch the installed system outside the checkout with
 an OS-only search path. The Direct consumer also observes VM death from an
@@ -36,7 +47,7 @@ without the other product's source tree.
 The projection copies modified tracked files and nonignored new source files,
 omits deleted files and ignored artifacts, and leaves Git's index untouched.
 No commit or staging step is required to qualify a correction.
-Keep every workspace member’s Cargo.toml so Cargo can load the original workspace.
+Keep each member’s `Cargo.toml` so Cargo can load the original workspace.
 The projection keeps Cargo.toml and Cargo.lock byte for byte, reuses the downloaded dependencies and
 native target cache, and compiles into an isolated BEAM build directory even in
 offline mode. Run normal tests once in each checkout project; the isolated

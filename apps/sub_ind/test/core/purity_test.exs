@@ -6,7 +6,7 @@ defmodule SubInd.PurityTest do
 
   test "independent policy and identity checks remain effect free" do
     {roots, shell} = policy(:sub_ind)
-    roots = Enum.filter(roots, &(&1 in Application.spec(:sub_ind, :modules)))
+    roots = roots -- Application.spec(:sub_core, :modules)
     check_sources!(roots)
     assert SubInd.Core.Validate in roots and SubInd.Contract.RecoveryAnchor in roots
 
