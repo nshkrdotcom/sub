@@ -402,7 +402,13 @@ defmodule Sub.Runtime.Run do
     h = s.h
     deadline = s.deadline
     owner = self()
-    {pid, child_ref} = spawn_monitor(fn -> send(owner, {self(), call(h, op, deadline)}) end)
+
+    {pid, child_ref} =
+      spawn_monitor(fn ->
+        bounded_observe(:submit, self(), op)
+        send(owner, {self(), call(h, op, deadline)})
+      end)
+
     bounded_observe(:before, pid, op)
     monitor = s.monitor
 

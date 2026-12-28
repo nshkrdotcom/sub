@@ -4,6 +4,30 @@ defmodule Sub.IsolatedAdmission do
   @supervisor Sub.Runtime.SessionSupervisor
   @table :sub_pending_starts
 
+  def lost_forget(fixture) do
+    key = {Sub.Runtime.Run, :observer}
+
+    :persistent_term.put(key, fn
+      :submit, _, :forget -> exit(:lost_before_forget)
+      _, _, _ -> :ok
+    end)
+
+    try do
+      error = assert_raise Error, fn -> Sub.stream!([fixture, "run-eof"]) |> Stream.run() end
+
+      assert %Error{stage: :forget, retry: :reconcile, session_id: id, detail: %{handle: handle}} =
+               error
+
+      assert {:ok, ^handle} = Sub.lookup(id)
+      assert {:ok, %Result{id: ^id, cleanup: {:confirmed, _}}} = Sub.wait(handle)
+      assert :ok = Sub.forget(handle)
+      assert {:error, %{code: :not_found}} = Sub.lookup(id)
+      :ok
+    after
+      :persistent_term.erase(key)
+    end
+  end
+
   def run_repeated(fixture) do
     observer = self()
     key = {Sub.Runtime.Run, :observer}
@@ -12,6 +36,9 @@ defmodule Sub.IsolatedAdmission do
 
     :persistent_term.put(key, fn stage, helper, operation ->
       case stage do
+        :submit ->
+          :ok
+
         :before ->
           marker = make_ref()
           Process.put({:run_noise, helper}, marker)

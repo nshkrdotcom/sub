@@ -3,6 +3,11 @@ defmodule Sub.CommandStreamTest do
   alias SubCore.Contract.Error
   alias Sub.TestFixture
 
+  @tag :slow
+  test "failure before forget leaves the exact completed session recoverable" do
+    assert :ok = SubTest.Peer.run(Sub.IsolatedAdmission, :lost_forget, [TestFixture.path()])
+  end
+
   test "bare executable, binary input and lazy single consumption" do
     stream = Sub.stream!(["git", "hash-object", "--stdin"], input: "hello\n")
     assert Enum.join(stream) =~ ~r/^[a-f0-9]{40,64}\s*$/

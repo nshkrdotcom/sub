@@ -582,6 +582,47 @@ defmodule Sub.ClientTest do
     refute Core.direct?(full, %{limit | max_active: 65}, 257, 0)
   end
 
+  test "deadline and caller death preserve a late write without replay or a second reply" do
+    write = {:write, <<7>>, [expected_offset: 0, op_id: @op_id]}
+    command = {:command, :writer, self(), write, 100}
+    {_, [{:finish, :writer, {:error, %Error{retry: :safe}}}]} = step(connected(), command, 100)
+    {sent, [{:io, token, {:request, 1, :write, _}, 100}]} = step(connected(), command, 99)
+
+    receipt = %{
+      "op_id" => hex(@op_id),
+      "input_offset" => "0",
+      "accepted_bytes" => 1,
+      "written_bytes" => 1,
+      "state" => "written",
+      "completion_unconfirmed" => false
+    }
+
+    completion = {:completed, token, {:ok, receipt, []}, :connected}
+    {_, [{:finish, :writer, {:ok, %{state: :written}}}]} = step(sent, completion, 99)
+
+    {at_limit, [{:finish, :writer, {:error, %Error{retry: :reconcile, operation_id: @op_id}}}]} =
+      step(sent, completion, 100)
+
+    assert at_limit.latest_write.state == :written
+
+    for reason <- [:timeout, :down] do
+      {waiting, replies} = step(sent, {:expire, :writer, reason}, 100)
+
+      if reason == :down do
+        assert replies == []
+      else
+        assert [{:reply, :writer, {:error, %Error{retry: :reconcile, operation_id: @op_id}}}] =
+                 replies
+      end
+
+      assert waiting.flight.token == token
+      {settled, [{:release, :writer}]} = step(waiting, completion, 101)
+      assert settled.latest_write == at_limit.latest_write
+      assert settled.active == nil
+      assert settled.flight == nil
+    end
+  end
+
   test "explicit writes dispatch once, implicit offsets observe first" do
     for offset <- [0, 42] do
       op = {:write, <<7>>, [expected_offset: offset, op_id: @op_id]}
