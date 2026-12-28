@@ -1,22 +1,5 @@
-# Native registered startup, using the current production native frame codec and OTP
-# overlapped executable ports. No Mix dependencies or test-only helper mode.
-root = Path.expand("../..", __DIR__)
-
-Code.require_file(Path.join(root, "core/sub_core/test_support/marker.exs"))
-
-for name <- [
-      "contract/channel",
-      "contract/cursor",
-      "contract/error",
-      "contract/read_result",
-      "contract/write_receipt",
-      "contract/result",
-      "delivery",
-      "wire/codec",
-      "wire/frame"
-    ] do
-  Code.require_file(Path.join(root, "core/sub_core/lib/sub_core/#{name}.ex"))
-end
+# Use the compiled SubCore codec against the actual native guardians.
+Code.require_file("../../core/sub_core/test_support/marker.exs", __DIR__)
 
 defmodule NativeStartupTest do
   alias SubCore.Contract.WriteReceipt

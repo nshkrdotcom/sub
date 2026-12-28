@@ -1,3 +1,5 @@
+Code.require_file("isolated.exs", __DIR__)
+
 defmodule SubTest.Peer do
   @moduledoc false
   @app Mix.Project.config()[:app]
@@ -5,20 +7,7 @@ defmodule SubTest.Peer do
               :sub -> Sub.TestFixture
               :sub_ind -> SubInd.TestFixture
             end)
-  @fixture_dir Path.expand("../../../apps/#{@app}/test_fixtures", __DIR__)
-  @files if @app == :sub,
-           do: ~w(fixture.exs ledger.exs isolated.exs),
-           else: ~w(fixture.exs records.exs ledger.exs isolated.exs)
-  @support for path <-
-                 [Path.join(__DIR__, "marker.exs"), Path.join(__DIR__, "signals.exs")] ++
-                   Enum.map(@files, &Path.join(@fixture_dir, &1)),
-               {module, beam} <- Code.require_file(path),
-               do: {module, String.to_charlist(path), beam}
-
-  defp support_paths do
-    for app <- [:elixir, :logger, :ex_unit, :telemetry, :sub_core],
-        do: :filename.join(:code.lib_dir(app), ~c"ebin")
-  end
+  @support SubTest.Isolated.fixtures(@app, ~w(ledger.exs isolated.exs))
 
   # Tests that replace the installation, kill the namespace or suspend the
   # supervisor need a separate application and VM, even with unique session IDs.
@@ -30,7 +19,7 @@ defmodule SubTest.Peer do
 
     priv = Path.join(app, "priv")
 
-    args_path = [~c"-pa", String.to_charlist(Path.join(app, "ebin")) | support_paths()]
+    args_path = [~c"-pa", String.to_charlist(Path.join(app, "ebin")) | SubTest.Isolated.paths([])]
 
     {:ok, peer, _} =
       :peer.start_link(%{connection: :standard_io, args: [~c"+S", ~c"2:2" | args_path]})

@@ -1,10 +1,4 @@
-# Exercise the real Sub codec, without Mix dependencies or the old helper.
-root = Path.expand("../..", __DIR__)
-
-for name <- ["contract/channel", "wire/codec", "wire/frame"] do
-  Code.require_file(Path.join(root, "core/sub_core/lib/sub_core/#{name}.ex"))
-end
-
+# Run through the compiled SubCore project. Exchange fixed packets with the real helper.
 defmodule NativeWireTest do
   alias SubCore.Wire.Frame
   @windows match?({:win32, _}, :os.type())
@@ -46,23 +40,11 @@ defmodule NativeWireTest do
       spec: spec
     }
 
-    # Exact QC56 golden vectors, without the outer OTP length prefix.
-    golden = [
-      {:ping, 1, 9, %{},
-       "0230000100000000000000010000000000000009000000000101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101017b7d"},
-      {:credit, 7, 9, <<2, 42::64, 65_536::32>>,
-       "02200001000000000000000700000000000000090000000001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102000000000000002a00010000"},
-      {:output, 7, 9, <<2, 42::64, 0, 255>>,
-       "02210001000000000000000700000000000000090000000001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102000000000000002a00ff"},
-      {:ack, 7, 9, <<2, 44::64>>,
-       "02220001000000000000000700000000000000090000000001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102000000000000002c"}
-    ]
+    corpus = Path.join(__DIR__, "contracts/frames.json") |> File.read!() |> JSON.decode!()
 
     packets =
-      for {kind, request, epoch, value, hex} <- golden do
-        {:ok, packet} = Frame.encode(kind, request, epoch, value, :binary.copy(<<1>>, 48))
-        ^hex = Base.encode16(packet, case: :lower)
-        packet
+      for kind <- ~w(ping credit output ack) do
+        Base.decode16!(Map.fetch!(corpus["golden"], kind), case: :lower)
       end
 
     packets =

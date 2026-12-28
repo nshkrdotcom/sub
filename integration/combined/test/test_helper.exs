@@ -1,39 +1,26 @@
 ExUnit.start()
+Code.require_file("../../../core/sub_core/test_support/isolated.exs", __DIR__)
 
 defmodule SubInd.Isolated do
   @moduledoc false
-  @support for path <-
-                 ~w(../../../core/sub_core/test_support/marker.exs
-                    ../../../core/sub_core/test_support/signals.exs
-                    ../../../apps/sub_ind/test_fixtures/fixture.exs
-                    ../../../apps/sub_ind/test_fixtures/records.exs
-                    ../test_fixtures/mutation_recovery.exs),
-               {module, beam} <- Code.require_file(path, __DIR__),
-               do: {module, beam}
+  @support SubTest.Isolated.fixtures(:sub_ind, [
+             Path.expand("../test_fixtures/mutation_recovery.exs", __DIR__)
+           ])
 
   # Destructive VM tests need a real OS process and its exit status. Share
   # the exact same compiled fixtures as the :peer cases, once per suite.
   def install_support! do
     dir = SubInd.TestFixture.private_dir!(:installation)
 
-    for {module, beam} <- @support do
+    for {module, _, beam} <- @support do
       File.write!(Path.join(dir, Atom.to_string(module) <> ".beam"), beam, [:exclusive])
     end
 
     :persistent_term.put({__MODULE__, :ebin}, dir)
   end
 
-  defp support_paths do
-    for app <- [:elixir, :logger, :ex_unit, :telemetry, :sub_core, :sub],
-        do: :filename.join(:code.lib_dir(app), ~c"ebin")
-  end
-
   def run_vm(phase, ns, dir, outcome \\ :normal) do
-    paths =
-      Enum.map(
-        [:filename.join(:code.lib_dir(:sub_ind), ~c"ebin") | support_paths()],
-        &List.to_string/1
-      )
+    paths = Enum.map(SubTest.Isolated.paths([:sub_ind, :sub]), &List.to_string/1)
 
     support = :persistent_term.get({__MODULE__, :ebin})
 

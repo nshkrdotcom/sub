@@ -49,6 +49,18 @@ defmodule SubCore.ProtocolTest do
     cases = JSON.decode!(File.read!(path))
     assert %{"schema" => 1, "generation" => 1, "record" => 1, "header_bytes" => 72} = cases
 
+    for {kind, request, payload} <- [
+          {:ping, 1, %{}},
+          {:credit, 7, <<2, 42::64, 65_536::32>>},
+          {:output, 7, <<2, 42::64, 0, 255>>},
+          {:ack, 7, <<2, 44::64>>}
+        ] do
+      expected = Map.fetch!(cases["golden"], Atom.to_string(kind))
+      assert {:ok, wire} = Frame.encode(kind, request, 9, payload, :binary.copy(<<1>>, 48))
+      assert Base.encode16(wire, case: :lower) == expected
+      assert {:ok, %{kind: ^kind, request: ^request, payload: ^payload}} = Frame.decode(wire)
+    end
+
     contract = cases["transactions"]
 
     for {name, id} <- contract["kinds"] do
@@ -221,21 +233,6 @@ defmodule SubCore.ProtocolTest do
 
         assert {:error, :invalid_frame} = Frame.decode(wire)
       end
-    end
-  end
-
-  test "raw wire encoding matches the native protocol vectors" do
-    for {kind, request, payload, expected} <- [
-          {:credit, 7, <<2, 42::64, 65_536::32>>,
-           "02200001000000000000000700000000000000090000000001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102000000000000002a00010000"},
-          {:output, 7, <<2, 42::64, 0, 255>>,
-           "02210001000000000000000700000000000000090000000001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102000000000000002a00ff"},
-          {:ack, 7, <<2, 44::64>>,
-           "02220001000000000000000700000000000000090000000001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102000000000000002c"}
-        ] do
-      assert {:ok, wire} = Frame.encode(kind, request, 9, payload, :binary.copy(<<1>>, 48))
-      assert Base.encode16(wire, case: :lower) == expected
-      assert {:ok, %{kind: ^kind, request: ^request, payload: ^payload}} = Frame.decode(wire)
     end
   end
 end

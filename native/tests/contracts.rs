@@ -37,12 +37,18 @@ fn shared_frame_vectors() {
             "{name}"
         );
     }
-    for c in corpus["frames"].as_array().unwrap() {
-        let hex = c["hex"].as_str().unwrap();
-        let mut bytes: Vec<_> = (0..hex.len())
+    let decode = |hex: &str| {
+        (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect();
+            .collect::<Vec<_>>()
+    };
+    for (kind, value) in corpus["golden"].as_object().unwrap() {
+        let frame = Frame::decode(decode(value.as_str().unwrap()).into()).unwrap();
+        assert_eq!(frame.kind, contract["kinds"][kind]);
+    }
+    for c in corpus["frames"].as_array().unwrap() {
+        let mut bytes = decode(c["hex"].as_str().unwrap());
         bytes.resize(bytes.len() + c["zero_bytes"].as_u64().unwrap() as usize, 0);
         assert_eq!(
             Frame::decode(bytes.into()).is_ok(),
