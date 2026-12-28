@@ -33,6 +33,16 @@ on natural exit, inspect `detail.result` and `detail.input_error` on the
 `:stdin_closed` error. An uncertain write may have reached the child. Never
 replay it on the assumption that a successful exit proves delivery.
 
+Use a bare name or an absolute path with `Sub.stream!/2` and `Sub.reduce/4`.
+For `Sub.run/3` and `Sub.spawn/3`, supply the absolute path yourself. A relative
+path such as `./tool` fails validation. Use `Sub.stream/3` to read an existing
+session. Halting that reader leaves the session under its owner’s control.
+
+If cleanup returns an error with `detail.handle`, use that handle to check the
+original session. For example, after a failed forget, call `Sub.wait/1` and
+check the cleanup result before retrying `Sub.forget/1`. Starting the command
+again could repeat its effects.
+
 ## Keep the exit status and stderr
 
 ```elixir
