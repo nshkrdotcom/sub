@@ -200,43 +200,10 @@ defmodule Sub do
   """
   @spec stream(handle(), channel(), keyword()) :: Enumerable.t()
   def stream(handle, channel, opts \\ []) do
-    case Core.options(:stream, opts) do
-      {:ok, opts} ->
-        demand(
-          handle,
-          channel,
-          Keyword.get(opts, :cursor, 0),
-          Keyword.get(opts, :ack, :manual),
-          Keyword.take(opts, [:max_bytes, :timeout])
-        )
-
-      {:error, _} = error ->
-        [error]
-    end
-  end
-
-  defp demand(handle, channel, start, policy, opts) do
-    Stream.resource(
-      fn -> {:next, start, nil} end,
-      fn
-        :done ->
-          {:halt, :done}
-
-        {:next, cursor, previous} ->
-          ack_result =
-            if previous && policy == :on_next,
-              do: ack(handle, channel, previous),
-              else: :ok
-
-          result = with :ok <- ack_result, do: read(handle, channel, cursor, opts)
-
-          case result do
-            {:ok, %ReadResult{eof?: true} = r} -> {[r], :done}
-            {:ok, %ReadResult{next_cursor: next} = r} -> {[r], {:next, next, next}}
-            {:error, _} = error -> {[error], :done}
-          end
-      end,
-      fn _ -> :ok end
+    SubCore.Session.stream(
+      Core.options(:stream, opts),
+      &read(handle, channel, &1, &2),
+      &ack(handle, channel, &1)
     )
   end
 

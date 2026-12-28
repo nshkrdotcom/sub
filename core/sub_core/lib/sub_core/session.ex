@@ -3,6 +3,29 @@ defmodule SubCore.Session do
   use Boundary, top_level?: true, type: :strict, deps: [SubCore.Slots], exports: []
   alias SubCore.Slots
 
+  # Only the next demand may acknowledge a delivered cursor. A reader never
+  # owns the session, so halting needs no teardown or implicit final ACK.
+  def stream({:error, _} = error, _, _), do: [error]
+
+  def stream({:ok, opts}, read, ack) do
+    start = Keyword.get(opts, :cursor, 0)
+    auto = opts[:ack] == :on_next
+    limits = Keyword.take(opts, [:max_bytes, :timeout])
+
+    Stream.unfold({start, false}, fn
+      :done ->
+        nil
+
+      {cursor, acknowledge?} ->
+        with :ok <- if(acknowledge?, do: ack.(cursor), else: :ok),
+             {:ok, item} <- read.(cursor, limits) do
+          {item, if(item.eof?, do: :done, else: {item.next_cursor, auto})}
+        else
+          {:error, _} = error -> {error, :done}
+        end
+    end)
+  end
+
   def admit(s, {caller, _} = from, slot, op, deadline) do
     id = make_ref()
     mon = Process.monitor(caller)
