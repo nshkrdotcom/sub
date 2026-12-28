@@ -24,6 +24,10 @@ Use mutual TLS 1.3 with ALPN `sub-agent/1`. The server certificate must
 cover the stable DNS host ID. Authorize the client certificate on the host.
 Keep private keys and native IPC credentials on their respective hosts.
 
+If the execution host runs Windows, follow the
+[Windows agent networking guide](windows-networking.md) before testing
+from a second machine or a WSL guest.
+
 ## Configure the controller
 
 Include `:ssl` in the controller's `extra_applications`. In the example,
