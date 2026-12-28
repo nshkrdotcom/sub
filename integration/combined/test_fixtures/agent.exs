@@ -318,9 +318,9 @@ defmodule RemoteWitness do
       )
 
     transfer_cut(c, ns, lease_opts, marker <> ".transfer")
-    deadline_cuts(c, a, raw)
     {:error, _} = I.prepare(c, %{a | lease_ms: 4000}, raw)
     {:ok, %{"record" => nil}} = I.inspect(c, ns, sid)
+    deadline_cuts(c, a, raw)
     cut(c, a, "prepare", %{raw_start_b64: Base.encode64(raw)})
     portable = RecoveryAnchor.portable(a)
 
