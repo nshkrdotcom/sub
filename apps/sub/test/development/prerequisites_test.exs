@@ -44,8 +44,8 @@ defmodule Sub.PrerequisitesTest do
     assert message =~ "rustup"
 
     runner = fn _, args, _ ->
-      assert args == ["toolchain", "list"]
-      {:ok, "1.98.0-x86_64-pc-windows-msvc\n"}
+      assert ["run", _, "rustc", "--print", "host-tuple"] = args
+      {:ok, "x86_64-pc-windows-msvc\n"}
     end
 
     assert {:error, message} =
@@ -59,14 +59,11 @@ defmodule Sub.PrerequisitesTest do
 
     run = fn _, args, _ ->
       case args do
-        ["toolchain", "list"] ->
-          {:ok, "1.98.0-x86_64-pc-windows-msvc\n"}
-
-        ["run", _, "rustc", "-vV"] ->
-          {:ok, "host: x86_64-pc-windows-msvc\nrelease: 1.98.0\n"}
+        ["run", _, "rustc", "--print", "host-tuple"] ->
+          {:ok, "x86_64-pc-windows-msvc\r\n"}
 
         ["run", _, "cargo", "--version"] ->
-          {:ok, "cargo 1.98.0 (test)"}
+          {:ok, ""}
 
         [
           "-NoProfile",

@@ -35,21 +35,28 @@ defmodule SubCore.Artifact do
   def target do
     arch = :erlang.system_info(:system_architecture) |> List.to_string()
 
-    case {:os.type(), arch, :erlang.system_info(:wordsize)} do
-      {{:win32, _}, a, 8} ->
-        if String.contains?(a, ["x86_64", "amd64"]),
-          do: {:ok, "x86_64-pc-windows-msvc"},
-          else: unsupported()
-
-      {{:unix, :linux}, a, 8} ->
-        if String.starts_with?(a, "x86_64") and not String.contains?(a, "musl"),
-          do: {:ok, "x86_64-unknown-linux-gnu"},
-          else: unsupported()
-
-      _ ->
-        unsupported()
+    case target(:os.type(), arch, :erlang.system_info(:wordsize)) do
+      {:ok, _} = result -> result
+      {:error, _} -> unsupported()
     end
   end
+
+  def target({:win32, _}, arch, 8),
+    do:
+      if(String.contains?(arch, ["x86_64", "amd64"]),
+        do: {:ok, "x86_64-pc-windows-msvc"},
+        else: {:error, "unsupported Windows architecture"}
+      )
+
+  def target({:unix, :linux}, arch, 8),
+    do:
+      if(String.starts_with?(arch, "x86_64") and not String.contains?(arch, "musl"),
+        do: {:ok, "x86_64-unknown-linux-gnu"},
+        else: {:error, "unsupported Linux architecture or ABI"}
+      )
+
+  def target(_, _, _),
+    do: {:error, "native source build supports x86-64 Linux GNU and Windows MSVC"}
 
   defp unsupported, do: {:error, Error.new(:unsupported_platform, :artifact)}
 

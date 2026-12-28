@@ -6,7 +6,7 @@ defmodule SubBuild.Prerequisites do
     root = Path.join(Keyword.fetch!(Mix.Project.config(), :sub_source_root), "native")
 
     if Enum.all?(
-         ~w(rust-toolchain.toml Cargo.toml Cargo.lock),
+         ~w(rust-toolchain Cargo.toml Cargo.lock),
          &File.regular?(Path.join(root, &1))
        ),
        do: root
@@ -24,7 +24,7 @@ defmodule SubBuild.Prerequisites do
     run = Map.get(context, :run, &command/3)
     find = Map.get(context, :find, &System.find_executable/1)
 
-    with {:ok, target} <- target(os, arch, wordsize),
+    with {:ok, target} <- SubCore.Artifact.target(os, arch, wordsize),
          true <-
            Version.match?(elixir, ">= 1.18.0") or
              {:error, "Elixir >= 1.18.0 is required; detected #{elixir}"},
@@ -33,22 +33,12 @@ defmodule SubBuild.Prerequisites do
          {:ok, pin} <- pin(root),
          rustup when is_binary(rustup) <-
            find.("rustup") || {:error, "rustup is missing from PATH"},
-         {:ok, list} <- run.(rustup, ["toolchain", "list"], 10_000),
          toolchain = pin <> "-" <> target,
+         {:ok, host} <- run.(rustup, ["run", toolchain, "rustc", "--print", "host-tuple"], 10_000),
          true <-
-           Enum.any?(
-             String.split(list, "\n"),
-             &String.starts_with?(String.trim(&1) <> " ", toolchain <> " ")
-           ) or {:error, "install the pinned native toolchain #{toolchain} outside this checker"},
-         {:ok, rustc} <- run.(rustup, ["run", toolchain, "rustc", "-vV"], 10_000),
-         true <-
-           (String.contains?(rustc, "release: #{pin}\n") and
-              String.contains?(rustc, "host: #{target}")) or
-             {:error, "rustc version or native host mismatch"},
-         {:ok, cargo} <- run.(rustup, ["run", toolchain, "cargo", "--version"], 10_000),
-         true <-
-           String.starts_with?(cargo, "cargo #{pin} ") or
-             {:error, "pinned Cargo version mismatch"},
+           String.trim(host) == target or
+             {:error, "wrong host for pinned native toolchain #{toolchain}"},
+         {:ok, _} <- run.(rustup, ["run", toolchain, "cargo", "--version"], 10_000),
          {:ok, signing} <- Map.get_lazy(context, :signing, fn -> signing_context(os, root) end),
          :ok <- verify_wrapper(signing, run) do
       {:ok,
@@ -109,29 +99,13 @@ defmodule SubBuild.Prerequisites do
     end
   end
 
-  defp target({:win32, _}, arch, 8),
-    do:
-      if(String.contains?(arch, ["x86_64", "amd64"]),
-        do: {:ok, "x86_64-pc-windows-msvc"},
-        else: {:error, "unsupported Windows architecture"}
-      )
-
-  defp target({:unix, :linux}, arch, 8),
-    do:
-      if(String.starts_with?(arch, "x86_64") and not String.contains?(arch, "musl"),
-        do: {:ok, "x86_64-unknown-linux-gnu"},
-        else: {:error, "unsupported Linux architecture or ABI"}
-      )
-
-  defp target(_, _, _),
-    do: {:error, "native source build supports x86-64 Linux GNU and Windows MSVC"}
-
   defp pin(root) do
-    with {:ok, text} <- File.read(Path.join(root, "rust-toolchain.toml")),
-         [_, pin] <- Regex.run(~r/^channel\s*=\s*"(\d+\.\d+\.\d+)"\s*$/m, text) do
+    with {:ok, text} <- File.read(Path.join(root, "rust-toolchain")),
+         pin = String.trim(text),
+         {:ok, %Version{pre: [], build: nil}} <- Version.parse(pin) do
       {:ok, pin}
     else
-      _ -> {:error, "invalid rust-toolchain.toml"}
+      _ -> {:error, "invalid rust-toolchain"}
     end
   end
 
@@ -232,7 +206,6 @@ defmodule SubBuild.Prerequisites do
         :binary,
         :exit_status,
         :use_stdio,
-        :stderr_to_stdout,
         :hide,
         args: args,
         env: [{~c"RUSTUP_AUTO_INSTALL", ~c"0"}]

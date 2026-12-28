@@ -8,8 +8,8 @@ $subDevSign = Join-Path $PSScriptRoot 'sign.ps1'
 $subDevSource = Join-Path $PSScriptRoot 'rustc-sign-wrapper.rs'
 $subDevPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $subDevRustup = (Get-Command rustup.exe -CommandType Application -ErrorAction Stop).Source
-$subDevChannel = [regex]::Match((Get-Content -LiteralPath (Join-Path $subDevNative 'rust-toolchain.toml') -Raw), '(?m)^channel\s*=\s*"(\d+\.\d+\.\d+)"\s*$').Groups[1].Value
-if (-not $subDevChannel) { throw 'Invalid native Rust pin.' }
+$subDevChannel = (Get-Content -LiteralPath (Join-Path $subDevNative 'rust-toolchain') -Raw).Trim()
+if ($subDevChannel -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid native Rust pin.' }
 $subDevToolchain = "$subDevChannel-x86_64-pc-windows-msvc"
 $subDevNames = @('SUB_DEV_SIGNING','SUB_DEV_SIGN_THUMBPRINT','SUB_DEV_SIGN_SCRIPT','RUSTC_WRAPPER',
     'CARGO_TARGET_DIR','CARGO_BUILD_TARGET_DIR','CARGO_BUILD_BUILD_DIR','RUSTUP_AUTO_INSTALL')
@@ -25,15 +25,12 @@ try {
     $env:RUSTUP_AUTO_INSTALL = '0'
     $subDevThumb = & $subDevSign -CheckCertificate -Thumbprint $Thumbprint
     if ($subDevThumb -isnot [string] -or $subDevThumb -cnotmatch '^[0-9A-F]{40}$') { throw 'Invalid certificate check response.' }
-    $subDevList = @(& $subDevRustup toolchain list)
-    if ($LASTEXITCODE -ne 0 -or -not @($subDevList | Where-Object { $_ -match ('^' + [regex]::Escape($subDevToolchain) + '(\s|$)') }).Count) {
-        throw "Pinned toolchain $subDevToolchain is not installed."
-    }
-    $subDevCompiler = @(& $subDevRustup run $subDevToolchain rustc -vV)
-    if ($LASTEXITCODE -ne 0 -or $subDevCompiler -notcontains "release: $subDevChannel" -or
-        $subDevCompiler -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Unexpected Rust compiler identity.' }
-    $subDevHashes = @($subDevThumb, ($subDevCompiler -join "`n"))
-    foreach ($subDevFile in @($subDevSource, $subDevSign, $PSCommandPath)) { $subDevHashes += (Get-FileHash -LiteralPath $subDevFile -Algorithm SHA256).Hash }
+    $subDevHost = & $subDevRustup run $subDevToolchain rustc --print host-tuple
+    if ($LASTEXITCODE -ne 0 -or $subDevHost -cne 'x86_64-pc-windows-msvc') { throw 'Unexpected Rust compiler host.' }
+    $subDevCompiler = & $subDevRustup which --toolchain $subDevToolchain rustc
+    if ($LASTEXITCODE -ne 0) { throw 'Missing pinned Rust compiler.' }
+    $subDevHashes = @($subDevThumb, $subDevToolchain)
+    foreach ($subDevFile in @($subDevCompiler, $subDevSource, $subDevSign, $PSCommandPath)) { $subDevHashes += (Get-FileHash -LiteralPath $subDevFile -Algorithm SHA256).Hash }
     $subDevSha = [Security.Cryptography.SHA256]::Create()
     try { $subDevKey = [BitConverter]::ToString($subDevSha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($subDevHashes -join "`n")))).Replace('-','').ToLowerInvariant() }
     finally { $subDevSha.Dispose() }

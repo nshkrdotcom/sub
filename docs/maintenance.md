@@ -29,14 +29,15 @@ separately from those partial results.
 
 This workspace supports source builds on x86-64 Linux GNU and Windows MSVC.
 Keep the relative paths of core/sub_core, scripts, native/core, native/platform,
-native/{Cargo.toml,Cargo.lock,rust-toolchain.toml} and your chosen app and native crate.
+native/{Cargo.toml,Cargo.lock,rust-toolchain} and your chosen app and native crate.
 Run `elixir scripts/qualify.exs sources` from the current working tree after
 preparing the products' locked dependencies. Each source projection compiles
 without the other product's source tree.
 The projection copies modified tracked files and nonignored new source files,
 omits deleted files and ignored artifacts, and leaves Git's index untouched.
 No commit or staging step is required to qualify a correction.
-The projection prunes unused Cargo pins, reuses the downloaded dependencies and
+Keep every workspace member’s Cargo.toml so Cargo can load the original workspace.
+The projection keeps Cargo.toml and Cargo.lock byte for byte, reuses the downloaded dependencies and
 native target cache, and compiles into an isolated BEAM build directory even in
 offline mode. Run normal tests once in each checkout project; the isolated
 compile is a separate source-closure check. Tests use the repository fixtures
@@ -292,7 +293,7 @@ freshness becomes stale.
 
 ## Native agent
 
-From native/ build the needed artifacts with the pinned Rust 1.98.0 toolchain.
+From native/ build the needed artifacts with the toolchain pinned in rust-toolchain.
 
 ```text
 cargo build --locked --release -p sub-native --bin subd

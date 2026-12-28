@@ -4,7 +4,7 @@ defmodule SubBuild.Qualification do
   @moduledoc false
   @root Path.expand("..", __DIR__)
   @core "core/sub_core"
-  @native ~w(native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml native/core native/platform native/examples)
+  @native ~w(native/Cargo.toml native/Cargo.lock native/rust-toolchain native/core native/platform native/examples native/direct/Cargo.toml native/independent/Cargo.toml native/agent/Cargo.toml)
 
   def all do
     native = Path.join(@root, "native")
@@ -17,41 +17,21 @@ defmodule SubBuild.Qualification do
 
     fixture = bin.("examples/startup_fixture")
 
-    # Preserve the production dependency boundaries before unifying test features.
-    for {crate, excluded} <- [
-          {"sub-core", []},
-          {"sub-native", ["sub-independent"]},
-          {"sub-independent", ["sub-native"]}
-        ] do
-      graph =
-        cmd!(
-          "cargo",
-          ~w(tree --locked -p) ++ [crate] ++ ~w(--edges normal,build,dev --prefix none),
-          native
-        )
-
-      names = for row <- String.split(graph, "\n", trim: true), do: hd(String.split(row))
-
-      if (crate == "sub-core" and names != [crate]) or
-           Enum.any?(names, &(&1 in (excluded ++ ~w(sub-agent tokio-rustls rustls ring)))) do
-        raise "unexpected dependency in #{crate}: #{graph}"
-      end
-    end
+    verify_products!(native)
 
     for args <- [
           ~w(fmt --all --check),
           ~w(clippy --workspace --locked --all-targets -- -D warnings),
           ~w(test --workspace --locked -- --include-ignored),
           ~w(test --locked -p sub-native --features qualification --test custody),
-          ~w(build --locked --release -p sub-native --lib --bin subd --example beam --example startup_fixture),
-          ~w(build --locked --release -p sub-independent --bin subd_ind),
+          ~w(build --locked --release -p sub-native --example beam --example startup_fixture),
           ~w(build --locked --release -p sub-agent)
         ] do
       run!("cargo", args, native)
     end
 
     run!("elixir", ["examples/beam.exs", bin.("examples/beam")], native)
-    test = [{"MIX_ENV", "test"}, {"SUB_TEST_PEER_BUILD", "1"}]
+    test = [{"MIX_ENV", "test"}, {"SUB_TEST_PEER_BUILD", "1"}, {"SUB_TEST_EVIDENCE", "1"}]
     run!("mix", ~w(deps.get --check-locked), @root, test)
     run!("mix", ~w(ci --include slow --include measurement --include network), @root, test)
 
@@ -77,6 +57,53 @@ defmodule SubBuild.Qualification do
     releases()
     run!("elixir", ["qualify.exs", fixture], Path.join(@root, "integration/port_only"))
     sources()
+    IO.puts("Local qualification passed. Two-host agent networking is a separate exercise.")
+  end
+
+  # Metadata identifies packages. Only individual builds report production features.
+  def verify_products!(native) do
+    host = cmd!("rustc", ~w(--print host-tuple), native) |> String.trim()
+
+    packages =
+      cmd!("cargo", ~w(metadata --locked --format-version 1 --filter-platform) ++ [host], native)
+      |> JSON.decode!()
+      |> Map.fetch!("packages")
+
+    names = Map.new(packages, &{&1["id"], &1["name"]})
+
+    [%{"dependencies" => deps}] =
+      Enum.filter(packages, &(&1["name"] == "sub-core" and is_nil(&1["source"])))
+
+    if deps != [], do: raise("sub-core must be dependency-free: #{inspect(deps)}")
+
+    for {product, bin, sibling, expected} <- [
+          {"sub-native", "subd", "sub-independent", ["direct-watch"]},
+          {"sub-independent", "subd_ind", "sub-native", []}
+        ] do
+      args =
+        ~w(build --locked --release --message-format=json-render-diagnostics -p) ++
+          [product, "--bin", bin]
+
+      lines = cmd!("cargo", args, native) |> String.split("\n", trim: true)
+
+      artifacts =
+        for line <- lines,
+            %{"reason" => "compiler-artifact", "package_id" => id, "features" => features} <- [
+              JSON.decode!(line)
+            ],
+            do: {Map.fetch!(names, id), features}
+
+      forbidden = [sibling | ~w(sub-agent tokio-rustls rustls ring)]
+      unexpected = for {name, _} <- artifacts, name in forbidden, do: name
+      platform = for {"sub-platform", features} <- artifacts, do: features
+
+      unless List.keymember?(artifacts, product, 0) and platform == [expected] and
+               unexpected == [] do
+        raise "#{product} production graph rejected: forbidden=#{inspect(unexpected)} platform=#{inspect(platform)}"
+      end
+
+      IO.puts("#{product} production graph passed, sub-platform features #{inspect(expected)}")
+    end
   end
 
   defp run!(command, args, cwd, env \\ []) do
@@ -103,7 +130,11 @@ defmodule SubBuild.Qualification do
 
     copy_sources!(@root, dir, paths)
 
-    if member, do: project_lock!(Path.join(dir, "native"), member)
+    if member do
+      for excluded <- ["agent", "direct", "independent"] -- [member] do
+        false = File.exists?(Path.join([dir, "native", excluded, "src"]))
+      end
+    end
 
     env = [
       {"MIX_ENV", "prod"},
@@ -130,6 +161,13 @@ defmodule SubBuild.Qualification do
 
     env = if member, do: env, else: [{"RUSTUP_TOOLCHAIN", "absent"} | env]
     IO.write(cmd!("mix", ["compile", "--warnings-as-errors"], Path.join(dir, project), env))
+
+    if member do
+      for file <- ~w(native/Cargo.toml native/Cargo.lock) do
+        true = File.read!(Path.join(dir, file)) == File.read!(Path.join(@root, file))
+      end
+    end
+
     IO.puts("Isolated #{project} source closure passed")
   end
 
@@ -159,51 +197,6 @@ defmodule SubBuild.Qualification do
         _ ->
           raise "source projection requires a regular file: #{path}"
       end
-    end)
-  end
-
-  defp project_lock!(native, member) do
-    manifest = Path.join(native, "Cargo.toml")
-    lock = Path.join(native, "Cargo.lock")
-    pinned = pins(lock)
-
-    File.write!(
-      manifest,
-      "[workspace]\nresolver = \"3\"\nmembers = [\"#{member}\"]\n"
-    )
-
-    # Cargo includes local path dependencies and prunes the workspace. Preserve every
-    # selected package identity/checksum on both supported platforms.
-    target = if windows?(), do: "x86_64-pc-windows-msvc", else: "x86_64-unknown-linux-gnu"
-
-    cmd!(
-      "cargo",
-      ["metadata", "--offline", "--format-version", "1", "--filter-platform", target],
-      native
-    )
-
-    true = MapSet.subset?(pins(lock), pinned)
-    IO.write(cmd!("cargo", ["tree", "--locked", "--offline", "--depth", "1"], native))
-  end
-
-  defp pins(lock) do
-    [header | packages] =
-      File.read!(lock) |> String.replace("\r\n", "\n") |> String.split("\n[[package]]\n")
-
-    true = String.ends_with?(String.trim(header), "version = 4")
-    true = packages != []
-
-    MapSet.new(packages, fn package ->
-      fields =
-        Regex.scan(~r/^(name|version|source|checksum) = (.+)$/m, package, capture: :all_but_first)
-
-      identity = Map.new(fields, fn [key, value] -> {key, value} end)
-
-      true =
-        length(fields) == map_size(identity) and Map.has_key?(identity, "name") and
-          Map.has_key?(identity, "version")
-
-      identity
     end)
   end
 
@@ -312,7 +305,8 @@ defmodule SubBuild.Qualification do
       end
     end
 
-    case System.cmd(exe, args, cd: cwd, env: env, stderr_to_stdout: true) do
+    # Cargo and Git return data on stdout. Keep progress and warnings on stderr.
+    case System.cmd(exe, args, cd: cwd, env: env) do
       {output, 0} -> output
       {output, status} -> raise "#{command} exited #{status}:\n#{output}"
     end

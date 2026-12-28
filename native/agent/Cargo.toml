@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.98"
 publish = false
 
+[[bin]]
+name = "sub-agent"
+path = "src/main.rs"
+
 [dependencies]
 sub-independent = { path = "../independent" }
 sub-platform = { path = "../platform" }

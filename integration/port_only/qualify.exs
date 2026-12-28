@@ -286,7 +286,6 @@ defmodule SubPortConsumer.Qualification do
       :binary,
       :hide,
       :use_stdio,
-      :stderr_to_stdout,
       :exit_status,
       {:line, 8192},
       {:args, args},

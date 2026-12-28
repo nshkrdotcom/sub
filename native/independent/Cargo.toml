@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.98"
 publish = false
 
+[lib]
+path = "src/lib.rs"
+
 [dependencies]
 hmac = "=0.12.1"
 hex = "=0.4.3"

@@ -154,7 +154,7 @@ reconciliation after a lost reply.
 Source builds support x86-64 Linux (GNU) and Windows (MSVC). Use Elixir 1.18
 or later, compiled for OTP 28 or later. The running OTP version must be at
 least as new as the one used to build Elixir. The repository pins the Elixir,
-OTP and Rust toolchains in `.tool-versions` and `native/rust-toolchain.toml`.
+OTP and Rust toolchains in `.tool-versions` and `native/rust-toolchain`.
 On Windows, use the signed development session in `scripts/dev.ps1` with
 your approved signing certificate.
 

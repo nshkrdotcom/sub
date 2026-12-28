@@ -3,8 +3,6 @@ Code.require_file("prerequisites.exs", __DIR__)
 defmodule SubBuild.Native do
   @moduledoc false
   @max_bytes 64 * 1024 * 1024
-  @targets ~w(x86_64-unknown-linux-gnu x86_64-pc-windows-msvc)
-  def targets, do: @targets
   def root, do: Mix.Project.project_file() |> Path.expand() |> Path.dirname()
   def priv, do: Path.join(Mix.Project.app_path(), "priv") |> Path.expand()
   def version, do: Mix.Project.config()[:version]
@@ -25,25 +23,6 @@ defmodule SubBuild.Native do
        do: Mix.raise("this foundation is source-build only")
 
     "source"
-  end
-
-  def target! do
-    arch = List.to_string(:erlang.system_info(:system_architecture))
-
-    target =
-      case {:os.type(), :erlang.system_info(:wordsize)} do
-        {{:win32, _}, 8} ->
-          if String.contains?(arch, ["x86_64", "amd64"]), do: "x86_64-pc-windows-msvc"
-
-        {{:unix, :linux}, 8} ->
-          if String.starts_with?(arch, "x86_64") and not String.contains?(arch, "musl"),
-            do: "x86_64-unknown-linux-gnu"
-
-        _ ->
-          nil
-      end
-
-    target || Mix.raise("unsupported native target: #{arch}")
   end
 
   defp product, do: Mix.Project.config()[:app]
@@ -176,13 +155,12 @@ defmodule SubBuild.Native do
   end
 
   defp source_target!(report) do
-    target = target!()
+    target = report.target
 
-    if report.target != target or
-         System.get_env(
-           if(product() == :sub, do: "SUB_TARGET", else: "SUB_IND_TARGET"),
-           target
-         ) != target,
+    if System.get_env(
+         if(product() == :sub, do: "SUB_TARGET", else: "SUB_IND_TARGET"),
+         target
+       ) != target,
        do: Mix.raise("source target does not match running BEAM")
 
     target

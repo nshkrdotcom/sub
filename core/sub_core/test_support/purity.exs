@@ -61,33 +61,30 @@ defmodule SubTest.Purity do
                    :halt
                  ]
 
-  def policy_files(root) do
-    Path.wildcard(Path.join(root, "{core,contract}.ex")) ++
-      Path.wildcard(Path.join(root, "{core,contract}/**/*.ex"))
+  def policy(app) do
+    view = Boundary.Mix.View.build()
+    modules = Application.spec(app, :modules) ++ Application.spec(:sub_core, :modules)
+
+    pure =
+      for mod <- modules,
+          %{name: name} <- [Boundary.for_module(view, mod)],
+          name in [Sub.Core, Sub.Contract, SubInd.Core, SubInd.Contract, SubCore],
+          do: mod
+
+    {pure, modules -- pure}
   end
 
-  def pure_module?(mod) do
-    name = Atom.to_string(mod)
+  def check_sources!(modules) do
+    files = modules |> Enum.map(&to_string(&1.module_info(:compile)[:source])) |> Enum.uniq()
 
-    Enum.any?(
-      [
-        Sub.Core,
-        SubInd.Core,
-        SubInd.Contract,
-        SubCore.Wire,
-        Sub.Contract,
-        SubCore.Contract,
-        SubCore.Exchange,
-        SubCore.Observation,
-        SubCore.Monitors,
-        SubCore.Delivery,
-        SubCore.Parameters,
-        SubCore.Calls
-      ],
-      fn root ->
-        root == mod or String.starts_with?(name, Atom.to_string(root) <> ".")
+    for path <- files do
+      ast = path |> File.read!() |> Code.string_to_quoted!()
+
+      case violations(ast) do
+        [] -> :ok
+        bad -> raise "effects in #{path}: #{inspect(bad)}"
       end
-    )
+    end
   end
 
   defp effect_call?(:erlang, fun), do: fun in @effect_bifs
@@ -99,13 +96,13 @@ defmodule SubTest.Purity do
   defp effect_call?(Path, fun), do: fun in [:expand, :absname]
   defp effect_call?(_, _), do: false
 
-  def forbidden_imports(mod, modules) do
+  def forbidden_imports(mod, shell) do
     {:ok, {^mod, [imports: imports]}} = :beam_lib.chunks(:code.which(mod), [:imports])
 
     Enum.filter(imports, fn {target, fun, _arity} ->
       name = target |> Atom.to_string() |> String.replace_prefix("Elixir.", "")
 
-      (target in modules and not pure_module?(target)) or
+      target in shell or
         target in @effect_erlang or effect_module?(name) or
         effect_call?(target, fun)
     end)

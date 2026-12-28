@@ -8,7 +8,7 @@ defmodule Sub.NativeInstallTest do
     dir = Sub.TestFixture.private_dir!(:installation)
     assert {:ok, %{path: source}} = Artifacts.verified()
     bytes = File.read!(source)
-    target = SubBuild.Native.target!()
+    {:ok, target} = SubCore.Artifact.target()
     args = [bytes, target, "source", nil, dir, Mix.Project.config()[:version]]
     assert :ok = apply(SubBuild.Native, :install!, args)
     manifest = Path.join(dir, "installed-native.json")
