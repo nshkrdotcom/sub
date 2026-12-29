@@ -16,6 +16,18 @@ both, acknowledge processed data and close stdin when the worker expects
 EOF. A repeated ACK at the current cursor succeeds without another event.
 An invalid ACK leaves the cursor and event sequence unchanged.
 
+## Sending an interrupt
+
+On Linux, `Sub.interrupt/2` sends SIGINT to the root process or to the
+original process group if you requested `:group`. A shell can move a job
+into a different group. Check the session’s scope before using interrupt
+to stop a job. Success confirms signal submission only. Windows pipe
+sessions return `:unsupported_capability`.
+
+Writing `<<3>>` or `<<4>>` to a pipe sends data. Use `Sub.close_stdin/2`
+when a pipe reader needs EOF. Use cancellation to start the configured
+shutdown sequence and inspect the result for cleanup evidence.
+
 ## Terminal requests
 
 Check `Sub.capabilities/0` before choosing an interactive program. Current
