@@ -89,6 +89,10 @@ defmodule RemoteConsumer do
     ]
 
     {:ok, anchor, raw} = SubInd.plan(client, namespace, {:profile, profile}, args, opts)
+    launch!(client, anchor, raw, stdin)
+  end
+
+  defp launch!(client, anchor, raw, stdin) do
     path = System.fetch_env!("SUB_AGENT_ANCHOR_FILE")
     false = File.exists?(path)
     attach_id = :crypto.strong_rand_bytes(16)
