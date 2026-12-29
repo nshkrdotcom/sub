@@ -99,8 +99,9 @@ fn main() -> io::Result<()> {
             drop(out);
             return witness_receipt(Duration::from_secs(5));
         }
+        [mode] if mode == "independent-placement" => return placement::probe(false),
         [mode, flag] if mode == "independent-placement" && flag == "--await-receipt" => {
-            return placement::probe();
+            return placement::probe(true);
         }
         [mode, helper, ns_path, ns, flag]
             if mode == "placement-admission" && flag == "--await-receipt" =>

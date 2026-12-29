@@ -138,9 +138,13 @@ fn classify() -> io::Result<Observation> {
     }
 }
 
-pub(super) fn probe() -> io::Result<()> {
+pub(super) fn probe(await_receipt: bool) -> io::Result<()> {
     let obs = classify()?;
-    receipt_line(&obs.json())
+    if await_receipt {
+        receipt_line(&obs.json())
+    } else {
+        writeln!(io::stdout().lock(), "{}", obs.json())
+    }
 }
 
 // The BEAM caller allows 20 seconds: 5 for the child and its pipes, 5
