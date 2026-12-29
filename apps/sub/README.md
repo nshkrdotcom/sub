@@ -117,11 +117,13 @@ same VM.
 
 1. Call `Sub.spawn/3` with an absolute executable path and a list of binary
    arguments. Sub passes the arguments directly to the executable without a shell.
-2. Send input with `Sub.write/3`. Use the operation ID with `Sub.await_write/3`
-   to check pipe delivery. Close stdin with `Sub.close_stdin/2` when finished.
-3. Drain captured channels with `Sub.read/4`, concurrently when both can fill.
-   After processing consecutive bytes, acknowledge the cursor for that channel
-   with `Sub.ack/3`. Both channels share the retained output budget.
+2. Start readers for captured channels before sending large inputs. Drain
+   stdout and stderr concurrently when both can fill. With `Sub.read/4`,
+   acknowledge consecutive bytes with `Sub.ack/3` on each channel. Both
+   channels share the output budget.
+3. For piped input, send bytes with `Sub.write/3`. Use the operation ID with
+   `Sub.await_write/3` to check pipe delivery. Call `Sub.close_stdin/2` when
+   the worker should receive EOF.
 4. Use `Sub.status/1` for a snapshot or `Sub.monitor/1` for notifications.
    Call `Sub.wait/2` for the final result. Check cleanup and stream outcomes
    alongside the exit code. Call `Sub.forget/1` only after confirmed cleanup.
@@ -170,7 +172,7 @@ the repository root, use the following commands.
 
 ```sh
 cd apps/sub
-mix deps.get --only test
+mix deps.get --only test --check-locked
 mix test --warnings-as-errors
 ```
 

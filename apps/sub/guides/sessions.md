@@ -41,6 +41,13 @@ both, acknowledge processed data and close stdin when the worker expects
 EOF. A repeated ACK at the current cursor succeeds without another event.
 An invalid ACK leaves the cursor and event sequence unchanged.
 
+For an owned session, request the configured shutdown sequence with
+`Sub.cancel/1`. Repeating it preserves the original grace period. Use
+`Sub.kill/1` if you need to force a stop. Keep draining captured output,
+then call `Sub.wait/2` and check `cleanup` against the scope you requested.
+A wait timeout only ends the wait. Keep the handle until you can confirm
+cleanup and finish reading the output you need, then call `Sub.forget/1`.
+
 ## Sending an interrupt
 
 On Linux, `Sub.interrupt/2` sends SIGINT to the root process or to the
@@ -104,7 +111,8 @@ after
 end
 ```
 
-Bind once in the long-lived endpoint. Pair it with `Sub.unbind/1` in the same process when done. Track its monitor and outstanding tickets
+Bind once in the long-lived endpoint. Pair it with `Sub.unbind/1` in the
+same process when done. Track its monitor and outstanding tickets
 until reply or binding loss. Immediate refusal produces no message. Keep a
 write's original 16-byte ID and offset when submitting
 `{:write, bytes, [op_id: id, expected_offset: offset]}`. A timeout can follow
@@ -174,7 +182,7 @@ Namespace custody/output quotas remain separate from these transient slots.
 Per session, request admission has 60 ordinary slots, three progress slots and
 one stop-only slot. Progress and stop requests may also use ordinary capacity.
 A request rejected with `:busy` has not been submitted. A bounded request is
-stored in the session's ETS table before a small notification is sent. dead
+stored in the session's ETS table before a small notification is sent. Dead
 unclaimed submissions are reclaimed on demand. If the caller remains alive,
 an expired unclaimed request can occupy its slot until the session consumes
 and rejects it. Once claimed, only the session releases the slot, including

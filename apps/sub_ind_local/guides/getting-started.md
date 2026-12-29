@@ -18,9 +18,12 @@ requires private ACLs on a local fixed drive. Use paths from trusted
 deployment configuration.
 
 For a local installation, configure the binding before the app starts.
-Here `application_priv` is the absolute path to the installed app's priv
-directory returned by `:code.priv_dir(:sub_ind_local)`. Pin the installed
-helper's verified digest and the provider package version.
+Use absolute, normalized binary paths. For a current binding,
+`application_priv` must match the installed provider’s directory. In a
+running release you can check it with
+`Path.expand(to_string(:code.priv_dir(:sub_ind_local)))`. Pin the verified
+helper’s SHA-256 as 64 lowercase hexadecimal characters and set
+`package_version` to the installed provider version.
 
 ```elixir
 config :sub_ind_local, :independent_namespaces, [
@@ -98,10 +101,11 @@ op = :crypto.strong_rand_bytes(16)
 The next offset is six. A successful write only confirms delivery to the
 pipe. If a reply is lost, reconcile the original ID with `SubInd.write_status/2`
 before deciding what to do. An absent receipt cannot establish whether the
-worker consumed the input. Close stdin when the program expects EOF.
+worker consumed the input. Call `SubInd.close_stdin(handle)` when the
+program expects EOF.
 
-Drain both captured channels
-concurrently if either can fill. Use `SubInd.stream/3` with `ack: :on_next`
+Drain both captured channels concurrently if either can fill.
+Use `SubInd.stream/3` with `ack: :on_next`
 to return credit as you consume, or use `SubInd.read/4` and `SubInd.ack/3`
 to acknowledge contiguous bytes yourself. Save the cursor for each channel
 and handle gaps explicitly.
@@ -112,6 +116,7 @@ with a bounded drop-oldest stderr tail, or full discard with blocking overflow.
 Full discard reserves zero output bytes. Each session still occupies a slot.
 Final retention ranges from 1 to 60,000 ms.
 
+To stop a running worker, follow the [shutdown sequence](https://github.com/nshkrdotcom/sub/blob/main/apps/sub_ind/guides/recovery.md#stop-a-running-worker).
 When the workload finishes, use `SubInd.wait/2` and verify the exit, output
 completeness and cleanup scope. A wait timeout leaves the workload running.
 After confirmed cleanup, `SubInd.forget/1` waits for the native settlement

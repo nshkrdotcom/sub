@@ -53,9 +53,31 @@ attachment cannot tell you whether the application processed a written byte.
 The default retain policy requires no renewal. To stop a workload after a
 controller outage, plan it with `detach_policy: :terminate_on_lease_expiry`
 and, for example, `lease_ms: 15_000`. Call `SubInd.renew(handle, sequence)`
-before expiry. Start at 1 for each epoch. Repeating the last sequence returns
+before expiry. The allowed lease range is 300–300,000 milliseconds.
+Start at 1 for each epoch. Repeating the last sequence returns
 the same receipt without extending the lease. Expiry closes input and starts
 termination. Verify cleanup separately.
+
+## Stop a running worker
+
+Disconnecting leaves the worker subject to its retain or lease policy.
+To request shutdown, use the current attachment. Keep draining any captured
+channels while the worker exits. This example assumes the readers run
+separately or the plan discards both outputs.
+
+```elixir
+{:ok, _} = SubInd.cancel(handle)
+{:ok, %{cleanup: {:confirmed, scope}} = result} = SubInd.wait(handle, timeout: 10_000)
+IO.inspect({scope, result.root_exit, result.output_complete?})
+```
+
+Check that the confirmed scope covers the workload you launched. Finish
+consuming any retained output you need before calling `SubInd.forget/1`.
+If the wait times out, keep the handle and check `SubInd.status/1`.
+Repeating cancellation preserves the original grace period. Use
+`SubInd.kill/1` to force termination when your policy requires it, then
+wait for cleanup evidence. If the connection fails, recover the original
+session before deciding whether further action is needed.
 
 ## Interpret final records and capacity
 

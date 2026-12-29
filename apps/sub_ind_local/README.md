@@ -16,11 +16,14 @@ uses their one controller runtime and canonical public contracts.
 
 ```elixir
 {:ok, client} = SubIndLocal.client()
-{:ok, capabilities} = SubInd.capabilities(client, namespace_id)
 ```
 
-Constructors perform no installation, discovery or native invocation. The
-only optional argument is `host_id: host`; its default remains
+Creating the client performs no installation, discovery or native invocation.
+Use `SubInd.plan/5` for the first launch in a provisioned namespace. Once its
+generation exists, `SubInd.capabilities(client, namespace_id)` reports the
+installation and limits.
+
+The only option is `host_id: host`. It defaults to
 `Application.get_env(:sub_ind, :host_id, "local")`. The client keeps
 `route: :local` and binds the trusted provider. All execution and recovery
 operations continue to use `SubInd`.
@@ -36,8 +39,8 @@ approved signing session from `scripts/dev.ps1`.
 
 The product-specific `:sub_ind_local_native` compiler installs `subd_ind` in
 this app's `priv` using `installed-native.json` and an immutable content-named
-file. It never uses `:sub_ind` priv as a fallback. See the workspace source
-assembly and release commands for detached packages; no Hex availability is
+file. It never uses `:sub_ind` priv as a fallback. See the [workspace source
+assembly and release commands](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md#supported-deployment) for detached packages; no Hex availability is
 implied by checkout examples.
 
 Follow [Getting started](guides/getting-started.md) to provision private

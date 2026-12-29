@@ -21,3 +21,7 @@ their detached versioned dependencies. To check the shared contracts here,
 run `mix deps.get --check-locked` and `mix test --warnings-as-errors`.
 See [protocol and evidence](https://github.com/nshkrdotcom/sub/blob/main/docs/foundation.md#protocol-and-evidence)
 for the native boundary.
+
+## License
+
+Copyright © 2026 nshkrdotcom. Released under the [MIT License](LICENSE).

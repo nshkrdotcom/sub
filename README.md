@@ -81,15 +81,15 @@ controller runtime. The two execution APIs remain `Sub` and `SubInd`.
 
 | Package | Install for | Runtime dependencies and helper |
 | --- | --- | --- |
-| `sub_core` | Shared contracts, wire and session algorithms | BEAM code only; no native compiler |
-| `sub` | Direct local custody | `sub_core`, verified `subd` |
-| `sub_ind` | Independent remote controller | `sub_core`, OTP TLS; no native installation |
-| `sub_ind_local` | Local Independent custody | `sub_ind`, `sub_core`, verified `subd_ind` |
+| [`sub_core`](core/sub_core/README.md) | Shared contracts, wire and session algorithms | BEAM code only; no native compiler |
+| [`sub`](apps/sub/README.md) | Direct local custody | `sub_core`, verified `subd` |
+| [`sub_ind`](apps/sub_ind/README.md) | Independent controller for remote and local workers | `sub_core`, OTP TLS; no native installation |
+| [`sub_ind_local`](apps/sub_ind_local/README.md) | Local Independent custody | `sub_ind`, `sub_core`, verified `subd_ind` |
 
 The remote execution host separately deploys `sub-agent` and `subd_ind`.
 Direct remains local. All products can be installed together without a
-duplicate controller or shared-module copy. Each handle retains its original
-host, namespace, incarnation and authority.
+duplicate controller or shared-module copy. Direct handles belong to the original VM. For
+Independent recovery, save the launch record before you start the worker.
 
 On Linux the default scope is the root process. An explicit process group
 also covers descendants that stay in that group. On Windows a private Job
@@ -125,12 +125,20 @@ For a remote-only controller, declare `sub_ind` and omit `sub` and
 local executable. Native source builds use only the corresponding product's
 compiler and install into that application's `priv` directory.
 
-To assemble detached source packages with portable version requirements,
-run `elixir scripts/qualify.exs assemble OUT` after provisioning the pinned
-offline dependencies. See [assembly and deployment](docs/maintenance.md#supported-deployment).
-The command produces ordinary Mix source packages and explicit staged
-consumer overrides for unreleased combinations. It does not publish packages
-or establish registry availability.
+To assemble detached source packages, start at the repository root. Fetch
+the locked dependencies from inside `native` so rustup uses the pinned
+toolchain. Skip the fetch if `mix qualify` has already populated the cache.
+
+```sh
+cd native
+cargo fetch --locked
+cd ..
+elixir scripts/qualify.exs assemble OUT
+```
+
+Choose a new directory for `OUT`. [Assembly](docs/maintenance.md#supported-deployment)
+produces Mix source packages and staged consumers for testing unreleased
+combinations. It does not publish anything to Hex.
 
 ## Migrate local Independent callers
 

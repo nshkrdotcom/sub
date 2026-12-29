@@ -27,6 +27,9 @@ adds local effects and `subd_ind`; it adds no second runtime, registry or ledger
 A remote client needs an authenticated agent route. The execution host runs
 separately provisioned `sub-agent` and `subd_ind` and needs no Erlang runtime.
 The controller starts OTP SSL through its application dependencies.
+Supply absolute paths to the client certificate, key and CA file, plus the
+lowercase SHA-256 hex digest of the approved profile. Replace the example
+host and address with your agent’s DNS identity and reachable address.
 
 ```elixir
 host = "exec.example.org"
@@ -39,11 +42,13 @@ route = %{
   profiles: %{"worker" => profile_sha256}
 }
 {:ok, client} = SubInd.Client.new(route: {:agent, host}, routes: %{host => route})
-{:ok, capabilities} = SubInd.capabilities(client, namespace_id)
 ```
 
-Construction validates immutable data without contacting a host or reading
-credentials. The client inspects only its host. Store anchors and exact launch
+Construction validates the route without contacting the host or reading
+credentials. Inspecting the client shows only its host. On a fresh namespace,
+the first authorized plan establishes the generation. After that, use
+`SubInd.capabilities(client, namespace_id)` to query the host.
+Store anchors and exact launch
 bytes, never clients, route secrets or provider modules. Missing routes and
 `route: :local` are rejected by `SubInd.Client.new/1`.
 
@@ -92,6 +97,7 @@ root with provisioned host prerequisites.
 - [Getting started](guides/getting-started.md) — choose a route, persist a plan and launch once.
 - [Recovery and leases](guides/recovery.md) — inspect original identity, take over and reconcile missing replies.
 - [Remote execution](guides/remote-agent.md) — configure mutual TLS and pinned stdin/profile policy.
+- [Windows networking](guides/windows-networking.md) — check listener, firewall and WSL connectivity.
 - [Local provider](https://github.com/nshkrdotcom/sub/blob/main/apps/sub_ind_local/guides/getting-started.md) — provision local namespaces and migrate existing local callers.
 - [Operations](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md) — qualify deployments and retire verified installations.
 

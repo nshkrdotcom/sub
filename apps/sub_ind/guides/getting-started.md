@@ -14,7 +14,8 @@ bindings and local IPC. A client never discovers a provider or switches hosts.
 ## Plan and preserve the original intent
 
 This example assumes a configured remote `client`, an authorized
-`namespace_id`, a pinned `worker` profile accepting `args`, and Linux root
+`namespace_id` (a nonzero 16-byte binary), a pinned `worker` profile accepting
+`args`, and Linux root
 scope. On Windows use the profile's approved `:strong` scope. Supply `persist`
 to durably commit all three values together in access-controlled storage.
 The exact raw bytes may include sensitive environment or argument values.
@@ -45,6 +46,10 @@ lost after an effect may have occurred, preserve the plan and
 [reconcile the original session](recovery.md). Rebuilding bytes or selecting
 a new route does not establish that the original launch never occurred.
 
+Connect promptly after preparation. The initial claim window defaults to
+10 seconds. Set `claim_ms` between 100 and 30,000 milliseconds in the plan
+if needed. A disconnected worker’s lease is a separate policy.
+
 ## Exchange data and settle
 
 For piped input, give each write a fresh 16-byte operation ID and the
@@ -59,10 +64,11 @@ op = :crypto.strong_rand_bytes(16)
 The next offset is six. A successful write only confirms delivery to the
 pipe. If a reply is lost, reconcile the original ID with `SubInd.write_status/2`
 before deciding what to do. An absent receipt cannot establish whether the
-worker consumed the input. Close stdin when the program expects EOF.
+worker consumed the input. Call `SubInd.close_stdin(handle)` when the
+program expects EOF.
 
-Drain both captured channels if
-either can fill. `SubInd.stream/3` yields read values and acknowledges the
+Drain both captured channels concurrently if either can fill.
+`SubInd.stream/3` yields read values and acknowledges the
 preceding item on subsequent demand with `ack: :on_next`. Manual read/ACK
 keeps acknowledgement authority with the caller. Handle gaps and truncation.
 
@@ -72,6 +78,7 @@ lease, stop and cleanup still apply. Captured diagnostics can coexist with an
 external application channel. Authenticate and fence that channel separately.
 Disconnect never implicitly closes a pipe selected for a surviving workload.
 
+To stop a running service, follow the [shutdown sequence](recovery.md#stop-a-running-worker).
 After `SubInd.wait/2`, check root status, output completeness and cleanup
 scope separately. A wait timeout leaves the workload running. After confirmed
 cleanup, `SubInd.forget/1` waits for durable native settlement and releases the
