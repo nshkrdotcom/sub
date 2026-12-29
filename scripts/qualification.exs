@@ -475,22 +475,18 @@ defmodule SubBuild.Qualification do
       # path; an absent app file must not masquerade as a version refusal.
       run!("mix", ~w(compile --warnings-as-errors), Path.join(dir, "sub_core"), env)
 
-      report = """
+      # Pass a file path through the Windows batch launcher, never source text.
+      check = Path.join(dir, "check_version.exs")
+
+      File.write!(check, """
       Mix.start()
       Mix.Project.in_project(:remote_consumer, ".", fn _ ->
-        dependency = Mix.Dep.cached() |> Enum.find(&(&1.app == :sub_core))
-        {:nomatchvsn, observed} = dependency.status
-        IO.write(JSON.encode!(%{app: "sub_core", status: "nomatchvsn",
-          version: to_string(observed), requirement: dependency.requirement}))
+        %{status: {:nomatchvsn, "0.2.0"}, requirement: "~> 0.1.0"} =
+          Enum.find(Mix.Dep.cached(), &(&1.app == :sub_core))
       end)
-      """
+      """)
 
-      %{
-        "app" => "sub_core",
-        "status" => "nomatchvsn",
-        "version" => "0.2.0",
-        "requirement" => "~> 0.1.0"
-      } = cmd!("elixir", ["-e", report], consumer, env) |> JSON.decode!()
+      run!("elixir", [check], consumer, env)
 
       # The preceding status comes from Mix's own dependency loader. Exercise
       # ordinary compilation too: it must enforce that status before runtime.
