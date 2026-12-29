@@ -126,7 +126,7 @@ defmodule SubInd.TestLedger do
       assert Process.alive?(survivor)
       assert %{outstanding: 1, remaining: 63} = SubInd.reconcile()
 
-      if first == :actor, do: :sys.resume(owner), else: Process.exit(actor, :kill)
+      Process.exit(survivor, :kill)
       assert_receive {:released, ^grant}, 5000
       assert_receive {:DOWN, ^actor_monitor, :process, ^actor, _}, 5000
       assert_receive {:DOWN, ^owner_monitor, :process, ^owner, _}, 5000

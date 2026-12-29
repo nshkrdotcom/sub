@@ -48,7 +48,7 @@ defmodule Sub.ReduceTest do
   end
 
   test "failure modes preserve their cause and original settlement" do
-    data = Stream.cycle([:binary.copy("b", 65536)])
+    data = Stream.cycle([:binary.copy("b", 65_536)])
 
     for {input, reducer, opts, expected} <- [
           {data, &count/2, [max_stderr_bytes: 299_999], :output_limit},
@@ -77,7 +77,7 @@ defmodule Sub.ReduceTest do
 
     for {source, sink} <- [
           {Stream.map([1], fn _ -> block.() end), &count/2},
-          {Stream.cycle([:binary.copy("z", 65536)]), fn _, _ -> block.() end}
+          {Stream.cycle([:binary.copy("z", 65_536)]), fn _, _ -> block.() end}
         ] do
       assert {:error, %{code: :timeout, detail: %{result: %{cleanup: {:confirmed, _}}}}} =
                run(source, sink, timeout: 1500)
@@ -93,7 +93,7 @@ defmodule Sub.ReduceTest do
     source =
       Stream.map(1..128, fn n ->
         if n == 128, do: send(parent, :exhausted)
-        :binary.copy(<<n>>, 65536)
+        :binary.copy(<<n>>, 65_536)
       end)
 
     task =
@@ -115,7 +115,7 @@ defmodule Sub.ReduceTest do
     assert {:ok, %{stdout: 1}} = run(["s"], &count/2)
     refute_received :exhausted
     send(reader, :continue)
-    assert {:ok, %{stdout: 8_388_608}} = Task.await(task, 15000)
+    assert {:ok, %{stdout: 8_388_608}} = Task.await(task, 15_000)
     assert_received :exhausted
   end
 

@@ -56,7 +56,7 @@ defmodule SubInd.ClientTest do
   defp route do
     %{
       address: "127.0.0.1",
-      port: 19431,
+      port: 19_431,
       certfile: "/private/client.pem",
       keyfile: "/private/client.key",
       cacertfile: "/private/ca.pem",

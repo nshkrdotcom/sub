@@ -291,10 +291,10 @@ defmodule SubCore.Parameters do
         pipe_options(opts)
 
       {:ok, %{rows: rows, cols: cols} = grid}
-      when map_size(grid) == 2 and rows in 1..32767 and cols in 1..32767 ->
+      when map_size(grid) == 2 and rows in 1..32_767 and cols in 1..32_767 ->
         layout = %{stdin: :pipe, stdout: :capture, stderr: :merge}
 
-        if Enum.all?(layout, fn {k, v} -> Keyword.get(opts, k, v) == v end) do
+        if Enum.all?(layout, &layout_match?(&1, opts)) do
           {:ok, Map.put(layout, :terminal, Map.put(grid, :revision, 1))}
         else
           :error
@@ -304,6 +304,8 @@ defmodule SubCore.Parameters do
         :error
     end
   end
+
+  defp layout_match?({key, value}, opts), do: Keyword.get(opts, key, value) == value
 
   defp pipe_options(opts) do
     with {:ok, stdin} <- choice(Keyword.get(opts, :stdin, :pipe), [:pipe, :closed]),

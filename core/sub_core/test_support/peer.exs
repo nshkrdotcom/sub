@@ -50,28 +50,32 @@ defmodule SubTest.Peer do
     end
   end
 
-  defp private_installation(source, installation) do
-    fixture = @fixture
-    root = fixture.private_dir!(:installation)
-    app = Path.join(root, Atom.to_string(@app))
-    File.mkdir!(app)
-    File.cp_r!(Path.join(source, "ebin"), Path.join(app, "ebin"))
-    priv = Path.join(app, "priv")
-    File.mkdir_p!(Path.join(priv, "native"))
-    source_priv = if installation == :private, do: Path.join(source, "priv"), else: installation
-    manifest_path = Path.join(source_priv, "installed-native.json")
-    manifest = JSON.decode!(File.read!(manifest_path))
-    name = manifest["name"]
-    File.cp!(Path.join([source_priv, "native", name]), Path.join([priv, "native", name]))
-    File.cp!(manifest_path, Path.join(priv, "installed-native.json"))
+  if @fixture do
+    defp private_installation(source, installation) do
+      fixture = @fixture
+      root = fixture.private_dir!(:installation)
+      app = Path.join(root, Atom.to_string(@app))
+      File.mkdir!(app)
+      File.cp_r!(Path.join(source, "ebin"), Path.join(app, "ebin"))
+      priv = Path.join(app, "priv")
+      File.mkdir_p!(Path.join(priv, "native"))
+      source_priv = if installation == :private, do: Path.join(source, "priv"), else: installation
+      manifest_path = Path.join(source_priv, "installed-native.json")
+      manifest = JSON.decode!(File.read!(manifest_path))
+      name = manifest["name"]
+      File.cp!(Path.join([source_priv, "native", name]), Path.join([priv, "native", name]))
+      File.cp!(manifest_path, Path.join(priv, "installed-native.json"))
 
-    if installation != :private do
-      appfile = Path.join(app, "ebin/#{@app}.app")
-      {:ok, [{:application, @app, attrs}]} = :file.consult(String.to_charlist(appfile))
-      attrs = Keyword.put(attrs, :vsn, String.to_charlist(manifest["package_version"]))
-      File.write!(appfile, :io_lib.format(~c"~p.~n", [{:application, @app, attrs}]))
+      if installation != :private do
+        appfile = Path.join(app, "ebin/#{@app}.app")
+        {:ok, [{:application, @app, attrs}]} = :file.consult(String.to_charlist(appfile))
+        attrs = Keyword.put(attrs, :vsn, String.to_charlist(manifest["package_version"]))
+        File.write!(appfile, :io_lib.format(~c"~p.~n", [{:application, @app, attrs}]))
+      end
+
+      app
     end
-
-    app
+  else
+    defp private_installation(_, _), do: raise("controller has no local installation")
   end
 end

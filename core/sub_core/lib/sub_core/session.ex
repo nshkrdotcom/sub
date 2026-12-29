@@ -17,7 +17,7 @@ defmodule SubCore.Session do
         nil
 
       {cursor, acknowledge?} ->
-        with :ok <- if(acknowledge?, do: ack.(cursor), else: :ok),
+        with :ok <- acknowledge(acknowledge?, ack, cursor),
              {:ok, item} <- read.(cursor, limits) do
           {item, if(item.eof?, do: :done, else: {item.next_cursor, auto})}
         else
@@ -25,6 +25,9 @@ defmodule SubCore.Session do
         end
     end)
   end
+
+  defp acknowledge(false, _, _), do: :ok
+  defp acknowledge(true, ack, cursor), do: ack.(cursor)
 
   def admit(s, {caller, _} = from, slot, op, deadline) do
     id = make_ref()

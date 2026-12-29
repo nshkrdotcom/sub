@@ -126,7 +126,7 @@ defmodule Sub.ClientTest do
     assert {:ok, _, ^digest, ^bytes} =
              encode.(opts ++ [stdin: :pipe, stdout: :capture, stderr: :merge])
 
-    assert {:ok, _, changed, _} = encode.(terminal: %{rows: 1, cols: 32767})
+    assert {:ok, _, changed, _} = encode.(terminal: %{rows: 1, cols: 32_767})
     refute changed == digest
 
     for bad <- [
@@ -138,7 +138,7 @@ defmodule Sub.ClientTest do
           %{rows: 0, cols: 1},
           %{rows: 1, cols: -1},
           %{rows: 1.0, cols: 1},
-          %{rows: 1, cols: 32768}
+          %{rows: 1, cols: 32_768}
         ] do
       assert {:error, %Error{code: :invalid_spec}} = encode.(terminal: bad)
     end

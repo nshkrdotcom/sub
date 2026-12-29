@@ -40,7 +40,7 @@ defmodule SubInd.RemotePlanTest do
   test "remote stdin rejects non-domain and duplicate values before synchronous or async work" do
     route = %{
       address: "127.0.0.1",
-      port: 19431,
+      port: 19_431,
       certfile: "/unread/client.pem",
       keyfile: "/unread/client.key",
       cacertfile: "/unread/ca.pem",

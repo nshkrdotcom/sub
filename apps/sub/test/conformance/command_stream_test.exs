@@ -23,7 +23,7 @@ defmodule Sub.CommandStreamTest do
     File.write!(src, data)
     cmd = [TestFixture.path(), "run-copy-ok"]
 
-    Sub.stream!(cmd, input: File.stream!(src, 65536))
+    Sub.stream!(cmd, input: File.stream!(src, 65_536))
     |> Stream.into(File.stream!(dst))
     |> Stream.run()
 
@@ -54,7 +54,7 @@ defmodule Sub.CommandStreamTest do
         Stream.repeatedly(fn ->
           unless Process.get(:sent), do: send(parent, {:producer, self()})
           Process.put(:sent, true)
-          :binary.copy("a", 65536)
+          :binary.copy("a", 65_536)
         end)
 
       stream = Sub.stream!([TestFixture.path(), "run-copy-ok"], input: source)

@@ -6,7 +6,7 @@ defmodule SubInd.TestMutationRecovery do
   alias SubInd.Contract.Handle
   alias SubInd.{Runtime, Transport}
   alias SubInd.Runtime.Ledger, as: Namespace
-  alias SubInd.Transport.{Artifacts, Independent}
+  alias SubIndLocal.{Artifacts, Independent}
   import SubTest.Signals, only: [await: 3]
 
   def main do

@@ -54,14 +54,18 @@ defmodule SubInd.Core.Management do
     valid_row?(row) and row["session"] == b["session_id"] and
       anchor_identity?(a, row, b) and anchor_policy?(a) and
       (is_nil(lease) or lease in 300..300_000) and
-      if row["locked"] do
-        attachment?(epoch, claim)
-      else
-        row["phase"] in ["settled", "never_started"] and is_nil(epoch) and is_nil(claim)
-      end
+      valid_attachment?(row, epoch, claim)
   end
 
   defp inspection?(_), do: false
+
+  defp valid_attachment?(row, epoch, claim) do
+    if row["locked"] do
+      attachment?(epoch, claim)
+    else
+      row["phase"] in ["settled", "never_started"] and is_nil(epoch) and is_nil(claim)
+    end
+  end
 
   defp attachment?(nil, nil), do: true
 
