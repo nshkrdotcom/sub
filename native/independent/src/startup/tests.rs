@@ -4,11 +4,6 @@
 mod workload;
 use super::*;
 use crate::bootstrap::DEFAULT_SCOPE;
-use sub_core::lifecycle::Grace;
-use sub_guardian::streams::packet;
-use sub_guardian::workload::apply_next;
-use sub_wire::digest;
-use sub_guardian::streams;
 use futures_util::stream::{self, Pending};
 use std::future::poll_fn;
 use std::{
@@ -18,7 +13,12 @@ use std::{
     task::Context,
 };
 use std::{future::pending, task::Poll};
+use sub_core::lifecycle::Grace;
 use sub_core::owner::Stop;
+use sub_guardian::streams;
+use sub_guardian::streams::packet;
+use sub_guardian::workload::apply_next;
+use sub_wire::digest;
 use tokio::time::timeout;
 use tokio::{
     io::{AsyncWriteExt, duplex},
@@ -407,7 +407,10 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
         assert!(dispatch(&mut owner, &mut old, &f).await?.is_none());
         let pipes = owner.pipes().unwrap();
         assert_eq!(pipes.input_status(), (6, 0, false));
-        assert_eq!(streams::status(pipes, WRITE_OP).unwrap()["state"], "accepted");
+        assert_eq!(
+            streams::status(pipes, WRITE_OP).unwrap()["state"],
+            "accepted"
+        );
         let seq = owner.policy.sequence();
         owner.work.retire_attachment(owner.work.epoch); // abandon the acceptance reply before polling the write
         drop(old);
@@ -942,7 +945,9 @@ fn independent_busy_start_and_negative_settlement() -> io::Result<()> {
         );
         assert_eq!(owner.claim_at(), Some(at));
         assert!(!owner.policy.sealed());
-        assert!(owner.admitted_spec.is_none() && owner.intent.is_none() && owner.acquired.is_none());
+        assert!(
+            owner.admitted_spec.is_none() && owner.intent.is_none() && owner.acquired.is_none()
+        );
         owner.retire_attachment(a.epoch);
         drop(a);
         // The guard is held before admission and across the original claim
@@ -1557,13 +1562,23 @@ fn encode(kind: u8, request: u64, epoch: u64, payload: &[u8]) -> std::io::Result
 async fn pipe_fixture_owner() -> io::Result<(Owner, [std::fs::File; 3])> {
     let mut owner = Owner::new(ids())?;
     let value = spec("hold", Some(20_000))?;
-    assert!(owner.work.register(verified_start(&start(2, 1, &value, START_OP)?)?));
+    assert!(
+        owner
+            .work
+            .register(verified_start(&start(2, 1, &value, START_OP)?)?)
+    );
     let mut endpoints = None;
-    owner.acquire_with(async |spec: &Spec| {
-        let prepared = prepare_interaction(spec).await?;
-        endpoints = Some([prepared.child[0].try_clone()?, prepared.child[1].try_clone()?, prepared.child[2].try_clone()?]);
-        Ok(prepared)
-    }).await?;
+    owner
+        .acquire_with(async |spec: &Spec| {
+            let prepared = prepare_interaction(spec).await?;
+            endpoints = Some([
+                prepared.child[0].try_clone()?,
+                prepared.child[1].try_clone()?,
+                prepared.child[2].try_clone()?,
+            ]);
+            Ok(prepared)
+        })
+        .await?;
     Ok((owner, endpoints.unwrap()))
 }
 fn quiet_attach(owner: &mut Owner) -> io::Result<TestAttachment> {

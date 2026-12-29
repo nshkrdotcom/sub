@@ -24,10 +24,16 @@ enum ProfileStdin {
     Closed,
 }
 impl ProfileStdin {
-    fn as_str(self) -> &'static str { match self { Self::Pipe => "pipe", Self::Closed => "closed" } }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pipe => "pipe",
+            Self::Closed => "closed",
+        }
+    }
 }
 fn plan_stdin(options: &Value) -> io::Result<ProfileStdin> {
-    let base = "deadline_ms drain_timeout_ms stdout stderr output containment detach_policy lease_ms";
+    let base =
+        "deadline_ms drain_timeout_ms stdout stderr output containment detach_policy lease_ms";
     if options.get("stdin").is_some() {
         keys(options, &format!("{base} stdin"))?;
         serde_json::from_value(options["stdin"].clone()).map_err(|_| invalid())
@@ -292,7 +298,9 @@ impl Agent {
                 let p = self.profile_async(access, b).await?;
                 let o = &b["spawn_options"];
                 let stdin = plan_stdin(o)?;
-                if stdin != p.stdin { return Err(denied()); }
+                if stdin != p.stdin {
+                    return Err(denied());
+                }
                 let limits = &o["output"];
                 keys(limits, "bytes overflow retention_ms")?;
                 let claim = b["claim_ms"].as_u64().ok_or_else(invalid)?;
@@ -650,7 +658,10 @@ fn profile_stdin_default_and_authorization_are_exact() -> io::Result<()> {
     assert_eq!(legacy.stdin, ProfileStdin::Pipe);
     let mut closed = value.clone();
     closed["stdin"] = json!("closed");
-    assert_ne!(hash(&serde_json::to_vec(&value)?), hash(&serde_json::to_vec(&closed)?));
+    assert_ne!(
+        hash(&serde_json::to_vec(&value)?),
+        hash(&serde_json::to_vec(&closed)?)
+    );
     let closed: Profile = serde_json::from_value(closed)?;
     let mut spec = json!({"executable":value["executable"],"args":[],"cwd":value["cwd"],"env":[],
         "containment":value["containment"],"stdin":"closed","stdout":"discard","stderr":"discard",
@@ -680,13 +691,17 @@ fn plan_stdin_rejects_unknown_null_and_unauthorized_layout() -> io::Result<()> {
         "stdout":"discard","stderr":"discard","output":{"bytes":0,"overflow":"block","retention_ms":1000},
         "containment":if cfg!(windows) {"strong"} else {"root"},"detach_policy":"retain","lease_ms":null});
     assert_eq!(plan_stdin(&base)?, ProfileStdin::Pipe);
-    for (value, expected) in [(json!("pipe"), ProfileStdin::Pipe), (json!("closed"), ProfileStdin::Closed)] {
+    for (value, expected) in [
+        (json!("pipe"), ProfileStdin::Pipe),
+        (json!("closed"), ProfileStdin::Closed),
+    ] {
         let mut request = base.clone();
         request["stdin"] = value;
         assert_eq!(plan_stdin(&request)?, expected);
     }
     for bad in [Value::Null, json!("inherit"), json!(true)] {
-        let mut request = base.clone(); request["stdin"] = bad;
+        let mut request = base.clone();
+        request["stdin"] = bad;
         assert!(plan_stdin(&request).is_err());
     }
     let mut request = base;

@@ -49,7 +49,12 @@ defmodule SubCore.SourceProjectionTest do
   end
 
   test "archive source projection preserves executable modes without Git metadata" do
-    dir = Path.join(System.tmp_dir!(), "sub-archive-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false))
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "sub-archive-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+      )
+
     File.mkdir!(dir)
     on_exit(fn -> File.rm_rf!(dir) end)
     root = Path.join(dir, "source")
@@ -59,6 +64,7 @@ defmodule SubCore.SourceProjectionTest do
     output = Path.join(dir, "projection")
     assert :ok = Qualification.copy_sources!(root, output, ["launch.sh"])
     assert File.read!(Path.join(output, "launch.sh")) == File.read!(Path.join(root, "launch.sh"))
+
     unless match?({:win32, _}, :os.type()) do
       assert Bitwise.band(File.stat!(Path.join(output, "launch.sh")).mode, 0o777) == 0o700
     end
@@ -67,8 +73,13 @@ defmodule SubCore.SourceProjectionTest do
   test "staging can prune the seed but cannot change an external identity or checksum" do
     source = "registry+https://github.com/rust-lang/crates.io-index"
     package = %{"name" => "bytes", "version" => "1.0.0", "source" => source}
-    seed = %{"packages" => [package, %{"name" => "unused", "version" => "2.0.0", "source" => source}]}
+
+    seed = %{
+      "packages" => [package, %{"name" => "unused", "version" => "2.0.0", "source" => source}]
+    }
+
     projected = %{"packages" => [package]}
+
     lock = """
     version = 4
 
@@ -78,13 +89,21 @@ defmodule SubCore.SourceProjectionTest do
     source = "#{source}"
     checksum = "reviewed"
     """
+
     assert :ok = Qualification.validate_lock_projection!(seed, projected, lock, lock)
     changed = %{"packages" => [%{package | "version" => "2.0.0"}]}
+
     assert_raise RuntimeError, ~r/external package/, fn ->
       Qualification.validate_lock_projection!(seed, changed, lock, lock)
     end
+
     assert_raise RuntimeError, ~r/checksum differs/, fn ->
-      Qualification.validate_lock_projection!(seed, projected, lock, String.replace(lock, "reviewed", "substituted"))
+      Qualification.validate_lock_projection!(
+        seed,
+        projected,
+        lock,
+        String.replace(lock, "reviewed", "substituted")
+      )
     end
   end
 

@@ -13,15 +13,21 @@ defmodule SubInd.TestProviderBinding do
     client = %Client{host: "local", route: :local, provider: @trusted}
     unavailable!(client)
 
-    execute = quote do
-      def execute(_, _, _, _), do: raise("incomplete provider was dispatched")
-    end
-    connect = quote do
-      def connect(_, _, _, _, _), do: raise("incomplete provider was dispatched")
-    end
-    platform = quote do
-      def platform, do: raise("incomplete provider was dispatched")
-    end
+    execute =
+      quote do
+        def execute(_, _, _, _), do: raise("incomplete provider was dispatched")
+      end
+
+    connect =
+      quote do
+        def connect(_, _, _, _, _), do: raise("incomplete provider was dispatched")
+      end
+
+    platform =
+      quote do
+        def platform, do: raise("incomplete provider was dispatched")
+      end
+
     definitions = [execute: execute, connect: connect, platform: platform]
     definitions = Keyword.delete(definitions, missing) |> Keyword.values()
     body = {:__block__, [], definitions}
@@ -36,9 +42,12 @@ defmodule SubInd.TestProviderBinding do
     before = SubInd.local_admission()
     assert :ets.tab2list(:sub_ind_pending_starts) == []
 
-    for result <- [SubInd.capabilities(client, <<1::128>>),
-          SubInd.submit(client, {:capabilities, <<1::128>>}, [])] do
-      assert {:error, %Error{code: :unsupported_capability, stage: :route, retry: :never}} = result
+    for result <- [
+          SubInd.capabilities(client, <<1::128>>),
+          SubInd.submit(client, {:capabilities, <<1::128>>}, [])
+        ] do
+      assert {:error, %Error{code: :unsupported_capability, stage: :route, retry: :never}} =
+               result
     end
 
     assert SubInd.local_admission() == before

@@ -14,7 +14,10 @@ defmodule Sub.NativeInstallTest do
     manifest = Path.join(dir, "installed-native.json")
     fields = [:size, :mtime, :ctime, :mode, :inode]
     first = File.stat!(manifest, time: :posix) |> Map.take(fields)
-    %{"name" => name, "product" => "subd", "package_version" => version} = JSON.decode!(File.read!(manifest))
+
+    %{"name" => name, "product" => "subd", "package_version" => version} =
+      JSON.decode!(File.read!(manifest))
+
     assert version == Mix.Project.config()[:version]
     installed = Path.join([dir, "native", name])
     first_binary = File.stat!(installed, time: :posix) |> Map.take(fields)

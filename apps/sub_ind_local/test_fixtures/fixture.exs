@@ -339,24 +339,32 @@ defmodule SubIndLocal.TestFixture do
   def private_dir!(kind \\ :namespace) do
     registrar!()
     namespace? = kind == :namespace or kind == :long_namespace or match?({:namespace, _}, kind)
-    group = case kind do
-      {:namespace, nil} -> :current
-      {:namespace, root} -> Path.expand(root)
-      :long_namespace -> :long
-      _ -> :current
-    end
 
-    selected = if namespace? do
-      Agent.get_and_update(__MODULE__, fn
-        %{available: nil} = state -> {nil, state}
-        %{available: groups} = state ->
-          case Map.get(groups, group, []) do
-            [entry | remaining] ->
-              {entry, %{state | available: Map.put(groups, group, remaining)}}
-            [] -> raise "suite namespace inventory exhausted for #{inspect(group)}"
-          end
-      end)
-    end
+    group =
+      case kind do
+        {:namespace, nil} -> :current
+        {:namespace, root} -> Path.expand(root)
+        :long_namespace -> :long
+        _ -> :current
+      end
+
+    selected =
+      if namespace? do
+        Agent.get_and_update(__MODULE__, fn
+          %{available: nil} = state ->
+            {nil, state}
+
+          %{available: groups} = state ->
+            case Map.get(groups, group, []) do
+              [entry | remaining] ->
+                {entry, %{state | available: Map.put(groups, group, remaining)}}
+
+              [] ->
+                raise "suite namespace inventory exhausted for #{inspect(group)}"
+            end
+        end)
+      end
+
     directory = if selected, do: selected.path, else: fresh_path()
     fixture = path()
     parents = if kind == :long_namespace, do: [Path.dirname(directory)], else: []
@@ -367,7 +375,9 @@ defmodule SubIndLocal.TestFixture do
         {_, 0} ->
           purpose = if namespace? and path == directory, do: :namespace, else: :installation
           Agent.update(__MODULE__, &%{&1 | dirs: [{purpose, path} | &1.dirs]})
-        {message, code} -> raise "private directory creation failed (#{code}): #{message}"
+
+        {message, code} ->
+          raise "private directory creation failed (#{code}): #{message}"
       end
     end
 
@@ -386,28 +396,42 @@ defmodule SubIndLocal.TestFixture do
   defp configure_namespaces! do
     root = Path.expand(to_string(:code.priv_dir(:sub_ind_local)))
     current = {root, JSON.decode!(File.read!(Path.join(root, "installed-native.json")))}
-    peers = if System.get_env("SUB_TEST_PEER_BUILD") == "1" do
-      for name <- ["sub-peer", "sub-peer-alt"] do
-        root = Path.expand(Path.join(Mix.Project.build_path(), name))
-        {root, JSON.decode!(File.read!(Path.join(root, "installed-native.json")))}
+
+    peers =
+      if System.get_env("SUB_TEST_PEER_BUILD") == "1" do
+        for name <- ["sub-peer", "sub-peer-alt"] do
+          root = Path.expand(Path.join(Mix.Project.build_path(), name))
+          {root, JSON.decode!(File.read!(Path.join(root, "installed-native.json")))}
+        end
+      else
+        []
       end
-    else
-      []
-    end
 
     groups =
       [{:current, 240, current, :current}, {:long, 4, current, :current}] ++
         Enum.map(peers, fn {root, _} = installation -> {root, 6, installation, :retained} end)
 
-    available = Map.new(groups, fn {group, count, {root, manifest}, mode} ->
-      entries = for _ <- 1..count do
-        path = if group == :long, do: Path.join(fresh_path(), Path.basename(fresh_path())),
-          else: fresh_path()
-        entry(path, root, manifest, mode: mode, audit_dir: fresh_path())
-      end
-      {group, entries}
-    end)
-    Application.put_env(:sub_ind_local, :independent_namespaces, Enum.flat_map(available, &elem(&1, 1)))
+    available =
+      Map.new(groups, fn {group, count, {root, manifest}, mode} ->
+        entries =
+          for _ <- 1..count do
+            path =
+              if group == :long,
+                do: Path.join(fresh_path(), Path.basename(fresh_path())),
+                else: fresh_path()
+
+            entry(path, root, manifest, mode: mode, audit_dir: fresh_path())
+          end
+
+        {group, entries}
+      end)
+
+    Application.put_env(
+      :sub_ind_local,
+      :independent_namespaces,
+      Enum.flat_map(available, &elem(&1, 1))
+    )
+
     Agent.update(__MODULE__, &%{&1 | available: available})
   end
 
@@ -439,30 +463,41 @@ defmodule SubIndLocal.TestFixture do
   def bind!(path, opts \\ []) do
     registrar!()
     entries = Application.get_env(:sub_ind_local, :independent_namespaces, [])
+
     case Agent.get(__MODULE__, & &1.available) do
       nil ->
         # Isolated peers and standalone recovery witnesses own their environment.
         root = Keyword.get(opts, :priv, Path.expand(to_string(:code.priv_dir(:sub_ind_local))))
         manifest = JSON.decode!(File.read!(Path.join(root, "installed-native.json")))
         selected = entry(path, root, manifest, opts)
-        Application.put_env(:sub_ind_local, :independent_namespaces,
-          [selected | Enum.reject(entries, &(&1.id == selected.id))])
+
+        Application.put_env(:sub_ind_local, :independent_namespaces, [
+          selected | Enum.reject(entries, &(&1.id == selected.id))
+        ])
+
         selected
+
       _ ->
         selected = Enum.find(entries, &(&1.path == path))
+
         unless selected && Enum.all?(opts, fn {key, value} -> selected[key] == value end) do
           raise "changing a suite namespace binding requires an isolated peer"
         end
+
         selected
     end
   end
 
   defp entry(path, root, manifest, opts) do
     selected = %{
-      id: Base.decode16!(Path.basename(path), case: :lower), path: path, priv: root,
-      package_version: manifest["package_version"], sha256: manifest["sha256"],
+      id: Base.decode16!(Path.basename(path), case: :lower),
+      path: path,
+      priv: root,
+      package_version: manifest["package_version"],
+      sha256: manifest["sha256"],
       mode: Keyword.get(opts, :mode, :current)
     }
+
     if opts[:audit_dir], do: Map.put(selected, :audit_dir, opts[:audit_dir]), else: selected
   end
 

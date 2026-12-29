@@ -87,7 +87,14 @@ defmodule SubInd.TestMutationRecovery do
     ]
 
     assert {:ok, anchor, raw} =
-             SubIndLocal.TestFixture.plan(ns, fixture, ["gated_echo", marker], opts, fresh(), 15_000)
+             SubIndLocal.TestFixture.plan(
+               ns,
+               fixture,
+               ["gated_echo", marker],
+               opts,
+               fresh(),
+               15_000
+             )
 
     save(dir, "anchor", anchor)
 

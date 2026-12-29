@@ -16,8 +16,16 @@ defmodule SubIndLocal.Provider do
   @impl true
   def execute(c, {:plan, ns, exe, args}, opts, at) do
     with {:ok, %{path: path}} <- Artifacts.binding_for(ns, :current) do
-      Plan.plan(path, exe, args, Keyword.drop(opts, [:operation_id, :claim_ms, :trace]),
-        opts[:operation_id], Keyword.get(opts, :claim_ms, 10_000), c.host, at)
+      Plan.plan(
+        path,
+        exe,
+        args,
+        Keyword.drop(opts, [:operation_id, :claim_ms, :trace]),
+        opts[:operation_id],
+        Keyword.get(opts, :claim_ms, 10_000),
+        c.host,
+        at
+      )
     end
   end
 
@@ -29,13 +37,23 @@ defmodule SubIndLocal.Provider do
     with {:ok, %{sha256: digest}} <- Artifacts.binding_for(ns, :recover),
          {:ok, %{"generation" => generation}} <- Management.manage(c.host, ns, :admission, at) do
       {:ok,
-       %{"host_id" => c.host, "namespace_id" => hex(ns), "generation" => generation,
-         "sp_major" => 2, "recoverable" => true, "native_artifacts" => [digest],
+       %{
+         "host_id" => c.host,
+         "namespace_id" => hex(ns),
+         "generation" => generation,
+         "sp_major" => 2,
+         "recoverable" => true,
+         "native_artifacts" => [digest],
          "max_frame_bytes" => SubCore.Wire.Frame.packet_limit(),
          "containment_available" =>
            if(match?({:win32, _}, :os.type()), do: ["strong"], else: ["root", "group"]),
-         "limits" => %{"resident" => 32, "records" => 256,
-           "retained_bytes" => 2_147_483_648, "relay_slots" => 0}}}
+         "limits" => %{
+           "resident" => 32,
+           "records" => 256,
+           "retained_bytes" => 2_147_483_648,
+           "relay_slots" => 0
+         }
+       }}
     end
   end
 
@@ -43,8 +61,13 @@ defmodule SubIndLocal.Provider do
     with {:ok, %{path: dir, audit_dir: audit}} <- Artifacts.binding_for(ns, :current),
          {:ok, next} <- Independent.retire(dir, generation, audit, opts[:operation_id], at) do
       {:ok,
-       %{"host_id" => c.host, "namespace_id" => hex(ns), "generation" => generation,
-         "operation_id" => hex(opts[:operation_id]), "successor_generation" => hex(next)}}
+       %{
+         "host_id" => c.host,
+         "namespace_id" => hex(ns),
+         "generation" => generation,
+         "operation_id" => hex(opts[:operation_id]),
+         "successor_generation" => hex(next)
+       }}
     else
       {:error, _} = error -> error
       _ -> {:error, Error.new(:invalid_spec, :validation)}
@@ -56,9 +79,15 @@ defmodule SubIndLocal.Provider do
       case command do
         {:reclaim, ns, sid, generation} ->
           {ns, {:reclaim, sid, generation, opts[:operation_id], opts[:reason]}}
-        {:resume_maintenance, ns, generation} -> {ns, {:resume, generation}}
-        {:inspect, ns, id} -> {ns, {:inspect, id}}
-        {action, ns} -> {ns, action}
+
+        {:resume_maintenance, ns, generation} ->
+          {ns, {:resume, generation}}
+
+        {:inspect, ns, id} ->
+          {ns, {:inspect, id}}
+
+        {action, ns} ->
+          {ns, action}
       end
 
     Management.manage(c.host, namespace, action, at)

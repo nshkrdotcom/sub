@@ -5,8 +5,8 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 pub const MAX_PACKET: usize = 262_144;
-pub mod spec;
 mod protocol;
+pub mod spec;
 pub use protocol::*;
 pub use spec::{digest, verified_start};
 
@@ -34,7 +34,6 @@ pub fn writer(output: impl AsyncWrite + Unpin) -> impl Sink<Bytes, Error = io::E
         .max_frame_length(MAX_PACKET)
         .new_write(output)
 }
-
 
 #[cfg(test)]
 mod tests;

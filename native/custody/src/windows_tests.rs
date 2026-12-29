@@ -1,5 +1,10 @@
 use super::*;
-use std::{io::Read, process::Stdio, sync::mpsc, time::{Duration, Instant}};
+use std::{
+    io::Read,
+    process::Stdio,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 #[test]
 #[ignore = "operator-provisioned genuine slow CreateProcess measurement"]
@@ -9,9 +14,13 @@ fn measured_slow_creation_observes_controller_loss() -> io::Result<()> {
     }
     let image = std::env::var_os("SUB_TEST_SLOW_CREATE_IMAGE")
         .ok_or_else(|| io::Error::other("set SUB_TEST_SLOW_CREATE_IMAGE to the approved signed startup fixture on the measured host path"))?;
-    let minimum = std::env::var("SUB_TEST_SLOW_CREATE_MIN_MS").map_err(io::Error::other)?
-        .parse::<u64>().map_err(io::Error::other)?;
-    if !(1..=60_000).contains(&minimum) { return Err(io::ErrorKind::InvalidInput.into()); }
+    let minimum = std::env::var("SUB_TEST_SLOW_CREATE_MIN_MS")
+        .map_err(io::Error::other)?
+        .parse::<u64>()
+        .map_err(io::Error::other)?;
+    if !(1..=60_000).contains(&minimum) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut controller = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "windows::tests::measured_slow_creation_observes_controller_loss", "--ignored", "--nocapture"])

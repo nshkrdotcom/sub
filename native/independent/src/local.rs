@@ -1,14 +1,14 @@
 //! Private local attachment. One candidate handshake at a time, no task per
 //! peer. The session owner decides whether to grant the authenticated takeover.
 //! Same-principal workloads are trusted; this is not a sandbox.
-use crate::{bootstrap::Anchor, AUTH, CHALLENGE};
-use sub_wire::*;
+use crate::{AUTH, CHALLENGE, bootstrap::Anchor};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{io, path::Path, time::Duration};
+use sub_wire::*;
 use tokio::time::timeout;
 
 const AUTH_LIMIT: Duration = Duration::from_secs(1);
@@ -425,7 +425,9 @@ impl Listener {
                 timeout(AUTH_LIMIT, auth.authenticate(&mut preauth, &mut out, nonce)).await
             };
             if let Ok(Ok(takeover)) = result {
-                input.decoder_mut().set_max_frame_length(crate::MAX_PACKET);
+                input
+                    .decoder_mut()
+                    .set_max_frame_length(sub_wire::MAX_PACKET);
                 return Ok((input.map(sub_wire::packet_bytes), out, takeover));
             }
             // Invalid credentials, EOF, and handshake timeout cannot retire
@@ -445,7 +447,9 @@ pub(crate) async fn bridge(endpoint: &str, report: Vec<u8>) -> io::Result<()> {
     let (mut input, mut output) = sub_guardian::inherited()?;
     // The same verified observation selects this pipe and supplies the
     // controller's first packet. Flush it before forwarding any peer traffic.
-    sub_wire::writer(&mut output).send(Bytes::from(report)).await?;
+    sub_wire::writer(&mut output)
+        .send(Bytes::from(report))
+        .await?;
     // Raw bounded byte copy only. No key, parser, session state, replay, or
     // launch policy. The controller must authenticate the actual peer.
     match select(
@@ -796,7 +800,7 @@ pub(crate) mod tests {
                 let mut prefix = [0; 4];
                 client.read_exact(&mut prefix)?;
                 let size = u32::from_be_bytes(prefix) as usize;
-                if !(24..=crate::MAX_PACKET).contains(&size) {
+                if !(24..=sub_wire::MAX_PACKET).contains(&size) {
                     return Err(invalid());
                 }
                 let mut body = vec![0; size];
@@ -946,7 +950,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn unread_pong(&self, body: &[u8]) -> io::Result<usize> {
-            let mut buf = vec![0; crate::MAX_PACKET + 4];
+            let mut buf = vec![0; sub_wire::MAX_PACKET + 4];
             let n = self.peek(&mut buf)?;
             assert!(n >= 28, "missing unread header: {n}");
             assert_eq!(&buf[..4], &(body.len() as u32).to_be_bytes());
@@ -965,7 +969,7 @@ pub(crate) mod tests {
                             assert!(drain, "refused peer received {n} unexpected bytes");
                             total += n;
                             assert!(
-                                total <= 2 * (crate::MAX_PACKET + 4),
+                                total <= 2 * (sub_wire::MAX_PACKET + 4),
                                 "unexpected retired-peer backlog"
                             );
                         }

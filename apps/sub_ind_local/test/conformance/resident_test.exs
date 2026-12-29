@@ -150,10 +150,22 @@ defmodule SubInd.ResidentTest do
     operation = [operation_id: :crypto.strong_rand_bytes(16), reason: "lost application store"]
 
     assert {:ok, %{"disposition" => "settled", "record_held" => true} = receipt} =
-             Independent.reclaim(SubIndLocal.TestFixture.client(), id, sid, h.incarnation, operation)
+             Independent.reclaim(
+               SubIndLocal.TestFixture.client(),
+               id,
+               sid,
+               h.incarnation,
+               operation
+             )
 
     assert {:ok, ^receipt} =
-             Independent.reclaim(SubIndLocal.TestFixture.client(), id, sid, h.incarnation, operation)
+             Independent.reclaim(
+               SubIndLocal.TestFixture.client(),
+               id,
+               sid,
+               h.incarnation,
+               operation
+             )
 
     assert {_, 0} = System.cmd(TestFixture.path(), ["wait-retired", ns])
 

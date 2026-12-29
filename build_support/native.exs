@@ -35,7 +35,7 @@ quote do
     "source"
   end
 
-  defp product, do: @product
+  defp product, do: Keyword.fetch!(project!(), :app)
 
   defp definition do
     case product() do

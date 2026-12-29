@@ -1,5 +1,4 @@
 //! Root or pidfd-bound process group. A process that leaves the group is outside it.
-use sub_core::lifecycle::Population;
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
@@ -13,6 +12,7 @@ use std::{
     mem::MaybeUninit,
     os::{fd::AsFd, unix::net::UnixDatagram},
 };
+use sub_core::lifecycle::Population;
 use tokio::io::unix::AsyncFd;
 
 // Linux PIDFD_SIGNAL_PROCESS_GROUP targets the pinned struct pid even after
@@ -173,7 +173,11 @@ impl Prepared {
                 Err(io::Error::last_os_error())
             });
         }
-        Ok(Self { command, group, handoff })
+        Ok(Self {
+            command,
+            group,
+            handoff,
+        })
     }
     pub fn launch(mut self) -> io::Result<Root> {
         // std returns the raw child directly. No fallible runtime registration

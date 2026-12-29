@@ -1,12 +1,4 @@
-#[cfg(target_os = "linux")]
-pub use sub_custody::linux::vm_identity;
-#[cfg(windows)]
-pub use sub_custody::windows::vm_identity;
 use crate::bootstrap::{NEGATIVE_TTL, Reservation, SealOutcome};
-use sub_wire::{spec::{Route, Spec, Start, Stdout}, *};
-use sub_custody::scopes;
-use sub_guardian::workload::*;
-use sub_interaction::{Prepared, Resources};
 use bytes::Bytes;
 use futures_util::{
     Sink, SinkExt, Stream,
@@ -22,6 +14,17 @@ use std::{
 use sub_core::{
     lifecycle::CleanupState,
     owner::{Acquisition, Termination},
+};
+#[cfg(target_os = "linux")]
+pub use sub_custody::linux::vm_identity;
+use sub_custody::scopes;
+#[cfg(windows)]
+pub use sub_custody::windows::vm_identity;
+use sub_guardian::workload::*;
+use sub_interaction::{Prepared, Resources};
+use sub_wire::{
+    spec::{Route, Spec, Start, Stdout},
+    *,
 };
 use tokio::time::Instant;
 

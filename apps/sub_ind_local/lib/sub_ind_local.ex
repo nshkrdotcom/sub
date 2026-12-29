@@ -8,8 +8,15 @@ defmodule SubIndLocal do
   """
   use Boundary,
     type: :strict,
-    deps: [SubCore, SubCore.Context, SubCore.Host, SubInd, SubInd.Contract,
-      SubInd.Core, SubInd.Transport],
+    deps: [
+      SubCore,
+      SubCore.Context,
+      SubCore.Host,
+      SubInd,
+      SubInd.Contract,
+      SubInd.Core,
+      SubInd.Transport
+    ],
     exports: []
 
   alias SubCore.Contract.Error

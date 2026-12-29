@@ -6,7 +6,9 @@ defmodule SubInd.LookupIdentityTest do
   @registry SubInd.Runtime.Registry
 
   setup context do
-    if context[:requires_independent_placement], do: SubIndLocal.TestFixture.require_live_placement!()
+    if context[:requires_independent_placement],
+      do: SubIndLocal.TestFixture.require_live_placement!()
+
     :ok
   end
 

@@ -1,6 +1,5 @@
 //! One private, kill-on-close Job per launch. Root exit leaves descendants alone
 //! until the owner terminates the Job or drops the last handle.
-use sub_core::lifecycle::Population;
 use std::{
     fs::File,
     io,
@@ -9,6 +8,7 @@ use std::{
     ptr::{null, null_mut},
     sync::Arc,
 };
+use sub_core::lifecycle::Population;
 use tokio::sync::Notify;
 use windows_spawn::{Child, Command, CreationFlags, Job, SpawnOptions};
 use windows_sys::Win32::System::{
@@ -78,14 +78,27 @@ impl Prepared {
         let watch = Watch::new()?;
         let job = Job::create()?;
         job.set_kill_on_close(true)?;
-        Ok(Self { command, flags: CreationFlags::DETACHED_PROCESS, watch, job })
+        Ok(Self {
+            command,
+            flags: CreationFlags::DETACHED_PROCESS,
+            watch,
+            job,
+        })
     }
     pub fn launch(mut self) -> io::Result<Root> {
-        let process = self.command.spawn_with(SpawnOptions::new().creation_flags(self.flags).job(&self.job))?;
+        let process = self.command.spawn_with(
+            SpawnOptions::new()
+                .creation_flags(self.flags)
+                .job(&self.job),
+        )?;
         // SAFETY: the prebuilt wait context and exact process remain owned
         // through registration and subsequent Root teardown, including errors.
         unsafe { SetThreadpoolWait(self.watch.wait, process.as_handle().as_raw_handle(), null()) }
-        Ok(Root { watch: self.watch, process, job: self.job })
+        Ok(Root {
+            watch: self.watch,
+            process,
+            job: self.job,
+        })
     }
 }
 

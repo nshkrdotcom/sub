@@ -32,10 +32,7 @@ fn shared_frame_vectors() {
             assert_eq!(widths[0], payload.len());
         }
         assert!(encode(id, request, 1, &payload).is_ok(), "{name}");
-        assert!(
-            encode(id, 1 - request, 1, &payload).is_err(),
-            "{name}"
-        );
+        assert!(encode(id, 1 - request, 1, &payload).is_err(), "{name}");
     }
     let decode = |hex: &str| {
         (0..hex.len())

@@ -16,9 +16,18 @@ defmodule SubInd.Transport.TLS do
     # The process performing the handshake is the Connection owner. Transfer
     # authority before enabling active-once; a failed transfer closes the socket.
     with :ok <- :ssl.controlling_process(socket, self()),
-         :ok <- :ssl.setopts(socket, packet_size: SubCore.Wire.Frame.packet_limit(), active: :once) do
-      {:ok, %{adapter: :tls, transport: __MODULE__, port: socket, controller: controller,
-        request: 0, epoch: 0, event_pending: nil}}
+         :ok <-
+           :ssl.setopts(socket, packet_size: SubCore.Wire.Frame.packet_limit(), active: :once) do
+      {:ok,
+       %{
+         adapter: :tls,
+         transport: __MODULE__,
+         port: socket,
+         controller: controller,
+         request: 0,
+         epoch: 0,
+         event_pending: nil
+       }}
     else
       error ->
         close_socket(socket)
@@ -28,8 +37,10 @@ defmodule SubInd.Transport.TLS do
 
   @impl true
   def send_frame(%{port: socket}, frame, left) do
-    with :ok <- timeout(socket, left), :ok <- send_bytes(socket, frame),
-      do: :ok, else: (_ -> {:error, :closed})
+    with :ok <- timeout(socket, left),
+         :ok <- send_bytes(socket, frame),
+         do: :ok,
+         else: (_ -> {:error, :closed})
   end
 
   @impl true

@@ -321,7 +321,8 @@ defmodule SubIndLocal.Independent do
   defp open(path, anchor, ids, deadline, controller) do
     if match?({:win32, _}, :os.type()) do
       with {:ok, _} <- remaining(deadline),
-           {:ok, conn} <- SubIndLocal.Transport.Port.open(path, ["independent-bridge" | ids], controller) do
+           {:ok, conn} <-
+             SubIndLocal.Transport.Port.open(path, ["independent-bridge" | ids], controller) do
         bridge_receipt(conn, deadline, anchor, ids)
       end
     else

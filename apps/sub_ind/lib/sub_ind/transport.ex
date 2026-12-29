@@ -3,7 +3,7 @@ defmodule SubInd.Transport do
   use Boundary,
     type: :strict,
     deps: [SubCore, SubCore.Context, SubInd.Contract, SubInd.Core],
-    exports: [Adapter]
+    exports: [Adapter, Agent]
 
   alias SubCore.Contract.Error
   alias SubCore.Wire
@@ -57,12 +57,17 @@ defmodule SubInd.Transport do
   def receive_frame(%{port: port, controller: controller} = conn, deadline) do
     with {:ok, left} <- remaining(deadline) do
       receive do
-        {^port, _} = message -> handshake_event(conn, message, deadline)
+        {^port, _} = message ->
+          handshake_event(conn, message, deadline)
+
         {tag, ^port, _} = message when tag in [:tcp, :ssl, :tcp_error, :ssl_error, :EXIT] ->
           handshake_event(conn, message, deadline)
+
         {tag, ^port} = message when tag in [:tcp_closed, :ssl_closed] ->
           handshake_event(conn, message, deadline)
-        {:EXIT, ^controller, _} -> exit(:shutdown)
+
+        {:EXIT, ^controller, _} ->
+          exit(:shutdown)
       after
         left -> {:error, :timeout}
       end

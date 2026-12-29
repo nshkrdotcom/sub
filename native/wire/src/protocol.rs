@@ -145,9 +145,21 @@ impl Frame {
         Self::encode_parts(kind, request, epoch, &[], payload, context)
     }
     /// Encode borrowed payload pieces directly into one owned packet.
-    pub fn encode_parts(kind: u8, request: u64, epoch: u64, prefix: &[u8], payload: &[u8], context: &[u8; 48]) -> io::Result<Bytes> {
-        let len = prefix.len().checked_add(payload.len()).ok_or_else(invalid)?;
-        if len > crate::MAX_PACKET - 72 { return Err(invalid()); }
+    pub fn encode_parts(
+        kind: u8,
+        request: u64,
+        epoch: u64,
+        prefix: &[u8],
+        payload: &[u8],
+        context: &[u8; 48],
+    ) -> io::Result<Bytes> {
+        let len = prefix
+            .len()
+            .checked_add(payload.len())
+            .ok_or_else(invalid)?;
+        if len > crate::MAX_PACKET - 72 {
+            return Err(invalid());
+        }
         let mut b = BytesMut::with_capacity(72 + len);
         b.extend_from_slice(&[2, kind, 0, 1]);
         b.put_u64(request);

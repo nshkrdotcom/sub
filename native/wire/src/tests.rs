@@ -71,4 +71,3 @@ fn stalled_write_retains_exact_progress() -> io::Result<()> {
         Ok(())
     })
 }
-

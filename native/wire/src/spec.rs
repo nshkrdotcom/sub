@@ -243,7 +243,6 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-
 // BEAM hashes JSON.encode!(spec.native). Check the original nested spec bytes,
 // not a serde reserialization (which could reorder fields or escape text).
 pub fn verified_start(frame: &Frame) -> io::Result<Start> {
@@ -261,4 +260,3 @@ pub fn verified_start(frame: &Frame) -> io::Result<Start> {
     }
     Ok(start)
 }
-

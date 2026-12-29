@@ -265,9 +265,14 @@ defmodule RemoteWitness do
       end
 
     opts = [
-      session_id: id(), operation_id: id(), stdin: :closed,
-      stdout: :discard, stderr: :capture, deadline_ms: 60_000,
-      drain_timeout_ms: 2000, containment: containment,
+      session_id: id(),
+      operation_id: id(),
+      stdin: :closed,
+      stdout: :discard,
+      stderr: :capture,
+      deadline_ms: 60_000,
+      drain_timeout_ms: 2000,
+      containment: containment,
       output: %{bytes: 1024, overflow: :block, retention_ms: 30_000}
     ]
 
@@ -285,9 +290,16 @@ defmodule RemoteWitness do
     {:ok, %{"record" => nil}} = I.inspect(client, namespace, anchor.handle.id)
     attachment = id()
 
-    File.write!(Path.join(dir, "closed-#{hex(anchor.handle.id)}.json"),
-      JSON.encode!(%{anchor: RecoveryAnchor.portable(anchor), lease_ms: anchor.lease_ms,
-        raw_start_b64: Base.encode64(raw), attach_id: hex(attachment)}), [:exclusive, :sync])
+    File.write!(
+      Path.join(dir, "closed-#{hex(anchor.handle.id)}.json"),
+      JSON.encode!(%{
+        anchor: RecoveryAnchor.portable(anchor),
+        lease_ms: anchor.lease_ms,
+        raw_start_b64: Base.encode64(raw),
+        attach_id: hex(attachment)
+      }),
+      [:exclusive, :sync]
+    )
 
     {:ok, ^anchor} = I.prepare(client, anchor, raw)
     {:ok, handle} = I.connect(client, anchor, attach_id: attachment)
@@ -298,7 +310,10 @@ defmodule RemoteWitness do
     # The launcher obtains the atomically published marker on the execution
     # host and supplies an explicitly permitted/forwarded application endpoint.
     IO.puts("application-endpoint #{marker}")
-    %{"address" => app_address, "port" => app_port} = IO.gets("") |> String.trim() |> JSON.decode!()
+
+    %{"address" => app_address, "port" => app_port} =
+      IO.gets("") |> String.trim() |> JSON.decode!()
+
     true = is_binary(app_address) and app_port in 1..65_535
     rejected = application_socket(app_address, app_port)
     :ok = :gen_tcp.send(rejected, "invalid ping")
@@ -327,6 +342,7 @@ defmodule RemoteWitness do
     true = final.root_exit in [{:code, 0}, {:windows_code, 0}]
     {:confirmed, ^containment} = final.cleanup
     true = final.output_complete?
+
     {diagnostics, cursor} =
       Enum.reduce(I.stream(handle, :stderr, ack: :on_next), {<<>>, 0}, fn item, {bytes, _} ->
         nil = item.gap
@@ -525,8 +541,14 @@ defmodule RemoteWitness do
   end
 
   defp application_socket(address, port) do
-    {:ok, socket} = :gen_tcp.connect(String.to_charlist(address), port,
-      [:binary, active: false, packet: 4, packet_size: 256, send_timeout: 5000], 5000)
+    {:ok, socket} =
+      :gen_tcp.connect(
+        String.to_charlist(address),
+        port,
+        [:binary, active: false, packet: 4, packet_size: 256, send_timeout: 5000],
+        5000
+      )
+
     socket
   end
 

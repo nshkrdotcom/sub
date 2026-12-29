@@ -1,7 +1,13 @@
 //! Attachment FIFO and correlated whole-frame flush settlement.
 use bytes::Bytes;
+use std::{
+    collections::VecDeque,
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 use sub_core::retention::Delivery;
-use std::{collections::VecDeque, io, pin::Pin, task::{Context, Poll}, time::Duration};
 use tokio::time::Sleep;
 
 // One bounded FIFO of already constructed frames; one frame in the sink.
@@ -107,7 +113,6 @@ impl Outbox {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +136,4 @@ mod tests {
                 Ok(())
             })
     }
-
 }

@@ -2,7 +2,6 @@
 //! decision. The controller is a mode of the existing finite test fixture.
 use super::child::{self, terminate_owned_child};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     io::{Read, Write},
@@ -453,7 +452,7 @@ pub(super) fn run(helper: &str, root: &str) -> io::Result<()> {
     super::private_root::create_test_root(root, true)?;
     let root = root.canonicalize()?;
     println!("PLACEMENT fixture root {}", root.display());
-    let digest = format!("{:x}", Sha256::digest(fs::read(helper)?));
+    let digest = sub_wire::spec::digest(&fs::read(helper)?);
     for wave in 0..2 {
         for mode in modes {
             let case = root.join(format!("{wave}-{}", &mode[..1]));

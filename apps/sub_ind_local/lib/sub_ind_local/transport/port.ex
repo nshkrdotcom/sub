@@ -5,7 +5,7 @@ defmodule SubIndLocal.Transport.Port do
 
   def open(path, arguments, controller) do
     with {:ok, conn} <- NativeCommand.open_port(path, arguments, controller),
-      do: adopt(conn, controller)
+         do: adopt(conn, controller)
   end
 
   @impl true

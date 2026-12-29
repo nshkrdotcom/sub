@@ -248,7 +248,7 @@ defmodule SubInd.Runtime do
     }
 
     with {:ok, platform} <- Route.platform(c),
-      do: independent_connect(a, mode, Map.put(claim, :platform, platform), at, ticket)
+         do: independent_connect(a, mode, Map.put(claim, :platform, platform), at, ticket)
   end
 
   defp execute(client, command, opts, at, _, _),

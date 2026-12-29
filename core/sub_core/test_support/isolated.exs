@@ -6,6 +6,7 @@ defmodule SubTest.Isolated do
   def fixtures(app, extras) do
     dir = Path.expand("../../../apps/#{app}/test_fixtures", __DIR__)
     common = [Path.join(__DIR__, "marker.exs"), Path.join(__DIR__, "signals.exs")]
+
     product =
       case app do
         :sub_ind -> []

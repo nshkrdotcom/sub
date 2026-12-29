@@ -6,6 +6,7 @@ defmodule SubIndLocal.ManagementDeadlineTest do
   test "expired local management refuses before artifact or namespace discovery" do
     at = System.monotonic_time(:millisecond) - 1
     op = <<9::128>>
+
     assert {:error, %Error{code: :timeout, retry: :safe}} =
              Management.manage("local", <<1::128>>, :admission, at)
 

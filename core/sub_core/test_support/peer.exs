@@ -8,11 +8,14 @@ defmodule SubTest.Peer do
               :sub_ind -> nil
               :sub_ind_local -> SubIndLocal.TestFixture
             end)
-  @support SubTest.Isolated.fixtures(@app, case @app do
-    :sub -> ~w(ledger.exs isolated.exs)
-    :sub_ind -> ~w(ledger.exs provider.exs)
-    :sub_ind_local -> ~w(isolated.exs)
-  end)
+  @support SubTest.Isolated.fixtures(
+             @app,
+             case @app do
+               :sub -> ~w(ledger.exs isolated.exs)
+               :sub_ind -> ~w(ledger.exs provider.exs)
+               :sub_ind_local -> ~w(isolated.exs)
+             end
+           )
 
   # Tests that replace the installation, kill the namespace or suspend the
   # supervisor need a separate application and VM, even with unique session IDs.

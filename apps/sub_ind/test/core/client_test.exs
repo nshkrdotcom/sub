@@ -10,16 +10,23 @@ defmodule SubInd.ClientTest do
 
   test "the controller constructor requires one explicit authenticated agent route" do
     route = route()
+
     assert {:ok, %Client{host: "worker", route: ^route, provider: nil} = client} =
              Client.new(route: {:agent, "worker"}, routes: %{"worker" => route})
 
     assert inspect(client) =~ "worker"
     refute inspect(client) =~ "private"
 
-    for opts <- [[], [route: :local], [host_id: "worker"], [provider: nil],
+    for opts <- [
+          [],
+          [route: :local],
+          [host_id: "worker"],
+          [provider: nil],
           [route: {:agent, "worker"}, routes: %{"worker" => route}, provider: nil],
           [route: {:agent, "worker"}, route: {:agent, "worker"}, routes: %{"worker" => route}],
-          nil, [:route]] do
+          nil,
+          [:route]
+        ] do
       assert {:error, %Error{code: :invalid_spec, stage: :route}} = Client.new(opts)
     end
   end
@@ -27,8 +34,10 @@ defmodule SubInd.ClientTest do
   test "unbound local clients fail synchronously before either admission path" do
     for provider <- [nil, __MODULE__, :missing_local_provider] do
       client = %Client{host: "local", route: :local, provider: provider}
+
       assert {:error, %Error{code: :unsupported_capability, stage: :route, retry: :never}} =
                SubInd.capabilities(client, <<1::128>>)
+
       assert {:error, %Error{code: :unsupported_capability, stage: :route, retry: :never}} =
                SubInd.submit(client, {:capabilities, <<1::128>>}, [])
     end
@@ -36,15 +45,22 @@ defmodule SubInd.ClientTest do
 
   test "remote routes cannot carry local dispatch authority" do
     client = %Client{host: "worker", route: route(), provider: :"Elixir.SubIndLocal.Provider"}
+
     assert {:error, %Error{code: :invalid_spec, stage: :route}} =
              SubInd.capabilities(client, <<1::128>>)
+
     assert {:error, %Error{code: :invalid_spec, stage: :route}} =
              SubInd.submit(client, {:capabilities, <<1::128>>}, [])
   end
 
   defp route do
-    %{address: "127.0.0.1", port: 19431, certfile: "/private/client.pem",
-      keyfile: "/private/client.key", cacertfile: "/private/ca.pem",
-      profiles: %{"worker" => String.duplicate("a", 64)}}
+    %{
+      address: "127.0.0.1",
+      port: 19431,
+      certfile: "/private/client.pem",
+      keyfile: "/private/client.key",
+      cacertfile: "/private/ca.pem",
+      profiles: %{"worker" => String.duplicate("a", 64)}
+    }
   end
 end

@@ -11,12 +11,22 @@ defmodule SubInd.Route do
 
   def validate(%Client{host: host, route: :local, provider: provider}) do
     cond do
-      not Client.host?(host) -> invalid()
-      provider != @local_provider -> unavailable()
-      not Code.ensure_loaded?(@local_provider) -> unavailable()
-      not Enum.all?(@callbacks, fn {name, arity} -> function_exported?(@local_provider, name, arity) end) ->
+      not Client.host?(host) ->
+        invalid()
+
+      provider != @local_provider ->
         unavailable()
-      true -> {:ok, :local}
+
+      not Code.ensure_loaded?(@local_provider) ->
+        unavailable()
+
+      not Enum.all?(@callbacks, fn {name, arity} ->
+        function_exported?(@local_provider, name, arity)
+      end) ->
+        unavailable()
+
+      true ->
+        {:ok, :local}
     end
   end
 

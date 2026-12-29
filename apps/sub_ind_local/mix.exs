@@ -15,7 +15,8 @@ defmodule SubIndLocal.MixProject do
       source_url: "https://github.com/nshkrdotcom/sub",
       package: [
         licenses: ["MIT"],
-        files: ~w(lib assets guides mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE build_support native scripts/sign.ps1 scripts/dev.ps1 scripts/rustc-sign-wrapper.rs),
+        files:
+          ~w(lib assets guides mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE build_support native scripts/sign.ps1 scripts/dev.ps1 scripts/rustc-sign-wrapper.rs),
         links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"}
       ],
       boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],

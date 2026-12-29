@@ -10,10 +10,14 @@ defmodule Mix.Tasks.Compile.SubNative do
   defmodule Prerequisites do
     @moduledoc false
     use Boundary, classify_to: Sub.Mix
-    @source Path.join(Keyword.fetch!(Mix.Project.config(), :sub_source_root), "build_support/prerequisites.exs")
+
+    @source Path.join(
+              Keyword.fetch!(Mix.Project.config(), :sub_source_root),
+              "build_support/prerequisites.exs"
+            )
     @external_resource @source
     {body, _binding} = Code.eval_file(@source)
-    Module.eval_quoted(__MODULE__, body, [], __ENV__)
+    Code.eval_quoted(body, [], __ENV__)
   end
 
   defmodule Native do
@@ -21,10 +25,13 @@ defmodule Mix.Tasks.Compile.SubNative do
     use Boundary, classify_to: Sub.Mix
     @product :sub
     @prerequisites Mix.Tasks.Compile.SubNative.Prerequisites
-    @source Path.join(Keyword.fetch!(Mix.Project.config(), :sub_source_root), "build_support/native.exs")
+    @source Path.join(
+              Keyword.fetch!(Mix.Project.config(), :sub_source_root),
+              "build_support/native.exs"
+            )
     @external_resource @source
     {body, _binding} = Code.eval_file(@source)
-    Module.eval_quoted(__MODULE__, body, [], __ENV__)
+    Code.eval_quoted(body, [], __ENV__)
   end
 
   @impl true

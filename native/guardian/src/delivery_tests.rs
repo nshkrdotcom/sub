@@ -1,17 +1,21 @@
 use bytes::Bytes;
 use std::{io, time::Duration};
 use sub_wire::writer;
-use tokio::{io::{duplex, AsyncReadExt}, time::timeout};
-fn run(test: impl Future<Output=io::Result<()>>) -> io::Result<()> {
-    tokio::runtime::Builder::new_current_thread().enable_time().build()?.block_on(async {
-        timeout(Duration::from_secs(5), test).await?
-    })
+use tokio::{
+    io::{AsyncReadExt, duplex},
+    time::timeout,
+};
+fn run(test: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?
+        .block_on(async { timeout(Duration::from_secs(5), test).await? })
 }
 #[test]
 fn queued_delivery_settles_only_after_flush() -> io::Result<()> {
-    use sub_core::retention::{Capture, Channel, Overflow, Retention};
     use crate::outbox::Outbox;
     use std::future::poll_fn;
+    use sub_core::retention::{Capture, Channel, Overflow, Retention};
     run(async {
         let (mut peer, output) = duplex(3);
         let mut sink = writer(output);

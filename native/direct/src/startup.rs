@@ -1,15 +1,4 @@
-#[cfg(target_os = "linux")]
-pub use sub_custody::linux::vm_identity;
-#[cfg(target_os = "linux")]
-use sub_custody::linux::{VmWatch, vm_watch_available};
-#[cfg(windows)]
-pub use sub_custody::windows::vm_identity;
-#[cfg(windows)]
-use sub_custody::windows::{VmWatch, vm_watch_available};
 use crate::wire::Hello;
-use sub_wire::*;
-use sub_custody::scopes;
-use sub_guardian::{streams::reply, workload::*};
 use bytes::Bytes;
 use futures_util::{
     Sink, SinkExt, Stream, TryStreamExt,
@@ -18,6 +7,17 @@ use futures_util::{
 use serde_json::{Value, json};
 use std::{io, pin::pin, time::Duration};
 use sub_core::owner::{Control, Termination};
+#[cfg(target_os = "linux")]
+pub use sub_custody::linux::vm_identity;
+#[cfg(target_os = "linux")]
+use sub_custody::linux::{VmWatch, vm_watch_available};
+use sub_custody::scopes;
+#[cfg(windows)]
+pub use sub_custody::windows::vm_identity;
+#[cfg(windows)]
+use sub_custody::windows::{VmWatch, vm_watch_available};
+use sub_guardian::{streams::reply, workload::*};
+use sub_wire::*;
 use tokio::time::timeout;
 
 const IO_LIMIT: Duration = Duration::from_secs(10);
@@ -39,7 +39,11 @@ async fn send(
     timeout(IO_LIMIT, out.send(bytes)).await?
 }
 fn live_vm(vm: &VmWatch) -> io::Result<()> {
-    if vm.dead()? { Err(io::ErrorKind::Interrupted.into()) } else { Ok(()) }
+    if vm.dead()? {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        Ok(())
+    }
 }
 // Direct acquisition keeps the exact original VM witness, including checks
 // on both sides of lookahead and after acquisition. The enclosing direct()
@@ -70,7 +74,11 @@ where
             owner.abort();
             return Ok(false);
         }
-        if owner.acquire_with(prepare_interaction, || live_vm(vm)).await.is_err() {
+        if owner
+            .acquire_with(prepare_interaction, || live_vm(vm))
+            .await
+            .is_err()
+        {
             if owner.acquired.is_some() {
                 owner.stop(Termination::SpawnError);
             }
@@ -174,7 +182,11 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Read, process::{Command, Stdio}, sync::mpsc};
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+        sync::mpsc,
+    };
     use sub_core::owner::Acquisition;
 
     #[test]

@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use serde_json::{Value, json};
-use sub_native::wire::Hello;
 use sub_guardian::workload::direct_profile;
+use sub_native::wire::Hello;
 use sub_wire::{spec::Start, *};
 
 fn frame(kind: u8, request: u64, epoch: u64, value: &Value) -> Frame {

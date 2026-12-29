@@ -39,26 +39,50 @@ pub struct PreparedLaunch(NativePrepared);
 impl PreparedLaunch {
     pub fn new(input: CommandInput<'_>, child: ChildBindings) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
-        if input.group { linux::prepare_group()?; }
+        if input.group {
+            linux::prepare_group()?;
+        }
         let mut command = Command::new(input.executable);
-        command.args(input.args).current_dir(input.cwd).env_clear().envs(input.env);
+        command
+            .args(input.args)
+            .current_dir(input.cwd)
+            .env_clear()
+            .envs(input.env);
         #[cfg(target_os = "linux")]
-        { Ok(Self(NativePrepared::new(command, child.stdio, input.group)?)) }
+        {
+            Ok(Self(NativePrepared::new(
+                command,
+                child.stdio,
+                input.group,
+            )?))
+        }
         #[cfg(windows)]
-        { Ok(Self(NativePrepared::new(command, child.stdio)?)) }
+        {
+            Ok(Self(NativePrepared::new(command, child.stdio)?))
+        }
     }
     /// Synchronous creation stays on the long-lived guardian creator thread.
-    pub fn launch(self) -> io::Result<Root> { self.0.launch() }
+    pub fn launch(self) -> io::Result<Root> {
+        self.0.launch()
+    }
 }
 
 pub fn scopes() -> &'static [&'static str] {
     #[cfg(windows)]
-    { &["strong"] }
+    {
+        &["strong"]
+    }
     #[cfg(target_os = "linux")]
-    if linux::group_available() { &["root", "group"] } else { &["root"] }
+    if linux::group_available() {
+        &["root", "group"]
+    } else {
+        &["root"]
+    }
 }
 pub fn check_cwd(cwd: &str) -> io::Result<()> {
-    if !std::fs::metadata(cwd)?.is_dir() { return Err(io::ErrorKind::NotADirectory.into()); }
+    if !std::fs::metadata(cwd)?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
     #[cfg(target_os = "linux")]
     rustix::fs::access(cwd, rustix::fs::Access::EXEC_OK)?;
     Ok(())

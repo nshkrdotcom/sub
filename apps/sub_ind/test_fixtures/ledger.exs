@@ -96,10 +96,13 @@ defmodule SubInd.TestLedger do
 
   def retirement_order(first) when first in [:actor, :owner] do
     observer = self()
-    actor = spawn(fn ->
-      Process.flag(:trap_exit, true)
-      actor(observer)
-    end)
+
+    actor =
+      spawn(fn ->
+        Process.flag(:trap_exit, true)
+        actor(observer)
+      end)
+
     assert_receive {:actor, ^actor, grant}, 5000
     send(actor, :initialize)
     assert_receive {:initialized, ^actor, :ok, owner}, 5000

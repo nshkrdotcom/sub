@@ -1,8 +1,7 @@
-use sub_custody::{Root, ChildBindings, CommandInput, PreparedLaunch, check_cwd, scopes};
-use sub_core::lifecycle::{Cleanup, CleanupState, Grace, Population};
-use sub_interaction::{Pipes, Prepared, Progress, Resources};
-use sub_wire::{spec::{Containment, Spec, Start}, *};
-use crate::{outbox::{Outbox, OutboxFull}, streams::{self, packet, reply}};
+use crate::{
+    outbox::{Outbox, OutboxFull},
+    streams::{self, packet, reply},
+};
 use bytes::Bytes;
 use futures_util::{
     FutureExt, Sink, Stream, StreamExt, TryStreamExt,
@@ -18,12 +17,21 @@ use std::{
     task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use sub_core::lifecycle::{Cleanup, CleanupState, Grace, Population};
+use sub_custody::{ChildBindings, CommandInput, PreparedLaunch, Root, check_cwd, scopes};
+use sub_interaction::{Pipes, Prepared, Progress, Resources};
+use sub_wire::{
+    spec::{Containment, Spec, Start},
+    *,
+};
 use tokio::time::{Instant, sleep_until};
 
 pub const CLEANUP_LIMIT: Duration = Duration::from_secs(5);
 /// Map normalized layout once; custody and interaction never inspect wire.
 pub async fn prepare_interaction(spec: &Spec) -> io::Result<Prepared> {
-    if spec.terminal.is_some() { return Err(io::ErrorKind::Unsupported.into()); }
+    if spec.terminal.is_some() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     let layout = spec.layout();
     sub_interaction::prepare(sub_interaction::Config {
         input: layout.input,
@@ -40,51 +48,51 @@ pub async fn prepare_interaction(spec: &Spec) -> io::Result<Prepared> {
             _ => sub_core::retention::Overflow::Terminate,
         },
         drain_timeout: Duration::from_millis(spec.drain_timeout_ms),
-    }).await
+    })
+    .await
 }
-    /// Resolve the host offer once. Requirements and later observations use
-    /// the same facts, even if the host also supports a different I/O mode.
+/// Resolve the host offer once. Requirements and later observations use
+/// the same facts, even if the host also supports a different I/O mode.
 pub fn direct_profile(spec: &Spec, mut cap: Value) -> Option<Value> {
-        if spec.detach_policy.is_some() || spec.lease_ms.is_some() || cap["supported"] != true {
+    if spec.detach_policy.is_some() || spec.lease_ms.is_some() || cap["supported"] != true {
+        return None;
+    }
+    if let Some(grid) = &spec.terminal {
+        let backend = match cap["platform"].as_str()? {
+            "linux" => "unix_pty",
+            "windows" => "conpty",
+            _ => return None,
+        };
+        // Provisional until both implementations have resource measurements.
+        if cap["terminal"] != backend
+            || cap["terminal_revision"] != grid.revision
+            || grid.rows > 512
+            || grid.cols > 512
+            || u32::from(grid.rows).checked_mul(u32::from(grid.cols))? > 262_144
+        {
             return None;
         }
-        if let Some(grid) = &spec.terminal {
-            let backend = match cap["platform"].as_str()? {
-                "linux" => "unix_pty",
-                "windows" => "conpty",
-                _ => return None,
-            };
-            // Provisional until both implementations have resource measurements.
-            if cap["terminal"] != backend
-                || cap["terminal_revision"] != grid.revision
-                || grid.rows > 512
-                || grid.cols > 512
-                || u32::from(grid.rows).checked_mul(u32::from(grid.cols))? > 262_144
-            {
-                return None;
-            }
-            for key in ["pipe_binary", "independent_stderr", "stdin_half_close"] {
-                cap[key] = false.into();
-            }
-            let limits = cap["limitations"].as_array_mut()?;
-            limits.push("terminal_no_half_close".into());
-            limits.push("terminal_control_byte_explicit".into());
-        } else {
-            cap["terminal"] = "none".into();
-            cap["terminal_resize"] = false.into();
-            cap.as_object_mut()?.remove("terminal_revision");
+        for key in ["pipe_binary", "independent_stderr", "stdin_half_close"] {
+            cap[key] = false.into();
         }
-        cap["containment_actual"] = spec.containment.as_str().into();
-        spec.required_capabilities
-            .iter()
-            .all(|(key, want)| {
-                cap.get(key).is_some_and(|got| {
-                    got == want || got.as_array().is_some_and(|items| items.contains(want))
-                })
-            })
-            .then_some(cap)
+        let limits = cap["limitations"].as_array_mut()?;
+        limits.push("terminal_no_half_close".into());
+        limits.push("terminal_control_byte_explicit".into());
+    } else {
+        cap["terminal"] = "none".into();
+        cap["terminal_resize"] = false.into();
+        cap.as_object_mut()?.remove("terminal_revision");
     }
-
+    cap["containment_actual"] = spec.containment.as_str().into();
+    spec.required_capabilities
+        .iter()
+        .all(|(key, want)| {
+            cap.get(key).is_some_and(|got| {
+                got == want || got.as_array().is_some_and(|items| items.contains(want))
+            })
+        })
+        .then_some(cap)
+}
 
 pub struct AcquiredWorkload {
     pub custody: Root,
@@ -329,12 +337,24 @@ impl Workload {
         };
         self.launch_error = Some(json!({"phase":phase,"cause":cause,"os_code":err.raw_os_error()}));
     }
-    pub fn root(&self) -> Option<&Root> { self.acquired.as_ref().map(|a| &a.custody) }
-    pub fn root_mut(&mut self) -> Option<&mut Root> { self.acquired.as_mut().map(|a| &mut a.custody) }
-    pub fn interaction(&self) -> Option<&Resources> { self.acquired.as_ref().map(|a| &a.interaction) }
-    pub fn interaction_mut(&mut self) -> Option<&mut Resources> { self.acquired.as_mut().map(|a| &mut a.interaction) }
-    pub fn pipes(&self) -> Option<&Pipes> { self.interaction()?.managed() }
-    pub fn pipes_mut(&mut self) -> Option<&mut Pipes> { self.interaction_mut()?.managed_mut() }
+    pub fn root(&self) -> Option<&Root> {
+        self.acquired.as_ref().map(|a| &a.custody)
+    }
+    pub fn root_mut(&mut self) -> Option<&mut Root> {
+        self.acquired.as_mut().map(|a| &mut a.custody)
+    }
+    pub fn interaction(&self) -> Option<&Resources> {
+        self.acquired.as_ref().map(|a| &a.interaction)
+    }
+    pub fn interaction_mut(&mut self) -> Option<&mut Resources> {
+        self.acquired.as_mut().map(|a| &mut a.interaction)
+    }
+    pub fn pipes(&self) -> Option<&Pipes> {
+        self.interaction()?.managed()
+    }
+    pub fn pipes_mut(&mut self) -> Option<&mut Pipes> {
+        self.interaction_mut()?.managed_mut()
+    }
     pub async fn acquire(&mut self) -> io::Result<()> {
         self.acquire_with(prepare_interaction, || Ok(())).await
     }
@@ -343,13 +363,26 @@ impl Workload {
         prepare: impl AsyncFnOnce(&Spec) -> io::Result<Prepared>,
         before_launch: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        if !self.policy.begin_acquisition() { return Err(invalid()); }
+        if !self.policy.begin_acquisition() {
+            return Err(invalid());
+        }
         let spec = self.admitted_spec.take().ok_or_else(invalid)?;
         let result = self.acquire_inner(&spec, prepare, before_launch).await;
         self.acquisition_at = None;
-        if result.is_err() { self.policy.preparation_failed(); }
-        if let Err(err) = &result && self.launch_error.is_none() {
-            self.record_failure(if self.acquired.is_some() { "custody" } else { "preparation" }, err);
+        if result.is_err() {
+            self.policy.preparation_failed();
+        }
+        if let Err(err) = &result
+            && self.launch_error.is_none()
+        {
+            self.record_failure(
+                if self.acquired.is_some() {
+                    "custody"
+                } else {
+                    "preparation"
+                },
+                err,
+            );
         }
         result
     }
@@ -362,27 +395,52 @@ impl Workload {
         // Consume the supplied execution budget before preparation can wait.
         // The same absolute end is checked at the irreversible launch boundary.
         let now = Instant::now();
-        let deadline = spec.deadline_ms.map(|ms| now.checked_add(Duration::from_millis(ms)).ok_or_else(invalid)).transpose()?;
+        let deadline = spec
+            .deadline_ms
+            .map(|ms| {
+                now.checked_add(Duration::from_millis(ms))
+                    .ok_or_else(invalid)
+            })
+            .transpose()?;
         let prepare_end = self.acquisition_at.into_iter().chain(deadline).min();
         let prepared = if let Some(at) = prepare_end {
-            if Instant::now() >= at { return Err(io::ErrorKind::TimedOut.into()); }
+            if Instant::now() >= at {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             tokio::time::timeout_at(at, prepare(spec)).await??
-        } else { prepare(spec).await? };
+        } else {
+            prepare(spec).await?
+        };
         let now = Instant::now();
         let idle_duration = spec.idle_timeout_ms.map(Duration::from_millis);
-        let idle_at = idle_duration.map(|duration| now.checked_add(duration).ok_or_else(invalid)).transpose()?;
+        let idle_at = idle_duration
+            .map(|duration| now.checked_add(duration).ok_or_else(invalid))
+            .transpose()?;
         if let Err(err) = check_cwd(&spec.cwd) {
             self.record_failure("cwd", &err);
             return Err(err);
         }
-        let launch = PreparedLaunch::new(CommandInput {
-            executable: &spec.executable, args: &spec.args, cwd: &spec.cwd, env: &spec.env,
-            group: spec.containment == Containment::Group,
-        }, ChildBindings { stdio: prepared.child })?;
+        let launch = PreparedLaunch::new(
+            CommandInput {
+                executable: &spec.executable,
+                args: &spec.args,
+                cwd: &spec.cwd,
+                env: &spec.env,
+                group: spec.containment == Containment::Group,
+            },
+            ChildBindings {
+                stdio: prepared.child,
+            },
+        )?;
         // Allocate launch metadata before entering the single-use permit.
         // Keep it local so pre-effect refusal cannot arm a workload deadline.
         let cancel_plan = spec.cancel_plan.clone();
-        if self.acquisition_at.into_iter().chain(deadline).any(|at| Instant::now() >= at) {
+        if self
+            .acquisition_at
+            .into_iter()
+            .chain(deadline)
+            .any(|at| Instant::now() >= at)
+        {
             return Err(io::ErrorKind::TimedOut.into());
         }
         // Direct supplies its pinned VM check after potentially slow resource
@@ -391,7 +449,10 @@ impl Workload {
         let permit = self.policy.enter_launch().ok_or_else(invalid)?;
         match launch.launch() {
             Ok(custody) => {
-                self.acquired = Some(AcquiredWorkload { custody, interaction: prepared.resources });
+                self.acquired = Some(AcquiredWorkload {
+                    custody,
+                    interaction: prepared.resources,
+                });
                 permit.acquired();
                 self.containment_requested = Some(spec.containment);
                 self.deadline = deadline;
@@ -410,10 +471,14 @@ impl Workload {
         // observation, allocation, publication or suspension.
         self.started = Some((Instant::now(), wall_ms()));
         #[cfg(test)]
-        if self.fail_pid { return Err(io::Error::other("injected PID observation failure")); }
+        if self.fail_pid {
+            return Err(io::Error::other("injected PID observation failure"));
+        }
         self.pid = Some(self.root().unwrap().pid()?);
         #[cfg(all(test, target_os = "linux"))]
-        if self.fail_registration { return Err(io::Error::other("injected reactor registration failure")); }
+        if self.fail_registration {
+            return Err(io::Error::other("injected reactor registration failure"));
+        }
         #[cfg(target_os = "linux")]
         self.root_mut().unwrap().register()?;
         self.policy.changed();
@@ -571,10 +636,18 @@ impl Workload {
     // change live retention, never the frozen result. Unconfirmed custody
     // cannot release namespace capacity.
     pub fn finalize(&mut self) {
-        let (Some(status), Some((_, started)), Some((finished, elapsed)), Some(acquired)) =
-            (self.status, self.started, self.finished, self.acquired.as_ref()) else { return; };
+        let (Some(status), Some((_, started)), Some((finished, elapsed)), Some(acquired)) = (
+            self.status,
+            self.started,
+            self.finished,
+            self.acquired.as_ref(),
+        ) else {
+            return;
+        };
         let drained = acquired.interaction.drained();
-        let Some(frozen) = self.policy.freeze(drained, self.cleanup_state()) else { return; };
+        let Some(frozen) = self.policy.freeze(drained, self.cleanup_state()) else {
+            return;
+        };
         let interaction = &self.acquired.as_ref().unwrap().interaction;
         self.final_result = Some(json!({"id":self.session,"incarnation":self.incarnation,
             "root_exit":exit_value(status),"termination_reason":frozen.reason.map_or("natural",termination),
@@ -612,7 +685,9 @@ impl Workload {
             Phase::Finalizing => "finalizing",
             Phase::Finalized => "finalized",
         };
-        let (accepted, written, closed) = self.interaction().map_or((0, 0, true), Resources::input_status);
+        let (accepted, written, closed) = self
+            .interaction()
+            .map_or((0, 0, true), Resources::input_status);
         json!({"lease":self.lease_state,"namespace_id":self.namespace,"session_id":self.session,"incarnation":self.incarnation,"phase":phase,
             "pid":self.pid,"containment_actual":self.pid.map(|_| self.scope()),"root_exit":self.status.map(exit_value),"final":self.final_result,
             "startup_operation":self.intent.as_ref().map(|(op,_)|op),"startup_failure":self.failure.map(|(code,_)|code),
@@ -1041,30 +1116,50 @@ pub fn dispatch<I, O>(
         }
         WRITE | CLOSE_STDIN | CREDIT | ACK => {
             let Some(acquired) = owner.acquired.as_mut() else {
-                attachment.tx.push(f.reply_error("invalid_spec", "request", "not_started")?, None)?;
+                attachment.tx.push(
+                    f.reply_error("invalid_spec", "request", "not_started")?,
+                    None,
+                )?;
                 return Ok(None);
             };
             if f.kind == CLOSE_STDIN {
                 let before = acquired.interaction.close_requested();
                 let response = streams::close(&mut acquired.interaction, f)?;
-                if acquired.interaction.close_requested() != before { owner.policy.changed(); }
+                if acquired.interaction.close_requested() != before {
+                    owner.policy.changed();
+                }
                 response
             } else if let Some(pipes) = acquired.interaction.managed_mut() {
                 match f.kind {
-                    WRITE => streams::write(pipes, f, owner.intent.as_ref().map(|(op, _)| op.as_str()))?,
-                    CREDIT => { streams::credit(pipes, f, &mut attachment.tx)?; return Ok(None); }
+                    WRITE => {
+                        streams::write(pipes, f, owner.intent.as_ref().map(|(op, _)| op.as_str()))?
+                    }
+                    CREDIT => {
+                        streams::credit(pipes, f, &mut attachment.tx)?;
+                        return Ok(None);
+                    }
                     _ => {
                         let (response, advanced) = streams::ack(pipes, f, terminal_confirmed)?;
-                        if advanced { owner.policy.changed(); }
+                        if advanced {
+                            owner.policy.changed();
+                        }
                         response
                     }
                 }
             } else if f.kind == WRITE {
                 streams::closed_write(f, owner.intent.as_ref().map(|(op, _)| op.as_str()))?
             } else {
-                f.reply_error("invalid_spec", if f.kind == CREDIT { "read" } else { "ack" }, if f.kind == CREDIT { "channel_or_cursor" } else { "undelivered_cursor" })?
+                f.reply_error(
+                    "invalid_spec",
+                    if f.kind == CREDIT { "read" } else { "ack" },
+                    if f.kind == CREDIT {
+                        "channel_or_cursor"
+                    } else {
+                        "undelivered_cursor"
+                    },
+                )?
             }
-        },
+        }
         _ => f.reply_error("unsupported_capability", "request", "unsupported_request")?,
     };
     attachment.tx.push(response, None)?;

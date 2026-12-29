@@ -1,15 +1,30 @@
 //! Selected endpoints and bounded byte progress, independent of custody and wire.
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use std::{fs::File, io, pin::Pin, task::{Context, Poll}, time::Duration};
+use std::{
+    fs::File,
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 use sub_core::{
     input::{Completion, Cursor, Input, Operation, Receipt, Refusal},
-    retention::{self, Append, Capture, Channel, Delivery, End, Overflow, Read, Retention, Summary},
+    retention::{
+        self, Append, Capture, Channel, Delivery, End, Overflow, Read, Retention, Summary,
+    },
 };
-use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, time::{Sleep, sleep}};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    time::{Sleep, sleep},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Output { Capture, Merge, Discard }
+pub enum Output {
+    Capture,
+    Merge,
+    Discard,
+}
 pub struct Config {
     pub input: bool,
     pub stdout: bool,
@@ -34,53 +49,119 @@ pub async fn prepare(config: Config) -> io::Result<Prepared> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     if !config.input && !config.stdout && config.stderr == Output::Discard {
-        if config.output_bytes != 0 { return Err(io::ErrorKind::InvalidInput.into()); }
+        if config.output_bytes != 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         return Ok(Prepared {
-            resources: Resources::Disabled { close_requested: false },
-            child: [File::open(null)?, File::options().write(true).open(null)?, File::options().write(true).open(null)?],
+            resources: Resources::Disabled {
+                close_requested: false,
+            },
+            child: [
+                File::open(null)?,
+                File::options().write(true).open(null)?,
+                File::options().write(true).open(null)?,
+            ],
         });
     }
     let (pipes, child) = Pipes::prepare(config).await?;
-    Ok(Prepared { resources: Resources::Managed(pipes), child })
+    Ok(Prepared {
+        resources: Resources::Managed(pipes),
+        child,
+    })
 }
 impl Resources {
     pub fn managed(&self) -> Option<&Pipes> {
-        match self { Self::Managed(p) | Self::Failed(p) => Some(p), Self::Disabled { .. } => None }
+        match self {
+            Self::Managed(p) | Self::Failed(p) => Some(p),
+            Self::Disabled { .. } => None,
+        }
     }
     pub fn managed_mut(&mut self) -> Option<&mut Pipes> {
-        match self { Self::Managed(p) | Self::Failed(p) => Some(p), Self::Disabled { .. } => None }
+        match self {
+            Self::Managed(p) | Self::Failed(p) => Some(p),
+            Self::Disabled { .. } => None,
+        }
     }
-    pub fn input_status(&self) -> (u64, u64, bool) { self.managed().map_or((0, 0, true), Pipes::input_status) }
+    pub fn input_status(&self) -> (u64, u64, bool) {
+        self.managed().map_or((0, 0, true), Pipes::input_status)
+    }
     pub fn close_requested(&self) -> bool {
-        match self { Self::Disabled { close_requested } => *close_requested, Self::Managed(p) | Self::Failed(p) => p.close_requested() }
+        match self {
+            Self::Disabled { close_requested } => *close_requested,
+            Self::Managed(p) | Self::Failed(p) => p.close_requested(),
+        }
     }
     pub fn close(&mut self) {
-        match self { Self::Disabled { close_requested } => *close_requested = true, Self::Managed(p) | Self::Failed(p) => p.close() }
+        match self {
+            Self::Disabled { close_requested } => *close_requested = true,
+            Self::Managed(p) | Self::Failed(p) => p.close(),
+        }
     }
-    pub fn begin_drain(&mut self, cancelled: bool) { if let Self::Managed(p) = self { p.begin_drain(cancelled); } }
-    pub fn prepare_cancel(&mut self) { if let Self::Managed(p) = self { p.prepare_cancel(); } }
-    pub fn drained(&self) -> bool { self.managed().is_none_or(Pipes::drained) }
-    pub fn output_complete(&self) -> bool { self.managed().is_none_or(Pipes::output_complete) }
-    pub fn retained(&self) -> usize { self.managed().map_or(0, Pipes::retained) }
-    pub fn retire_attachment(&mut self) { if let Some(p) = self.managed_mut() { p.retire_attachment(); } }
+    pub fn begin_drain(&mut self, cancelled: bool) {
+        if let Self::Managed(p) = self {
+            p.begin_drain(cancelled);
+        }
+    }
+    pub fn prepare_cancel(&mut self) {
+        if let Self::Managed(p) = self {
+            p.prepare_cancel();
+        }
+    }
+    pub fn drained(&self) -> bool {
+        self.managed().is_none_or(Pipes::drained)
+    }
+    pub fn output_complete(&self) -> bool {
+        self.managed().is_none_or(Pipes::output_complete)
+    }
+    pub fn retained(&self) -> usize {
+        self.managed().map_or(0, Pipes::retained)
+    }
+    pub fn retire_attachment(&mut self) {
+        if let Some(p) = self.managed_mut() {
+            p.retire_attachment();
+        }
+    }
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Progress>> {
-        match self { Self::Managed(p) => p.poll(cx), _ => Poll::Pending }
+        match self {
+            Self::Managed(p) => p.poll(cx),
+            _ => Poll::Pending,
+        }
     }
     pub fn withdraw(&mut self) -> io::Result<()> {
-        if matches!(self, Self::Disabled { .. } | Self::Failed(_)) { return Ok(()); }
-        let Self::Managed(mut pipes) = std::mem::replace(self, Self::Disabled { close_requested: false }) else { unreachable!() };
+        if matches!(self, Self::Disabled { .. } | Self::Failed(_)) {
+            return Ok(());
+        }
+        let Self::Managed(mut pipes) = std::mem::replace(
+            self,
+            Self::Disabled {
+                close_requested: false,
+            },
+        ) else {
+            unreachable!()
+        };
         let result = pipes.withdraw();
         *self = Self::Failed(pipes);
         result
     }
     /// Actual endpoint, scratch and drain ownership for diagnostics and tests.
     pub fn resource_counts(&self) -> (usize, usize, usize, bool) {
-        self.managed().map_or((0, 0, 0, false), |p| (p.readers.iter().filter(|r| r.is_some()).count(), usize::from(p.writer.is_some()), p.scratch.len(), p.drain.is_some()))
+        self.managed().map_or((0, 0, 0, false), |p| {
+            (
+                p.readers.iter().filter(|r| r.is_some()).count(),
+                usize::from(p.writer.is_some()),
+                p.scratch.len(),
+                p.drain.is_some(),
+            )
+        })
     }
 }
-fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "inconsistent interaction state") }
-fn retention_error(e: retention::Error) -> io::Error { io::Error::other(format!("retention: {e:?}")) }
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "inconsistent interaction state")
+}
+fn retention_error(e: retention::Error) -> io::Error {
+    io::Error::other(format!("retention: {e:?}"))
+}
 const CHANNELS: [Channel; 2] = [Channel::Stdout, Channel::Stderr];
 
 #[cfg(target_os = "linux")]
@@ -165,8 +246,12 @@ pub struct Pipes {
 impl Pipes {
     async fn prepare(layout: Config) -> io::Result<(Self, [File; 3])> {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        let capture = Capture::Pipes { stdout: layout.stdout, stderr: layout.stderr == Output::Capture };
-        let retention = Retention::new(capture, layout.output_bytes, layout.overflow).map_err(retention_error)?;
+        let capture = Capture::Pipes {
+            stdout: layout.stdout,
+            stderr: layout.stderr == Output::Capture,
+        };
+        let retention = Retention::new(capture, layout.output_bytes, layout.overflow)
+            .map_err(retention_error)?;
         let (writer, input) = if layout.input {
             let (w, f) = input_pair().await?;
             (Some(w), f)
@@ -351,31 +436,74 @@ impl Pipes {
     pub fn summary(&self, channel: Channel) -> Result<Summary, retention::Error> {
         self.retention.summary(channel)
     }
-    pub fn status(&self, op: Operation) -> Option<Receipt> { self.input.status(op) }
-    pub fn write(&mut self, op: Operation, offset: Cursor, data: Bytes) -> Result<Receipt, Refusal> {
-        let (receipt, fresh) = self.input.admit(op, offset, data.len(), Sha256::digest(&data).into(), self.writer.is_some())?;
-        if fresh { self.write = Some(data); }
+    pub fn status(&self, op: Operation) -> Option<Receipt> {
+        self.input.status(op)
+    }
+    pub fn write(
+        &mut self,
+        op: Operation,
+        offset: Cursor,
+        data: Bytes,
+    ) -> Result<Receipt, Refusal> {
+        let (receipt, fresh) = self.input.admit(
+            op,
+            offset,
+            data.len(),
+            Sha256::digest(&data).into(),
+            self.writer.is_some(),
+        )?;
+        if fresh {
+            self.write = Some(data);
+        }
         Ok(receipt)
     }
     pub fn close(&mut self) {
         self.input.close();
-        if self.write.is_none() { self.writer = None; }
+        if self.write.is_none() {
+            self.writer = None;
+        }
     }
-    pub fn prepare_delivery(&mut self, channel: Channel, from: u64, credit: usize) -> Result<Option<PreparedDelivery<'_>>, retention::Error> {
-        let Some(ticket) = self.retention.prepare(channel, from, credit, &mut self.scratch)? else { return Ok(None); };
-        let len = match ticket.read { Read::Data { from, to } => (to - from) as usize, _ => 0 };
-        Ok(Some(PreparedDelivery { ticket, bytes: &self.scratch[..len] }))
+    pub fn prepare_delivery(
+        &mut self,
+        channel: Channel,
+        from: u64,
+        credit: usize,
+    ) -> Result<Option<PreparedDelivery<'_>>, retention::Error> {
+        let Some(ticket) = self
+            .retention
+            .prepare(channel, from, credit, &mut self.scratch)?
+        else {
+            return Ok(None);
+        };
+        let len = match ticket.read {
+            Read::Data { from, to } => (to - from) as usize,
+            _ => 0,
+        };
+        Ok(Some(PreparedDelivery {
+            ticket,
+            bytes: &self.scratch[..len],
+        }))
     }
-    pub fn retire_attachment(&mut self) { self.retention.retire_attachment(); }
-    pub fn settle(&mut self, ticket: Delivery) -> io::Result<()> { self.retention.settle(ticket, true).map_err(retention_error) }
-    pub fn acknowledge(&mut self, channel: Channel, through: u64) -> Result<bool, retention::Error> {
+    pub fn retire_attachment(&mut self) {
+        self.retention.retire_attachment();
+    }
+    pub fn settle(&mut self, ticket: Delivery) -> io::Result<()> {
+        self.retention.settle(ticket, true).map_err(retention_error)
+    }
+    pub fn acknowledge(
+        &mut self,
+        channel: Channel,
+        through: u64,
+    ) -> Result<bool, retention::Error> {
         self.retention.acknowledge(channel, through)
     }
     fn withdraw(&mut self) -> io::Result<()> {
         self.stop_input();
         let mut failure = None;
         for i in 0..self.readers.len() {
-            if self.readers[i].is_some() && let Err(error) = self.end(i, End::ReadFailure) {
+            if self.readers[i].is_some()
+                && let Err(error) = self.end(i, End::ReadFailure)
+            {
                 failure.get_or_insert(error);
             }
         }

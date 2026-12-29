@@ -31,8 +31,16 @@ defmodule SubInd.Client do
   end
 
   @doc false
-  def route?(%{address: address, port: port, certfile: crt, keyfile: key,
-        cacertfile: ca, profiles: profiles} = route)
+  def route?(
+        %{
+          address: address,
+          port: port,
+          certfile: crt,
+          keyfile: key,
+          cacertfile: ca,
+          profiles: profiles
+        } = route
+      )
       when port in 1..65_535 and is_map(profiles) and map_size(route) == 6 do
     Enum.all?(profiles, &profile?/1) and Enum.all?([address, crt, key, ca], &text?/1)
   end

@@ -1,6 +1,10 @@
 defmodule SubInd.Core do
   @moduledoc false
-  use Boundary, type: :strict, deps: [SubCore, SubInd.Contract], exports: [Validate, Management, Plan]
+  use Boundary,
+    type: :strict,
+    deps: [SubCore, SubInd.Contract],
+    exports: [Validate, Management, Plan]
+
   alias SubInd.Core.Validate
   defdelegate capacity(), to: SubInd.Core.Admission
   defdelegate retire_unobserved?(s), to: SubInd.Core.Admission

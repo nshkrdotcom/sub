@@ -11,9 +11,10 @@ defmodule CombinedConsumer.ApplicationChannelTest do
 
   @tag SubIndLocal.TestFixture.placement_tags(:requires_independent_placement)
   @tag :tmp_dir
-  test "an Independent service keeps its application channel across control detach and takeover", %{
-    tmp_dir: dir
-  } do
+  test "an Independent service keeps its application channel across control detach and takeover",
+       %{
+         tmp_dir: dir
+       } do
     SubIndLocal.TestFixture.require_live_placement!()
     exercise(:independent, :capture, Path.join(dir, "independent"))
   end
@@ -29,8 +30,11 @@ defmodule CombinedConsumer.ApplicationChannelTest do
       deadline_ms: 30_000,
       drain_timeout_ms: 2000,
       cancel_plan: [kill: 0],
-      output: %{bytes: if(diagnostics == :capture, do: 1024, else: 0), overflow: :block,
-        retention_ms: 30_000}
+      output: %{
+        bytes: if(diagnostics == :capture, do: 1024, else: 0),
+        overflow: :block,
+        retention_ms: 30_000
+      }
     ]
 
     {api, handle, recovery} = launch(lifetime, fixture, ["application", marker, token], opts)
@@ -53,7 +57,9 @@ defmodule CombinedConsumer.ApplicationChannelTest do
       assert call!(socket, token, "ping") == "pong"
 
       case recovery do
-        nil -> :ok
+        nil ->
+          :ok
+
         {client, anchor} ->
           {:ok, %{attachment_epoch: epoch}} = SubInd.status(handle)
           assert :ok = SubInd.disconnect(handle)
@@ -93,7 +99,8 @@ defmodule CombinedConsumer.ApplicationChannelTest do
 
       if diagnostics == :capture do
         {output, cursor} =
-          Enum.reduce(api.stream(handle, :stderr, ack: :on_next), {<<>>, 0}, fn item, {bytes, _} ->
+          Enum.reduce(api.stream(handle, :stderr, ack: :on_next), {<<>>, 0}, fn item,
+                                                                                {bytes, _} ->
             assert item.gap == nil
             assert byte_size(bytes) + byte_size(item.data) <= 1024
             {bytes <> item.data, item.next_cursor}
@@ -124,7 +131,13 @@ defmodule CombinedConsumer.ApplicationChannelTest do
     namespace = SubIndLocal.TestFixture.private_dir!()
     namespace_id = namespace |> Path.basename() |> Base.decode16!(case: :lower)
     {:ok, client} = SubIndLocal.client()
-    opts = Keyword.merge(opts, session_id: :crypto.strong_rand_bytes(16), operation_id: :crypto.strong_rand_bytes(16))
+
+    opts =
+      Keyword.merge(opts,
+        session_id: :crypto.strong_rand_bytes(16),
+        operation_id: :crypto.strong_rand_bytes(16)
+      )
+
     {:ok, anchor, raw} = SubInd.plan(client, namespace_id, fixture, args, opts)
     {:ok, ^anchor} = SubInd.prepare(client, anchor, raw)
     {:ok, handle} = SubInd.connect(client, anchor, attach_id: :crypto.strong_rand_bytes(16))
@@ -134,8 +147,12 @@ defmodule CombinedConsumer.ApplicationChannelTest do
 
   defp connect!(port) do
     {:ok, socket} =
-      :gen_tcp.connect({127, 0, 0, 1}, port,
-        [:binary, active: false, packet: 4, packet_size: 256, send_timeout: 5000], 5000)
+      :gen_tcp.connect(
+        {127, 0, 0, 1},
+        port,
+        [:binary, active: false, packet: 4, packet_size: 256, send_timeout: 5000],
+        5000
+      )
 
     socket
   end

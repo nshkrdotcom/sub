@@ -3,7 +3,10 @@ defmodule SubInd.PlacementPolicyTest do
 
   test "policy parser accepts only unset, require-independent and allow-restricted" do
     assert {:ok, :require_independent} = SubIndLocal.TestFixture.parse_policy(nil)
-    assert {:ok, :require_independent} = SubIndLocal.TestFixture.parse_policy("require-independent")
+
+    assert {:ok, :require_independent} =
+             SubIndLocal.TestFixture.parse_policy("require-independent")
+
     assert {:ok, :allow_restricted} = SubIndLocal.TestFixture.parse_policy("allow-restricted")
 
     for bad <- ["", "true", "false", "1", "0", "skip", "restricted", "ALLOW-RESTRICTED"] do
@@ -94,7 +97,9 @@ defmodule SubInd.PlacementPolicyTest do
 
     for policy <- [:require_independent, :allow_restricted] do
       assert {:ok, :linux_reference} = SubIndLocal.TestFixture.decide_placement(policy, linux)
-      assert {:ok, :windows_live_eligible} = SubIndLocal.TestFixture.decide_placement(policy, win_ok)
+
+      assert {:ok, :windows_live_eligible} =
+               SubIndLocal.TestFixture.decide_placement(policy, win_ok)
     end
 
     assert SubIndLocal.TestFixture.unavailable(:linux_reference) ==
@@ -103,7 +108,8 @@ defmodule SubInd.PlacementPolicyTest do
     assert SubIndLocal.TestFixture.unavailable(:windows_live_eligible) ==
              :requires_ambient_windows_restriction
 
-    assert SubIndLocal.TestFixture.unavailable(:windows_restricted) == :requires_independent_placement
+    assert SubIndLocal.TestFixture.unavailable(:windows_restricted) ==
+             :requires_independent_placement
 
     assert SubIndLocal.TestFixture.scope_label(:linux_reference) == "linux-reference"
     assert SubIndLocal.TestFixture.scope_label(:windows_live_eligible) == "windows-live-eligible"

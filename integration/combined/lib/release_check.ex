@@ -25,10 +25,11 @@ defmodule CombinedConsumer do
     try do
       {:ok, %{pid: pid}} = Sub.status(handle)
 
-      :ok = SubConsumer.Independent.run(fn ->
-        {:ok, %{pid: ^pid, phase: :running}} = Sub.status(handle)
-        :ok
-      end)
+      :ok =
+        SubConsumer.Independent.run(fn ->
+          {:ok, %{pid: ^pid, phase: :running}} = Sub.status(handle)
+          :ok
+        end)
 
       :ok = SubConsumer.Independent.finish(Sub, handle, input)
     after

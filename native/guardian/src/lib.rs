@@ -2,16 +2,16 @@
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
 use std::io;
-use tokio::io::{AsyncRead, AsyncWrite};
 use sub_wire::{packets, writer};
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(test)]
+mod acquisition_tests;
 pub mod command;
+#[cfg(test)]
+mod delivery_tests;
 pub mod outbox;
 pub mod streams;
 pub mod workload;
-#[cfg(test)]
-mod acquisition_tests;
-#[cfg(test)]
-mod delivery_tests;
 
 /// Call once inside the helper's I/O runtime, before any other use of stdio.
 /// On Windows the spawning port must specify `:overlapped_io`.
@@ -70,4 +70,3 @@ pub fn inherited() -> io::Result<(impl AsyncRead + Unpin, impl AsyncWrite + Unpi
 
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("Sub native currently supports Linux and Windows only");
-

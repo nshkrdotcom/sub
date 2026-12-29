@@ -7,7 +7,8 @@ defmodule SubInd.Core.Plan do
 
   # Revalidate decoded intent without replacing the caller's exact bytes.
   def validate_local(a, raw, context) do
-    if a.profile_id == "local-explicit", do: validate_intent(a, raw, context),
+    if a.profile_id == "local-explicit",
+      do: validate_intent(a, raw, context),
       else: {:error, Error.new(:invalid_spec, :validation)}
   end
 
@@ -54,8 +55,7 @@ defmodule SubInd.Core.Plan do
   # Duplicate keys still differ from the validated map and are rejected.
   defp comparison(value, environment_order) do
     value = Map.drop(value, ["detach_policy", "lease_ms"])
-    if environment_order == :profile,
-      do: Map.update!(value, "env", &Enum.sort/1), else: value
+    if environment_order == :profile, do: Map.update!(value, "env", &Enum.sort/1), else: value
   end
 
   # The exact raw intent remains authoritative. A matching peer-supplied
@@ -76,11 +76,18 @@ defmodule SubInd.Core.Plan do
          true <- value["overflow"] == Atom.to_string(output.overflow),
          true <- value["retention_ms"] == output.retention_ms,
          true <- value["lease_ms"] == opts[:lease_ms] and anchor.lease_ms == opts[:lease_ms],
-         true <- value["detach_policy"] == Atom.to_string(Keyword.get(opts, :detach_policy, :retain)),
+         true <-
+           value["detach_policy"] == Atom.to_string(Keyword.get(opts, :detach_policy, :retain)),
          true <- is_nil(value["idle_timeout_ms"]) and value["cancel_plan"] == [["kill", 0]],
          true <- value["required_capabilities"] == [],
-         context = %{lifetime: :independent, id: nil, cwd: value["cwd"], env: %{},
-           windows: value["containment"] == "strong", transport: :port},
+         context = %{
+           lifetime: :independent,
+           id: nil,
+           cwd: value["cwd"],
+           env: %{},
+           windows: value["containment"] == "strong",
+           transport: :port
+         },
          # Reuse the canonical local syntax checks with explicit host facts;
          # profile authorization remains the authenticated execution host's job.
          :ok <- validate_intent(anchor, raw, context, :profile) do
@@ -103,7 +110,8 @@ defmodule SubInd.Core.Plan do
       |> Map.put_new(:stderr, :capture)
 
     if Keyword.get(opts, :stdin, :pipe) == :closed,
-      do: Map.put(options, :stdin, :closed), else: options
+      do: Map.put(options, :stdin, :closed),
+      else: options
   end
 
   defp finite(:infinity), do: nil

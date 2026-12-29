@@ -11,12 +11,21 @@ use sub_interaction::{Pipes, Resources};
 use sub_wire::*;
 
 fn name(ch: Channel) -> &'static str {
-    match ch { Channel::Stdout => "stdout", Channel::Stderr => "stderr" }
+    match ch {
+        Channel::Stdout => "stdout",
+        Channel::Stderr => "stderr",
+    }
 }
 fn channel(code: u8) -> Channel {
-    match code { 1 => Channel::Stdout, 2 => Channel::Stderr, _ => unreachable!("validated channel") }
+    match code {
+        1 => Channel::Stdout,
+        2 => Channel::Stderr,
+        _ => unreachable!("validated channel"),
+    }
 }
-fn cursor(bytes: &[u8]) -> u64 { u64::from_be_bytes(bytes.try_into().unwrap()) }
+fn cursor(bytes: &[u8]) -> u64 {
+    u64::from_be_bytes(bytes.try_into().unwrap())
+}
 fn end_value(end: End) -> (&'static str, Option<&'static str>) {
     match end {
         End::Eof => ("eof", None),
@@ -25,10 +34,19 @@ fn end_value(end: End) -> (&'static str, Option<&'static str>) {
     }
 }
 fn gap_value(gap: Gap) -> &'static str {
-    match gap { Gap::Acknowledged => "acknowledged", Gap::DropOldest => "drop_oldest", Gap::OutputQuota => "output_quota" }
+    match gap {
+        Gap::Acknowledged => "acknowledged",
+        Gap::DropOldest => "drop_oldest",
+        Gap::OutputQuota => "output_quota",
+    }
 }
 pub fn receipt(r: Receipt) -> Value {
-    let state = match r.state { Completion::Pending => "accepted", Completion::Written => "written", Completion::Partial => "partial", Completion::Unknown => "unknown" };
+    let state = match r.state {
+        Completion::Pending => "accepted",
+        Completion::Written => "written",
+        Completion::Partial => "partial",
+        Completion::Unknown => "unknown",
+    };
     json!({"op_id":format!("{:032x}",u128::from_be_bytes(r.op.0)),"input_offset":r.offset.0.to_string(),
         "accepted_bytes":r.len,"written_bytes":r.written,"completion_unconfirmed":r.state==Completion::Unknown,"state":state})
 }
@@ -54,7 +72,11 @@ pub fn write(pipes: &mut Pipes, f: &Frame, start_op: Option<&str>) -> io::Result
     if operation_conflict(f, start_op) {
         return f.reply_error("invalid_spec", "write", "operation_conflict");
     }
-    match pipes.write(op, Cursor(cursor(&p[16..24])), Bytes::copy_from_slice(&p[24..])) {
+    match pipes.write(
+        op,
+        Cursor(cursor(&p[16..24])),
+        Bytes::copy_from_slice(&p[24..]),
+    ) {
         Ok(r) => reply(f, receipt(r)),
         Err(Refusal::Conflict) => f.reply_error("invalid_spec", "write", "operation_conflict"),
         Err(Refusal::Expired) => f.reply_error("operation_expired", "write", "old_offset"),
@@ -64,11 +86,19 @@ pub fn write(pipes: &mut Pipes, f: &Frame, start_op: Option<&str>) -> io::Result
     }
 }
 fn operation_conflict(f: &Frame, start_op: Option<&str>) -> bool {
-    start_op.and_then(|s| u128::from_str_radix(s, 16).ok()) == Some(u128::from_be_bytes(f.payload()[..16].try_into().expect("validated write operation")))
+    start_op.and_then(|s| u128::from_str_radix(s, 16).ok())
+        == Some(u128::from_be_bytes(
+            f.payload()[..16]
+                .try_into()
+                .expect("validated write operation"),
+        ))
 }
 pub fn closed_write(f: &Frame, start_op: Option<&str>) -> io::Result<Bytes> {
-    if operation_conflict(f, start_op) { f.reply_error("invalid_spec", "write", "operation_conflict") }
-    else { f.reply_error("stdin_closed", "write", "closed") }
+    if operation_conflict(f, start_op) {
+        f.reply_error("invalid_spec", "write", "operation_conflict")
+    } else {
+        f.reply_error("stdin_closed", "write", "closed")
+    }
 }
 pub fn close(resources: &mut Resources, f: &Frame) -> io::Result<Bytes> {
     if !f.value()?.as_object().is_some_and(|m| m.is_empty()) {
@@ -76,7 +106,10 @@ pub fn close(resources: &mut Resources, f: &Frame) -> io::Result<Bytes> {
     }
     resources.close();
     let (accepted, _, closed) = resources.input_status();
-    reply(f, json!({"stdin_close_requested":resources.close_requested(),"stdin_closed":closed,"accepted_input":accepted.to_string()}))
+    reply(
+        f,
+        json!({"stdin_close_requested":resources.close_requested(),"stdin_closed":closed,"accepted_input":accepted.to_string()}),
+    )
 }
 pub fn credit(pipes: &mut Pipes, f: &Frame, tx: &mut Outbox) -> io::Result<()> {
     let p = f.payload();
@@ -86,7 +119,12 @@ pub fn credit(pipes: &mut Pipes, f: &Frame, tx: &mut Outbox) -> io::Result<()> {
     let prepared = match pipes.prepare_delivery(ch, from, credit) {
         Ok(Some(prepared)) => prepared,
         Ok(None) | Err(retention::Error::Busy) => return tx.push(busy(f, "read")?, None),
-        Err(retention::Error::Invalid | retention::Error::Absent) => return tx.push(f.reply_error("invalid_spec", "read", "channel_or_cursor")?, None),
+        Err(retention::Error::Invalid | retention::Error::Absent) => {
+            return tx.push(
+                f.reply_error("invalid_spec", "read", "channel_or_cursor")?,
+                None,
+            );
+        }
         Err(e) => return Err(io::Error::other(format!("retention: {e:?}"))),
     };
     let packet = match prepared.ticket.read {
@@ -103,10 +141,15 @@ pub fn ack(pipes: &mut Pipes, f: &Frame, terminal: bool) -> io::Result<(Bytes, b
     let p = f.payload();
     let through = cursor(&p[1..]);
     let Ok(advanced) = pipes.acknowledge(channel(p[0]), through) else {
-        return Ok((f.reply_error("invalid_spec", "ack", "undelivered_cursor")?, false));
+        return Ok((
+            f.reply_error("invalid_spec", "ack", "undelivered_cursor")?,
+            false,
+        ));
     };
     let mut value = json!({"channel":name(channel(p[0])),"ack":through.to_string()});
-    if terminal { value["terminal_retained_bytes"] = json!(pipes.retained()); }
+    if terminal {
+        value["terminal_retained_bytes"] = json!(pipes.retained());
+    }
     Ok((reply(f, value)?, advanced))
 }
 pub fn packet_raw(kind: u8, req: u64, epoch: u64, payload: &[u8]) -> io::Result<Bytes> {
@@ -116,9 +159,20 @@ pub fn packet_raw(kind: u8, req: u64, epoch: u64, payload: &[u8]) -> io::Result<
     Frame::encode_context(kind, req, epoch, payload, &context)
 }
 pub fn packet(kind: u8, req: u64, epoch: u64, value: Value) -> io::Result<Bytes> {
-    packet_raw(kind, req, epoch, &serde_json::to_vec(&value).map_err(io::Error::other)?)
+    packet_raw(
+        kind,
+        req,
+        epoch,
+        &serde_json::to_vec(&value).map_err(io::Error::other)?,
+    )
 }
-pub fn reply(f: &Frame, value: Value) -> io::Result<Bytes> { f.respond(REPLY, f.epoch, json!({"status":"ok","result":value})) }
+pub fn reply(f: &Frame, value: Value) -> io::Result<Bytes> {
+    f.respond(REPLY, f.epoch, json!({"status":"ok","result":value}))
+}
 fn busy(f: &Frame, stage: &str) -> io::Result<Bytes> {
-    f.respond(REPLY, f.epoch, json!({"status":"error","error":{"code":"busy","stage":stage,"retry":"safe","detail":{}}}))
+    f.respond(
+        REPLY,
+        f.epoch,
+        json!({"status":"error","error":{"code":"busy","stage":stage,"retry":"safe","detail":{}}}),
+    )
 }

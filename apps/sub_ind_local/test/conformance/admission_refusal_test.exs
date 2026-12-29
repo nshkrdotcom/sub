@@ -51,7 +51,12 @@ defmodule SubInd.AdmissionRefusalTest do
              )
 
     refute current == old.handle.incarnation
-    assert Enum.sort(File.ls!(SubIndLocal.TestFixture.dir(old))) == ["admission.lock", "generation"]
+
+    assert Enum.sort(File.ls!(SubIndLocal.TestFixture.dir(old))) == [
+             "admission.lock",
+             "generation"
+           ]
+
     refused!(old, :generation_retired, :never, "generation_retired")
     refused!(requested, :generation_retired, :never, "generation_retired")
     refute File.exists?(directory(old))

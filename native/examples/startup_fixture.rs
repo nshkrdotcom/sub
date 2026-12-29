@@ -807,7 +807,13 @@ fn transport(fault: &str) -> io::Result<()> {
             request.context(),
         )?)?,
         "double_event" => {
-            let event = Frame::encode_context(EVENT, 0, request.epoch(), br#"{"event_seq":1}"#, request.context())?;
+            let event = Frame::encode_context(
+                EVENT,
+                0,
+                request.epoch(),
+                br#"{"event_seq":1}"#,
+                request.context(),
+            )?;
             packet(&event)?;
             packet(&event)?;
         }

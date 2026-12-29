@@ -18,8 +18,6 @@ defmodule SubInd.TransportDeadlineTest do
               detail: %{effect: :not_applied}
             }} =
              Agent.call(client, {:capabilities, <<1::128>>}, [operation_id: op], at)
-
-
   end
 
   test "options and connect expiry preserve typed safe errors without opening a peer" do

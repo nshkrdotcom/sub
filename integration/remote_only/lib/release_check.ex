@@ -23,6 +23,7 @@ defmodule RemoteConsumer do
       false =
         Enum.any?(imports, fn {target, _, _} ->
           name = Atom.to_string(target)
+
           String.starts_with?(name, "Elixir.SubCore.Host") or
             String.starts_with?(name, "Elixir.SubIndLocal")
         end)
