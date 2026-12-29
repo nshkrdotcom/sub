@@ -926,6 +926,22 @@ defmodule SubBuild.Qualification do
       else: "/usr/bin:/bin"
   end
 
+  # Windows can leave a child pending deletion. File.rm_rf! then reports
+  # :eexist on the nonempty parent. Only retry that cleanup failure.
+  defp remove_scratch!(path, delays) do
+    File.rm_rf!(path)
+  rescue
+    error in File.Error ->
+      case {error.reason, delays} do
+        {:eexist, [delay | rest]} ->
+          Process.sleep(delay)
+          remove_scratch!(path, rest)
+
+        _ ->
+          reraise error, __STACKTRACE__
+      end
+  end
+
   defp scratch(fun) do
     base = if windows?(), do: System.tmp_dir!(), else: "/tmp"
     path = Path.join(base, "sq-" <> Base.encode16(:crypto.strong_rand_bytes(12), case: :lower))
@@ -939,7 +955,7 @@ defmodule SubBuild.Qualification do
           result
 
         result ->
-          File.rm_rf!(path)
+          remove_scratch!(path, if(windows?(), do: [10, 50, 200, 750], else: []))
           result
       end
     rescue
