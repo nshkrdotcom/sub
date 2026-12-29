@@ -184,7 +184,6 @@ suites, exercises the wire protocol and process custody, then verifies
 assembled releases and isolated source builds. It includes slow, measurement
 and network cases and enables the Independent helper turnover tests.
 
-
 An unrestricted Windows host can prove that an Independent guardian survives
 controller exit. A restricted host with `SUB_TEST_PLACEMENT_POLICY=allow-restricted`
 can prove safe refusal. Record which placement was exercised when reporting

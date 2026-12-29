@@ -27,6 +27,9 @@ native errors. Each check must still exit successfully.
 
 Read `SUB_TEST_PLACEMENT_RESULT` alongside the test totals. A restricted
 Windows Job exercises refusal and marks live Independent tests as skipped.
+A live host skips the restricted Job case. Selecting slow tests preserves
+these prerequisites.
+
 Ordinary `mix test` excludes slow recovery, measurements and network tests.
 Use `mix qualify` for the complete local run, including the ignored Rust
 Independent deadline and catalog tests. In `integration/combined`, use
@@ -38,8 +41,7 @@ sides of the last controller observation on Linux and Windows. It orders
 controller exit explicitly and verifies refusal or cleanup of the acquired
 root. It requires no slow executable and places no limit on OS creation time.
 
-A live host skips the restricted Job case. Selecting slow tests preserves
-these prerequisites. Retention tests check byte and allocation bounds.
+Retention tests check byte and allocation bounds.
 Use `cargo test --locked -p sub-core --test retention -- --nocapture`
 from `native/` to inspect latency measurements separately from correctness.
 Use `SUB_TEST_PLACEMENT_POLICY=require-independent` to require live placement.

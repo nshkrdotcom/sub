@@ -14,7 +14,7 @@ defmodule SubInd.TestMutationRecovery do
     [phase, ns, dir, fixture, priv] = Enum.map(:init.get_plain_arguments(), &List.to_string/1)
     {:ok, _} = Application.ensure_all_started(:ex_unit)
     Application.put_env(:sub_ind, :transport_reply_loss_test_hook, true, persistent: true)
-    {:ok, _} = Application.ensure_all_started(:sub_ind)
+    {:ok, _} = Application.ensure_all_started(:sub_ind_local)
     {:ok, _} = Application.ensure_all_started(:sub)
     ^priv = Path.expand(to_string(:code.priv_dir(:sub_ind_local)))
     entry = SubIndLocal.TestFixture.bind!(ns)

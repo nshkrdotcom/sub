@@ -42,7 +42,7 @@ defmodule SubInd.Route do
   def platform(client) do
     with {:ok, kind} <- validate(client) do
       case kind do
-        :local -> {:ok, apply(@local_provider, :platform, [])}
+        :local -> {:ok, client.provider.platform()}
         :agent -> {:ok, nil}
       end
     end
@@ -51,7 +51,7 @@ defmodule SubInd.Route do
   def execute(client, command, opts, deadline) do
     with {:ok, kind} <- validate(client) do
       case kind do
-        :local -> apply(@local_provider, :execute, [client, command, opts, deadline])
+        :local -> client.provider.execute(client, command, opts, deadline)
         :agent -> SubInd.Transport.Agent.call(client, command, opts, deadline)
       end
     end
@@ -60,7 +60,7 @@ defmodule SubInd.Route do
   def connect(anchor, claim, at, progress, owner) do
     with {:ok, kind} <- validate(claim.client) do
       case kind do
-        :local -> apply(@local_provider, :connect, [anchor, claim, at, progress, owner])
+        :local -> claim.client.provider.connect(anchor, claim, at, progress, owner)
         :agent -> SubInd.Transport.Agent.attach(anchor, claim, at, progress, owner)
       end
     end

@@ -33,7 +33,7 @@ defmodule CombinedConsumer.ApplicationChannelTest do
       output: %{
         bytes: if(diagnostics == :capture, do: 1024, else: 0),
         overflow: :block,
-        retention_ms: 30_000
+        retention_ms: 5000
       }
     ]
 

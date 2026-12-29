@@ -34,7 +34,7 @@ defmodule SubConsumer.Independent do
       stderr: :discard,
       deadline_ms: 30_000,
       drain_timeout_ms: 1000,
-      output: %{bytes: 4096, overflow: :block, retention_ms: 30_000}
+      output: %{bytes: 4096, overflow: :block, retention_ms: 5000}
     ]
 
     {:ok, anchor, raw} = SubInd.plan(client, namespace, executable, [], opts)
