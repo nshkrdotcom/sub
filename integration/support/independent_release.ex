@@ -2,8 +2,8 @@ defmodule SubConsumer.Independent do
   @moduledoc false
 
   def run(observe_sibling \\ fn -> :ok end) do
-    namespace_path = System.fetch_env!("SUB_CONSUMER_NAMESPACE_DIR")
-    audit = System.fetch_env!("SUB_CONSUMER_AUDIT_DIR")
+    namespace_path = System.fetch_env!("SUB_CONSUMER_NAMESPACE_DIR") |> Path.expand()
+    audit = System.fetch_env!("SUB_CONSUMER_AUDIT_DIR") |> Path.expand()
     records = System.fetch_env!("SUB_CONSUMER_RECORD_DIR")
     namespace = namespace_path |> Path.basename() |> Base.decode16!(case: :lower)
     true = byte_size(namespace) == 16
@@ -124,7 +124,9 @@ defmodule SubConsumer.Independent do
   end
 
   def finish(api, handle, input) do
-    {:ok, receipt} = api.write(handle, input)
+    {:ok, receipt} =
+      api.write(handle, input, op_id: :crypto.strong_rand_bytes(16), expected_offset: 0)
+
     {:ok, %{state: :written, written_bytes: count}} = api.await_write(handle, receipt.op_id, 5000)
     true = count == byte_size(input)
     {:ok, _} = api.close_stdin(handle)
