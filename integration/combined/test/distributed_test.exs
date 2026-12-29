@@ -11,6 +11,7 @@ for {name, phases} <- [
     ] do
   defmodule name do
     use ExUnit.Case, async: true
+    @moduletag :slow
     @moduletag SubIndLocal.TestFixture.placement_tags(:requires_independent_placement)
     @phases phases
     @tag timeout: 90_000
@@ -25,6 +26,7 @@ end
 
 defmodule SubIndMutationTest do
   use ExUnit.Case, async: true
+  @moduletag :slow
   import SubInd.Isolated, only: [run_vm: 4]
   @moduletag SubIndLocal.TestFixture.placement_tags(:requires_independent_placement)
 

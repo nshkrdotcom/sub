@@ -8,7 +8,7 @@ defmodule CombinedConsumer.MixProject do
       app: :combined_consumer,
       version: "0.1.0",
       elixir: ">= 1.18.0",
-      elixirc_paths: ["lib", "../support"],
+      elixirc_paths: ["lib", Path.expand("../support", __DIR__)],
       deps: [
         {:sub, "~> 0.1.0", path: "../../apps/sub", env: Mix.env()},
         {:sub_ind, "~> 0.1.0", path: "../../apps/sub_ind", env: Mix.env()},

@@ -22,6 +22,11 @@ defmodule SubInd do
     exports: [
       Client,
       Provider,
+      Core.Validate,
+      Core.Plan,
+      Core.Management,
+      Transport,
+      Transport.Adapter,
       Route,
       Contract.RecoveryAnchor,
       Contract.Handle,

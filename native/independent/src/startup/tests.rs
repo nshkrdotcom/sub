@@ -1570,12 +1570,17 @@ async fn pipe_fixture_owner() -> io::Result<(Owner, [std::fs::File; 3])> {
     let mut endpoints = None;
     owner
         .acquire_with(async |spec: &Spec| {
-            let prepared = prepare_interaction(spec).await?;
-            endpoints = Some([
-                prepared.child[0].try_clone()?,
-                prepared.child[1].try_clone()?,
-                prepared.child[2].try_clone()?,
-            ]);
+            let mut prepared = prepare_interaction(spec).await?;
+            // The test controls the pipe bytes. Keep libtest's own banner out of them.
+            let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            endpoints = Some(std::mem::replace(
+                &mut prepared.child,
+                [
+                    std::fs::File::open(null)?,
+                    std::fs::File::options().write(true).open(null)?,
+                    std::fs::File::options().write(true).open(null)?,
+                ],
+            ));
             Ok(prepared)
         })
         .await?;

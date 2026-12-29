@@ -12,10 +12,7 @@ defmodule SubIndLocal do
       SubCore,
       SubCore.Context,
       SubCore.Host,
-      SubInd,
-      SubInd.Contract,
-      SubInd.Core,
-      SubInd.Transport
+      SubInd
     ],
     exports: []
 

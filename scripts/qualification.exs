@@ -73,7 +73,7 @@ defmodule SubBuild.Qualification do
     sources(fixture)
 
     IO.puts(
-      "Local qualification passed. No-Rust remote installation, genuine Windows slow creation and two-host authenticated operation remain separate gates."
+      "Local qualification passed. No-Rust remote installation and two-host authenticated operation remain separate gates."
     )
   end
 
@@ -574,7 +574,7 @@ defmodule SubBuild.Qualification do
     end
   end
 
-  defp release_consumer!(root, module, app, products, opts \\ []) do
+  defp release_consumer!(root, module, app, products, opts) do
     remote? = Keyword.get(opts, :remote?, false)
 
     scratch(fn dir ->

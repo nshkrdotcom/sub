@@ -185,50 +185,75 @@ mod tests {
     use std::{
         io::Read,
         process::{Command, Stdio},
-        sync::mpsc,
     };
-    use sub_core::owner::Acquisition;
+    use sub_core::{lifecycle::CleanupState, owner::Acquisition};
 
     #[test]
-    fn dead_controller_is_refused_after_prepared_resources() -> io::Result<()> {
+    fn controller_loss_at_launch_boundary() -> io::Result<()> {
+        const CASE: &str = "startup::tests::controller_loss_at_launch_boundary";
         if std::env::var_os("SUB_PRECREATE_CONTROLLER").is_some() {
             return io::stdin().read_exact(&mut [0]);
         }
-        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        if std::env::var_os("SUB_PRECREATE_TARGET").is_some() {
+            loop {
+                std::thread::park();
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let _context = runtime.enter();
+        for after_check in [false, true] {
             let mut controller = Command::new(std::env::current_exe()?)
-                .args(["--exact", "startup::tests::dead_controller_is_refused_after_prepared_resources"])
-                .env("SUB_PRECREATE_CONTROLLER", "1").stdin(Stdio::piped())
-                .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-            let input = controller.stdin.take();
+                .args(["--exact", CASE])
+                .env("SUB_PRECREATE_CONTROLLER", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
             let vm = VmWatch::open(controller.id(), &vm_identity(controller.id())?)?;
-            let (prepared, entered) = mpsc::sync_channel(1);
-            let (released, resume) = mpsc::sync_channel(1);
-            let coordinator = std::thread::spawn(move || -> io::Result<()> {
-                let _input = input;
-                entered.recv_timeout(Duration::from_secs(5)).map_err(io::Error::other)?;
-                controller.kill()?;
-                controller.wait()?;
-                released.send(()).map_err(io::Error::other)?;
-                Ok(())
-            });
-            let mut owner = Workload::new(["01".repeat(16), "02".repeat(16), "03".repeat(16)], capabilities)?;
-            let start = serde_json::from_value(json!({"op_id":"04".repeat(16),"spec_digest":"05".repeat(32),
-                "spec":{"executable":std::env::current_exe()?,"args":[],"cwd":std::env::current_dir()?,"env":[],
+            let mut owner = Workload::new(
+                ["01".repeat(16), "02".repeat(16), "03".repeat(16)],
+                capabilities,
+            )?;
+            let mut env = vec![("SUB_PRECREATE_TARGET".to_owned(), "1".to_owned())];
+            if let Ok(root) = std::env::var("SystemRoot") {
+                env.push(("SystemRoot".into(), root));
+            }
+            let start = serde_json::from_value(
+                json!({"op_id":"04".repeat(16),"spec_digest":"05".repeat(32),
+                "spec":{"executable":std::env::current_exe()?,"args":["--exact",CASE],"cwd":std::env::current_dir()?,"env":env,
                 "containment":if cfg!(windows) {"strong"} else {"root"},"stdin":"closed","stdout":"discard","stderr":"discard",
                 "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":1000,"overflow":"block","output_bytes":0,
-                "retention_ms":1000,"cancel_plan":[["kill",0]]}}))?;
+                "retention_ms":1000,"cancel_plan":[["kill",0]]}}),
+            )?;
             assert!(owner.register(start));
-            let result = owner.acquire_with(async |spec: &sub_wire::spec::Spec| {
-                let resources = prepare_interaction(spec).await?;
-                prepared.send(()).map_err(io::Error::other)?;
-                resume.recv_timeout(Duration::from_secs(5)).map_err(io::Error::other)?;
-                Ok(resources)
-            }, || live_vm(&vm)).await;
-            coordinator.join().map_err(|_| io::Error::other("coordinator panicked"))??;
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
-            assert_eq!(owner.policy.acquisition(), Acquisition::Refused);
-            assert!(owner.acquired.is_none());
-            Ok(())
-        })
+            // Order death on either side of the final check, without racing OS creation.
+            let result = runtime.block_on(owner.acquire_with(prepare_interaction, || {
+                if after_check {
+                    live_vm(&vm)?;
+                }
+                controller.kill()?;
+                controller.wait()?;
+                if after_check { Ok(()) } else { live_vm(&vm) }
+            }));
+            if after_check {
+                result?;
+                assert!(vm.dead()?);
+                assert_eq!(owner.policy.acquisition(), Acquisition::Acquired);
+                let pid = owner.root().unwrap().pid()?;
+                owner.abort();
+                runtime.block_on(finish_owner(&mut owner, Termination::VmDown));
+                assert_eq!(owner.pid, Some(pid));
+                assert!(!owner.status.unwrap().success());
+                assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+                assert_eq!(owner.policy.acquisition(), Acquisition::Refused);
+                assert!(owner.acquired.is_none());
+            }
+        }
+        Ok(())
     }
 }

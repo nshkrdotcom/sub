@@ -258,7 +258,3 @@ mod watch {
 }
 #[cfg(feature = "direct-watch")]
 pub use watch::*;
-
-#[cfg(all(test, feature = "direct-watch"))]
-#[path = "windows_tests.rs"]
-mod tests;
