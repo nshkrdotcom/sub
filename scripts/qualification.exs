@@ -79,7 +79,7 @@ defmodule SubBuild.Qualification do
 
   # Metadata identifies packages; each separate build supplies its real feature closure.
   def verify_products!(native) do
-    metadata = metadata!(native, true)
+    metadata = metadata!(native, ~w(--locked))
     packages = metadata["packages"]
     names = Map.new(packages, &{&1["id"], &1["name"]})
     [%{"dependencies" => []}] = Enum.filter(packages, &(&1["name"] == "sub-core"))
@@ -213,7 +213,7 @@ defmodule SubBuild.Qualification do
   defp seed! do
     native = Path.join(@root, "native")
     lock = File.read!(Path.join(native, "Cargo.lock"))
-    metadata = metadata!(native, true)
+    metadata = metadata!(native, ~w(--locked --offline))
 
     unless File.read!(Path.join(native, "Cargo.lock")) == lock,
       do: raise("root Cargo.lock changed")
@@ -299,13 +299,13 @@ defmodule SubBuild.Qualification do
     try do
       # The sole unlocked operation is in a fresh scratch native root. It is
       # offline and may only prune the reviewed seed, never resolve new input.
-      projected = metadata!(native, false)
+      projected = metadata!(native, ~w(--offline))
       projected_lock = File.read!(lock_path)
       validate_lock_projection!(seed.metadata, projected, seed.lock, projected_lock)
       expected = Enum.map(members, &if(&1 == "direct", do: "sub-native", else: "sub-" <> &1))
       actual = for p <- projected["packages"], is_nil(p["source"]), do: p["name"]
       unless Enum.sort(actual) == Enum.sort(expected), do: raise("incomplete native projection")
-      metadata!(native, true)
+      metadata!(native, ~w(--locked --offline))
 
       unless File.read!(lock_path) == projected_lock,
         do: raise("frozen staged Cargo.lock changed")
@@ -909,8 +909,8 @@ defmodule SubBuild.Qualification do
     end
   end
 
-  defp metadata!(native, locked?) do
-    args = ~w(metadata --offline --format-version 1) ++ if(locked?, do: ["--locked"], else: [])
+  defp metadata!(native, flags) do
+    args = ~w(metadata --format-version 1) ++ flags
     cmd!("cargo", args, native, [{"RUSTUP_AUTO_INSTALL", "0"}]) |> JSON.decode!()
   end
 
