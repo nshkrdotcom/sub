@@ -47,6 +47,11 @@ from `native/` to inspect latency measurements separately from correctness.
 Use `SUB_TEST_PLACEMENT_POLICY=require-independent` to require live placement.
 Local network tests do not exercise a separately provisioned two-host agent.
 
+When upgrading a pre-split checkout, preserve any live installations and
+recovery records first. Start with fresh Mix build directories for the
+consumers. An old `_build/prod/lib/sub_ind/priv` can still contain the local
+helper. The release check rejects that stale controller installation.
+
 The release checks launch the installed system outside the checkout with
 an OS-only search path. The Direct consumer also observes VM death from an
 external process. The source checks compile each product without its sibling.

@@ -478,7 +478,7 @@ defmodule SubBuild.Qualification do
       report = """
       Mix.start()
       Mix.Project.in_project(:remote_consumer, ".", fn _ ->
-        dependency = Mix.Dep.load_on_environment([]) |> Enum.find(&(&1.app == :sub_core))
+        dependency = Mix.Dep.cached() |> Enum.find(&(&1.app == :sub_core))
         {:nomatchvsn, observed} = dependency.status
         IO.write(JSON.encode!(%{app: "sub_core", status: "nomatchvsn",
           version: to_string(observed), requirement: dependency.requirement}))

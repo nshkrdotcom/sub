@@ -48,8 +48,10 @@ route = %{
 {:ok, client} = SubInd.Client.new(route: {:agent, host}, routes: %{host => route})
 ```
 
-Creating the client only validates the route. Use
-`SubInd.capabilities(client, namespace_id)` to contact the configured host.
+Creating the client validates the route locally. On a fresh namespace, the
+first authorized plan establishes the generation. Use
+`SubInd.capabilities(client, namespace_id)` once that generation exists.
+An empty directory alone cannot serve an inventory request.
 
 ## Launch an approved profile
 
