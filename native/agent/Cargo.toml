@@ -11,7 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 sub-independent = { path = "../independent" }
-sub-platform = { path = "../platform" }
+sub-custody = { path = "../custody" }
+sub-wire = { path = "../wire" }
 tokio = { version = "1.54.2", features = ["net", "process", "rt-multi-thread", "time", "io-util", "sync"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 serde = { version = "=1.0.230", features = ["derive"] }

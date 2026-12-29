@@ -1,9 +1,11 @@
 use bytes::Bytes;
 use serde_json::{Value, json};
-use sub_native::{spec::Start, wire::*};
+use sub_native::wire::Hello;
+use sub_guardian::workload::direct_profile;
+use sub_wire::{spec::Start, *};
 
 fn frame(kind: u8, request: u64, epoch: u64, value: &Value) -> Frame {
-    Frame::decode(Frame::encode(kind, request, epoch, &serde_json::to_vec(value).unwrap()).unwrap())
+    Frame::decode(encode(kind, request, epoch, &serde_json::to_vec(value).unwrap()).unwrap())
         .unwrap()
 }
 
@@ -36,7 +38,7 @@ fn frozen_ping_and_raw_vectors() {
     ];
     for (kind, payload, valid) in cases {
         let req = 7;
-        let result = Frame::encode(kind, req, 9, &payload);
+        let result = encode(kind, req, 9, &payload);
         assert_eq!(result.is_ok(), valid, "kind {kind:#x}");
         if let Ok(packet) = result {
             let decoded = Frame::decode(packet).unwrap();
@@ -47,7 +49,7 @@ fn frozen_ping_and_raw_vectors() {
 
 #[test]
 fn invalid_headers_and_request_domains() {
-    let good = Frame::encode(PING, 1, 9, b"{}").unwrap();
+    let good = encode(PING, 1, 9, b"{}").unwrap();
     for (at, bad) in [(0, 1), (1, 7), (2, 1), (3, 0), (20, 1), (23, 1)] {
         let mut packet = good.to_vec();
         packet[at] = bad;
@@ -56,15 +58,15 @@ fn invalid_headers_and_request_domains() {
     for n in 0..72 {
         assert!(Frame::decode(good.slice(..n)).is_err());
     }
-    assert!(Frame::encode(PING, 0, 0, b"{}").is_err());
+    assert!(encode(PING, 0, 0, b"{}").is_err());
     {
         let kind = EVENT;
-        assert!(Frame::encode(kind, 1, 9, b"{}").is_err());
-        assert!(Frame::encode(kind, 0, 9, b"{}").is_ok());
+        assert!(encode(kind, 1, 9, b"{}").is_err());
+        assert!(encode(kind, 0, 9, b"{}").is_ok());
     }
     for kind in [GAP, STREAM_END] {
-        assert!(Frame::encode(kind, 0, 9, b"{}").is_err());
-        assert!(Frame::encode(kind, 1, 9, b"{}").is_ok());
+        assert!(encode(kind, 0, 9, b"{}").is_err());
+        assert!(encode(kind, 1, 9, b"{}").is_ok());
     }
 }
 
@@ -226,12 +228,12 @@ fn start_pairs_and_constraints() {
 
 #[test]
 fn unsupported_opcode_gaps_are_rejected() {
-    let good = Frame::encode(PING, 1, 1, b"{}").unwrap();
+    let good = encode(PING, 1, 1, b"{}").unwrap();
     for kind in [0x15, 0x18, 0x19, 0x33] {
         let mut bytes = good.to_vec();
         bytes[1] = kind;
         assert!(Frame::decode(Bytes::from(bytes)).is_err());
-        assert!(Frame::encode(kind, 1, 1, b"{}").is_err());
+        assert!(encode(kind, 1, 1, b"{}").is_err());
     }
 }
 
@@ -241,15 +243,15 @@ fn requirements_match_the_selected_session() {
     let parse = |v: &Value| Start::parse(&frame(START, 2, 1, v)).unwrap().spec;
     let offer = json!({"platform":"linux","supported":true,"terminal":"unix_pty","terminal_revision":1,"terminal_resize":true,"limitations":[],"pipe_binary":true,"stdin_half_close":true,"independent_stderr":true});
     v["spec"]["required_capabilities"] = json!([["terminal", "unix_pty"]]);
-    assert!(parse(&v).direct_profile(offer.clone()).is_none());
+    assert!(direct_profile(&parse(&v), offer.clone()).is_none());
     v["spec"]["stderr"] = json!("merge");
     v["spec"]["terminal"] = json!({"revision":1,"rows":512,"cols":512});
     let spec = parse(&v);
     assert!(
-        spec.direct_profile(sub_native::startup::capabilities())
+        sub_guardian::workload::direct_profile(&spec, sub_native::startup::capabilities())
             .is_none()
     );
-    let effective = spec.direct_profile(offer.clone()).unwrap();
+    let effective = direct_profile(&spec, offer.clone()).unwrap();
     assert_eq!(effective["terminal_resize"], true);
     assert_eq!(
         effective["limitations"],
@@ -258,15 +260,15 @@ fn requirements_match_the_selected_session() {
     for key in ["stdin_half_close", "independent_stderr", "pipe_binary"] {
         assert_eq!(effective[key], false);
         v["spec"]["required_capabilities"] = json!([[key, true]]);
-        assert!(parse(&v).direct_profile(offer.clone()).is_none());
+        assert!(direct_profile(&parse(&v), offer.clone()).is_none());
     }
     v["spec"]["required_capabilities"] = json!([]);
     v["spec"]["terminal"]["cols"] = json!(1);
-    assert!(parse(&v).direct_profile(offer.clone()).is_some());
+    assert!(direct_profile(&parse(&v), offer.clone()).is_some());
     for key in ["cols", "rows"] {
         let mut bad = v.clone();
         bad["spec"]["terminal"][key] = json!(513);
-        assert!(parse(&bad).direct_profile(offer.clone()).is_none());
+        assert!(direct_profile(&parse(&bad), offer.clone()).is_none());
     }
     for (key, value) in [
         ("terminal_revision", json!(2)),
@@ -275,6 +277,10 @@ fn requirements_match_the_selected_session() {
     ] {
         let mut bad = offer.clone();
         bad[key] = value;
-        assert!(parse(&v).direct_profile(bad).is_none());
+        assert!(direct_profile(&parse(&v), bad).is_none());
     }
+}
+
+fn encode(kind: u8, request: u64, epoch: u64, payload: &[u8]) -> std::io::Result<bytes::Bytes> {
+    sub_wire::Frame::encode_context(kind, request, epoch, payload, &[1; 48])
 }

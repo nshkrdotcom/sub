@@ -295,7 +295,7 @@ including effect-list and visible-observation correspondence, error/overflow beh
 
 **Qualification experiment.** After removing the old composition machinery, extract a real pure function for launch authorization or phase transitions from `sub-core`, then a small owner `step` slice. Verify a nontrivial invariant and demonstrate a deliberately inserted guard error fails the proof. Inspect generated definitions, unsupported constructs and external models. Then attempt one harder slice (input cursor or retained delivery rights). Evaluate proof maintenance under a genuine refactor. If extraction requires substantial production rewrites, annotate the limitation and prefer Lean model proof plus executable conformance rather than warping Sub to suit an immature tool.
 
-Why Sub is unusually attractive for this path: the current `native/core` has no runtime dependencies, forbids unsafe code, and uses `no_std` for its policy boundary. The proposed owner reducer can remain safe sequential Rust even when its drivers use async and FFI. Do not attempt to extract `native/platform/src/workload.rs` wholesale or model Windows kernel calls as if they were simple pure functions.
+Why Sub is unusually attractive for this path: the current `native/core` has no runtime dependencies, forbids unsafe code, and uses `no_std` for its policy boundary. The proposed owner reducer can remain safe sequential Rust even when its drivers use async and FFI. Do not attempt to extract `native/guardian/src/workload.rs` wholesale or model Windows kernel calls as if they were simple pure functions.
 
 **Compatibility caution.** Rust 1.98 support is unverified. Pin the verifier's toolchain separately; if it must use a different compiler version, document what source/configuration is checked and verify behavioral parity with the actual release build. Generated definitions must be reproducible from the checked-in source; never silently patch extracted code into a more convenient program.
 
@@ -510,7 +510,7 @@ Consider adding a formal counterexample importer from TLC to the shared trace ru
 | [Concuerror](https://concuerror.com/) | Local BEAM monitor/ETS/actor scheduling harness | Requires compatibility and supported built-ins; no full external guardian exploration. |
 | Tokio test clock / controlled async I/O | Timer and readiness paths in native drivers | Virtual time only covers supported Tokio time; real OS or wall clock behavior still needs qualification. |
 
-The Windows threadpool `Watch` in `native/platform/src/windows.rs` has a boxed callback context, disarm/drain/close ordering and field ordering before process-handle destruction. That lifetime is important, but no Loom-only model proves Win32 callback API semantics. A tiny modeled lifetime protocol can supplement actual repeated registration, cancellation and destruction tests on Windows. Likewise, the overlapped named-pipe paths in `native/independent/src/local.rs` and stream I/O require real kernel witnesses.
+The Windows threadpool `Watch` in `native/custody/src/windows.rs` has a boxed callback context, disarm/drain/close ordering and field ordering before process-handle destruction. That lifetime is important, but no Loom-only model proves Win32 callback API semantics. A tiny modeled lifetime protocol can supplement actual repeated registration, cancellation and destruction tests on Windows. Likewise, the overlapped named-pipe paths in `native/independent/src/local.rs` and stream I/O require real kernel witnesses.
 
 ### 8.3 An advanced option: controlled external fault testing
 
@@ -598,7 +598,7 @@ Inject definitive failure and ambiguous outcome separately, including busy/locke
 
 ### 10.2 Privacy and physical storage
 
-Current `native/independent/src/bootstrap/{linux,windows}.rs` and `native/platform/src/windows_create.rs` have detailed file security invariants. Verify the selected engine opens and creates database and auxiliary objects with the required permissions/ACL, link/reparse-point policy and private directory placement. Bound physical file/journal/cache use and verify cleanup under contention; logical count/byte caps alone do not bound engine storage. Verify Windows signed-build packaging and binary dependency shape. Do not introduce a large custom storage adapter solely to retain the prior file layout. If engine integration is too complex, revisit the catalog choice before building permanent compatibility machinery.
+Current `native/independent/src/bootstrap/{linux,windows}.rs` and `native/custody/src/windows_create.rs` have detailed file security invariants. Verify the selected engine opens and creates database and auxiliary objects with the required permissions/ACL, link/reparse-point policy and private directory placement. Bound physical file/journal/cache use and verify cleanup under contention; logical count/byte caps alone do not bound engine storage. Verify Windows signed-build packaging and binary dependency shape. Do not introduce a large custom storage adapter solely to retain the prior file layout. If engine integration is too complex, revisit the catalog choice before building permanent compatibility machinery.
 
 Retain semantic witnesses from `native/independent/src/bootstrap/tests.rs` (`bootstrap_contested_byte_budget`, `foundation_turnover_two_rotations_with_live_reservation`, `operator_recovery_fences_claim_and_resumes_only_published_maintenance`); replace the old publication and survivor-inventory tests with these focused transaction and crash witnesses.
 
@@ -618,7 +618,7 @@ The OS boundary is not a theoretical black box that can be dismissed after provi
 | Attachment takeover | Authenticated exact socket/peer identity, old attachment fenced | Authenticated private pipe/bridge, stale peer retirement, listener availability |
 | Filesystem/ledger recovery | Private namespace, concurrent processes, interrupted transactions | Private ACL and file identity, concurrent processes, signed packaged helper |
 
-Inspect `native/platform/src/linux.rs` and `native/platform/src/windows.rs` for exact adapter contracts. Linux's owned group does not imply universal descendant containment. Windows uses an actual private Job and `QueryInformationJobObject` observations. Test those different guarantees rather than standardizing both to a vague “process tree killed” assertion.
+Inspect `native/custody/src/linux.rs` and `native/custody/src/windows.rs` for exact adapter contracts. Linux's owned group does not imply universal descendant containment. Windows uses an actual private Job and `QueryInformationJobObject` observations. Test those different guarantees rather than standardizing both to a vague “process tree killed” assertion.
 
 ### 11.2 Cross-VM scenarios and resource witnesses
 

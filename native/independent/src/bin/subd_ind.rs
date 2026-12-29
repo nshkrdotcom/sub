@@ -1,6 +1,6 @@
 use std::io;
-use sub_independent::wire::invalid;
-use sub_platform::command::line;
+use sub_wire::invalid;
+use sub_guardian::command::line;
 fn package_version() -> &'static str {
     #[cfg(debug_assertions)]
     if let Some(version) = option_env!("SUB_TEST_PEER_VERSION") {

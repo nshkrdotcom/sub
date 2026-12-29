@@ -8,9 +8,14 @@ defmodule IndependentConsumer.MixProject do
       app: :independent_consumer,
       version: "0.1.0",
       elixir: ">= 1.18.0",
-      deps: [{:sub_ind, path: "../../apps/sub_ind"}],
+      elixirc_paths: ["lib", "../support"],
+      deps: [
+        {:sub_ind, "~> 0.1.0", path: "../../apps/sub_ind"},
+        {:sub_ind_local, "~> 0.1.0", path: "../../apps/sub_ind_local"}
+      ],
       releases: [
         independent_consumer: [
+          sub_products: [:sub_core, :sub_ind, :sub_ind_local],
           steps: [&SubBuild.Release.prepare!/1, :assemble, &SubBuild.Release.finish!/1]
         ]
       ]

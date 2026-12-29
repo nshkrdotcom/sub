@@ -7,6 +7,7 @@ defmodule SubInd.Runtime do
       SubCore.Session,
       SubCore.Slots,
       SubCore,
+      SubInd,
       SubInd.Contract,
       SubInd.Core,
       SubInd.Transport
@@ -15,8 +16,8 @@ defmodule SubInd.Runtime do
 
   alias SubCore.Contract.Error
   alias SubInd.Contract.{Handle, RecoveryAnchor}
-  alias SubInd.{Core, Transport}
-  alias SubInd.Runtime.{Independent, Namespace, Session}
+  alias SubInd.{Core, Route}
+  alias SubInd.Runtime.{Namespace, Session}
   @registry SubInd.Runtime.Registry
   @supervisor SubInd.Runtime.SessionSupervisor
   @timeout 5000
@@ -72,7 +73,8 @@ defmodule SubInd.Runtime do
   end
 
   def bootstrap(client, cmd, opts, mode) do
-    with {:ok, at} <- SubCore.Slots.deadline(opts),
+    with {:ok, _} <- Route.validate(client),
+         {:ok, at} <- SubCore.Slots.deadline(opts),
          :ok <- if(at - System.monotonic_time(:millisecond) > 60_000, do: invalid(), else: :ok),
          {:ok, _} <- SubCore.Slots.trace(opts[:trace]),
          :ok <- validate_command(client, cmd, opts),
@@ -107,7 +109,7 @@ defmodule SubInd.Runtime do
     case elem(cmd, 1) do
       %RecoveryAnchor{} = anchor ->
         valid =
-          if c.route == :local,
+          if Route.local?(c),
             do: anchor.profile_id == "local-explicit",
             else: c.route.profiles[anchor.profile_id] == anchor.profile_sha256
 
@@ -142,12 +144,12 @@ defmodule SubInd.Runtime do
 
   @common [:timeout, :deadline, :trace]
   defp validate_command(c, {:plan, ns, launch, args}, opts) do
-    local = c.route == :local
+    local = Route.local?(c)
 
     keys =
       if local,
         do: SubCore.Parameters.keys(),
-        else: ~w(session_id deadline_ms drain_timeout_ms stdout stderr output containment)a
+        else: ~w(session_id deadline_ms drain_timeout_ms stdin stdout stderr output containment)a
 
     policy = Keyword.get(opts, :detach_policy, :retain)
 
@@ -220,6 +222,7 @@ defmodule SubInd.Runtime do
     (opts[:deadline_ms] in 1..86_400_000 or opts[:deadline_ms] == :infinity) and
       opts[:drain_timeout_ms] in 1..60_000 and
       opts[:containment] in [:strong, :root, :group] and
+      Keyword.get(opts, :stdin, :pipe) in [:pipe, :closed] and
       Keyword.get(opts, :stdout, :capture) in [:capture, :discard] and
       Keyword.get(opts, :stderr, :capture) in [:capture, :discard] and
       remote_output?(out)
@@ -244,87 +247,12 @@ defmodule SubInd.Runtime do
       endpoint: endpoint
     }
 
-    independent_connect(a, mode, claim, at, ticket)
+    with {:ok, platform} <- Route.platform(c),
+      do: independent_connect(a, mode, Map.put(claim, :platform, platform), at, ticket)
   end
 
-  defp execute(%{route: route} = client, cmd, opts, at, _, _) when route != :local,
-    do: Transport.remote(client, cmd, opts, at)
-
-  defp execute(c, {:plan, ns, exe, args}, opts, at, _, _) do
-    with {:ok, %{path: path}} <- Transport.binding_for(ns, :current) do
-      Independent.plan(
-        path,
-        exe,
-        args,
-        Keyword.drop(opts, [:operation_id, :claim_ms, :trace]),
-        opts[:operation_id],
-        Keyword.get(opts, :claim_ms, 10_000),
-        c.host,
-        at
-      )
-    end
-  end
-
-  defp execute(_, {:prepare, a, raw}, _, at, _, _) do
-    with :ok <- Independent.validate_local(a, raw),
-         do: Transport.prepare_independent(a, at)
-  end
-
-  defp execute(c, {:capabilities, ns}, _, at, _, _) do
-    with {:ok, %{sha256: digest}} <- Transport.binding_for(ns, :recover),
-         {:ok, %{"generation" => gen}} <- Transport.manage(c.host, ns, :admission, at) do
-      {:ok,
-       %{
-         "host_id" => c.host,
-         "namespace_id" => hex(ns),
-         "generation" => gen,
-         "sp_major" => 2,
-         "recoverable" => true,
-         "native_artifacts" => [digest],
-         "max_frame_bytes" => SubCore.Wire.Frame.packet_limit(),
-         "containment_available" =>
-           if(match?({:win32, _}, :os.type()), do: ["strong"], else: ["root", "group"]),
-         "limits" => %{
-           "resident" => 32,
-           "records" => 256,
-           "retained_bytes" => 2_147_483_648,
-           "relay_slots" => 0
-         }
-       }}
-    end
-  end
-
-  defp execute(c, {:retire_namespace, ns, gen}, opts, at, _, _) do
-    with {:ok, %{path: dir, audit_dir: audit}} <- Transport.binding_for(ns, :current),
-         {:ok, next} <-
-           Transport.retire_independent_namespace(dir, gen, audit, opts[:operation_id], at) do
-      {:ok,
-       %{
-         "host_id" => c.host,
-         "namespace_id" => hex(ns),
-         "generation" => gen,
-         "operation_id" => hex(opts[:operation_id]),
-         "successor_generation" => hex(next)
-       }}
-    else
-      {:error, _} = e -> e
-      _ -> invalid()
-    end
-  end
-
-  defp execute(c, cmd, opts, at, _, _) do
-    {ns, action} =
-      case cmd do
-        {:reclaim, ns, sid, gen} -> {ns, {:reclaim, sid, gen, opts[:operation_id], opts[:reason]}}
-        {:resume_maintenance, ns, gen} -> {ns, {:resume, gen}}
-        {:inspect, ns, id} -> {ns, {:inspect, id}}
-        {action, ns} -> {ns, action}
-      end
-
-    Transport.manage(c.host, ns, action, at)
-  end
-
-  defp hex(b), do: Base.encode16(b, case: :lower)
+  defp execute(client, command, opts, at, _, _),
+    do: Route.execute(client, command, opts, at)
 
   def start_independent(handle, raw, opts \\ []) do
     with {:ok, timeout} <- independent_timeout(opts),
@@ -389,7 +317,7 @@ defmodule SubInd.Runtime do
           spec_digest: anchor.digest,
           start_deadline: deadline,
           endpoint: claim.endpoint,
-          remote: claim.client.route != :local
+          platform: claim.platform
         }
 
         with :ok <- Namespace.put_start(ticket, config),

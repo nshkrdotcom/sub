@@ -5,9 +5,14 @@ defmodule SubTest.Peer do
   @app Mix.Project.config()[:app]
   @fixture (case @app do
               :sub -> Sub.TestFixture
-              :sub_ind -> SubInd.TestFixture
+              :sub_ind -> nil
+              :sub_ind_local -> SubIndLocal.TestFixture
             end)
-  @support SubTest.Isolated.fixtures(@app, ~w(ledger.exs isolated.exs))
+  @support SubTest.Isolated.fixtures(@app, case @app do
+    :sub -> ~w(ledger.exs isolated.exs)
+    :sub_ind -> ~w(ledger.exs provider.exs)
+    :sub_ind_local -> ~w(isolated.exs)
+  end)
 
   # Tests that replace the installation, kill the namespace or suspend the
   # supervisor need a separate application and VM, even with unique session IDs.
@@ -19,7 +24,10 @@ defmodule SubTest.Peer do
 
     priv = Path.join(app, "priv")
 
-    args_path = [~c"-pa", String.to_charlist(Path.join(app, "ebin")) | SubTest.Isolated.paths([])]
+    dependencies = if @app == :sub_ind_local, do: [:sub_ind], else: []
+
+    args_path =
+      [~c"-pa", String.to_charlist(Path.join(app, "ebin")) | SubTest.Isolated.paths(dependencies)]
 
     {:ok, peer, _} =
       :peer.start_link(%{connection: :standard_io, args: [~c"+S", ~c"2:2" | args_path]})
@@ -40,7 +48,8 @@ defmodule SubTest.Peer do
   end
 
   defp private_installation(source, installation) do
-    root = @fixture.private_dir!(:installation)
+    fixture = @fixture
+    root = fixture.private_dir!(:installation)
     app = Path.join(root, Atom.to_string(@app))
     File.mkdir!(app)
     File.cp_r!(Path.join(source, "ebin"), Path.join(app, "ebin"))

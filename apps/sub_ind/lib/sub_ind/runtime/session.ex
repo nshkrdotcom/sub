@@ -36,16 +36,7 @@ defmodule SubInd.Runtime.Session do
 
       {:ok,
        %{
-         client:
-           Core.client(
-             Map.put(
-               config,
-               :platform,
-               if(!config[:remote],
-                 do: if(match?({:win32, _}, :os.type()), do: "windows", else: "linux")
-               )
-             )
-           ),
+         client: Core.client(config),
          admission: admission,
          worker: worker,
          grant: grant,

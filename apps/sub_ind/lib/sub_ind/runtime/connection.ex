@@ -51,7 +51,7 @@ defmodule SubInd.Runtime.Connection do
           Deadline.watchdog(at, now())} do
       {true, {:ok, progress}} ->
         s = disconnect(s, :guardian_lost)
-        result = Transport.connect_independent(s.config.anchor, claim, at, progress, s.owner)
+        result = SubInd.Route.connect(s.config.anchor, claim, at, progress, s.owner)
 
         connected(s, token, generation, result)
 
@@ -113,25 +113,15 @@ defmodule SubInd.Runtime.Connection do
       else: {:noreply, s}
   end
 
-  def handle_info({tag, socket, raw}, %{conn: %{port: socket, adapter: adapter}} = s)
-      when {tag, adapter} in [{:tcp, :socket}, {:ssl, :tls}], do: packet(s, raw)
+  def handle_info(message, %{conn: conn} = s) when not is_nil(conn) do
+    case Transport.normalize(conn, message) do
+      {:data, raw} -> packet(s, raw)
+      {:closed, _} -> {:noreply, disconnect(s, :guardian_lost)}
+      :ignore -> {:noreply, s}
+    end
+  end
 
-  def handle_info({port, {:data, raw}}, %{conn: %{port: port, adapter: :port}} = s),
-    do: packet(s, raw)
-
-  def handle_info({tag, socket}, %{conn: %{port: socket}} = s)
-      when tag in [:tcp_closed, :ssl_closed], do: {:noreply, disconnect(s, :guardian_lost)}
-
-  def handle_info({tag, socket, _}, %{conn: %{port: socket}} = s)
-      when tag in [:tcp_error, :ssl_error], do: {:noreply, disconnect(s, :guardian_lost)}
-
-  def handle_info({port, _}, %{conn: %{port: port}} = s),
-    do: {:noreply, disconnect(s, :guardian_lost)}
-
-  def handle_info({:EXIT, port, _}, %{conn: %{port: port}} = s),
-    do: {:noreply, disconnect(s, :guardian_lost)}
-
-  # Old ports, sockets, timer tokens and generations have no authority.
+  # Old endpoints, timer tokens and generations have no authority.
   def handle_info(_, s), do: {:noreply, s}
 
   defp connected(s, token, generation, result) do

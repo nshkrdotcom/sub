@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Separate exact native custody from optional managed interaction. A closed
+  input and discarded outputs retain full stop and cleanup evidence with no
+  managed stream engine or drain timer.
+- Commit both acquired resource halves before fallible observations, and
+  recheck the original VM and launch budget after preparation.
+- Scope native build helpers and installed artifacts to the Direct compiler;
+  detached source packages carry their own approved build inputs.
+
 - Capture a bounded result with `Sub.run/3`, stream stdout with
   `Sub.stream!/2` or accumulate a result with `Sub.reduce/4`.
 - Start a command stream on first demand. Preserve caller exceptions and

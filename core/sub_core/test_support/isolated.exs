@@ -6,7 +6,12 @@ defmodule SubTest.Isolated do
   def fixtures(app, extras) do
     dir = Path.expand("../../../apps/#{app}/test_fixtures", __DIR__)
     common = [Path.join(__DIR__, "marker.exs"), Path.join(__DIR__, "signals.exs")]
-    product = if app == :sub_ind, do: ~w(fixture.exs records.exs), else: ~w(fixture.exs)
+    product =
+      case app do
+        :sub_ind -> []
+        :sub_ind_local -> ~w(fixture.exs records.exs)
+        :sub -> ~w(fixture.exs)
+      end
 
     for path <- common ++ Enum.map(product ++ extras, &Path.expand(&1, dir)),
         {module, beam} <- Code.require_file(path),
@@ -14,7 +19,13 @@ defmodule SubTest.Isolated do
   end
 
   def paths(products) do
-    for app <- products ++ [:elixir, :logger, :ex_unit, :telemetry, :sub_core],
+    products =
+      Enum.flat_map(products, fn
+        :sub_ind_local -> [:sub_ind_local, :sub_ind]
+        app -> [app]
+      end)
+
+    for app <- Enum.uniq(products ++ [:elixir, :logger, :ex_unit, :telemetry, :sub_core]),
         do: :filename.join(:code.lib_dir(app), ~c"ebin")
   end
 end

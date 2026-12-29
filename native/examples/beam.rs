@@ -8,7 +8,7 @@ fn main() -> io::Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let (mut input, mut output) = sub_native::open()?;
+            let (mut input, mut output) = sub_guardian::open()?;
             let limit = Duration::from_secs(10);
             while let Some(packet) = timeout(limit, input.try_next()).await?? {
                 // The controller sends this only after verifying the last echo.

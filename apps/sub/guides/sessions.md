@@ -4,6 +4,31 @@ Use this reference when your application owns the session and manages its
 own reads and writes. The [examples](getting-started.md) show the common
 synchronous calls. For recovery after VM loss, choose SubInd before launch.
 
+## Custody with an application channel
+
+A worker can use its own authenticated socket or RPC protocol while Sub
+continues to own its process. Select streams through the normal launch options:
+
+```elixir
+{:ok, handle} =
+  Sub.spawn(executable, args,
+    stdin: :closed,
+    stdout: :discard,
+    stderr: :discard
+  )
+```
+
+This layout prepares null child bindings and no managed stream engine. Status,
+deadlines, cancellation, root observation and scope cleanup still operate.
+To capture bounded diagnostics, choose `stderr: :capture` and drain it while
+your application uses its own channel. No extra mode flag is necessary.
+
+Closed at launch differs from sending a close request later. With `:closed`,
+no input writer can delay EOF. A captured stream can still truncate or fail
+independently of root exit and cleanup. An application reply establishes only
+the application's own semantics; Sub receipts establish byte or process facts.
+Authenticate the worker endpoint and fence stale controllers in that protocol.
+
 ## Who stops the child?
 
 `Sub.stream!/2` starts a command on demand and cancels it when you halt

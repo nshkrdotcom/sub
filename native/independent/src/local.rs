@@ -1,7 +1,8 @@
 //! Private local attachment. One candidate handshake at a time, no task per
 //! peer. The session owner decides whether to grant the authenticated takeover.
 //! Same-principal workloads are trusted; this is not a sandbox.
-use crate::{bootstrap::Anchor, wire::*};
+use crate::{bootstrap::Anchor, AUTH, CHALLENGE};
+use sub_wire::*;
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
@@ -19,7 +20,7 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 }
 use hex::encode as hex;
 use hmac::{Hmac, Mac};
-pub(crate) use sub_platform::random;
+pub(crate) use sub_custody::random;
 
 fn tag(key: &[u8; 32], transcript: &[u8], role: &[u8]) -> Hmac<Sha256> {
     let mut h = Hmac::<Sha256>::new_from_slice(key).expect("fixed key");
@@ -415,17 +416,17 @@ impl Listener {
             let (read, write) = tokio::io::split(peer);
             // Same persistent framing continues after AUTH; no loss of bytes
             // read ahead. One bounded frame parser before authentication.
-            let mut input = crate::frame_reader(read, AUTH_PACKET);
-            let mut out = crate::writer(write);
+            let mut input = sub_wire::frame_reader(read, AUTH_PACKET);
+            let mut out = sub_wire::writer(write);
             // An unavailable RNG is an owner failure, not a bad peer.
             let nonce = hex(random()?);
             let result = {
-                let mut preauth = (&mut input).map(crate::packet_bytes);
+                let mut preauth = (&mut input).map(sub_wire::packet_bytes);
                 timeout(AUTH_LIMIT, auth.authenticate(&mut preauth, &mut out, nonce)).await
             };
             if let Ok(Ok(takeover)) = result {
                 input.decoder_mut().set_max_frame_length(crate::MAX_PACKET);
-                return Ok((input.map(crate::packet_bytes), out, takeover));
+                return Ok((input.map(sub_wire::packet_bytes), out, takeover));
             }
             // Invalid credentials, EOF, and handshake timeout cannot retire
             // the existing writer or refresh its session deadlines.
@@ -441,10 +442,10 @@ pub(crate) async fn bridge(endpoint: &str, report: Vec<u8>) -> io::Result<()> {
     use tokio::net::windows::named_pipe::ClientOptions;
     let peer = ClientOptions::new().open(endpoint)?;
     let (mut from_peer, mut to_peer) = tokio::io::split(peer);
-    let (mut input, mut output) = crate::inherited()?;
+    let (mut input, mut output) = sub_guardian::inherited()?;
     // The same verified observation selects this pipe and supplies the
     // controller's first packet. Flush it before forwarding any peer traffic.
-    crate::writer(&mut output).send(Bytes::from(report)).await?;
+    sub_wire::writer(&mut output).send(Bytes::from(report)).await?;
     // Raw bounded byte copy only. No key, parser, session state, replay, or
     // launch policy. The controller must authenticate the actual peer.
     match select(
@@ -471,14 +472,14 @@ pub async fn handshake(
     impl Sink<Bytes, Error = io::Error> + Unpin + use<>,
     serde_json::Value,
 )> {
-    use crate::streaming::packet;
+    use sub_guardian::streams::packet;
     #[cfg(windows)]
     let peer = tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint)?;
     #[cfg(target_os = "linux")]
     let peer = tokio::net::UnixStream::connect(endpoint).await?;
     let (read, write) = tokio::io::split(peer);
-    let mut input = crate::packets(read);
-    let mut out = crate::writer(write);
+    let mut input = sub_wire::packets(read);
+    let mut out = sub_wire::writer(write);
     let [namespace_id, session_id, incarnation] = auth.anchor.ids.clone();
     let hello = LocalHello {
         namespace_id,
@@ -568,7 +569,7 @@ fn ready_for_settlement(state: &Value) -> bool {
 }
 
 pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()> {
-    use crate::streaming::packet;
+    use sub_guardian::streams::packet;
     let (_, _, observed) = handshake(endpoint, &auth, "inspect", None, None).await?;
     let epoch = observed["attachment_epoch"].as_str().map(str::to_owned);
     let mode = if epoch.is_some() {
@@ -836,7 +837,7 @@ pub(crate) mod tests {
                 attach_id: Some(hex(random()?)[..32].to_owned()),
             };
             let payload = json!(hello);
-            self.send(Frame::decode(crate::streaming::packet(
+            self.send(Frame::decode(sub_guardian::streams::packet(
                 HELLO, 1, 0, payload,
             )?)?)?;
             Ok(hello)
@@ -872,7 +873,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn prove(&mut self, proof: &str) -> io::Result<()> {
-            self.send(Frame::decode(crate::streaming::packet(
+            self.send(Frame::decode(sub_guardian::streams::packet(
                 AUTH,
                 2,
                 0,
@@ -934,7 +935,7 @@ pub(crate) mod tests {
         pub(crate) fn change(&mut self, request: u64, epoch: u64) -> io::Result<()> {
             self.consume_event(epoch)?;
             let seq = self.pending_event.take().unwrap();
-            let ack = Frame::decode(crate::streaming::packet(
+            let ack = Frame::decode(sub_guardian::streams::packet(
                 EVENT_ACK,
                 request,
                 epoch,

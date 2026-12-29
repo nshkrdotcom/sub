@@ -1,14 +1,12 @@
 #[cfg(target_os = "linux")]
-pub use crate::linux::vm_identity;
+pub use sub_custody::linux::vm_identity;
 #[cfg(windows)]
-pub use crate::windows::vm_identity;
-use crate::{
-    bootstrap::{NEGATIVE_TTL, Reservation, SealOutcome},
-    spec::{Route, Spec, Start, Stdout},
-    streaming::Pipes,
-    wire::*,
-    workload::*,
-};
+pub use sub_custody::windows::vm_identity;
+use crate::bootstrap::{NEGATIVE_TTL, Reservation, SealOutcome};
+use sub_wire::{spec::{Route, Spec, Start, Stdout}, *};
+use sub_custody::scopes;
+use sub_guardian::workload::*;
+use sub_interaction::{Prepared, Resources};
 use bytes::Bytes;
 use futures_util::{
     Sink, SinkExt, Stream,
@@ -16,7 +14,6 @@ use futures_util::{
 };
 use serde_json::{Value, json};
 use std::{
-    fs::File,
     io,
     ops::{AsyncFnOnce, Deref, DerefMut},
     pin::pin,
@@ -197,7 +194,7 @@ impl Owner {
                     "no_root_acquired"
                 },
             ));
-            if self.root.is_none() {
+            if self.acquired.is_none() {
                 self.expires = Some(Instant::now() + NEGATIVE_TTL);
             } else {
                 self.stop(Termination::SpawnError);
@@ -327,18 +324,18 @@ impl Owner {
     }
 
     async fn acquire(&mut self) -> io::Result<()> {
-        self.acquire_with(Pipes::prepare).await
+        self.acquire_with(prepare_interaction).await
     }
     async fn acquire_with(
         &mut self,
-        prepare: impl AsyncFnOnce(&Spec) -> io::Result<(Pipes, [File; 3])>,
+        prepare: impl AsyncFnOnce(&Spec) -> io::Result<Prepared>,
     ) -> io::Result<()> {
         if self.policy.acquisition() != Acquisition::Admitted
             || self.reservation.as_ref().is_some_and(|r| !r.is_sealed())
         {
             return Err(invalid());
         }
-        let result = self.work.acquire_with(prepare).await;
+        let result = self.work.acquire_with(prepare, || Ok(())).await;
         if result.is_err() && self.reservation.is_some() {
             // A recorded acquisition failure is a normal START outcome; a
             // failed reservation transition is fatal, not a peer disconnect.
@@ -385,8 +382,8 @@ async fn dispatch<I, O>(
         attachment.tx.push(reply, None)?;
         return Ok(None);
     }
-    let unstarted = owner.root.is_none() && owner.failure.is_none();
-    if let Some(start) = crate::workload::dispatch(&mut owner.work, attachment, f)? {
+    let unstarted = owner.acquired.is_none() && owner.failure.is_none();
+    if let Some(start) = sub_guardian::workload::dispatch(&mut owner.work, attachment, f)? {
         let response = if !owner.admits(&start) {
             f.reply_error("invalid_spec", "start", "admission_binding")?
         } else if owner.register(start).await? {
@@ -430,7 +427,7 @@ where
             if reservation.is_sealed() && owner.settlement.is_none() {
                 owner.begin_settlement(Settlement::Settled)?;
             }
-        } else if owner.expires.is_none() && owner.pipes.as_ref().is_none_or(Pipes::drained) {
+        } else if owner.expires.is_none() && owner.interaction().is_none_or(Resources::drained) {
             owner.expires = Some(Instant::now() + NEGATIVE_TTL);
         }
     }
@@ -447,7 +444,7 @@ where
     if let Some(job) = owner.publishing.as_mut() {
         let joined = match select(
             job,
-            pin!(crate::workload::step(&mut owner.work, attachment)),
+            pin!(sub_guardian::workload::step(&mut owner.work, attachment)),
         )
         .await
         {
@@ -475,7 +472,7 @@ where
         if Instant::now() < at {
             match select(
                 pin!(timer(deadline)),
-                pin!(crate::workload::step(&mut owner.work, attachment)),
+                pin!(sub_guardian::workload::step(&mut owner.work, attachment)),
             )
             .await
             {
@@ -496,7 +493,7 @@ where
         }
         Ok(Step::Progress)
     } else {
-        crate::workload::step(&mut owner.work, attachment).await
+        sub_guardian::workload::step(&mut owner.work, attachment).await
     }
 }
 // The owner outlives every peer. A single persistent handshake future is

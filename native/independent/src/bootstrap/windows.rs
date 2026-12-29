@@ -23,8 +23,7 @@ use windows_sys::Win32::{
     },
 };
 
-#[path = "../../../platform/src/windows_create.rs"]
-mod creation;
+use sub_custody::windows_create as creation;
 
 pub(super) fn principal() -> io::Result<String> {
     let mut buffer = [0usize; 128];

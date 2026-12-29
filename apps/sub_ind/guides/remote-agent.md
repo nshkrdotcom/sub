@@ -30,13 +30,12 @@ from a second machine or a WSL guest.
 
 ## Configure the controller
 
-Include `:ssl` in the controller's `extra_applications`. In the example,
+The `:sub_ind` application starts OTP SSL as a runtime dependency. In the example,
 replace the reserved host and address with your service. Supply absolute
 paths to the client certificate, private key and CA file. The profile digest
 is the lowercase 64-character SHA-256 hex string of the pinned profile.
 
 ```elixir
-{:ok, _} = Application.ensure_all_started(:ssl)
 host = "exec.example.org"
 route = %{
   address: "192.0.2.10",
@@ -68,3 +67,33 @@ for a Windows Job. Persist the returned anchor, exact bytes and claim ID
 before preparing. Each attachment uses a dedicated TLS stream. After a lost
 connection, follow [controller recovery](recovery.md) against the same
 verified host ID.
+
+## Authorize input at launch
+
+An approved profile may omit `stdin` for the existing pipe policy, or set it
+to the JSON string `"pipe"` or `"closed"`. Null, unknown values and duplicate
+fields are rejected. Add `"stdin": "closed"` to a separately reviewed service
+profile and pin the SHA-256 of that exact updated file. A caller flag cannot
+broaden profile authority.
+
+For a service that expects EOF immediately, request `stdin: :closed` with
+that closed profile. For an external-only service also set `stdout: :discard`,
+`stderr: :discard`, and `output: %{bytes: 0, overflow: :block, retention_ms: 1000}`.
+Keep the required deadline, drain limit, containment, session and operation IDs.
+The absence of captured streams removes managed drain, not custody or leases.
+
+Omitted or explicit `stdin: :pipe` preserves the original PLAN key set.
+Closed stdin is encoded explicitly and checked against the authorized profile
+before reservation, against the exact saved START bytes during prepare, and
+again at the native start boundary. The controller validates the returned raw
+spec against the requested layout and limits. A legacy peer that drops closed
+input fails that check. A legacy pipe-only profile refuses closed input.
+Changing a profile creates a new pin; it does not rewrite a live session's
+original authority.
+
+Closed at launch, an explicit later close barrier, and disconnect are distinct.
+A surviving Independent pipe is not closed automatically on detach. For a
+one-use bootstrap, preserve its write operation ID and exact prefix, observe
+write completion, then close explicitly. Application traffic can use another
+channel, but Sub attachment takeover cannot authenticate or fence that channel
+on the application's behalf.

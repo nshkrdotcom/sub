@@ -14,7 +14,7 @@ defmodule Sub.MixProject do
       source_url: "https://github.com/nshkrdotcom/sub",
       package: [
         licenses: ["MIT"],
-        files: ~w(lib assets guides mix.exs README.md CHANGELOG.md LICENSE NOTICE),
+        files: ~w(lib assets guides mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE build_support native scripts/sign.ps1 scripts/dev.ps1 scripts/rustc-sign-wrapper.rs),
         links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"}
       ],
       boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],
@@ -56,7 +56,7 @@ defmodule Sub.MixProject do
 
   defp deps do
     [
-      {:sub_core, path: "../../core/sub_core"},
+      {:sub_core, "~> 0.1.0", path: "../../core/sub_core"},
       {:boundary, "~> 0.12", runtime: false},
       {:telemetry, "~> 1.0"},
       {:stream_data, "~> 1.0", only: [:dev, :test], runtime: false},

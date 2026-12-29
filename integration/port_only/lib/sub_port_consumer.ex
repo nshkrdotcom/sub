@@ -83,7 +83,12 @@ defmodule SubPortConsumer do
     :ok = smoke!()
     started = Application.started_applications() |> Enum.map(&elem(&1, 0))
     apps = Application.spec(:sub, :applications)
-    false = Enum.any?([:ssl, :public_key, :inets, :sub_ind], &(&1 in started or &1 in apps))
+
+    false =
+      Enum.any?(
+        [:ssl, :public_key, :inets, :sub_ind, :sub_ind_local],
+        &(&1 in started or &1 in apps)
+      )
 
     IO.puts([
       "Direct dependencies and started applications: ",

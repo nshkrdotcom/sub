@@ -21,7 +21,7 @@ impl Fixture {
         let directory = env::temp_dir().join(format!(
             "sub-agent-relay-{}-{}",
             std::process::id(),
-            hex::encode(sub_platform::random()?)
+            hex::encode(sub_custody::random()?)
         ));
         fs::create_dir(&directory)?;
         let executable = env::current_exe()?.canonicalize()?;
@@ -105,8 +105,8 @@ impl Fixture {
             agent
                 .relay(
                     relay_peer,
-                    sub_platform::packets(rd),
-                    sub_platform::writer(wr),
+                    sub_wire::packets(rd),
+                    sub_wire::writer(wr),
                     1,
                     &claim,
                     &access,
@@ -122,7 +122,7 @@ impl Fixture {
             hash(&self.spec),
             std::str::from_utf8(&self.spec).map_err(io::Error::other)?
         );
-        Frame::encode(START, 4, 1, raw.as_bytes())
+        encode(START, 4, 1, raw.as_bytes())
     }
 }
 struct Harness {
@@ -141,7 +141,7 @@ async fn put(stream: &mut DuplexStream, bytes: Bytes) -> io::Result<()> {
 async fn get(stream: &mut DuplexStream) -> io::Result<Frame> {
     timeout(IO, async {
         let n = stream.read_u32().await? as usize;
-        if n > sub_platform::MAX_PACKET {
+        if n > sub_wire::MAX_PACKET {
             return Err(invalid());
         }
         let mut bytes = vec![0; n];
@@ -152,7 +152,7 @@ async fn get(stream: &mut DuplexStream) -> io::Result<Frame> {
 }
 impl Harness {
     async fn ready(&mut self, claim: &Value) -> io::Result<()> {
-        put(&mut self.peer, Frame::encode(SNAPSHOT, 3, 1, b"{}")?).await?;
+        put(&mut self.peer, encode(SNAPSHOT, 3, 1, b"{}")?).await?;
         let request = get(&mut self.native).await?;
         let a = &claim["anchor"];
         let value = json!({"session_id":a["session_id"], "namespace_id":a["namespace_id"],
@@ -189,14 +189,14 @@ fn queued_stop_has_its_own_send_end_but_never_replaces_front_evidence() -> io::R
         let mut h = fixture.start(96);
         h.ready(&fixture.claim).await?;
         tokio::time::pause();
-        put(&mut h.peer, Frame::encode(PING, 4, 1, b"{}")?).await?;
+        put(&mut h.peer, encode(PING, 4, 1, b"{}")?).await?;
         assert_eq!(get(&mut h.native).await?.request, 4);
         tokio::time::advance(IO - Duration::from_millis(500)).await;
         // A valid oversized stop cannot flush into the bounded carrier. Its
         // length prefix proves the send started before advancing the clock.
         let mut payload = br#"{"scope":"containment"}"#.to_vec();
         payload.extend([b' '; 256]);
-        put(&mut h.peer, Frame::encode(CANCEL, 5, 1, &payload)?).await?;
+        put(&mut h.peer, encode(CANCEL, 5, 1, &payload)?).await?;
         let n = timeout(IO, h.native.read_u32()).await?? as usize;
         assert!(n > 96);
         tokio::time::advance(Duration::from_millis(800)).await;
@@ -223,8 +223,8 @@ fn later_stop_reply_cannot_skip_an_unobserved_front() -> io::Result<()> {
         let fixture = Fixture::new()?;
         let mut h = fixture.start(1 << 20);
         h.ready(&fixture.claim).await?;
-        put(&mut h.peer, Frame::encode(PING, 4, 1, b"{}")?).await?;
-        put(&mut h.peer, Frame::encode(KILL, 5, 1, b"{}")?).await?;
+        put(&mut h.peer, encode(PING, 4, 1, b"{}")?).await?;
+        put(&mut h.peer, encode(KILL, 5, 1, b"{}")?).await?;
         assert_eq!(get(&mut h.native).await?.request, 4);
         let stop = get(&mut h.native).await?;
         put(
@@ -255,7 +255,7 @@ fn blocked_authorization_observes_peer_eof_and_retains_its_real_permit() -> io::
         put(&mut h.peer, fixture.start_packet()?).await?;
         authorization_entered(&mut seen).await?;
         assert_eq!(fixture.agent.ordinary.available_permits(), 0);
-        put(&mut h.peer, Frame::encode(CANCEL, 5, 1, b"{}")?).await?;
+        put(&mut h.peer, encode(CANCEL, 5, 1, b"{}")?).await?;
         h.peer.shutdown().await?;
         assert!(
             timeout(Duration::from_millis(500), h.job)
@@ -283,7 +283,7 @@ fn authorization_success_forwards_start_then_its_one_stop() -> io::Result<()> {
         h.ready(&fixture.claim).await?;
         put(&mut h.peer, fixture.start_packet()?).await?;
         authorization_entered(&mut seen).await?;
-        put(&mut h.peer, Frame::encode(CANCEL, 5, 1, b"{}")?).await?;
+        put(&mut h.peer, encode(CANCEL, 5, 1, b"{}")?).await?;
         resume.send(()).map_err(io::Error::other)?;
         let start = get(&mut h.native).await?;
         let stop = get(&mut h.native).await?;
@@ -322,7 +322,7 @@ fn failed_authorization_never_sends_start_or_skips_its_id_for_stop() -> io::Resu
         h.ready(&fixture.claim).await?;
         put(&mut h.peer, fixture.start_packet()?).await?;
         authorization_entered(&mut seen).await?;
-        put(&mut h.peer, Frame::encode(KILL, 5, 1, b"{}")?).await?;
+        put(&mut h.peer, encode(KILL, 5, 1, b"{}")?).await?;
         fs::write(fixture.directory.join("profile.json"), b"changed")?;
         resume.send(()).map_err(io::Error::other)?;
         assert!(
@@ -335,4 +335,8 @@ fn failed_authorization_never_sends_start_or_skips_its_id_for_stop() -> io::Resu
         assert_eq!(fixture.agent.ordinary.available_permits(), 1);
         Ok(())
     })
+}
+
+fn encode(kind: u8, request: u64, epoch: u64, payload: &[u8]) -> std::io::Result<bytes::Bytes> {
+    sub_wire::Frame::encode_context(kind, request, epoch, payload, &[1; 48])
 }

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Split the BEAM-only controller from the explicitly installed local provider.
+  `SubInd.Client.new/1` requires an agent route; local callers use
+  `SubIndLocal.client/0` or `/1` and move namespace configuration to the provider.
+- Preserve one Session/Connection runtime while private adapters own TLS,
+  Unix-socket and Windows bridge endpoint effects.
+- Accept profile-authorized closed stdin and reject a peer plan that changes
+  the requested input, output, limits, lease or arguments.
+
 - Run resident services with bounded diagnostics, verified installations
   and recovery using the saved launch record.
 - Inspect inventory without changing ownership. Recover interrupted namespace

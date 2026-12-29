@@ -1,12 +1,15 @@
 #[cfg(target_os = "linux")]
-pub use crate::linux::vm_identity;
+pub use sub_custody::linux::vm_identity;
 #[cfg(target_os = "linux")]
-use crate::linux::{VmWatch, vm_watch_available};
+use sub_custody::linux::{VmWatch, vm_watch_available};
 #[cfg(windows)]
-pub use crate::windows::vm_identity;
+pub use sub_custody::windows::vm_identity;
 #[cfg(windows)]
-use crate::windows::{VmWatch, vm_watch_available};
-use crate::{streaming::reply, wire::*, workload::*};
+use sub_custody::windows::{VmWatch, vm_watch_available};
+use crate::wire::Hello;
+use sub_wire::*;
+use sub_custody::scopes;
+use sub_guardian::{streams::reply, workload::*};
 use bytes::Bytes;
 use futures_util::{
     Sink, SinkExt, Stream, TryStreamExt,
@@ -34,6 +37,9 @@ async fn send(
     bytes: Bytes,
 ) -> io::Result<()> {
     timeout(IO_LIMIT, out.send(bytes)).await?
+}
+fn live_vm(vm: &VmWatch) -> io::Result<()> {
+    if vm.dead()? { Err(io::ErrorKind::Interrupted.into()) } else { Ok(()) }
 }
 // Direct acquisition keeps the exact original VM witness, including checks
 // on both sides of lookahead and after acquisition. The enclosing direct()
@@ -64,8 +70,8 @@ where
             owner.abort();
             return Ok(false);
         }
-        if owner.acquire().await.is_err() {
-            if owner.root.is_some() {
+        if owner.acquire_with(prepare_interaction, || live_vm(vm)).await.is_err() {
+            if owner.acquired.is_some() {
                 owner.stop(Termination::SpawnError);
             }
             owner.failure = Some((
@@ -103,7 +109,7 @@ where
 }
 
 async fn serve(owner: &mut Workload, vm: &VmWatch, vm_digest: &str) -> io::Result<()> {
-    let (mut input, out) = crate::open()?;
+    let (mut input, out) = sub_guardian::open()?;
     let hello = Frame::decode(
         timeout(IO_LIMIT, input.try_next())
             .await??
@@ -163,4 +169,54 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
     // custody and reconcile with timed observations, never reissue force.
     finish_owner(&mut owner, reason).await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Read, process::{Command, Stdio}, sync::mpsc};
+    use sub_core::owner::Acquisition;
+
+    #[test]
+    fn dead_controller_is_refused_after_prepared_resources() -> io::Result<()> {
+        if std::env::var_os("SUB_PRECREATE_CONTROLLER").is_some() {
+            return io::stdin().read_exact(&mut [0]);
+        }
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let mut controller = Command::new(std::env::current_exe()?)
+                .args(["--exact", "startup::tests::dead_controller_is_refused_after_prepared_resources"])
+                .env("SUB_PRECREATE_CONTROLLER", "1").stdin(Stdio::piped())
+                .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            let input = controller.stdin.take();
+            let vm = VmWatch::open(controller.id(), &vm_identity(controller.id())?)?;
+            let (prepared, entered) = mpsc::sync_channel(1);
+            let (released, resume) = mpsc::sync_channel(1);
+            let coordinator = std::thread::spawn(move || -> io::Result<()> {
+                let _input = input;
+                entered.recv_timeout(Duration::from_secs(5)).map_err(io::Error::other)?;
+                controller.kill()?;
+                controller.wait()?;
+                released.send(()).map_err(io::Error::other)?;
+                Ok(())
+            });
+            let mut owner = Workload::new(["01".repeat(16), "02".repeat(16), "03".repeat(16)], capabilities)?;
+            let start = serde_json::from_value(json!({"op_id":"04".repeat(16),"spec_digest":"05".repeat(32),
+                "spec":{"executable":std::env::current_exe()?,"args":[],"cwd":std::env::current_dir()?,"env":[],
+                "containment":if cfg!(windows) {"strong"} else {"root"},"stdin":"closed","stdout":"discard","stderr":"discard",
+                "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":1000,"overflow":"block","output_bytes":0,
+                "retention_ms":1000,"cancel_plan":[["kill",0]]}}))?;
+            assert!(owner.register(start));
+            let result = owner.acquire_with(async |spec: &sub_wire::spec::Spec| {
+                let resources = prepare_interaction(spec).await?;
+                prepared.send(()).map_err(io::Error::other)?;
+                resume.recv_timeout(Duration::from_secs(5)).map_err(io::Error::other)?;
+                Ok(resources)
+            }, || live_vm(&vm)).await;
+            coordinator.join().map_err(|_| io::Error::other("coordinator panicked"))??;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(owner.policy.acquisition(), Acquisition::Refused);
+            assert!(owner.acquired.is_none());
+            Ok(())
+        })
+    }
 }

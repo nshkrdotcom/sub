@@ -2,7 +2,8 @@ defmodule SubInd do
   @moduledoc """
   Run a worker that can survive the loss of its Elixir controller.
 
-  Configure a local namespace or an authenticated agent route. Call `plan/5`
+  Install `:sub_ind_local` and use `SubIndLocal.client/1` for a local namespace,
+  or use `SubInd.Client.new/1` with an authenticated agent route. Call `plan/5`
   and store the anchor, exact launch bytes and attachment ID before `prepare/4`.
   Treat launch bytes as sensitive. Use `connect/3` and `start/3` for the first
   launch. If a reply is lost, inspect the original session before acting.
@@ -13,14 +14,15 @@ defmodule SubInd do
     type: :strict,
     deps: [
       SubCore,
-      SubCore.NativeCommand,
-      SubCore.Artifact,
+      SubCore.Context,
       SubCore.Session,
       SubCore.Slots,
       SubCore.Tickets
     ],
     exports: [
       Client,
+      Provider,
+      Route,
       Contract.RecoveryAnchor,
       Contract.Handle,
       Contract.SpawnSpec

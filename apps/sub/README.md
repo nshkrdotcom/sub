@@ -13,12 +13,17 @@ Elixir. A native guardian watches the VM and stops the workload if the VM
 exits. Within the VM, the session’s owner policy determines what happens
 when a calling process dies.
 
-Sub currently connects workers through pipes. A program that needs an
-interactive terminal will need a PTY or ConPTY backend. See the
+Sub manages only the pipes you request. With stdin closed and both outputs
+discarded, the guardian owns custody with no managed stream engine. Your
+application can talk directly to a worker's own service endpoint; capturing
+only stderr keeps bounded diagnostics separate from that traffic.
+A program that needs an interactive terminal will need a PTY or ConPTY backend. See the
 [session guide](guides/sessions.md#terminal-requests) for how Sub handles that request.
 
 For a worker that must survive a VM restart, start with
-[SubInd](https://github.com/nshkrdotcom/sub/tree/main/apps/sub_ind).
+[SubInd](https://github.com/nshkrdotcom/sub/tree/main/apps/sub_ind) and install
+the [local provider](https://github.com/nshkrdotcom/sub/tree/main/apps/sub_ind_local)
+when the execution host is local.
 For Direct, choose the interface that matches how you intend to read output.
 
 | Interface | Input | Who controls the lifetime? |

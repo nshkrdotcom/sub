@@ -16,8 +16,8 @@ defmodule Sub do
     type: :strict,
     deps: [
       SubCore,
-      SubCore.NativeCommand,
-      SubCore.Artifact,
+      SubCore.Host,
+      SubCore.Context,
       SubCore.Session,
       SubCore.Slots,
       SubCore.Tickets
@@ -137,7 +137,9 @@ defmodule Sub do
   @doc """
   Launch an executable with an argument vector, without an implicit shell.
 
-  Current guardians provide pipes. A valid `terminal: %{rows: 24, cols: 80}`
+  Select managed pipes or close stdin and discard both outputs to retain only
+  custody while the worker uses its own application channel. Capturing only
+  diagnostics is supported. A valid `terminal: %{rows: 24, cols: 80}`
   request returns `:unsupported_capability` before the target starts.
   """
   @spec spawn(binary(), [binary()], keyword()) :: outcome(handle())

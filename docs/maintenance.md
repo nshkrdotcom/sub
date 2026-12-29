@@ -29,7 +29,7 @@ Read `SUB_TEST_PLACEMENT_RESULT` alongside the test totals. A restricted
 Windows Job exercises refusal and marks live Independent tests as skipped.
 A live host skips the restricted Job case. Selecting slow tests preserves
 these prerequisites. Retention tests check byte and allocation bounds.
-Use `cargo test --locked -p sub-platform --test retention -- --nocapture`
+Use `cargo test --locked -p sub-core --test retention -- --nocapture`
 from `native/` to inspect latency measurements separately from correctness.
 Use `SUB_TEST_PLACEMENT_POLICY=require-independent` to require live placement.
 Local network tests do not exercise a separately provisioned two-host agent.
@@ -42,35 +42,83 @@ separately from those partial results.
 
 ## Supported deployment
 
-This workspace supports source builds on x86-64 Linux GNU and Windows MSVC.
-Keep the relative paths of core/sub_core, scripts, native/core, native/platform,
-native/{Cargo.toml,Cargo.lock,rust-toolchain} and your chosen app and native crate.
-Run `elixir scripts/qualify.exs sources` from the current working tree after
-preparing the products' locked dependencies. Each source projection compiles
-without the other product's source tree.
-The projection copies modified tracked files and nonignored new source files,
-omits deleted files and ignored artifacts, and leaves Git's index untouched.
-No commit or staging step is required to qualify a correction.
-Keep each member’s `Cargo.toml` so Cargo can load the original workspace.
-The projection keeps Cargo.toml and Cargo.lock byte for byte, reuses the downloaded dependencies and
-native target cache, and compiles into an isolated BEAM build directory even in
-offline mode. Run normal tests once in each checkout project; the isolated
-compile is a separate source-closure check. Tests use the repository fixtures
-and vector corpus.
-The compilers install content-addressed helpers with schema 1 manifests.
-Verify the product, target, package version, protocol, size and digest.
-Never select helpers by scanning a directory.
+This workspace has four ordinary Mix products. Direct and the local Independent
+provider support native source builds on x86-64 Linux GNU and Windows MSVC.
+The Independent remote controller is BEAM-only and starts OTP TLS without
+Cargo, a native tree or a local helper. The execution host separately installs
+verified `sub-agent` and `subd_ind` binaries.
 
-Use the release steps in integration/port_only, integration/ind_only or
-integration/combined. Build from source with MIX_ENV=prod into a fresh release
-path. The assembly steps discard build-cache residue in that new output and
-keep one verified executable per product. Retain old installations while
-their live owners need them. Run `elixir scripts/qualify.exs releases` after
-fetching the consumer dependencies to verify Independent and combined releases.
-It reuses their production build directories and assembles only the release
-outputs in fresh directories. Qualify the separate native agent with the
-native workspace tests and agent build, not by repeating them in this gate.
-See the root README for host policy and distributed tests.
+| Product | Native compiler | Installed native owner |
+| --- | --- | --- |
+| `sub_core` | None | None |
+| `sub` | `Mix.Tasks.Compile.SubNative` / `:sub_native` | `:sub`, product `subd` |
+| `sub_ind` | None | None |
+| `sub_ind_local` | `Mix.Tasks.Compile.SubIndLocalNative` / `:sub_ind_local_native` | `:sub_ind_local`, product `subd_ind` |
+
+In the checkout each native project sets `sub_source_root` to the repository
+root. Detached assembly sets it to its own package root. Both owners use the
+same canonical `build_support/native.exs` and `prerequisites.exs` bytes, evaluated
+only at compilation into their product-scoped task namespaces. They track both
+external resources and their own manifests. Cleaning one product cannot remove
+the other product's installation. Keep the existing `SUB_IND_*` build settings
+for Independent; only the owning OTP application changes.
+
+After provisioning the pinned offline dependencies, assemble from the Sub root:
+
+```sh
+elixir scripts/qualify.exs assemble /absolute/fresh/output
+elixir scripts/qualify.exs sources
+elixir scripts/qualify.exs releases
+```
+
+Assembly emits the four package roots, their source tarballs, explicit consumers
+under `output/consumers/`, and a separate `remote-client.tar.gz`. That client
+bundle contains only `sub_core`, `sub_ind`, its consumer and qualification
+drivers. Package metadata retains portable version requirements;
+only the generated consumers use explicit path overrides for the unpublished
+sources. No adjacent checkout is discovered during installation, and these
+commands make no Hex publication or registry-resolution claim.
+
+The source inventory includes modified tracked and nonignored new files,
+omits deleted files and ignored artifacts, and leaves Git's index untouched.
+Each native package has exactly six crates: core, custody, interaction, wire,
+guardian and its selected Direct or Independent product. Agent, the opposite
+product, test features and unrelated binaries are excluded from production.
+A separate test projection carries required native fixtures and vectors.
+
+The full eight-member `native/Cargo.lock` is the immutable seed. Assembly copies
+it into fresh staging and permits one `cargo metadata --offline` normalization
+there. Every staged external identity and checksum must already occur in the
+seed. Assembly then freezes and checks that lock with `--locked --offline`,
+compares repeat projections, and leaves the root lock unchanged. Installation
+never normalizes a lock or downloads missing offline inputs as a fallback.
+The source gate independently unpacks packages and builds their actual roots.
+
+Compilers install content-addressed helpers under their own application's
+`priv/native/`, selected only by `priv/installed-native.json`. Verify product,
+target, package version, protocol, size and digest. Never choose by scanning
+for an executable or fall back to the controller's former priv directory.
+
+Release examples cover `integration/core_only`, `port_only`, `remote_only`,
+`ind_only` and `combined`. `ind_only` explicitly includes the local provider.
+Assembly uses a fresh release directory, checks the expected application set,
+and stages only the selected verified native products. A remote-only release
+requires no native staging. Keep the remote server deployment separate.
+
+The exact no-Rust controller check is an additional gate. In a prepared
+controller environment with `cargo`, `rustc` and `rustup` absent from PATH,
+extract `remote-client.tar.gz` into a fresh private directory. From that
+directory, use:
+
+```sh
+elixir scripts/qualify.exs remote /absolute/remote-client/consumers/remote_only
+```
+
+Provision the authenticated host and the `SUB_AGENT_*` inputs described in
+[the remote consumer](../integration/remote_only/README.md) before this command.
+Normal workspace qualification cannot establish this clean-install property
+while Rust remains installed. Both source closure and the actual remote
+operation must pass; a loopback fixture does not prove cross-host reachability.
 
 ## Custody and failure boundaries
 
@@ -89,12 +137,27 @@ owner-only 0700 directories. Windows requires private ACLs on a local fixed
 drive. Never take these paths from a workload.
 
 ```elixir
-config :sub_ind, :independent_namespaces, [
+config :sub_ind_local, :independent_namespaces, [
   %{id: namespace_id, path: namespace_path, priv: application_priv,
     package_version: "0.1.0", sha256: verified_helper_digest,
     mode: :current, audit_dir: private_audit_directory}
 ]
 ```
+
+Local clients are constructed with `SubIndLocal.client/0,1`. Move namespace
+configuration from `:sub_ind` to `:sub_ind_local` explicitly; there is no
+automatic configuration fallback. The host default remains under `:sub_ind`.
+For current bindings, `application_priv` is the expanded
+`:code.priv_dir(:sub_ind_local)` path and the package version belongs to that app.
+Keep old immutable priv paths only as explicit retained bindings. Do not rename
+historical pins or replace a binary beneath its live owner.
+
+External callers such as `Snakepit.Sub.Independent.valid?/1` and its `route?`
+helper must adopt the provider binding with the constructor change. The local
+route discriminator remains `:local`, but that atom alone is insufficient:
+the client must carry the trusted provider. Remote clients carry `provider: nil`.
+Declare the provider dependency for local operation and retain the canonical
+`SubInd.Client` struct; the private adapters are not a consumer extension API.
 
 Current bindings use the bundled installation. Verify and pin the digest at
 deployment. A changed helper needs a fresh namespace for new work. Mark the
@@ -351,6 +414,16 @@ and trusted client CA locally. Require mutually verified TLS 1.3 with ALPN
    "guardian":{"path":"/opt/subd_ind","sha256":"GUARDIAN_HASH"},
    "principal":"operator","retired":false}}}
 ```
+
+A profile's optional `stdin` field has exactly two values: `"pipe"` and
+`"closed"`. Absence means pipe. A caller's requested mode must match the profile;
+closed mode is never granted merely by passing `stdin: :closed`. Null, duplicate
+and unknown policy values fail. Adding `"stdin":"closed"` changes the profile's
+exact pinned digest. Deploy the matching pin on both sides. The client compares
+the returned raw layout with its request before prepare; a legacy peer that
+silently drops closed input is rejected. Prepare and START revalidate the same
+bytes and authority. A detach does not close a pipe; a recovering controller
+may still need it.
 
 Grant only required rights. Attach needs observe and control, with launch
 for a first claim or takeover for recovery. Use retired bindings for recovery

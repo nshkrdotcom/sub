@@ -2,8 +2,9 @@
 # private namespace and marker. Never point this at a deployed namespace.
 # The approved worker profile must supply SUB_STARTUP_TOKEN to the fixture.
 # On "retire", wait for the native lifetime lock before replying "continue".
-# Mix prunes optional OTP application paths from the local-only build.
-Mix.ensure_application!(:ssl)
+# The controller starts its declared OTP TLS dependencies in both local and remote releases.
+Code.require_file("../../../core/sub_core/test_support/signals.exs", __DIR__)
+Code.require_file("slow_attach.exs", __DIR__)
 
 defmodule RemoteWitness do
   alias SubInd, as: I
@@ -240,6 +241,105 @@ defmodule RemoteWitness do
     IO.puts("transfer expiry reconciled without START")
   end
 
+  def run(["closed", dir, address, port, ns, closed_pin, pipe_pin, scope, marker, token]) do
+    {:ok, _} = Application.ensure_all_started(:sub_ind)
+    host = "exec.test"
+
+    route = %{
+      address: address,
+      port: String.to_integer(port),
+      profiles: %{"closed-worker" => closed_pin, "pipe-worker" => pipe_pin},
+      cacertfile: Path.join(dir, "peer.pem"),
+      keyfile: Path.join(dir, "client.key"),
+      certfile: Path.join(dir, "client.pem")
+    }
+
+    {:ok, client} = I.Client.new(route: {:agent, host}, routes: %{host => route})
+    namespace = Base.decode16!(ns, case: :lower)
+
+    containment =
+      case scope do
+        "root" -> :root
+        "group" -> :group
+        "strong" -> :strong
+      end
+
+    opts = [
+      session_id: id(), operation_id: id(), stdin: :closed,
+      stdout: :discard, stderr: :capture, deadline_ms: 60_000,
+      drain_timeout_ms: 2000, containment: containment,
+      output: %{bytes: 1024, overflow: :block, retention_ms: 30_000}
+    ]
+
+    args = ["application", marker, token]
+
+    # Both pinned profiles allow these exact arguments. Only the closed profile
+    # grants EOF-at-launch, and a refused plan cannot reserve this identity.
+    {:error, _} = I.plan(client, namespace, {:profile, "pipe-worker"}, args, opts)
+    {:ok, %{"record" => nil}} = I.inspect(client, namespace, opts[:session_id])
+
+    {:ok, anchor, raw} = I.plan(client, namespace, {:profile, "closed-worker"}, args, opts)
+    %{"stdin" => "closed", "stdout" => "discard", "stderr" => "capture"} = JSON.decode!(raw)
+    changed = raw |> JSON.decode!() |> Map.put("stdin", "pipe") |> JSON.encode!()
+    {:error, _} = I.prepare(client, anchor, changed)
+    {:ok, %{"record" => nil}} = I.inspect(client, namespace, anchor.handle.id)
+    attachment = id()
+
+    File.write!(Path.join(dir, "closed-#{hex(anchor.handle.id)}.json"),
+      JSON.encode!(%{anchor: RecoveryAnchor.portable(anchor), lease_ms: anchor.lease_ms,
+        raw_start_b64: Base.encode64(raw), attach_id: hex(attachment)}), [:exclusive, :sync])
+
+    {:ok, ^anchor} = I.prepare(client, anchor, raw)
+    {:ok, handle} = I.connect(client, anchor, attach_id: attachment)
+    {:ok, _} = I.start(handle, raw)
+    {:ok, %{pid: pid, stdin_closed?: true, stdin_close_requested?: false}} = I.status(handle)
+    :ok = application_ready(handle, 0, <<>>)
+
+    # The launcher obtains the atomically published marker on the execution
+    # host and supplies an explicitly permitted/forwarded application endpoint.
+    IO.puts("application-endpoint #{marker}")
+    %{"address" => app_address, "port" => app_port} = IO.gets("") |> String.trim() |> JSON.decode!()
+    true = is_binary(app_address) and app_port in 1..65_535
+    rejected = application_socket(app_address, app_port)
+    :ok = :gen_tcp.send(rejected, "invalid ping")
+    {:error, :closed} = :gen_tcp.recv(rejected, 0, 5000)
+    :gen_tcp.close(rejected)
+
+    socket = application_socket(app_address, app_port)
+    "pong" = application_call(socket, token, "ping")
+    :ok = I.disconnect(handle)
+    "pong" = application_call(socket, token, "ping")
+    {:ok, ^handle} = I.reconnect(client, anchor, expected_epoch: 1, attach_id: id())
+    {:error, _} = I.reconnect(client, anchor, expected_epoch: 1, attach_id: id())
+    {:ok, %{pid: ^pid, attachment_epoch: 2}} = I.status(handle)
+    :gen_tcp.close(socket)
+    {:ok, %{pid: ^pid, phase: :running}} = I.status(handle)
+    socket = application_socket(app_address, app_port)
+
+    try do
+      "pong" = application_call(socket, token, "ping")
+      "stopped" = application_call(socket, token, "stop")
+    after
+      :gen_tcp.close(socket)
+    end
+
+    {:ok, final} = I.wait(handle, timeout: 10_000)
+    true = final.root_exit in [{:code, 0}, {:windows_code, 0}]
+    {:confirmed, ^containment} = final.cleanup
+    true = final.output_complete?
+    {diagnostics, cursor} =
+      Enum.reduce(I.stream(handle, :stderr, ack: :on_next), {<<>>, 0}, fn item, {bytes, _} ->
+        nil = item.gap
+        true = byte_size(bytes) + byte_size(item.data) <= 1024
+        {bytes <> item.data, item.next_cursor}
+      end)
+
+    true = String.starts_with?(diagnostics, "ready\n")
+    :ok = I.ack(handle, :stderr, cursor)
+    :ok = I.forget(handle)
+    IO.puts("closed stdin, independent control and hybrid application channel confirmed")
+  end
+
   def run([dir, address, port, ns, digest, scope, marker]) do
     {:ok, _} = Application.ensure_all_started(:ssl)
     {:ok, _} = Application.ensure_all_started(:sub_ind)
@@ -327,6 +427,8 @@ defmodule RemoteWitness do
     {:ok,
      %{"record" => %{"phase" => "prepared"}, "anchor" => ^portable, "attachment_epoch" => nil}} =
       I.inspect(c, ns, sid)
+
+    :ok = SubInd.SlowAttachWitness.run(c, a)
 
     {:ok, _, conn} =
       Agent.attach(
@@ -420,6 +522,28 @@ defmodule RemoteWitness do
     {:error, _} = I.write(f, "x", op_id: id(), expected_offset: 0)
     {:ok, %{"count" => 3}} = I.list(c, ns)
     IO.puts("expiry confirmed #{scope}")
+  end
+
+  defp application_socket(address, port) do
+    {:ok, socket} = :gen_tcp.connect(String.to_charlist(address), port,
+      [:binary, active: false, packet: 4, packet_size: 256, send_timeout: 5000], 5000)
+    socket
+  end
+
+  defp application_call(socket, token, command) do
+    :ok = :gen_tcp.send(socket, token <> " " <> command)
+    {:ok, response} = :gen_tcp.recv(socket, 0, 5000)
+    response
+  end
+
+  defp application_ready(_, _, "ready\n"), do: :ok
+
+  defp application_ready(handle, offset, prefix) when byte_size(prefix) < 6 do
+    {:ok, %{data: bytes, next_cursor: next, gap: nil, eof?: false}} =
+      I.read(handle, :stderr, offset, max_bytes: 6 - byte_size(prefix))
+
+    true = byte_size(bytes) > 0
+    application_ready(handle, next, prefix <> bytes)
   end
 end
 

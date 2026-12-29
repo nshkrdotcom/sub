@@ -1,6 +1,6 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sub_platform::wire::Frame;
+use sub_wire::Frame;
 
 #[test]
 fn shared_frame_vectors() {
@@ -10,30 +10,30 @@ fn shared_frame_vectors() {
     assert_eq!(corpus["record"], 1);
     assert_eq!(corpus["header_bytes"], 72);
     let contract = &corpus["transactions"];
-    assert_eq!(contract["packet_max"], sub_platform::MAX_PACKET);
-    assert_eq!(contract["control_max"], sub_platform::wire::MAX_CONTROL);
-    assert_eq!(contract["chunk_max"], sub_platform::wire::CHUNK);
+    assert_eq!(contract["packet_max"], sub_wire::MAX_PACKET);
+    assert_eq!(contract["control_max"], sub_wire::MAX_CONTROL);
+    assert_eq!(contract["chunk_max"], sub_wire::CHUNK);
     for (name, code) in contract["kinds"].as_object().unwrap() {
         let id = u8::try_from(code.as_u64().unwrap()).unwrap();
         let request = u64::from(name != "event");
         let payload = match id {
-            sub_platform::wire::WRITE => vec![0; 25],
-            sub_platform::wire::OUTPUT => vec![1; 10],
-            sub_platform::wire::CREDIT => {
+            sub_wire::WRITE => vec![0; 25],
+            sub_wire::OUTPUT => vec![1; 10],
+            sub_wire::CREDIT => {
                 let mut data = vec![0; 13];
                 data[0] = 1;
                 data[12] = 1;
                 data
             }
-            sub_platform::wire::ACK => vec![1; 9],
+            sub_wire::ACK => vec![1; 9],
             _ => b"{}".to_vec(),
         };
         if let Some(widths) = contract["raw_bytes"].get(name) {
             assert_eq!(widths[0], payload.len());
         }
-        assert!(Frame::encode(id, request, 1, &payload).is_ok(), "{name}");
+        assert!(encode(id, request, 1, &payload).is_ok(), "{name}");
         assert!(
-            Frame::encode(id, 1 - request, 1, &payload).is_err(),
+            encode(id, 1 - request, 1, &payload).is_err(),
             "{name}"
         );
     }
@@ -79,4 +79,8 @@ fn shared_frame_vectors() {
         };
         assert_eq!(c["state"] == state, c["accept"], "{}", c["id"]);
     }
+}
+
+fn encode(kind: u8, request: u64, epoch: u64, payload: &[u8]) -> std::io::Result<bytes::Bytes> {
+    sub_wire::Frame::encode_context(kind, request, epoch, payload, &[1; 48])
 }

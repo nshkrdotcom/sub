@@ -1,12 +1,11 @@
 defmodule SubInd.Transport.Agent do
   @moduledoc false
-  # SSL is explicitly started by the remote host application.
-  @compile {:no_warn_undefined, :ssl}
   alias SubCore.Contract.Error
   alias SubCore.Wire.Codec
   alias SubInd.Contract.{Handle, RecoveryAnchor}
   alias SubInd.Transport
-  alias SubInd.Transport.Management
+  alias SubInd.Core.Management
+  alias SubInd.Transport.TLS
 
   def call(client, cmd, opts, at) do
     {sid, op} = identity(cmd, opts)
@@ -95,16 +94,8 @@ defmodule SubInd.Transport.Agent do
              n = 1 + String.to_integer(claim.expected_epoch || "0"),
              true <- Integer.to_string(n) == epoch,
              {:ok, _} <- budget(progress, :attach_transfer, :reconcile),
-             :ok <-
-               :ssl.setopts(socket, packet_size: SubCore.Wire.Frame.packet_limit(), active: :once),
-             conn = %{
-               adapter: :tls,
-               port: socket,
-               controller: owner,
-               request: 2,
-               epoch: n,
-               event_pending: nil
-             },
+             {:ok, adopted} <- TLS.adopt(socket, owner),
+             conn = %{adopted | request: 2, epoch: n},
              {:ok, value, _, next} <-
                Transport.handshake_request(conn, :snapshot, %{}, progress, claim.trace) do
           {:ok, value, next}
@@ -167,7 +158,7 @@ defmodule SubInd.Transport.Agent do
            send_timeout_close: true
          ],
          {:ok, connect_left} <- budget(at, :connect, :safe) do
-      case :ssl.connect(String.to_charlist(route.address), route.port, tls, connect_left) do
+      case TLS.open(route.address, route.port, tls, connect_left) do
         {:ok, socket} ->
           transfer(socket, c, method, id, trace, body, {at, progress}, done)
 
@@ -188,12 +179,12 @@ defmodule SubInd.Transport.Agent do
         _ -> unknown()
       end
 
-    unless match?({:ok, _, %{adapter: :tls}}, result), do: :ssl.close(socket, 0)
+    unless match?({:ok, _, %{adapter: :tls}}, result), do: TLS.close_socket(socket)
     result
   end
 
   defp request(socket, c, method, id, trace, body, {at, progress}, done) do
-    with {:ok, "sub-agent/1"} <- :ssl.negotiated_protocol(socket),
+    with {:ok, "sub-agent/1"} <- TLS.protocol(socket),
          {:ok, _} <- budget(at, :encode, :safe),
          {:ok, native_budget} <- budget(progress, :native_budget, :safe),
          data =
@@ -208,8 +199,8 @@ defmodule SubInd.Transport.Agent do
            }),
          true <- byte_size(data) <= 524_288,
          {:ok, left} <- budget(at, :before_send, :safe),
-         :ok <- :ssl.setopts(socket, send_timeout: left) do
-      case :ssl.send(socket, data) do
+         :ok <- TLS.timeout(socket, left) do
+      case TLS.send_bytes(socket, data) do
         :ok -> receive_reply(socket, c, method, id, trace, body, progress, done)
         _ -> unknown()
       end
@@ -221,7 +212,7 @@ defmodule SubInd.Transport.Agent do
 
   defp receive_reply(socket, c, method, id, trace, body, progress, done) do
     with {:ok, left} <- budget(progress, :response, :reconcile),
-         {:ok, raw} <- :ssl.recv(socket, 0, left),
+         {:ok, raw} <- TLS.receive_bytes(socket, left),
          {:ok,
           %{"v" => 1, "kind" => "reply", "method" => ^method, "call_id" => ^id, "trace" => echo} =
             reply} <- Codec.agent(raw),
@@ -299,14 +290,7 @@ defmodule SubInd.Transport.Agent do
   defp body(c, {:plan, ns, {:profile, name}, args}, opts) do
     digest = Map.fetch!(c.route.profiles, name)
 
-    options =
-      opts
-      |> Keyword.drop([:session_id, :operation_id, :trace, :claim_ms])
-      |> Map.new()
-      |> Map.put_new(:detach_policy, :retain)
-      |> Map.put_new(:lease_ms, nil)
-      |> Map.put_new(:stdout, :capture)
-      |> Map.put_new(:stderr, :capture)
+    options = SubInd.Core.Plan.remote_options(opts)
 
     {:plan, ns,
      %{
@@ -349,7 +333,7 @@ defmodule SubInd.Transport.Agent do
 
   defp body(_, {method, ns}, _), do: {method, ns, %{}}
 
-  defp decode({:plan, ns, {:profile, name}, _}, c, b, opts) do
+  defp decode({:plan, ns, {:profile, name}, args}, c, b, opts) do
     m = b["anchor"]
     raw = Base.decode64!(b["raw_start_b64"])
 
@@ -373,7 +357,8 @@ defmodule SubInd.Transport.Agent do
     }
 
     if map_size(b) == 6 and b["profile_id"] == name and b["profile_sha256"] == a.profile_sha256 and
-         RecoveryAnchor.portable(a) == m and RecoveryAnchor.matches?(a, raw) and
+         RecoveryAnchor.portable(a) == m and
+         SubInd.Core.Plan.remote_matches?(a, raw, opts, args) and
          Base.encode64(raw) == b["raw_start_b64"], do: {:ok, a, raw}, else: unknown()
   end
 

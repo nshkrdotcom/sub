@@ -18,7 +18,8 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use sub_independent::{bootstrap, handshake, wire::*};
+use sub_independent::{bootstrap, handshake};
+use sub_wire::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -191,7 +192,7 @@ fn main() -> io::Result<()> {
     let accept = TlsAcceptor::from(Arc::new(config));
     let agent = Arc::new(Agent {
         host,
-        id: hex::encode(&sub_platform::random()?[..16]),
+        id: hex::encode(&sub_custody::random()?[..16]),
         relay: Arc::new(Semaphore::new(64)),
         ordinary: Arc::new(Semaphore::new(24)),
         control: Arc::new(Semaphore::new(8)),
@@ -399,7 +400,7 @@ impl Agent {
                         .map_err(|_| io::ErrorKind::WouldBlock)?,
                     self.bytes
                         .clone()
-                        .try_acquire_many_owned(4 * (sub_platform::MAX_PACKET as u32 + 4) + 8192)
+                        .try_acquire_many_owned(4 * (sub_wire::MAX_PACKET as u32 + 4) + 8192)
                         .map_err(|_| io::ErrorKind::WouldBlock)?,
                 ))
             } else {
@@ -492,8 +493,8 @@ impl Agent {
         access: &Access,
     ) -> io::Result<()> {
         let (rd, wr) = tokio::io::split(peer);
-        let mut read = sub_platform::packets(rd);
-        let mut write = sub_platform::writer(wr);
+        let mut read = sub_wire::packets(rd);
+        let mut write = sub_wire::writer(wr);
         let epoch_text = epoch.to_string();
         let mut next = 3u64;
         let mut pending: VecDeque<(u64, [u8; 48], Instant)> = VecDeque::new();
@@ -584,7 +585,7 @@ impl Agent {
                         if claim["mode"] == "connect"
                             && access.rights.iter().any(|s| s == "launch") =>
                     {
-                        let start = sub_platform::workload::verified_start(&f)?;
+                        let start = sub_wire::verified_start(&f)?;
                         let a = &claim["anchor"];
                         if a["intent_sha256"] != start.spec_digest.as_str()
                             || a["operation_id"] != start.op_id.as_str()
@@ -698,7 +699,7 @@ fn growth_after_open_fails_even_with_matching_prefix_digest() -> io::Result<()> 
     let dir = std::env::temp_dir().join(format!(
         "sub-agent-growth-{}-{}",
         std::process::id(),
-        hex::encode(sub_platform::random()?)
+        hex::encode(sub_custody::random()?)
     ));
     fs::create_dir(&dir)?;
     let temporary = Temporary(dir);

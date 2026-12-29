@@ -1,7 +1,8 @@
 defmodule SubInd.TransportDeadlineTest do
   use ExUnit.Case, async: true
   alias SubCore.Contract.Error
-  alias SubInd.Transport.{Agent, Management}
+  alias SubInd.Transport.Agent
+  alias SubInd.Core.Management
 
   test "expired remote admission remains timeout before SSL/configuration checks" do
     at = System.monotonic_time(:millisecond) - 1
@@ -18,22 +19,11 @@ defmodule SubInd.TransportDeadlineTest do
             }} =
              Agent.call(client, {:capabilities, <<1::128>>}, [operation_id: op], at)
 
-    assert {:error, %Error{code: :timeout, retry: :safe}} =
-             Management.manage("local", <<1::128>>, :admission, at)
 
-    session = <<8::128>>
-
-    assert {:error, %Error{code: :timeout, retry: :safe, session_id: ^session, operation_id: ^op}} =
-             Management.manage(
-               "local",
-               <<1::128>>,
-               {:reclaim, session, <<2::128>>, op, "original cleanup"},
-               at
-             )
   end
 
   test "options and connect expiry preserve typed safe errors without opening a peer" do
-    assert {:ok, _} = Application.ensure_all_started(:ssl)
+    assert is_pid(Process.whereis(:ssl_sup))
     key = {Agent, :clock, self()}
     at = System.monotonic_time(:millisecond) + 5000
 

@@ -2,7 +2,7 @@ defmodule Sub.Transport do
   @moduledoc false
   use Boundary,
     type: :strict,
-    deps: [SubCore.Artifact, SubCore, Sub.Contract, SubCore.NativeCommand],
+    deps: [SubCore.Host, SubCore.Context, SubCore, Sub.Contract],
     exports: []
 
   alias Sub.Transport.Artifacts
@@ -34,7 +34,7 @@ defmodule Sub.Transport do
       identity
     ]
 
-    with {:ok, conn} <- SubCore.NativeCommand.open_port(path, args, self()),
+    with {:ok, conn} <- SubCore.Host.NativeCommand.open_port(path, args, self()),
          do: {:ok, conn, hello}
   end
 
@@ -52,7 +52,7 @@ defmodule Sub.Transport do
   defdelegate event(conn, frame), to: Wire
 
   def enqueue(conn, kind, payload, deadline, trace) do
-    context = SubCore.NativeCommand.context(trace)
+    context = SubCore.Context.new(trace)
 
     with {:ok, frame, sent} <- Wire.propose(conn, kind, payload, context),
          :ok <- send_frame(conn, frame, deadline) do

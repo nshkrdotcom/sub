@@ -1,7 +1,9 @@
 //! Local independent preparation. A descriptor is a discovery fact, not a
 //! credential or a process-control capability. Private IPC is admitted separately.
 use crate::admission::{self, Charge, Phase};
-use crate::{local, startup::vm_identity, wire::fixed_hex};
+use crate::local;
+use sub_custody::vm_identity;
+use sub_wire::fixed_hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

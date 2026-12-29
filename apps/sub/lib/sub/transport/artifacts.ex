@@ -1,6 +1,6 @@
 defmodule Sub.Transport.Artifacts do
   @moduledoc false
-  alias SubCore.Artifact
+  alias SubCore.Host.Artifact
   alias SubCore.Contract.Error
   defdelegate target(), to: Artifact
 
@@ -53,7 +53,7 @@ defmodule Sub.Transport.Artifacts do
     :telemetry.execute([:sub, :vm_identity, :probe], %{count: 1}, %{})
 
     with {:ok, raw} <-
-           SubCore.NativeCommand.run(path, ["vm-identity", System.pid()], deadline,
+           SubCore.Host.NativeCommand.run(path, ["vm-identity", System.pid()], deadline,
              controller: controller,
              max_bytes: 132
            ),
@@ -101,5 +101,5 @@ defmodule Sub.Transport.Artifacts do
   end
 
   defp command(path, args, timeout \\ 5000),
-    do: SubCore.NativeCommand.run(path, args, System.monotonic_time(:millisecond) + timeout)
+    do: SubCore.Host.NativeCommand.run(path, args, System.monotonic_time(:millisecond) + timeout)
 end

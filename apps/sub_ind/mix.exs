@@ -6,15 +6,15 @@ defmodule SubInd.MixProject do
       app: :sub_ind,
       version: "0.1.0",
       elixir: ">= 1.18.0",
-      sub_source_root: Path.expand("../..", __DIR__),
-      compilers: [:boundary] ++ Mix.compilers() ++ [:sub_ind_native],
+      compilers: [:boundary] ++ Mix.compilers(),
+      elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      description: "Independent native subprocess ownership and binary I/O for Elixir",
+      description: "Independent subprocess controller and authenticated remote client for Elixir",
       source_url: "https://github.com/nshkrdotcom/sub",
       package: [
         licenses: ["MIT"],
-        files: ~w(lib assets guides mix.exs README.md CHANGELOG.md LICENSE NOTICE),
+        files: ~w(lib assets guides mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE),
         links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"}
       ],
       boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],
@@ -44,9 +44,12 @@ defmodule SubInd.MixProject do
   def application do
     [
       mod: {SubInd.Application, []},
-      extra_applications: [:logger, :crypto]
+      extra_applications: [:logger, :crypto, :ssl]
     ]
   end
+
+  defp elixirc_paths(:test), do: ["lib", "test_fixtures"]
+  defp elixirc_paths(_), do: ["lib"]
 
   defp guides,
     do:
@@ -56,7 +59,7 @@ defmodule SubInd.MixProject do
 
   defp deps do
     [
-      {:sub_core, path: "../../core/sub_core"},
+      {:sub_core, "~> 0.1.0", path: "../../core/sub_core"},
       {:boundary, "~> 0.12", runtime: false},
       {:telemetry, "~> 1.0"},
       {:stream_data, "~> 1.0", only: [:dev, :test], runtime: false},

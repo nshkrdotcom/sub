@@ -1,8 +1,6 @@
 defmodule Sub.PrerequisitesTest do
   use ExUnit.Case, async: true
-  @checker Path.expand("../../../../core/sub_core/build/prerequisites.exs", __DIR__)
-  Code.require_file(@checker)
-  alias SubBuild.Prerequisites, as: P
+  alias Mix.Tasks.Compile.SubNative.Prerequisites, as: P
 
   @base %{
     os: {:unix, :linux},

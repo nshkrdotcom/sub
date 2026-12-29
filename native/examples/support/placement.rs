@@ -587,7 +587,7 @@ fn trial(helper: &str, root: &Path, mode: &str, digest: &str) -> io::Result<()> 
         drop(jobs);
     }
     witness.live()?;
-    assert_eq!(sub_platform::vm_identity(owner_pid)?, identity);
+    assert_eq!(sub_custody::vm_identity(owner_pid)?, identity);
     let incarnation = report["generation"]["incarnation"]
         .as_str()
         .expect("incarnation");
@@ -629,7 +629,7 @@ impl OwnerWitness {
         let process = Pid::from_raw(raw).ok_or(io::ErrorKind::InvalidInput)?;
         let witness = Self(pidfd_open(process, PidfdFlags::empty())?);
         witness.live()?;
-        assert_eq!(sub_platform::vm_identity(pid)?, identity);
+        assert_eq!(sub_custody::vm_identity(pid)?, identity);
         assert_eq!(getsid(Some(process))?, process);
         Ok(witness)
     }
@@ -692,7 +692,7 @@ pub(crate) fn wait_retired(dir: &std::path::Path) -> io::Result<()> {
         }
         Err(e) => return Err(e),
     };
-    match sub_platform::vm_identity(pid) {
+    match sub_custody::vm_identity(pid) {
         Ok(actual) if actual == identity => witness.exited(),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -965,7 +965,7 @@ mod win {
         pub(super) fn pin(pid: u32, identity: &str) -> io::Result<Self> {
             let witness = Self::open(pid)?;
             witness.live()?;
-            assert_eq!(sub_platform::vm_identity(pid)?, identity);
+            assert_eq!(sub_custody::vm_identity(pid)?, identity);
             assert!(
                 !in_job(witness.0.as_raw_handle())?,
                 "owner remains in an enclosing Job"

@@ -3,7 +3,7 @@ use std::{
     io,
     os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
 };
-use sub_native::windows::Root;
+use sub_custody::windows::{Prepared, Root};
 use windows_sys::Win32::{
     Foundation::*,
     System::{JobObjects::IsProcessInJob, Threading::*},
@@ -24,7 +24,7 @@ pub(super) fn launch(mode: &str, stdio: [File; 3]) -> io::Result<Root> {
             .args(["", "two words", "a\"b\\", "\u{3bb}"])
             .env("SUB_LAUNCH_TEST", "x=y");
     }
-    let root = Root::pipes(command, stdio)?;
+    let root = Prepared::new(command, stdio)?.launch()?;
     let mut member = 0;
     // SAFETY: root owns both handles and member is writable.
     check(unsafe {

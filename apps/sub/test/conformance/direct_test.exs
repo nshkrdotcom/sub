@@ -111,6 +111,62 @@ defmodule Sub.DirectTest do
   end
 
   @tag :tmp_dir
+  test "closed input selects custody-only or captured diagnostics without a close request", %{
+    fixture: fixture,
+    dir: dir
+  } do
+    for {error, expected} <- [{:discard, %{}}, {:capture, %{"stderr" => 7}}] do
+      h =
+        spawn!(fixture, dir, "echo", "closed-#{error}",
+          stdin: :closed,
+          stdout: :discard,
+          stderr: error
+        )
+
+      assert {:ok, %Result{root_exit: @exit, output_complete?: true} = final} =
+               Sub.wait(h, timeout: 10_000)
+
+      check_cleanup(final.cleanup)
+
+      assert {:ok,
+              %Status{
+                stdin_closed?: true,
+                stdin_close_requested?: false,
+                streams: streams,
+                final: ^final
+              }} = Sub.status(h)
+
+      assert Enum.sort(Map.keys(streams)) == Enum.sort(Map.keys(expected))
+
+      if error == :capture do
+        assert read_all(h, :stderr, 0, []) == <<0, 255, 13, 10, "err">>
+        assert :ok = Sub.ack(h, :stderr, 7)
+      end
+
+      assert {:ok, %Status{retained_bytes: 0}} = Sub.status(h)
+      forget(h)
+    end
+
+    h =
+      spawn!(fixture, dir, "hold", "custody-only-stop",
+        stdin: :closed,
+        stdout: :discard,
+        stderr: :discard
+      )
+
+    assert {:ok, %Status{phase: :running, streams: streams, stdin_closed?: true}} = Sub.status(h)
+    assert streams == %{}
+    assert {:ok, _} = Sub.cancel(h)
+
+    assert {:ok, %Result{termination_reason: :cancelled, output_complete?: true} = final} =
+             Sub.wait(h, timeout: 10_000)
+
+    assert final.stream_summaries == %{}
+    check_cleanup(final.cleanup)
+    forget(h)
+  end
+
+  @tag :tmp_dir
   test "unsupported modes are rejected before launch", %{fixture: fixture, dir: dir} do
     marker = Path.join(dir, "not-created")
 

@@ -21,10 +21,16 @@ defmodule Sub.Workspace.MixProject do
       ],
       blitz_workspace: [
         root: __DIR__,
-        # Active qualification-only consumers: integration/ind_only, integration/port_only.
+        # Active qualification-only consumers: integration/{core_only,remote_only,ind_only,port_only}.
         # Active isolated fixture: apps/sub/test_fixtures/boundary.
         # No future Mix projects are selected.
-        projects: ["core/sub_core", "apps/sub", "apps/sub_ind", "integration/combined"],
+        projects: [
+          "core/sub_core",
+          "apps/sub",
+          "apps/sub_ind",
+          "apps/sub_ind_local",
+          "integration/combined"
+        ],
         tasks: [
           deps_get: [args: ["deps.get", "--check-locked"], preflight?: false],
           format: [args: ["format", "--check-formatted"]],

@@ -1,73 +1,14 @@
 defmodule SubInd.Transport do
   @moduledoc false
-  # SSL is explicitly started by the remote host application.
-  @compile {:no_warn_undefined, :ssl}
   use Boundary,
     type: :strict,
-    deps: [SubCore.Artifact, SubCore, SubInd.Contract, SubCore.NativeCommand],
-    exports: []
+    deps: [SubCore, SubCore.Context, SubInd.Contract, SubInd.Core],
+    exports: [Adapter]
 
   alias SubCore.Contract.Error
   alias SubCore.Wire
-  alias SubInd.Transport.Artifacts
-  defdelegate artifact(), to: Artifacts, as: :executable
-  defdelegate remote(client, cmd, opts, at), to: SubInd.Transport.Agent, as: :call
-  defdelegate target(), to: Artifacts
   defdelegate channel(c), to: Wire
-
-  defdelegate binding_for(namespace, access), to: Artifacts
-  defdelegate manage(host, namespace, action, at), to: SubInd.Transport.Management
-
-  defdelegate independent_generation(path, namespace, at),
-    to: SubInd.Transport.Independent,
-    as: :generation
-
-  defdelegate retire_independent_namespace(path, incarnation, audit, op, at),
-    to: SubInd.Transport.Independent,
-    as: :retire
-
-  defdelegate prepare_independent(anchor, deadline),
-    to: SubInd.Transport.Independent,
-    as: :prepare
-
-  def connect_independent(anchor, %{client: %{route: route}} = claim, at, progress, controller)
-      when route != :local,
-      do: SubInd.Transport.Agent.attach(anchor, claim, at, progress, controller)
-
-  defdelegate connect_independent(anchor, takeover, at, progress, controller),
-    to: SubInd.Transport.Independent,
-    as: :connect
-
-  # AF_UNIX stream using OTP's bounded packet-4 receive window. Only the
-  # linked executor controls the socket. No auxiliary relay on Linux.
-  def open_socket(endpoint, timeout, controller) do
-    opts = [
-      :binary,
-      {:packet, 4},
-      {:packet_size, SubCore.Wire.Frame.packet_limit()},
-      {:active, :once},
-      {:send_timeout, timeout},
-      {:send_timeout_close, true}
-    ]
-
-    case :gen_tcp.connect({:local, String.to_charlist(endpoint)}, 0, opts, timeout) do
-      {:ok, socket} ->
-        {:ok,
-         %{
-           port: socket,
-           adapter: :socket,
-           controller: controller,
-           request: 0,
-           epoch: 0,
-           event_pending: nil
-         }}
-
-      {:error, _} ->
-        {:error, Error.new(:unreachable, :attach, :reconcile)}
-    end
-  rescue
-    _ -> {:error, Error.new(:unreachable, :attach, :reconcile)}
-  end
+  defdelegate event(conn, frame), to: Wire
 
   defp remaining(deadline) do
     case SubCore.Deadline.remaining(deadline, System.monotonic_time(:millisecond)) do
@@ -76,21 +17,13 @@ defmodule SubInd.Transport do
     end
   end
 
-  def close(%{adapter: :tls, port: s}), do: :ssl.close(s, 0)
   def close(nil), do: :ok
-  def close(%{adapter: :socket, port: s}), do: :gen_tcp.close(s)
-
-  def close(%{port: port}) do
-    Port.close(port)
-    :ok
-  rescue
-    ArgumentError -> :ok
-  end
-
-  defdelegate event(conn, frame), to: Wire
+  def close(%{transport: adapter} = conn), do: adapter.close(conn)
+  def normalize(%{transport: adapter} = conn, message), do: adapter.normalize(conn, message)
+  def rearm(%{transport: adapter} = conn), do: adapter.rearm(conn)
 
   def enqueue(conn, kind, payload, deadline, trace) do
-    context = SubCore.NativeCommand.context(trace)
+    context = SubCore.Context.new(trace)
 
     with {:ok, frame, sent} <- Wire.propose(conn, kind, payload, context),
          :ok <- send_frame(conn, frame, deadline) do
@@ -114,51 +47,33 @@ defmodule SubInd.Transport do
     end
   end
 
-  def send_frame(conn, frame, deadline) do
+  def send_frame(%{transport: adapter} = conn, frame, deadline) do
     # The port path obeys the same pre-send absolute deadline as TLS/TCP.
-    with {:ok, left} <- remaining(deadline), do: send_bytes(conn, frame, left)
+    with {:ok, left} <- remaining(deadline), do: adapter.send_frame(conn, frame, left)
   end
 
-  defp send_bytes(%{adapter: :tls, port: socket}, frame, left) do
-    with :ok <- :ssl.setopts(socket, send_timeout: left),
-         :ok <- :ssl.send(socket, frame),
-         do: :ok,
-         else: (_ -> {:error, :closed})
-  end
-
-  defp send_bytes(%{adapter: :socket, port: socket}, frame, left) do
-    with :ok <- :inet.setopts(socket, send_timeout: left),
-         :ok <- :gen_tcp.send(socket, frame),
-         do: :ok,
-         else: (_ -> {:error, :closed})
-  end
-
-  defp send_bytes(%{port: port}, frame, _) do
-    if Port.command(port, frame, [:nosuspend]), do: :ok, else: {:error, :busy}
-  rescue
-    ArgumentError -> {:error, :closed}
-  end
-
-  def rearm(%{adapter: :tls, port: s}), do: :ssl.setopts(s, active: :once)
-  def rearm(%{adapter: :socket, port: s}), do: :inet.setopts(s, active: :once)
-  def rearm(_), do: :ok
-
-  # Bounded attach handshakes only. Steady session I/O belongs to Connection.
-  # The caller validates before granting the next active-once receive window.
-  def receive_frame(%{port: port, controller: controller, adapter: adapter}, deadline) do
+  # Handshake receives only this endpoint and its controller. Other queued
+  # commands remain with Connection until attachment has settled.
+  def receive_frame(%{port: port, controller: controller} = conn, deadline) do
     with {:ok, left} <- remaining(deadline) do
       receive do
-        {^port, {:data, frame}} when adapter == :port -> {:ok, frame}
-        {tag, ^port, frame} when {tag, adapter} in [{:tcp, :socket}, {:ssl, :tls}] -> {:ok, frame}
-        {tag, ^port} when tag in [:tcp_closed, :ssl_closed] -> {:error, :closed}
-        {tag, ^port, _} when tag in [:tcp_error, :ssl_error] -> {:error, :closed}
-        {^port, {:exit_status, status}} -> {:error, status}
-        {^port, :eof} -> {:error, :stdout_eof}
-        {:EXIT, ^port, _} -> {:error, :closed}
+        {^port, _} = message -> handshake_event(conn, message, deadline)
+        {tag, ^port, _} = message when tag in [:tcp, :ssl, :tcp_error, :ssl_error, :EXIT] ->
+          handshake_event(conn, message, deadline)
+        {tag, ^port} = message when tag in [:tcp_closed, :ssl_closed] ->
+          handshake_event(conn, message, deadline)
         {:EXIT, ^controller, _} -> exit(:shutdown)
       after
         left -> {:error, :timeout}
       end
+    end
+  end
+
+  defp handshake_event(conn, message, deadline) do
+    case normalize(conn, message) do
+      {:data, frame} -> {:ok, frame}
+      {:closed, reason} -> {:error, reason}
+      :ignore -> receive_frame(conn, deadline)
     end
   end
 

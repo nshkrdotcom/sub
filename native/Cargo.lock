@@ -374,8 +374,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sub-custody",
  "sub-independent",
- "sub-platform",
+ "sub-wire",
  "tokio",
  "tokio-rustls",
 ]
@@ -383,6 +384,36 @@ dependencies = [
 [[package]]
 name = "sub-core"
 version = "0.1.0"
+
+[[package]]
+name = "sub-custody"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "libc",
+ "rustix",
+ "sub-core",
+ "tokio",
+ "windows-spawn",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sub-guardian"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "getrandom",
+ "libc",
+ "serde_json",
+ "sub-core",
+ "sub-custody",
+ "sub-interaction",
+ "sub-wire",
+ "tokio",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "sub-independent"
@@ -398,9 +429,24 @@ dependencies = [
  "serde_json",
  "sha2",
  "sub-core",
- "sub-platform",
+ "sub-custody",
+ "sub-guardian",
+ "sub-interaction",
+ "sub-wire",
  "tokio",
  "windows-spawn",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sub-interaction"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "getrandom",
+ "sha2",
+ "sub-core",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 
@@ -414,31 +460,27 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2",
  "sub-core",
- "sub-platform",
+ "sub-custody",
+ "sub-guardian",
+ "sub-wire",
  "tokio",
  "windows-spawn",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "sub-platform"
+name = "sub-wire"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
- "getrandom",
- "libc",
- "rustix",
  "serde",
  "serde_json",
  "sha2",
  "sub-core",
  "tokio",
  "tokio-util",
- "windows-spawn",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

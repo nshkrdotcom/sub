@@ -1,10 +1,11 @@
-name: Native port foundation
+name: Sub product qualification
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 
 jobs:
   transport:
+    name: ${{ matrix.os }} source platform checks
     strategy:
       fail-fast: false
       matrix:
@@ -25,6 +26,11 @@ jobs:
           version-type: strict
       - shell: bash
         run: rustup toolchain install "$(tr -d '\r\n' < rust-toolchain)" --profile minimal --component rustfmt --component clippy
-      - name: Qualify Sub
+      - name: Record hosted Windows evidence scope
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: .
+        run: Write-Output 'Hosted Windows uses unsigned source artifacts. Development-signed Windows qualification requires the operator provisioned scripts/dev.ps1 session; this job does not establish that gate.'
+      - name: Run Sub platform qualification
         working-directory: .
         run: mix qualify

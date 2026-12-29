@@ -9,8 +9,23 @@ defmodule SubBuild.Release do
   @manifest "installed-native.json"
 
   def prepare!(%Mix.Release{} = release) do
-    products = Enum.filter([:sub, :sub_ind], &Map.has_key?(release.applications, &1))
-    if products == [], do: Mix.raise("Missing Sub application")
+    unless Mix.env() == :prod, do: Mix.raise("Sub release assembly requires MIX_ENV=prod")
+    expected = Keyword.fetch!(release.options, :sub_products) |> Enum.sort()
+
+    actual =
+      Enum.filter(
+        [:sub_core, :sub, :sub_ind, :sub_ind_local],
+        &Map.has_key?(release.applications, &1)
+      )
+      |> Enum.sort()
+
+    unless actual == expected and :sub_core in actual,
+      do:
+        Mix.raise(
+          "unexpected Sub application set: #{inspect(actual)}; expected #{inspect(expected)}"
+        )
+
+    products = Enum.filter([:sub, :sub_ind_local], &(&1 in actual))
     root = Path.expand(release.path)
     File.mkdir_p!(Path.dirname(root))
 
@@ -40,7 +55,7 @@ defmodule SubBuild.Release do
     %File.Stat{type: :directory} = File.lstat!(source)
 
     executable = if product == :sub, do: "subd", else: "subd_ind"
-    {:ok, %{path: helper, sha256: digest}} = SubCore.Artifact.installed(product, executable)
+    {:ok, %{path: helper, sha256: digest}} = SubCore.Host.Artifact.installed(product, executable)
 
     helper = Path.expand(helper)
     true = same_path?(Path.dirname(Path.dirname(helper)), source)
@@ -67,6 +82,16 @@ defmodule SubBuild.Release do
 
   def finish!(%Mix.Release{} = release) do
     for binding <- Keyword.fetch!(release.options, @binding), do: finish_product(release, binding)
+
+    for product <- [:sub_core, :sub_ind], Map.has_key?(release.applications, product) do
+      app = Map.fetch!(release.applications, product)
+      version = app |> Keyword.fetch!(:vsn) |> to_string()
+      priv = Path.join([release.path, "lib", "#{product}-#{version}", "priv"])
+
+      if File.exists?(Path.join(priv, @manifest)) or File.dir?(Path.join(priv, "native")),
+        do: Mix.raise("BEAM-only application contains native assets: #{product}")
+    end
+
     %{release | options: Keyword.delete(release.options, @binding)}
   end
 

@@ -1,8 +1,7 @@
-pub use sub_platform::*;
 pub mod startup;
 pub mod wire {
     use std::io;
-    pub use sub_platform::wire::*;
+    use sub_wire::*;
     /// Direct HELLO. Local authenticated attachments have a separate handshake.
     #[derive(Debug, serde::Deserialize)]
     #[serde(deny_unknown_fields)]

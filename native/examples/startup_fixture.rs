@@ -1,9 +1,10 @@
 //! Independent bounded startup witness, never installed as the Sub helper.
+#[path = "support/application.rs"]
+mod application;
 #[path = "support/child.rs"]
 mod child;
 #[cfg(windows)]
-#[path = "../platform/src/windows_create.rs"]
-mod creation;
+use sub_custody::windows_create as creation;
 #[path = "support/marker.rs"]
 mod marker;
 #[path = "support/placement.rs"]
@@ -21,6 +22,7 @@ use std::{
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [mode, marker, token] if mode == "application" => return application::serve(marker, token),
         [mode, path, bytes, ms] if mode == "wait-marker" => {
             let timeout = ms.parse::<u64>().map_err(io::Error::other)?;
             if timeout > 35_000 {
@@ -673,7 +675,7 @@ fn witness_exited() -> io::Result<()> {
 // The witness then checks every accepted ID, including the next valid request.
 fn transport_busy(gate: &str) -> io::Result<()> {
     use bytes::Bytes;
-    use sub_platform::wire::{Frame, PING, PONG};
+    use sub_wire::{Frame, PING, PONG};
     let _guard = workload::watchdog(15);
     marker::wait(std::path::Path::new(gate), 1, Duration::from_secs(10))?;
     let mut input = io::stdin().lock();
@@ -710,7 +712,7 @@ fn transport(fault: &str) -> io::Result<()> {
         return transport_busy(gate);
     }
     use bytes::Bytes;
-    use sub_platform::wire::{EVENT, Frame, PONG, REPLY, SNAPSHOT_REPLY};
+    use sub_wire::{EVENT, Frame, PONG, REPLY, SNAPSHOT_REPLY};
     let mut input = io::stdin().lock();
     let mut size = [0; 4];
     // The port-owner death case deliberately closes without a request.
@@ -747,7 +749,7 @@ fn transport(fault: &str) -> io::Result<()> {
             let mut next = vec![0; len];
             input.read_exact(&mut next)?;
             let stop = Frame::decode(Bytes::from(next))?;
-            if stop.kind() != sub_platform::wire::CANCEL
+            if stop.kind() != sub_wire::CANCEL
                 || stop.epoch() != request.epoch()
                 || stop.request() != request.request() + 1
             {
@@ -805,7 +807,7 @@ fn transport(fault: &str) -> io::Result<()> {
             request.context(),
         )?)?,
         "double_event" => {
-            let event = Frame::encode(EVENT, 0, request.epoch(), br#"{"event_seq":1}"#)?;
+            let event = Frame::encode_context(EVENT, 0, request.epoch(), br#"{"event_seq":1}"#, request.context())?;
             packet(&event)?;
             packet(&event)?;
         }

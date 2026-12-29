@@ -9,11 +9,12 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-sub-platform = { path = "../platform", features = ["direct-watch"] }
+sub-guardian = { path = "../guardian" }
+sub-custody = { path = "../custody", features = ["direct-watch"] }
+sub-wire = { path = "../wire" }
 sub-core = { path = "../core" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["raw_value"] }
-sha2 = "=0.10.9"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tokio = { version = "1.54.2", features = ["net", "rt", "time", "io-util"] }

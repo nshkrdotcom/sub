@@ -3,6 +3,6 @@ defmodule Sub.Mix do
   use Boundary,
     top_level?: true,
     type: :strict,
-    deps: [Sub, Mix, SubCore.NativeCommand],
+    deps: [Sub, Mix, SubCore.Host],
     exports: []
 end

@@ -6,97 +6,94 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
 </p>
 
-# SubInd · Independent
+# SubInd · Independent controller
 
 Use SubInd when a worker needs to survive a deployment, a controller crash
-or a network interruption. A native guardian on the execution host keeps
-the subprocess and its pipes open. Your application saves a launch record
-so a replacement controller can find the same worker and check what happened.
+or a control-link interruption. A native guardian on the execution host
+retains custody. Your application saves the original launch record so a
+replacement controller can find the same worker and reconcile its effects.
+The controller is BEAM-only: it has no native compiler, executable, local
+installation discovery or dependency on the local provider.
 
-For example, a service can reconnect after a deployment, check the last
-accepted input offset and resume reading retained output. If the worker has
-already stopped, inspect the final record before deciding whether to start
-a replacement.
+For VM-bound local custody use
+[Sub](https://github.com/nshkrdotcom/sub/tree/main/apps/sub). For local
+Independent custody install
+[SubIndLocal](https://github.com/nshkrdotcom/sub/tree/main/apps/sub_ind_local),
+construct `SubIndLocal.client()`, then use this same `SubInd` API. The provider
+adds local effects and `subd_ind`; it adds no second runtime, registry or ledger.
 
-If the program should stop with the VM, use
-[Sub](https://github.com/nshkrdotcom/sub/tree/main/apps/sub).
+## Select a route explicitly
 
-## How a session starts
+A remote client needs an authenticated agent route. The execution host runs
+separately provisioned `sub-agent` and `subd_ind` and needs no Erlang runtime.
+The controller starts OTP SSL through its application dependencies.
 
-The application and the guardian each keep part of the recovery record.
-The application stores the intended launch. The guardian records what
-actually happened. Together these records let a replacement controller
-check whether a command started without running it twice.
+```elixir
+host = "exec.example.org"
+route = %{
+  address: "192.0.2.10",
+  port: 9443,
+  certfile: client_cert,
+  keyfile: client_key,
+  cacertfile: server_ca,
+  profiles: %{"worker" => profile_sha256}
+}
+{:ok, client} = SubInd.Client.new(route: {:agent, host}, routes: %{host => route})
+{:ok, capabilities} = SubInd.capabilities(client, namespace_id)
+```
+
+Construction validates immutable data without contacting a host or reading
+credentials. The client inspects only its host. Store anchors and exact launch
+bytes, never clients, route secrets or provider modules. Missing routes and
+`route: :local` are rejected by `SubInd.Client.new/1`.
+
+## Start and recover one workload
 
 | Step | Application responsibility |
 | --- | --- |
-| Plan | Choose a configured namespace, executable and limits. Save the returned recovery anchor, exact launch bytes and a fresh attachment ID together. |
-| Prepare | Reserve capacity on the execution host using the saved plan. |
+| Plan | Select an approved profile and explicit limits. Save the recovery anchor, exact launch bytes and fresh attachment ID together. |
+| Prepare | Reserve capacity on the selected execution host using that saved plan. |
 | Connect | Claim the prepared session with the saved attachment ID. |
-| Start | Send the original launch bytes once. Keep the handle for I/O and control. |
+| Start | Send the original launch bytes once and retain the handle for data and control. |
 
-## Check a local installation
+By default the guardian retains the workload on disconnect. A lease can
+instead require renewal. Recovery needs the original host, namespace,
+installation, generation, intent and authorized claim. A successful takeover
+fences the old attachment, but a previously admitted physical write can still
+complete. Reconcile its original operation and accepted prefix.
 
-After [configuring a private namespace](guides/getting-started.md), use its
-16-byte ID to check the execution host and inspect capacity without launching
-a workload.
+Captured output is bounded. A guardian can also own a service with closed
+stdin and discarded output, or capture diagnostics while application RPC
+uses another channel. The profile must explicitly authorize closed stdin.
+A connection cannot reconstruct application state or replace a lost guardian.
 
-```elixir
-{:ok, client} = SubInd.Client.new(route: :local)
-{:ok, capabilities} = SubInd.capabilities(client, namespace_id)
-{:ok, admission} = SubInd.admission(client, namespace_id)
-IO.inspect({capabilities["generation"], admission["capacity"]})
-```
+## Build and test the controller
 
-For execution on another host, the [native agent](guides/remote-agent.md)
-accepts approved profiles over mutually authenticated TLS. The remote host
-does not need Erlang.
-
-## What survives a disconnect
-
-By default the guardian retains the workload when the controller disconnects.
-A lease can instead require periodic renewal. In either case, recovery needs
-the original host, namespace, installation and saved session identity.
-Captured output stays in bounded memory. A new connection cannot reconstruct
-your application's state or replace a lost guardian.
-
-If a start reply is missing, inspect the original session before acting.
-Reconnecting fences the previous attachment. It never launches another copy
-of the program. The [recovery guide](guides/recovery.md) explains how to
-verify the previous claim, reconcile a start and distinguish a completed
-workload from an unresolved reservation.
-
-## Build from source
-
-Source builds support x86-64 Linux (GNU) and Windows (MSVC). Use Elixir 1.18
-or later, compiled for OTP 28 or later. The running OTP version must be at
-least as new as the one used to build Elixir. The repository pins the Elixir,
-OTP and Rust toolchains in `.tool-versions` and `native/rust-toolchain`.
-On Windows, use the signed development session in `scripts/dev.ps1` with
-your approved signing certificate.
-
-Keep the [workspace](https://github.com/nshkrdotcom/sub) layout intact.
-Add `{:sub_ind, path: "../sub/apps/sub_ind"}` to a sibling project's
-dependencies. Mix builds the native guardian, `subd_ind`. Run the app tests
-from the repository root with the following commands.
+Use Elixir 1.18 or later built for OTP 28 or later, with the repository pins
+in `.tool-versions`. In a checkout, add
+`{:sub_ind, path: "../sub/apps/sub_ind"}`. Its only Sub product dependency is
+`:sub_core`; neither requires Rust or native sources. The ordinary source
+assembly path described in the workspace maintenance guide supplies detached
+portable dependency declarations. Registry publication is separate.
 
 ```sh
 cd apps/sub_ind
-mix deps.get --only test
+mix deps.get --check-locked
 mix test --warnings-as-errors
 ```
 
-Use `mix test --include slow` for the lifecycle tests on a host that supports
-Independent placement. On Windows a restrictive parent Job can prevent
-placement. Keep host policy enabled and inspect any existing reservation
-before considering reclamation.
+Controller tests cover decisions, constructor refusals, deadlines and the
+one OTP runtime. Local artifact, placement, custody and carrier tests live in
+`apps/sub_ind_local`. Full qualification uses `mix qualify` from the workspace
+root with provisioned host prerequisites.
 
 ## Guides
 
-- [Getting started](guides/getting-started.md) — provision storage, start a workload and manage output.
-- [Recovery and leases](guides/recovery.md) — take over an existing session and resolve missing replies.
-- [Remote execution](guides/remote-agent.md) — configure an authenticated client and select a pinned profile.
-- [Operations](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md) — deploy helpers, inspect capacity and retire installations.
+- [Getting started](guides/getting-started.md) — choose a route, persist a plan and launch once.
+- [Recovery and leases](guides/recovery.md) — inspect original identity, take over and reconcile missing replies.
+- [Remote execution](guides/remote-agent.md) — configure mutual TLS and pinned stdin/profile policy.
+- [Local provider](https://github.com/nshkrdotcom/sub/blob/main/apps/sub_ind_local/guides/getting-started.md) — provision local namespaces and migrate existing local callers.
+- [Operations](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md) — qualify deployments and retire verified installations.
 
 ## License
 

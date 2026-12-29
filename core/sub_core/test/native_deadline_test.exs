@@ -3,7 +3,7 @@ defmodule SubCore.NativeDeadlineTest do
 
   test "expired absolute command budget refuses before opening the executable" do
     assert {:error, %{reason: :probe_timeout, effect: :not_applied}} =
-             SubCore.NativeCommand.run(
+             SubCore.Host.NativeCommand.run(
                "/not-an-executable",
                [],
                System.monotonic_time(:millisecond) - 1

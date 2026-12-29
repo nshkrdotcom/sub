@@ -10,8 +10,8 @@
 
 Sub runs external programs from Elixir. You can capture a command’s output,
 stream a large file through a program, or keep a worker running across
-controller restarts. A native guardian starts the process, manages its pipes
-and reports how it exited.
+controller restarts. A native guardian starts the process, owns its exact
+execution scope, manages the streams you select and reports how it exited.
 
 The first decision is what should happen to the program if your Elixir VM stops.
 
@@ -51,7 +51,8 @@ pipeline. For a conversation with a running child, open a session and control
 when to send input, acknowledge output and close stdin.
 
 - [Direct examples](apps/sub/guides/getting-started.md) cover commands, streaming and two-way I/O.
-- [Independent setup](apps/sub_ind/guides/getting-started.md) covers private storage and the first launch.
+- [Local Independent setup](apps/sub_ind_local/README.md) covers the native provider and private storage.
+- [Independent workflow](apps/sub_ind/guides/getting-started.md) covers planning and the first launch.
 - [Controller recovery](apps/sub_ind/guides/recovery.md) explains what to do after losing a reply or a connection.
 - [Remote execution](apps/sub_ind/guides/remote-agent.md) uses an authenticated native agent and approved profiles on a host without Erlang.
 
@@ -65,14 +66,30 @@ when to send input, acknowledge output and close stdin.
 | Exchange messages with a worker | `Sub.spawn/3` | A handle for reads, writes and process control |
 | Recover a live worker after a VM restart | `SubInd.plan/5` | A launch record to save before reserving or starting the worker |
 
-Both products use binary pipes. Programs that expect a terminal, screen
-resizing or interactive job control need a PTY, which Sub does not yet provide.
+Choose streams independently of lifetime. Use managed binary pipes for a CLI,
+`stdin: :closed, stdout: :discard, stderr: :discard` for custody of a service
+with its own application channel, or capture only stderr for diagnostics.
+External RPC stays between your application and the worker. Sub does not
+authenticate that channel or infer application success from pipe delivery.
+Programs that expect a terminal, screen resizing or interactive job control
+need a PTY, which Sub does not yet provide.
 
 ## How ownership works
 
-Each app uses [SubCore](core/sub_core) for shared protocol and session logic.
-Direct uses `subd` and Independent uses `subd_ind`. The products can run together,
-but each handle belongs to the app that created it.
+The four packages have one copy of the shared contracts and one Independent
+controller runtime. The two execution APIs remain `Sub` and `SubInd`.
+
+| Package | Install for | Runtime dependencies and helper |
+| --- | --- | --- |
+| `sub_core` | Shared contracts, wire and session algorithms | BEAM code only; no native compiler |
+| `sub` | Direct local custody | `sub_core`, verified `subd` |
+| `sub_ind` | Independent remote controller | `sub_core`, OTP TLS; no native installation |
+| `sub_ind_local` | Local Independent custody | `sub_ind`, `sub_core`, verified `subd_ind` |
+
+The remote execution host separately deploys `sub-agent` and `subd_ind`.
+Direct remains local. All products can be installed together without a
+duplicate controller or shared-module copy. Each handle retains its original
+host, namespace, incarnation and authority.
 
 On Linux the default scope is the root process. An explicit process group
 also covers descendants that stay in that group. On Windows a private Job
@@ -89,18 +106,54 @@ OTP and Rust toolchains in `.tool-versions` and `native/rust-toolchain`.
 On Windows, use the signed development session in `scripts/dev.ps1` with
 your approved signing certificate.
 
-Keep the checkout layout intact. Each app uses a path dependency on
-`core/sub_core` and builds its native helper from the same revision. In a
-sibling Mix project, include either or both dependencies as needed.
+For checkout development, keep the layout intact and use the products you
+need. A local Independent application declares the provider; code that
+directly calls both public APIs can declare all three dependencies explicitly.
 
 ```elixir
 defp deps do
   [
     {:sub, path: "../sub/apps/sub"},
-    {:sub_ind, path: "../sub/apps/sub_ind"}
+    {:sub_ind, path: "../sub/apps/sub_ind"},
+    {:sub_ind_local, path: "../sub/apps/sub_ind_local"}
   ]
 end
 ```
+
+For a remote-only controller, declare `sub_ind` and omit `sub` and
+`sub_ind_local`. It compiles and starts without Rust, native sources or a
+local executable. Native source builds use only the corresponding product's
+compiler and install into that application's `priv` directory.
+
+To assemble detached source packages with portable version requirements,
+run `elixir scripts/qualify.exs assemble OUT` after provisioning the pinned
+offline dependencies. See [assembly and deployment](docs/maintenance.md#supported-deployment).
+The command produces ordinary Mix source packages and explicit staged
+consumer overrides for unreleased combinations. It does not publish packages
+or establish registry availability.
+
+## Migrate local Independent callers
+
+Add `:sub_ind_local`, then construct local clients explicitly:
+
+```elixir
+{:ok, local} = SubIndLocal.client()
+{:ok, named_local} = SubIndLocal.client(host_id: "worker-host")
+```
+
+`SubInd.Client.new/1` now requires an explicit authenticated agent route.
+Missing or `:local` routes return `:invalid_spec` at `:route`. A manually
+constructed local client without the trusted provider returns
+`:unsupported_capability` at `:route` before admission or discovery.
+There is no route fallback. Keep anchors as data; never persist clients or
+their provider and credential fields.
+
+Move `:independent_namespaces` configuration to `:sub_ind_local`. The existing
+host default remains `Application.get_env(:sub_ind, :host_id, "local")`.
+Use `:code.priv_dir(:sub_ind_local)` for the current Independent installation.
+Retain original installations and pins for live or unresolved work; a new
+filename or application name is not evidence that the binary is compatible.
+See [maintenance](docs/maintenance.md#custody-and-failure-boundaries).
 
 For a local build, run these commands from the repository root.
 

@@ -94,6 +94,48 @@ defmodule SubInd.TestLedger do
     :ok
   end
 
+  def retirement_order(first) when first in [:actor, :owner] do
+    observer = self()
+    actor = spawn(fn ->
+      Process.flag(:trap_exit, true)
+      actor(observer)
+    end)
+    assert_receive {:actor, ^actor, grant}, 5000
+    send(actor, :initialize)
+    assert_receive {:initialized, ^actor, :ok, owner}, 5000
+    actor_monitor = Process.monitor(actor)
+    owner_monitor = Process.monitor(owner)
+    survivor = if first == :actor, do: owner, else: actor
+
+    :persistent_term.put({Ledger, :cut}, fn rows ->
+      case rows[grant] do
+        nil -> send(observer, {:released, grant})
+        %{actor: nil, owner: ^owner} when first == :actor -> send(observer, {:one_owner, grant})
+        %{actor: ^actor, owner: nil} when first == :owner -> send(observer, {:one_owner, grant})
+        _ -> :ok
+      end
+    end)
+
+    try do
+      if first == :actor, do: :sys.suspend(owner)
+      Process.exit(if(first == :actor, do: actor, else: owner), :kill)
+      assert_receive {:one_owner, ^grant}, 5000
+      assert Process.alive?(survivor)
+      assert %{outstanding: 1, remaining: 63} = SubInd.reconcile()
+
+      if first == :actor, do: :sys.resume(owner), else: Process.exit(actor, :kill)
+      assert_receive {:released, ^grant}, 5000
+      assert_receive {:DOWN, ^actor_monitor, :process, ^actor, _}, 5000
+      assert_receive {:DOWN, ^owner_monitor, :process, ^owner, _}, 5000
+      assert %{outstanding: 0, remaining: 64} = SubInd.reconcile()
+      :ok
+    after
+      :persistent_term.erase({Ledger, :cut})
+      Process.exit(actor, :kill)
+      Process.exit(owner, :kill)
+    end
+  end
+
   def measure do
     observer = self()
 

@@ -1,0 +1,23 @@
+[package]
+name = "sub-guardian"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[dependencies]
+sub-core = { path = "../core" }
+sub-custody = { path = "../custody" }
+sub-interaction = { path = "../interaction" }
+sub-wire = { path = "../wire" }
+getrandom = "=0.2.17"
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio = { version = "1.54.2", features = ["net", "rt", "time", "io-util"] }
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.191"
+[features]
+test-probes = []

@@ -11,7 +11,10 @@ path = "src/lib.rs"
 [dependencies]
 hmac = "=0.12.1"
 hex = "=0.4.3"
-sub-platform = { path = "../platform" }
+sub-guardian = { path = "../guardian" }
+sub-custody = { path = "../custody" }
+sub-interaction = { path = "../interaction" }
+sub-wire = { path = "../wire" }
 sub-core = { path = "../core" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["raw_value"] }
@@ -30,7 +33,7 @@ libc = "=0.2.191"
 rustix = { version = "1.1", features = ["process", "fs", "event", "net"] }
 
 [dev-dependencies]
-sub-platform = { path = "../platform", features = ["test-probes"] }
+sub-guardian = { path = "../guardian", features = ["test-probes"] }
 
 [[example]]
 name="startup_fixture_ind"
