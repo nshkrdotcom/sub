@@ -86,8 +86,21 @@ Never resend an uncertain start.
 
 ## Exchange data and finish
 
-Use `SubInd.write/3` and `SubInd.await_write/3` for ordered input. Close
-stdin explicitly when the program expects EOF. Drain both captured channels
+For piped input, give each write a fresh 16-byte operation ID and the
+expected byte offset. The first write to an empty pipe starts at offset zero.
+
+```elixir
+op = :crypto.strong_rand_bytes(16)
+{:ok, _} = SubInd.write(handle, "hello\n", op_id: op, expected_offset: 0)
+{:ok, %{state: :written, written_bytes: 6}} = SubInd.await_write(handle, op, 5_000)
+```
+
+The next offset is six. A successful write only confirms delivery to the
+pipe. If a reply is lost, reconcile the original ID with `SubInd.write_status/2`
+before deciding what to do. An absent receipt cannot establish whether the
+worker consumed the input. Close stdin when the program expects EOF.
+
+Drain both captured channels
 concurrently if either can fill. Use `SubInd.stream/3` with `ack: :on_next`
 to return credit as you consume, or use `SubInd.read/4` and `SubInd.ack/3`
 to acknowledge contiguous bytes yourself. Save the cursor for each channel

@@ -21,7 +21,8 @@ application, not a new Sub wire protocol or authentication service.
 ## Separate authenticated agent qualification
 
 Provision the execution-host agent, signed or otherwise verified helpers,
-private namespace and approved profile files first. Keep disposable namespaces and credentials outside the repository.
+private namespace and approved profile files first. Keep disposable namespaces
+and credentials outside the repository.
 
 For a fresh test namespace, initialize its generation on the execution host
 with the pinned `subd_ind independent-generation DIR NAMESPACE_HEX` before
@@ -30,8 +31,8 @@ The generation operation is for disposable setup here. Never use it to probe
 an existing deployment. Include `SystemRoot` in the Windows application
 profile environment for the loopback socket fixture.
 
-The agent host identity in
-this fixture is `exec.test`. The controller credential directory must contain
+The fixture uses `exec.test` as the agent host ID. The controller credential
+directory must contain
 `peer.pem` (trusted CA), `client.pem`, `client.key`, and a separately unauthorized
 `other.pem` / `other.key` pair. Profile digests are the lowercase SHA-256 of the
 exact approved bytes. Configure the agent principal and namespace authorization
