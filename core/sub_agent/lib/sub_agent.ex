@@ -1,11 +1,12 @@
 defmodule SubAgent do
-  @moduledoc false
+  @moduledoc "Pinned agent route returned by SubRemote.client/1. Construct it through the product API. Keep credentials private."
   use Boundary, type: :strict, deps: [SubCore], exports: [Exchange, TLS]
   alias SubCore.Contract.Error
   @derive {Inspect, only: [:host]}
   defstruct [:host, :route]
   @type t :: %__MODULE__{host: binary(), route: map()}
 
+  @doc false
   def valid_launch?(c, {:profile, name}, args) do
     Map.has_key?(c.route.profiles, name) and is_list(args) and length(args) <= 256 and
       Enum.all?(
@@ -17,6 +18,7 @@ defmodule SubAgent do
 
   def valid_launch?(_, _, _), do: false
 
+  @doc false
   def client(opts) do
     with true <- Keyword.keyword?(opts),
          keys = Keyword.keys(opts),

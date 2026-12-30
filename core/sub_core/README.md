@@ -8,10 +8,10 @@ The pure exchange computes state and effects from explicit inputs. The
 session interpreter handles timers, monitors and lazy reads. Each product
 supplies its own read and ACK operations and retains control of its lifetime.
 
-SubCore is the canonical dependency of Direct, the Independent controller and
-its local provider. It has no application callback, native compiler,
-Cargo source or executable requirement. The local helper project owns the
-Host boundary and the remote package owns TLS. The Context module owns
+SubCore is the canonical dependency of all four products (`sub`, `sub_ind`,
+`sub_remote`, `sub_ind_remote`). It has no application callback, native
+compiler, Cargo source or executable requirement. `sub_host` owns the local
+Host boundary and `sub_agent` owns remote TLS and authenticated exchange. The Context module owns
 request randomness separately from pure frame decisions. ETS, clocks and
 monitors remain explicit coordination effects.
 

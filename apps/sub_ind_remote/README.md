@@ -78,7 +78,7 @@ mix test --warnings-as-errors
 
 Controller tests cover decisions, constructor refusals, deadlines and the
 one OTP runtime. Local artifact, placement, custody and carrier tests live in
-`core/sub_ind`. Full qualification uses `mix qualify` from the workspace
+`apps/sub_ind`. Full qualification uses `mix qualify` from the workspace
 root with provisioned host prerequisites.
 
 ## Guides

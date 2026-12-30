@@ -64,7 +64,7 @@ settled. See [controller recovery](https://github.com/nshkrdotcom/sub/blob/main/
 ## Test and migrate
 
 ```sh
-cd core/sub_ind
+cd apps/sub_ind
 mix deps.get --check-locked
 mix test --warnings-as-errors
 ```
@@ -75,7 +75,7 @@ the workspace root selects the supported host matrix. A restricted Windows
 pass cannot establish unrestricted Independent placement.
 
 Replace implicit-local construction and `route: :local` construction
-with `SubInd.Local.client()`, add `:sub` and move namespace bindings
+with `SubInd.Local.client()`, add `:sub_ind` and move namespace bindings
 to the provider app. Preserve historical pins and live records. Missing or
 unbound provider errors precede admission; artifact errors occur only after
 an authorized provider is selected. There is no automatic fallback.

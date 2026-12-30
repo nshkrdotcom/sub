@@ -106,7 +106,7 @@ OTP and Rust toolchains in `.tool-versions` and `native/rust-toolchain`.
 On Windows, use the signed development session in `scripts/dev.ps1` with
 your approved signing certificate.
 
-For checkout development keep the layout intact. Use either or both dependencies.
+For checkout development keep the layout intact. Use any subset of the four dependencies.
 
 ```elixir
 defp deps do
