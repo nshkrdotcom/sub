@@ -10,7 +10,7 @@ defmodule SubRemote.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      description: "Independent subprocess controller and authenticated remote client for Elixir",
+      description: "Authenticated Direct and Independent remote subprocess execution",
       source_url: "https://github.com/nshkrdotcom/sub",
       package: [
         licenses: ["MIT"],
@@ -35,8 +35,7 @@ defmodule SubRemote.MixProject do
           Project: ["CHANGELOG.md", "LICENSE"]
         ],
         groups_for_modules: [
-          "Public API": [SubRemote, SubRemote.Client],
-          "Session lifecycle": ~r/^SubRemote\.Contract\.(RecoveryAnchor|SpawnSpec|Handle)$/
+          "Public API": [SubRemote]
         ]
       ]
     ]

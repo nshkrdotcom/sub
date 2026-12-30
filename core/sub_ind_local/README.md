@@ -28,8 +28,8 @@ operations continue to use `SubInd`.
 ## Install and configure
 
 In the repository layout, declare
-`{:sub_ind_local, path: "../sub/core/sub_ind_local"}`. An application that
-directly calls `SubInd` should declare that dependency as well. Use Elixir
+`{:sub, path: "../sub/apps/sub"}`. The product
+includes the shared `SubInd` controller. Use Elixir
 1.18 or later with the pinned OTP and Rust toolchains. Source builds support
 x86-64 Linux GNU and Windows MSVC. Windows native development runs inside the
 approved signing session from `scripts/dev.ps1`.
