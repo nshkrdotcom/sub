@@ -78,7 +78,7 @@ Given a trace of inputs $x_1,\ldots,x_m$, define the fold recursively:
 
 $$
 (O_j,A_j)=\delta_O(O_{j-1},x_j,t_j),\qquad
-\operatorname{run}(O_0,x_{1:m})=(O_m,A_1\cdots A_m).
+\mathrm{run}(O_0,x_{1:m})=(O_m,A_1\cdots A_m).
 $$
 
 The fold is deterministic. The arrival order of the inputs, their contents and whether any effect completes are not. The actual system is a **relation** over global states:
@@ -96,12 +96,12 @@ This is the style of I/O automata [1], useful because composition makes input ac
 
 For a predicate $I(S)$:
 
-$$
+```math
 \begin{aligned}
 &\forall S\in Init.\ I(S),\\
-&\forall S,S',\alpha.\ I(S)\land S\xrightarrow{\alpha}S'\;\Rightarrow I(S').
+&\forall S,S',\alpha.\ I(S)\land S\xrightarrow{\alpha}S' \Rightarrow I(S').
 \end{aligned}
-$$
+```
 
 Then $I$ holds for every state reachable by a finite trace. Proof: induction on trace length. The hard part is discovering an invariant strong enough to be preserved by *every* action, not the induction itself.
 
@@ -118,7 +118,7 @@ A trace-level property can often become a state invariant using *ghost state*: a
 One mathematical description of an effectful program is a term constructed from pure values and operations. An illustrative grammar is
 
 $$
-P ::= \operatorname{return}(v)\;|\;\operatorname{perform}(op, k),
+P ::= \mathrm{return}(v) \mid \mathrm{perform}(op, k),
 $$
 
 where $op$ names an external operation and $k$ is a continuation that consumes its result. This is closely related to free monads, algebraic effects and interaction trees [4]. It lets us reason about an effect symbolically without executing it. In Sub, the continuation need not be a closure or an actual free-monad implementation: a typed pending-state variant plus the next `step` serves as an explicit, inspectable continuation. That representation is often cheaper and easier to audit in both Rust and Elixir.
@@ -146,10 +146,10 @@ Treat authorization as an affine resource: it can be used at most once, or expli
 Let $Auth_h$ be the set of permits emitted along trace prefix $h$ and $Used_h$ the set of single-use permits already entered. Let $kind(p)$, $owner(p)$ and $args(p)$ be immutable bindings. For every physical entry action $Enter(p,x)$:
 
 $$
-p\in Auth_h\setminus Used_h\;\land\; x=args(p)\;\land\; validAtEntry(p,h).
+p\in Auth_h\setminus Used_h \land x=args(p) \land validAtEntry(p,h).
 $$
 
-Then $Used_{h+1}=Used_h\cup\{p\}$. A `Complete(p,o)` action is accepted by the reducer only when $p$ identifies a still-relevant authorization and $o$ lies in its typed outcome relation. Completion may be duplicate, stale, genuine late, or ambiguous; the state machine must distinguish the cases. If a capability is issued for a read-only observation or idempotent reconciliation, its retry semantics belong to that operation, not to a generic retry policy.
+Then $Used_{h+1}=Used_h\cup\lbrace p\rbrace$. A `Complete(p,o)` action is accepted by the reducer only when $p$ identifies a still-relevant authorization and $o$ lies in its typed outcome relation. Completion may be duplicate, stale, genuine late, or ambiguous; the state machine must distinguish the cases. If a capability is issued for a read-only observation or idempotent reconciliation, its retry semantics belong to that operation, not to a generic retry policy.
 
 Important: `validAtEntry` is effect-specific. For a queued but unaccepted client command, current epoch matters. For an already accepted native operation that survives detachment, its permit binds the native session and operation, not the continued existence of the caller. Revocation may withdraw permits that have not entered where the contract allows it; it cannot undo physical entry.
 
@@ -176,7 +176,7 @@ START is the canonical irreversible operation. Separate admission of a logical i
 Let $N_i(h)$ count entry into the native OS launch boundary for identity $i$. Let $U_i$ be the unique unconsumed launch right, if issued. Define $sealed_i$ as the logical one-time seal (confirmed committed seal in Independent). A useful strengthening is
 
 $$
-N_i\in\{0,1\},\qquad U_i\in\{0,1\},\qquad N_i+U_i\le1,
+N_i\in\lbrace 0,1\rbrace,\qquad U_i\in\lbrace 0,1\rbrace,\qquad N_i+U_i\le1,
 $$
 
 and
@@ -205,7 +205,7 @@ Thus every allowed trace satisfies $N_i\le1$. The statement does **not** say a p
 For an Independent reservation a durable transition precedes acquisition. Use $Seal(i)$ for a logical transaction and $Enter(i)$ for the physical boundary. The safety property is an ordering constraint:
 
 $$
-Enter(i) \;\Rightarrow\; \exists j<k:\; trace[j]=CommittedSeal(i),\ trace[k]=Enter(i).
+Enter(i) \Rightarrow \exists j \lt k: trace[j]=CommittedSeal(i),\ trace[k]=Enter(i).
 $$
 
 It is not a claim that `CommitSeal; AcquireRoot` is one atomic transaction. No SQLite/redb transaction can include native process creation as a rollbackable database write.
@@ -218,11 +218,11 @@ sequenceDiagram
     O->>D: Seal exact admitted anchor
     D->>D: Commit transaction
     D-->>O: Confirmed commit observation
-    Note over O,K: Crash here: committed seal; no new START authority on recovery
+    Note over O,K: Crash here: seal committed. Recovery cannot authorize another START.
     O->>K: Single-use acquire permit
-    Note over O,K: Crash here: effect may have entered; debt survives
+    Note over O,K: Crash here: effect may have entered. Debt survives.
     K-->>O: Exact custody observation or classified failure
-    Note over O: Report only evidence; do not infer from absence of reply
+    Note over O: Report only evidence. Do not infer from absence of reply.
 ```
 
 Consider three crash cuts:
@@ -247,7 +247,7 @@ $$
 h\sim_C h'\quad\iff\quad obs_C(h)=obs_C(h').
 $$
 
-The client's possible-world set is $K_C(h)=\{h'\mid h'\sim_C h\land h'\text{ legal}\}$. It *knows* a proposition $P$ precisely when
+The client's possible-world set is $K_C(h)=\lbrace h'\mid h'\sim_C h\land h'\text{ legal}\rbrace$. It *knows* a proposition $P$ precisely when
 
 $$
 \mathcal{K}_C P(h)\quad\iff\quad\forall h'\in K_C(h).\ P(h').
@@ -310,7 +310,7 @@ A genuine old completion is intentionally not in the class of stale commands. Do
 Let $A$ be an abstract semantic transition system: admitted intent, evidence, resource debt, accepted input intervals, output rights, public observations. Let $P$ be a concrete implementation state including queues, packet fragments, cached observations, OS handles, database rows and timers. Define a relation $R(P,A)$; where a total mapping exists, use $\pi:P\to A$. We want
 
 $$
-R(p,a)\land p\xrightarrow{x}p'\Rightarrow\exists a'.\ a\xRightarrow{\operatorname{vis}(x)} a'\land R(p',a').
+R(p,a)\land p\xrightarrow{x}p'\Rightarrow\exists a'.\ a\overset{\mathrm{vis}(x)}{\Rightarrow} a'\land R(p',a').
 $$
 
 Here $\Rightarrow$ permits zero or more abstract internal steps plus the corresponding visible action where one exists. If `vis(x)` is silent, the abstract state may stutter. Concrete initialization must relate to abstract initialization, and visible events must be preserved in order. Under these obligations, finite concrete traces are contained in the abstract traces. Infinite-trace/liveness refinement needs more than finite safety simulation: prevent divergence or establish fairness correspondence [3, 9].
@@ -378,7 +378,7 @@ $$
 
 $A$ = acquisition evidence, $C$ = control, $X$ = observed root exit, $S$ = stream terminality, $F$ = frozen final, $D$ = durable settlement. These are related by invariants, not synonyms. For example, `final != None` can coexist with unresolved durable settlement.
 
-For control use the chain $None<Cancel<Kill$ with $c'=\max(c,requested)$ whenever a new control request is accepted. The first termination reason is selected by the policy, accounting for exact exit observation, and is not arbitrarily overwritten by stronger control. Absolute deadlines for an episode are fixed; unrelated observations or repeated close/kill do not restart grace.
+For control use the chain $None \lt Cancel \lt Kill$ with $c'=\max(c,requested)$ whenever a new control request is accepted. The first termination reason is selected by the policy, accounting for exact exit observation, and is not arbitrarily overwritten by stronger control. Absolute deadlines for an episode are fixed; unrelated observations or repeated close/kill do not restart grace.
 
 For finality, a single-assignment cell has the order $\bot\preceq Final(f)$; different finals are incomparable. For the normal acquired workload path:
 
@@ -409,7 +409,7 @@ This resembles a product of information orders, but not every field is monotone 
 The important accounting unit is the obligation, not a process currently visible in a process list. Let $J_d$ be the set of outstanding obligations in domain $d$. Each has a nonnegative weight vector $w(j)$ containing slots, retained byte allowance, and any other explicitly limited resource. Let $B_d$ be its budget. The invariant is componentwise:
 
 $$
-Q_d=\sum_{j\in J_d}w(j)\;\le\;B_d.
+Q_d=\sum_{j\in J_d}w(j) \le B_d.
 $$
 
 Equivalently, for free capacity $F_d=B_d-Q_d$, $F_d+Q_d=B_d$. Reserve transfers weight from free capacity into an exact identified obligation. Authorized shrink/release transfers it back. Replacing an observer, losing a record in volatile memory, or observing a vacant lock is not a transfer. A poisoned ledger means the implementation cannot prove the exact obligation set; it cannot initialize $Q_d=0$ from that ignorance.
