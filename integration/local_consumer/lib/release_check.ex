@@ -1,7 +1,7 @@
 defmodule LocalConsumer.ReleaseCheck do
   @moduledoc false
 
-  def run(namespace_dir, audit_dir) do
+  def run(namespace_dir, audit_dir, placement) do
     {:ok, _} = Application.ensure_all_started(:sub)
     priv = :code.priv_dir(:sub) |> to_string() |> Path.expand()
     entries = File.ls!(priv) |> Enum.sort()
@@ -56,12 +56,27 @@ defmodule LocalConsumer.ReleaseCheck do
         output: %{bytes: 65_536, overflow: :block, retention_ms: 10_000}
       )
 
-    {:ok, ^anchor} = SubInd.prepare(client, anchor, raw)
-    {:ok, handle} = SubInd.connect(client, anchor, attach_id: claim, timeout: 10_000)
-    {:ok, _status} = SubInd.start(handle, raw)
-    {:ok, %{root_exit: ind_exit}} = SubInd.wait(handle, timeout: 10_000)
-    true = ind_exit in [{:code, 0}, {:windows_code, 0}]
-    {:ok, %{"recoverable" => true}} = SubInd.capabilities(client, ns_id)
+    case placement do
+      :supported ->
+        {:ok, ^anchor} = SubInd.prepare(client, anchor, raw)
+        {:ok, handle} = SubInd.connect(client, anchor, attach_id: claim, timeout: 10_000)
+        {:ok, _status} = SubInd.start(handle, raw)
+        {:ok, %{root_exit: ind_exit}} = SubInd.wait(handle, timeout: 10_000)
+        true = ind_exit in [{:code, 0}, {:windows_code, 0}]
+        {:ok, %{"recoverable" => true}} = SubInd.capabilities(client, ns_id)
+
+      :restricted ->
+        {:error,
+         %{
+           code: :outcome_unknown,
+           stage: :bootstrap,
+           retry: :reconcile,
+           session_id: id,
+           operation_id: op
+         }} = SubInd.prepare(client, anchor, raw)
+
+        true = id == anchor.handle.id and op == anchor.operation_id
+    end
 
     # 3. Remote client validation also works in the same unified package
     route = %{

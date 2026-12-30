@@ -50,6 +50,7 @@ quote do
     if native_enabled?() do
       {source!(), []}
     else
+      clean()
       {:noop, []}
     end
   end
@@ -62,8 +63,21 @@ quote do
     end
   end
 
-  def clean do
-    for p <- @products, do: File.rm(Path.join(priv(), "installed-#{p.binary}.json"))
+  def clean, do: clean(priv())
+
+  def clean(dir) do
+    case File.lstat(dir) do
+      {:ok, %File.Stat{type: :directory}} ->
+        for p <- @products, do: File.rm_rf!(Path.join(dir, "installed-#{p.binary}.json"))
+        for name <- ["native", "test-fixtures"], do: File.rm_rf!(Path.join(dir, name))
+
+      {:error, :enoent} ->
+        :ok
+
+      _ ->
+        Mix.raise("expected a private build directory at #{dir}")
+    end
+
     :ok
   end
 

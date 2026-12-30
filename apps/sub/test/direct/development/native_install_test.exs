@@ -44,19 +44,18 @@ defmodule Sub.NativeInstallTest do
     end
   end
 
-  test "SUB_NATIVE_MODE=none cleanly disables native builds without touching cargo" do
-    prev = System.get_env("SUB_NATIVE_MODE")
+  test "clean removes both installations and fixtures without removing unrelated files" do
+    dir = Sub.TestFixture.private_dir!(:installation)
 
-    try do
-      System.put_env("SUB_NATIVE_MODE", "none")
-      refute Native.native_enabled?()
-      assert Native.mode() == "none"
-      assert Native.manifests() == []
-      assert {:noop, []} = Native.compile()
-    after
-      if prev,
-        do: System.put_env("SUB_NATIVE_MODE", prev),
-        else: System.delete_env("SUB_NATIVE_MODE")
+    for name <-
+          ~w(installed-subd.json installed-subd_ind.json native/subd native/subd_ind test-fixtures/startup_fixture other) do
+      path = Path.join(dir, name)
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, "old")
     end
+
+    assert :ok = Native.clean(dir)
+    assert :ok = Native.clean(dir)
+    assert File.ls!(dir) == ["other"]
   end
 end

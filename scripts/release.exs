@@ -11,7 +11,11 @@ defmodule SubBuild.Release do
     unless Map.has_key?(release.applications, :sub),
       do: Mix.raise("Sub release assembly requires :sub in release applications")
 
-    native? = Keyword.get(release.options, :sub_native, Application.get_env(:sub, :native, true))
+    native? = Mix.Tasks.Compile.SubNative.Native.native_enabled?()
+
+    unless Keyword.get(release.options, :sub_native, native?) == native?,
+      do: Mix.raise("release :sub_native disagrees with Sub native build mode")
+
     root = Path.expand(release.path)
     File.mkdir_p!(Path.dirname(root))
 
@@ -139,5 +143,9 @@ defmodule SubBuild.Release do
     end
   end
 
-  defp same_path?(a, b), do: String.downcase(Path.expand(a)) == String.downcase(Path.expand(b))
+  defp same_path?(a, b) do
+    if match?({:win32, _}, :os.type()),
+      do: String.downcase(Path.expand(a)) == String.downcase(Path.expand(b)),
+      else: Path.expand(a) == Path.expand(b)
+  end
 end

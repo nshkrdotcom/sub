@@ -19,6 +19,7 @@ defmodule SubBuild.Qualification do
     assets
     build_support
     native
+    scripts/release.exs
     scripts/sign.ps1
     scripts/dev.ps1
     scripts/rustc-sign-wrapper.rs
@@ -212,33 +213,13 @@ defmodule SubBuild.Qualification do
 
       assert_same_tree!(Path.join(staged, "sub"), unpacked)
 
-      unpacked_app = Path.join(unpacked, "apps/sub")
+      copy_sources!(@root, unpacked, ~w(integration/local_consumer integration/remote_only))
+      verify_local_release!(Path.join(unpacked, "integration/local_consumer"), fixture)
+      verify_remote_only_release!(Path.join(unpacked, "integration/remote_only"))
 
-      # Detached local_consumer against unpacked apps/sub + core/*
-      local_dir = Path.join(dir, "local_consumer")
-      copy_sources!(@root, local_dir, ["integration/local_consumer", "scripts/release.exs"])
-      consumer = Path.join(local_dir, "integration/local_consumer")
-      mix_path = Path.join(consumer, "mix.exs")
-
-      mix_txt =
-        File.read!(mix_path)
-        |> String.replace("path: \"../../apps/sub\"", "path: #{inspect(unpacked_app)}")
-
-      File.write!(mix_path, mix_txt)
-      verify_local_release!(consumer, fixture)
-
-      # Detached remote_only with Cargo/rustc/rustup OFF PATH against unpacked apps/sub + core/*
-      remote_dir = Path.join(dir, "remote_only")
-      copy_sources!(@root, remote_dir, ["integration/remote_only", "scripts/release.exs"])
-      rconsumer = Path.join(remote_dir, "integration/remote_only")
-      rmix_path = Path.join(rconsumer, "mix.exs")
-
-      rmix_txt =
-        File.read!(rmix_path)
-        |> String.replace("path: \"../../apps/sub\"", "path: #{inspect(unpacked_app)}")
-
-      File.write!(rmix_path, rmix_txt)
-      verify_remote_only_release!(rconsumer)
+      unless File.read!(Path.join(unpacked, "native/Cargo.lock")) ==
+               File.read!(Path.join(@root, "native/Cargo.lock")),
+             do: raise("detached build changed the workspace lock")
     end)
   end
 
@@ -273,21 +254,82 @@ defmodule SubBuild.Qualification do
     ns_dir = Path.join(base, ns_hex)
     audit_dir = Path.join(base, "sub-audit-" <> ns_hex)
 
-    try do
-      for p <- [ns_dir, audit_dir] do
-        run!(fixture, ["private-dir", p], dir)
-      end
+    placement = release_placement!(fixture, dir)
 
-      eval = "LocalConsumer.ReleaseCheck.run(#{inspect(ns_dir)}, #{inspect(audit_dir)})"
+    try do
+      for p <- [ns_dir, audit_dir], do: run!(fixture, ["private-dir", p], dir)
+
+      eval =
+        "LocalConsumer.ReleaseCheck.run(#{inspect(ns_dir)}, #{inspect(audit_dir)}, #{inspect(placement)})"
+
       out = cmd!(rel_bin, ["eval", eval], dir, release_environment())
       unless out =~ "LOCAL_CONSUMER_RELEASE_OK", do: raise("local release check failed: #{out}")
-    after
-      System.cmd(fixture, ["wait-retired", ns_dir], cd: dir, stderr_to_stdout: true)
-      File.rm_rf!(ns_dir)
-      File.rm_rf!(audit_dir)
+
+      if placement == :supported do
+        run!(fixture, ["wait-retired", ns_dir], dir)
+        File.rm_rf!(ns_dir)
+        File.rm_rf!(audit_dir)
+      else
+        IO.puts(
+          "Restricted placement refusal verified. Retained reservation at #{ns_dir} and #{audit_dir}"
+        )
+      end
+    rescue
+      e ->
+        IO.puts(:stderr, "Check retained qualification state at #{ns_dir} and #{audit_dir}")
+        reraise e, __STACKTRACE__
     end
 
-    IO.puts("PASS: local_consumer release verified (subd + subd_ind)")
+    IO.puts("PASS: local_consumer release verified (#{placement})")
+
+    # Transition the same compiled dependency to remote mode without a clean build.
+    run!("mix", ~w(deps.compile sub --force), dir, [
+      {"SUB_NATIVE_MODE", "none"},
+      {"PATH", strip_rust_from_path()} | env
+    ])
+
+    priv = Path.join(dir, "_build/prod/lib/sub/priv")
+
+    for name <- ~w(native test-fixtures installed-subd.json installed-subd_ind.json),
+        File.exists?(Path.join(priv, name)),
+        do: raise("native opt-out left #{name}")
+  end
+
+  defp release_placement!(fixture, dir) do
+    observation = cmd!(fixture, ["independent-placement"], dir) |> JSON.decode!()
+    policy = System.get_env("SUB_TEST_PLACEMENT_POLICY", "require-independent")
+
+    unless policy in ~w(require-independent allow-restricted),
+      do: raise("invalid placement policy")
+
+    case {windows?(), policy, observation} do
+      {false, _,
+       %{"schema" => 1, "placement" => "supported", "reason" => "linux_reference"} = row}
+      when map_size(row) == 3 ->
+        :supported
+
+      {true, _, %{"schema" => 1, "placement" => "supported", "reason" => "outside_jobs"} = row}
+      when map_size(row) == 3 ->
+        :supported
+
+      {true, "allow-restricted",
+       %{
+         "schema" => 1,
+         "placement" => "restricted",
+         "reason" => "breakaway_denied",
+         "os_code" => 5
+       } = row}
+      when map_size(row) == 4 ->
+        :restricted
+
+      {true, "allow-restricted",
+       %{"schema" => 1, "placement" => "restricted", "reason" => "residual_job"} = row}
+      when map_size(row) == 3 ->
+        :restricted
+
+      _ ->
+        raise("unexpected release placement: #{inspect(observation)}")
+    end
   end
 
   defp verify_remote_only_release!(dir) do
@@ -369,51 +411,6 @@ defmodule SubBuild.Qualification do
     end
   end
 
-  def validate_lock_projection!(seed, projected, seed_lock, projected_lock) do
-    identities = fn metadata ->
-      for p <- metadata["packages"],
-          not is_nil(p["source"]),
-          into: MapSet.new(),
-          do: {p["name"], p["version"], p["source"]}
-    end
-
-    unless MapSet.subset?(identities.(projected), identities.(seed)),
-      do: raise("staged resolution introduced or replaced an external package")
-
-    checksums = registry_checksums!(seed_lock)
-    staged = registry_checksums!(projected_lock)
-
-    for {_, _, source} = identity <- identities.(projected),
-        String.starts_with?(source, "registry+") do
-      with {:ok, checksum} <- Map.fetch(staged, identity),
-           {:ok, ^checksum} <- Map.fetch(checksums, identity) do
-        :ok
-      else
-        _ -> raise("staged checksum differs from the root seed: #{inspect(identity)}")
-      end
-    end
-
-    for {identity, checksum} <- staged do
-      unless Map.fetch(checksums, identity) == {:ok, checksum},
-        do: raise("staged checksum differs from the root seed: #{inspect(identity)}")
-    end
-
-    :ok
-  end
-
-  defp registry_checksums!(lock) do
-    for [_, block] <- Regex.scan(~r/\[\[package\]\]\n(.*?)(?=\n\[\[package\]\]|\z)/s, lock),
-        String.contains?(block, "\nsource = \"registry+"),
-        into: %{} do
-      get = fn key ->
-        [_, value] = Regex.run(Regex.compile!("^" <> key <> " = (\\\"[^\\\"]*\\\")$", "m"), block)
-        JSON.decode!(value)
-      end
-
-      {{get.("name"), get.("version"), get.("source")}, get.("checksum")}
-    end
-  end
-
   def copy_sources!(root, destination, paths) do
     for path <- source_files!(root, paths), do: copy_file!(root, path, destination, path)
     :ok
@@ -423,7 +420,7 @@ defmodule SubBuild.Qualification do
     paths = Enum.uniq(paths)
 
     files =
-      if File.dir?(Path.join(root, ".git")) do
+      if File.exists?(Path.join(root, ".git")) do
         cmd!(
           "git",
           ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--" | paths],

@@ -16,12 +16,12 @@ defmodule SubCore.SourceProjectionTest do
     root = Path.join(dir, "checkout")
     output = Path.join(dir, "projection")
     File.mkdir_p!(Path.join(root, "project"))
-    git!(root, ["init", "--quiet"])
+    git!(root, ["init", "--quiet", "--separate-git-dir", Path.join(dir, "metadata")])
     File.write!(Path.join(root, ".gitignore"), "project/ignored.ex\n")
     File.write!(Path.join(root, "project/kept.ex"), "original\n")
     File.write!(Path.join(root, "project/deleted.ex"), "removed\n")
     git!(root, ["add", "--", ".gitignore", "project"])
-    index = File.read!(Path.join(root, ".git/index"))
+    index = File.read!(Path.join(dir, "metadata/index"))
     File.write!(Path.join(root, "project/kept.ex"), "corrected\n")
     File.write!(Path.join(root, "project/new.ex"), "new source\n")
     File.write!(Path.join(root, "project/ignored.ex"), "local artifact\n")
@@ -33,7 +33,7 @@ defmodule SubCore.SourceProjectionTest do
     refute File.exists?(Path.join(output, "project/deleted.ex"))
     refute File.exists?(Path.join(output, "project/ignored.ex"))
     assert Enum.sort(File.ls!(Path.join(output, "project"))) == ["kept.ex", "new.ex"]
-    assert File.read!(Path.join(root, ".git/index")) == index
+    assert File.read!(Path.join(dir, "metadata/index")) == index
 
     if match?({:unix, _}, :os.type()) do
       File.ln_s!("kept.ex", Path.join(root, "project/link.ex"))
@@ -44,7 +44,7 @@ defmodule SubCore.SourceProjectionTest do
                      Qualification.copy_sources!(root, Path.join(dir, "unsupported"), ["project"])
                    end
 
-      assert File.read!(Path.join(root, ".git/index")) == index
+      assert File.read!(Path.join(dir, "metadata/index")) == index
     end
   end
 
@@ -67,43 +67,6 @@ defmodule SubCore.SourceProjectionTest do
 
     unless match?({:win32, _}, :os.type()) do
       assert Bitwise.band(File.stat!(Path.join(output, "launch.sh")).mode, 0o777) == 0o700
-    end
-  end
-
-  test "staging can prune the seed but cannot change an external identity or checksum" do
-    source = "registry+https://github.com/rust-lang/crates.io-index"
-    package = %{"name" => "bytes", "version" => "1.0.0", "source" => source}
-
-    seed = %{
-      "packages" => [package, %{"name" => "unused", "version" => "2.0.0", "source" => source}]
-    }
-
-    projected = %{"packages" => [package]}
-
-    lock = """
-    version = 4
-
-    [[package]]
-    name = "bytes"
-    version = "1.0.0"
-    source = "#{source}"
-    checksum = "reviewed"
-    """
-
-    assert :ok = Qualification.validate_lock_projection!(seed, projected, lock, lock)
-    changed = %{"packages" => [%{package | "version" => "2.0.0"}]}
-
-    assert_raise RuntimeError, ~r/external package/, fn ->
-      Qualification.validate_lock_projection!(seed, changed, lock, lock)
-    end
-
-    assert_raise RuntimeError, ~r/checksum differs/, fn ->
-      Qualification.validate_lock_projection!(
-        seed,
-        projected,
-        lock,
-        String.replace(lock, "reviewed", "substituted")
-      )
     end
   end
 
