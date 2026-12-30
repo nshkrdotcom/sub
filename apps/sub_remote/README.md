@@ -1,26 +1,16 @@
 <p align="center">
-  <img src="assets/sub_ind.svg" width="200" height="200" alt="SubInd" />
+  <img src="assets/sub_remote.svg" width="200" height="200" alt="SubRemote" />
 </p>
 <p align="center">
   <a href="https://github.com/nshkrdotcom/sub"><img src="https://img.shields.io/badge/GitHub-sub-30363d?logo=github" alt="GitHub repository" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
 </p>
 
-# SubInd · Independent controller
+# SubRemote
 
-Use SubInd when a worker needs to survive a deployment, a controller crash
-or a control-link interruption. A native guardian on the execution host
-retains custody. Your application saves the original launch record so a
-replacement controller can find the same worker and reconcile its effects.
-The controller is BEAM-only: it has no native compiler, executable, local
-installation discovery or dependency on the local provider.
-
-For VM-bound local custody use
-[Sub](https://github.com/nshkrdotcom/sub/tree/main/apps/sub). For local
-Independent custody install
-[SubIndLocal](https://github.com/nshkrdotcom/sub/tree/main/apps/sub_ind_local),
-construct `SubIndLocal.client()`, then use this same `SubInd` API. The provider
-adds local effects and `subd_ind`; it adds no second runtime, registry or ledger.
+Use the same authenticated client for bounded Direct commands and recoverable
+Independent workers. The controller needs OTP TLS and no local Rust installation.
+For local workloads install [Sub](https://github.com/nshkrdotcom/sub/tree/main/apps/sub).
 
 ## Select a route explicitly
 
@@ -41,7 +31,7 @@ route = %{
   cacertfile: server_ca,
   profiles: %{"worker" => profile_sha256}
 }
-{:ok, client} = SubInd.Client.new(route: {:agent, host}, routes: %{host => route})
+{:ok, client} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
 ```
 
 Construction validates the route without contacting the host or reading
@@ -50,9 +40,24 @@ the first authorized plan establishes the generation. After that, use
 `SubInd.capabilities(client, namespace_id)` to query the host.
 Store anchors and exact launch
 bytes, never clients, route secrets or provider modules. Missing routes and
-`route: :local` are rejected by `SubInd.Client.new/1`.
+`route: :local` are rejected by `SubRemote.client/1`.
 
-## Start and recover one workload
+## Direct command
+
+```elixir
+{:ok, result} = SubRemote.run(client, namespace_id, "worker", ["report"])
+%{"root_exit" => [_, 0], "cleanup" => ["confirmed", _], "output_complete" => true} = result
+IO.binwrite(result["stdout"])
+```
+
+Grant the separate `direct` right only to authorized clients. The profile must
+require closed stdin and allow the exact arguments. The two captured streams
+share 64 KiB. Overflow forces termination. The calling process renews host
+authority until exit. Run in a supervised task if cancellation is needed.
+A missing reply leaves the outcome uncertain. Never retry automatically.
+See [guardian lifetime](guides/remote-agent.md#direct-custody).
+
+## Start and recover one Independent workload
 
 | Step | Application responsibility |
 | --- | --- |
@@ -76,29 +81,29 @@ A connection cannot reconstruct application state or replace a lost guardian.
 
 Use Elixir 1.18 or later built for OTP 28 or later, with the repository pins
 in `.tool-versions`. In a checkout, add
-`{:sub_ind, path: "../sub/apps/sub_ind"}`. Its only Sub product dependency is
+`{:sub_remote, path: "../sub/apps/sub_remote"}`. Its internal dependencies are `:sub_ind` and
 `:sub_core`; neither requires Rust or native sources. The ordinary source
 assembly path described in the workspace maintenance guide supplies detached
 portable dependency declarations. Registry publication is separate.
 
 ```sh
-cd apps/sub_ind
+cd apps/sub_remote
 mix deps.get --check-locked
 mix test --warnings-as-errors
 ```
 
 Controller tests cover decisions, constructor refusals, deadlines and the
 one OTP runtime. Local artifact, placement, custody and carrier tests live in
-`apps/sub_ind_local`. Full qualification uses `mix qualify` from the workspace
+`apps/sub_remote_local`. Full qualification uses `mix qualify` from the workspace
 root with provisioned host prerequisites.
 
 ## Guides
 
-- [Getting started](guides/getting-started.md) — choose a route, persist a plan and launch once.
-- [Recovery and leases](guides/recovery.md) — inspect original identity, take over and reconcile missing replies.
+- [Getting started](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind/guides/getting-started.md) — choose a route, persist a plan and launch once.
+- [Recovery and leases](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind/guides/recovery.md) — inspect original identity, take over and reconcile missing replies.
 - [Remote execution](guides/remote-agent.md) — configure mutual TLS and pinned stdin/profile policy.
 - [Windows networking](guides/windows-networking.md) — check listener, firewall and WSL connectivity.
-- [Local provider](https://github.com/nshkrdotcom/sub/blob/main/apps/sub_ind_local/guides/getting-started.md) — provision local namespaces and migrate existing local callers.
+- [Local provider](https://github.com/nshkrdotcom/sub/blob/main/apps/sub_remote_local/guides/getting-started.md) — provision local namespaces and migrate existing local callers.
 - [Operations](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md) — qualify deployments and retire verified installations.
 
 ## License

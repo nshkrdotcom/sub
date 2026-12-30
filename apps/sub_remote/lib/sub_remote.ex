@@ -1,12 +1,36 @@
 defmodule SubRemote do
   @moduledoc "Authenticated profile execution. Use run/4 for Direct or pass a client to SubInd for Independent custody."
   use Boundary, type: :strict, deps: [SubCore, SubInd], exports: []
+  @behaviour SubInd.Provider
   alias SubCore.Contract.Error
+
+  @doc """
+  Run an approved closed-stdin profile under connection-bound Direct custody.
+  The host captures at most 64 KiB across both channels and terminates on
+  overflow. Returns binary output and the native result with string keys.
+  A lost reply is uncertain. Never repeat a launch automatically.
+  """
+  @spec run(SubInd.Client.t(), <<_::128>>, binary(), [binary()]) ::
+          {:ok, map()} | {:error, Error.t()}
+  def run(client, namespace, profile, args) do
+    with {:ok, :agent} <- SubInd.Route.validate(client),
+         true <- match?(<<_::128>>, namespace) and namespace != <<0::128>>,
+         true <- valid_launch?(client, {:profile, profile}, args) do
+      SubRemote.Agent.run(client, namespace, profile, args)
+    else
+      _ -> invalid()
+    end
+  end
+
   @doc false
-  defdelegate call(client, command, opts, deadline), to: SubRemote.Agent
+  @impl true
+  defdelegate execute(client, command, opts, deadline), to: SubRemote.Agent, as: :call
   @doc false
-  defdelegate attach(anchor, claim, at, progress, owner), to: SubRemote.Agent
-    @doc false
+  @impl true
+  defdelegate connect(anchor, claim, at, progress, owner), to: SubRemote.Agent, as: :attach
+  @impl true
+  def platform, do: nil
+  @doc false
   def remote_options?(opts) do
     out = opts[:output]
 
@@ -24,7 +48,7 @@ defmodule SubRemote do
       out[:overflow] in [:drop_oldest, :block] and out[:retention_ms] in 1..60_000
   end
 
-  def valid_launch?(c, false, {:profile, name}, args) do
+  def valid_launch?(c, {:profile, name}, args) do
     Map.has_key?(c.route.profiles, name) and is_list(args) and length(args) <= 256 and
       Enum.all?(
         args,
@@ -33,7 +57,7 @@ defmodule SubRemote do
       )
   end
 
-  def valid_launch?(_, _, _, _), do: false
+  def valid_launch?(_, _, _), do: false
 
   @spec client(keyword()) :: {:ok, SubInd.Client.t()} | {:error, Error.t()}
   def client(opts) do
@@ -45,7 +69,7 @@ defmodule SubRemote do
          routes when is_map(routes) <- Keyword.get(opts, :routes),
          route <- Map.get(routes, host),
          true <- route?(route) do
-      {:ok, %SubInd.Client{host: host, route: route, provider: nil}}
+      {:ok, %SubInd.Client{host: host, route: route, provider: __MODULE__}}
     else
       _ -> invalid()
     end

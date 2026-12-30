@@ -18,12 +18,15 @@ defmodule SubInd.Runtime do
   alias SubInd.Contract.{Handle, RecoveryAnchor}
   alias SubInd.{Core, Route}
   alias SubInd.Runtime.{Namespace, Session}
-  @remote :"Elixir.SubRemote"
   @registry SubInd.Runtime.Registry
   @supervisor SubInd.Runtime.SessionSupervisor
   @timeout 5000
   def ensure_started do
-    case Supervisor.start_child(SubInd.Supervisor, %{id: __MODULE__, type: :supervisor, start: {__MODULE__, :start_link, [[]]}}) do
+    case Supervisor.start_child(SubInd.Supervisor, %{
+           id: __MODULE__,
+           type: :supervisor,
+           start: {__MODULE__, :start_link, [[]]}
+         }) do
       {:ok, _} -> :ok
       {:error, {:already_started, _}} -> :ok
       _ -> unavailable()
@@ -92,7 +95,7 @@ defmodule SubInd.Runtime do
          {:ok, _} <- SubCore.Slots.trace(opts[:trace]),
          :ok <- validate_command(client, cmd, opts),
          :ok <- route_matches(client, cmd),
- :ok <- ensure_started() do
+         :ok <- ensure_started() do
       run = fn reservation, endpoint ->
         execute(client, cmd, Keyword.drop(opts, [:deadline, :timeout]), at, reservation, endpoint)
         |> bind_bootstrap_error(cmd, opts)
@@ -168,11 +171,14 @@ defmodule SubInd.Runtime do
     policy = Keyword.get(opts, :detach_policy, :retain)
 
     valid =
-      (if local, do: is_binary(launch) and is_list(args), else: @remote.valid_launch?(c, false, launch, args)) and
+      if(local,
+        do: is_binary(launch) and is_list(args),
+        else: c.provider.valid_launch?(c, launch, args)
+      ) and
         Enum.all?([ns, opts[:session_id], opts[:operation_id]], &id?/1) and
         Keyword.get(opts, :claim_ms, 10_000) in 100..30_000 and
         detach_policy?(policy, opts) and
-        (local or @remote.remote_options?(opts)) and
+        (local or c.provider.remote_options?(opts)) and
         Keyword.keys(opts) --
           (@common ++ keys ++ [:operation_id, :claim_ms, :detach_policy, :lease_ms]) == []
 
@@ -187,7 +193,6 @@ defmodule SubInd.Runtime do
 
     if valid, do: :ok, else: invalid()
   end
-
 
   defp detach_policy?(policy, opts) do
     (policy == :retain and is_nil(opts[:lease_ms])) or
@@ -334,9 +339,11 @@ defmodule SubInd.Runtime do
     :exit, _ -> {:error, Error.new(:guardian_lost, :spawn, :reconcile)}
   end
 
-  def reconcile, do: (with :ok <- ensure_started(), do: GenServer.call(SubInd.Runtime.Ledger, :admission))
+  def reconcile,
+    do: with(:ok <- ensure_started(), do: GenServer.call(SubInd.Runtime.Ledger, :admission))
 
-  def local_admission, do: (with :ok <- ensure_started(), do: GenServer.call(SubInd.Runtime.Ledger, :admission))
+  def local_admission,
+    do: with(:ok <- ensure_started(), do: GenServer.call(SubInd.Runtime.Ledger, :admission))
 
   def unbind({__MODULE__, _, _, _binding, {owner, ref}})
       when owner == self() and is_reference(ref) do

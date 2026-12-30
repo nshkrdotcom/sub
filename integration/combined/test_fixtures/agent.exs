@@ -256,6 +256,21 @@ defmodule RemoteWitness do
 
     {:ok, client} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
     namespace = Base.decode16!(ns, case: :lower)
+    nil = Process.whereis(SubInd.Runtime.Root)
+    {:error, _} = SubRemote.run(client, namespace, "pipe-worker", ["run-eof"])
+
+    {:ok,
+     %{
+       "cleanup" => ["confirmed", _],
+       "root_exit" => [_, 0],
+       "output_complete" => true,
+       "stdout" => "",
+       "stderr" => ""
+     }} =
+      SubRemote.run(client, namespace, "closed-worker", ["run-eof"])
+
+    nil = Process.whereis(SubInd.Runtime.Root)
+    IO.puts("Remote Direct confirmed without Independent activation")
 
     containment =
       case scope do

@@ -11,11 +11,12 @@ For deployment and incident recovery, see [maintenance](maintenance.md).
 
 ## Products and native owners
 
-`sub` depends on `sub_core`. `sub_ind` depends on `sub_core` and starts OTP TLS.
-`sub_ind_local` depends on `sub_ind` and `sub_core`, supplies local effects, and
-owns `subd_ind`. It adds no controller supervisor, registry or ledger. A local
-client binds the exact trusted provider; remote clients contain a validated
-agent route and no provider. `SubCore.Host` is dormant in a remote-only install.
+The two products share `sub_core` and the Independent controller `sub_ind`.
+Only `sub_remote` starts OTP SSL and supplies agent framing and profile policy.
+Only `sub` installs native helpers, delegating `subd_ind` and host effects to
+`sub_ind_local`. The Independent ledger and session tree start on demand.
+Remote Direct uses a private agent child, challenge renewal and the same
+guardian workload engine. Its authority ends on connection loss or expiry.
 
 The native workspace contains eight private crates: `sub-core`, `sub-custody`,
 `sub-interaction`, `sub-wire`, `sub-guardian`, `sub-native`, `sub-independent`

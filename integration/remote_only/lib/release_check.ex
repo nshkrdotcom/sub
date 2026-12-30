@@ -11,6 +11,7 @@ defmodule RemoteConsumer do
     false = Code.ensure_loaded?(Mix)
 
     false = Code.ensure_loaded?(SubCore.Host.Artifact)
+
     for app <- [:sub_core, :sub_ind, :sub_remote] do
       case :code.priv_dir(app) do
         {:error, :bad_name} -> :ok

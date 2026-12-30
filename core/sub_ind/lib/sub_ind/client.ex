@@ -13,6 +13,4 @@ defmodule SubInd.Client do
 
   defp text?(s),
     do: is_binary(s) and byte_size(s) > 0 and String.valid?(s) and not String.contains?(s, <<0>>)
-
-
 end

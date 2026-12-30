@@ -11,6 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 sub-independent = { path = "../independent" }
+sub-core = { path = "../core" }
+sub-native = { path = "../direct" }
+sub-guardian = { path = "../guardian" }
 sub-custody = { path = "../custody" }
 sub-wire = { path = "../wire" }
 tokio = { version = "1.54.2", features = ["net", "process", "rt-multi-thread", "time", "io-util", "sync"] }

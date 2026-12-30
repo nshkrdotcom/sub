@@ -12,7 +12,10 @@ defmodule CombinedConsumer do
     false = :code.priv_dir(:sub) == :code.priv_dir(:sub_ind_local)
 
     modules =
-      Enum.flat_map([:sub_core, :sub, :sub_ind, :sub_ind_local, :sub_remote], &Application.spec(&1, :modules))
+      Enum.flat_map(
+        [:sub_core, :sub, :sub_ind, :sub_ind_local, :sub_remote],
+        &Application.spec(&1, :modules)
+      )
 
     true = length(modules) == length(Enum.uniq(modules))
     true = :ssl in (Application.started_applications() |> Enum.map(&elem(&1, 0)))

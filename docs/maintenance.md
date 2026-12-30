@@ -103,7 +103,7 @@ elixir scripts/qualify.exs releases
 
 Assembly emits the four package roots, their source tarballs, explicit consumers
 under `output/consumers/`, and a separate `remote-client.tar.gz`. That client
-bundle contains only `sub_core`, `sub_ind`, its consumer and qualification
+bundle contains only `sub_core`, `sub_ind`, `sub_remote`, its consumer and qualification
 drivers. Package metadata retains portable version requirements;
 only the generated consumers use explicit path overrides for the unpublished
 sources. No adjacent checkout is discovered during installation, and these
@@ -174,7 +174,7 @@ config :sub_ind_local, :independent_namespaces, [
 ]
 ```
 
-Local clients are constructed with `SubIndLocal.client/0,1`. Move namespace
+Local clients are constructed with `Sub.client/0,1`. Move namespace
 configuration from `:sub_ind` to `:sub_ind_local` explicitly; there is no
 automatic configuration fallback. The host default remains under `:sub_ind`.
 For current bindings, `application_priv` is the expanded

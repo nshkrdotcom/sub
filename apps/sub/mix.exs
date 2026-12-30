@@ -57,7 +57,7 @@ defmodule Sub.MixProject do
 
   defp deps do
     [
-      {:sub_ind_local, "~> 0.1.0", path: "../../core/sub_ind_local"},
+      {:sub_ind_local, "~> 0.1.0", path: "../../core/sub_ind_local", env: Mix.env()},
       {:sub_core, "~> 0.1.0", path: "../../core/sub_core"},
       {:boundary, "~> 0.12", runtime: false},
       {:telemetry, "~> 1.0"},

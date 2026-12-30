@@ -4,7 +4,7 @@ Install `:sub_ind_local` to run a local worker. It brings in the BEAM-only
 `:sub_ind` controller and owns the native compiler and verified `subd_ind`
 installation. Give the worker private storage, save its launch record, then
 start it through the shared `SubInd` API. Remote execution uses the separate
-[agent route](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind/guides/remote-agent.md).
+[agent route](https://github.com/nshkrdotcom/sub/blob/main/apps/sub_remote/guides/remote-agent.md).
 
 Keep the launch record somewhere the next controller can access. A PID
 alone cannot identify the installation or the original launch.
@@ -54,7 +54,7 @@ The launch bytes may include sensitive arguments or environment values.
 Keep them out of logs.
 
 ```elixir
-{:ok, client} = SubIndLocal.client()
+{:ok, client} = Sub.client()
 claim = :crypto.strong_rand_bytes(16)
 opts = [
   session_id: :crypto.strong_rand_bytes(16),
@@ -147,11 +147,11 @@ replies require reconciliation of that same operation.
 
 ## Migrate an existing local controller
 
-Add the `:sub_ind_local` dependency, use `SubIndLocal.client()` instead of the
-removed implicit-local `SubInd.Client.new([])` or `route: :local` form, and
+Add the `:sub_ind_local` dependency, use `Sub.client()` instead of the
+removed implicit-local `SubRemote.client([])` or `route: :local` form, and
 move `:independent_namespaces` configuration to `:sub_ind_local`. The optional
 host default remains `config :sub_ind, :host_id, "local"`; an explicit
-`SubIndLocal.client(host_id: host)` overrides it. No other constructor option
+`Sub.client(host_id: host)` overrides it. No other constructor option
 is accepted.
 
 Current bindings point at the provider's own `priv` and package version.

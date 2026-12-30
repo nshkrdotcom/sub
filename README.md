@@ -13,7 +13,7 @@ stream a large file through a program, or keep a worker running across
 controller restarts. A native guardian starts the process, owns its exact
 execution scope, manages the streams you select and reports how it exited.
 
-The first decision is what should happen to the program if your Elixir VM stops.
+Install [Sub](apps/sub/README.md) for local execution or [SubRemote](apps/sub_remote/README.md) for an authenticated execution host. Choose custody per workload.
 
 ## Choose a lifetime
 
@@ -54,7 +54,7 @@ when to send input, acknowledge output and close stdin.
 - [Local Independent setup](core/sub_ind_local/README.md) covers the native provider and private storage.
 - [Independent workflow](core/sub_ind/guides/getting-started.md) covers planning and the first launch.
 - [Controller recovery](core/sub_ind/guides/recovery.md) explains what to do after losing a reply or a connection.
-- [Remote execution](core/sub_ind/guides/remote-agent.md) uses an authenticated native agent and approved profiles on a host without Erlang.
+- [Remote execution](apps/sub_remote/guides/remote-agent.md) uses an authenticated native agent and approved profiles on a host without Erlang.
 
 ## Choose an interface
 
@@ -76,20 +76,14 @@ need a PTY, which Sub does not yet provide.
 
 ## How ownership works
 
-The four packages have one copy of the shared contracts and one Independent
-controller runtime. The two execution APIs remain `Sub` and `SubInd`.
+Both products share the BEAM contracts in `sub_core` and the Independent API in `sub_ind`. Independent runtime workers start on demand.
 
-| Package | Install for | Runtime dependencies and helper |
+| Product | Direct | Independent |
 | --- | --- | --- |
-| [`sub_core`](core/sub_core/README.md) | Shared contracts, wire and session algorithms | BEAM code only; no native compiler |
-| [`sub`](apps/sub/README.md) | Direct local custody | `sub_core`, verified `subd` |
-| [`sub_ind`](core/sub_ind/README.md) | Independent controller for remote and local workers | `sub_core`, OTP TLS; no native installation |
-| [`sub_ind_local`](core/sub_ind_local/README.md) | Local Independent custody | `sub_ind`, `sub_core`, verified `subd_ind` |
+| Sub | `Sub.run/3` via verified `subd` | `Sub.client/1` and `SubInd` via verified `subd_ind` |
+| SubRemote | `SubRemote.run/4` with renewable host authority | `SubRemote.client/1` and `SubInd` with durable authenticated attachment |
 
-The remote execution host separately deploys `sub-agent` and `subd_ind`.
-Direct remains local. All products can be installed together without a
-duplicate controller or shared-module copy. Direct handles belong to the original VM. For
-Independent recovery, save the launch record before you start the worker.
+Local builds include the internal installation owner `sub_ind_local`. They have no agent transport or TLS dependency. The remote controller uses OTP TLS and ships no native code. Remote Direct runs bounded closed-input commands. Save an Independent launch record when recovery is required.
 
 On Linux the default scope is the root process. An explicit process group
 also covers descendants that stay in that group. On Windows a private Job
@@ -106,24 +100,13 @@ OTP and Rust toolchains in `.tool-versions` and `native/rust-toolchain`.
 On Windows, use the signed development session in `scripts/dev.ps1` with
 your approved signing certificate.
 
-For checkout development, keep the layout intact and use the products you
-need. A local Independent application declares the provider; code that
-directly calls both public APIs can declare all three dependencies explicitly.
+For checkout development keep the layout intact. Use either or both dependencies.
 
 ```elixir
 defp deps do
-  [
-    {:sub, path: "../sub/apps/sub"},
-    {:sub_ind, path: "../sub/core/sub_ind"},
-    {:sub_ind_local, path: "../sub/core/sub_ind_local"}
-  ]
+  [{:sub, path: "../sub/apps/sub"}, {:sub_remote, path: "../sub/apps/sub_remote"}]
 end
 ```
-
-For a remote-only controller, declare `sub_ind` and omit `sub` and
-`sub_ind_local`. It compiles and starts without Rust, native sources or a
-local executable. Native source builds use only the corresponding product's
-compiler and install into that application's `priv` directory.
 
 To assemble detached source packages, start at the repository root. Fetch
 the locked dependencies from inside `native` so rustup uses the pinned
@@ -142,14 +125,14 @@ combinations. It does not publish anything to Hex.
 
 ## Migrate local Independent callers
 
-Add `:sub_ind_local`, then construct local clients explicitly:
+Add `:sub`, then construct local clients explicitly:
 
 ```elixir
-{:ok, local} = SubIndLocal.client()
-{:ok, named_local} = SubIndLocal.client(host_id: "worker-host")
+{:ok, local} = Sub.client()
+{:ok, named_local} = Sub.client(host_id: "worker-host")
 ```
 
-`SubInd.Client.new/1` now requires an explicit authenticated agent route.
+`SubRemote.client/1` requires an explicit authenticated agent route.
 Missing or `:local` routes return `:invalid_spec` at `:route`. A manually
 constructed local client without the trusted provider returns
 `:unsupported_capability` at `:route` before admission or discovery.

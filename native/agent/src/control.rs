@@ -188,7 +188,7 @@ impl Agent {
         verified(&PathBuf::from(&p.executable), &p.executable_sha256)?;
         Ok(p)
     }
-    async fn profile_async(
+    pub(crate) async fn profile_async(
         self: &Arc<Self>,
         access: &Access,
         value: &Value,
@@ -708,4 +708,24 @@ fn plan_stdin_rejects_unknown_null_and_unauthorized_layout() -> io::Result<()> {
     request["unknown"] = true.into();
     assert!(plan_stdin(&request).is_err());
     Ok(())
+}
+
+impl Profile {
+    pub(crate) fn direct_spec(self, args: &Value) -> io::Result<Value> {
+        let argv: Vec<String> = serde_json::from_value(args.clone())?;
+        if self.stdin != ProfileStdin::Closed
+            || !self.allowed_argv.contains(&argv)
+            || argv.len() > 256
+            || argv.iter().any(|s| s.len() > 65536)
+        {
+            return Err(denied());
+        }
+        let spec = json!({"executable":self.executable,"args":argv,"cwd":self.cwd,"env":self.env,
+             "containment":self.containment,"stdin":"closed","stdout":"capture","stderr":"capture",
+             "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":2000,
+             "required_capabilities":[],"overflow":"terminate","output_bytes":65536,
+             "retention_ms":1000,"cancel_plan":[["kill",0]]});
+        serde_json::from_value::<spec::Spec>(spec.clone())?.validate()?;
+        Ok(spec)
+    }
 }

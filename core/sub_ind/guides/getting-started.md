@@ -2,9 +2,9 @@
 
 Choose the execution host explicitly. For a local worker install
 [SubIndLocal](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind_local/guides/getting-started.md)
-and construct `SubIndLocal.client()`. For a remote worker configure
+and construct `Sub.client()`. For a remote worker configure
 [an authenticated agent route](remote-agent.md) with a pinned approved profile
-and construct `SubInd.Client.new(route: {:agent, host}, routes: routes)`.
+and construct `SubRemote.client(route: {:agent, host}, routes: routes)`.
 Both routes use one `SubInd` controller runtime and the same recovery API.
 
 The remote-only controller installs without Cargo, Rust, native source or a

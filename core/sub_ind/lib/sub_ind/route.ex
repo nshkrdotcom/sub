@@ -31,40 +31,30 @@ defmodule SubInd.Route do
     end
   end
 
-  def validate(%Client{host: host, route: route, provider: nil}) do
-    if Client.host?(host) and Code.ensure_loaded?(@remote) and @remote.route?(route), do: {:ok, :agent}, else: invalid()
+  def validate(%Client{host: host, route: route, provider: provider}) when provider == @remote do
+    if Client.host?(host) and Code.ensure_loaded?(@remote) and valid_route?(provider, route),
+      do: {:ok, :agent},
+      else: invalid()
   end
 
   def validate(_), do: invalid()
+  defp valid_route?(provider, route), do: provider.route?(route)
 
   def local?(%Client{route: :local}), do: true
   def local?(_), do: false
 
   def platform(client) do
-    with {:ok, kind} <- validate(client) do
-      case kind do
-        :local -> {:ok, client.provider.platform()}
-        :agent -> {:ok, nil}
-      end
-    end
+    with {:ok, _} <- validate(client), do: {:ok, client.provider.platform()}
   end
 
   def execute(client, command, opts, deadline) do
-    with {:ok, kind} <- validate(client) do
-      case kind do
-        :local -> client.provider.execute(client, command, opts, deadline)
-        :agent -> @remote.call(client, command, opts, deadline)
-      end
-    end
+    with {:ok, _} <- validate(client),
+         do: client.provider.execute(client, command, opts, deadline)
   end
 
   def connect(anchor, claim, at, progress, owner) do
-    with {:ok, kind} <- validate(claim.client) do
-      case kind do
-        :local -> claim.client.provider.connect(anchor, claim, at, progress, owner)
-        :agent -> @remote.attach(anchor, claim, at, progress, owner)
-      end
-    end
+    with {:ok, _} <- validate(claim.client),
+         do: claim.client.provider.connect(anchor, claim, at, progress, owner)
   end
 
   defp unavailable, do: {:error, Error.new(:unsupported_capability, :route, :never)}

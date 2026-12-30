@@ -30,7 +30,7 @@ from a second machine or a WSL guest.
 
 ## Configure the controller
 
-The `:sub_ind` application starts OTP SSL as a runtime dependency. In the example,
+The `:sub_remote` application starts OTP SSL as a runtime dependency. In the example,
 replace the reserved host and address with your service. Supply absolute
 paths to the client certificate, private key and CA file. The profile digest
 is the lowercase 64-character SHA-256 hex string of the pinned profile.
@@ -45,7 +45,7 @@ route = %{
   cacertfile: server_ca,
   profiles: %{"worker" => profile_sha256}
 }
-{:ok, client} = SubInd.Client.new(route: {:agent, host}, routes: %{host => route})
+{:ok, client} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
 ```
 
 Creating the client validates the route locally. On a fresh namespace, the
@@ -99,3 +99,24 @@ one-use bootstrap, preserve its write operation ID and exact prefix, observe
 write completion, then close explicitly. Application traffic can use another
 channel, but Sub attachment takeover cannot authenticate or fence that channel
 on the application's behalf.
+
+## Direct custody
+
+Grant `direct` separately from Independent launch and attachment rights. Pin
+the executable and profile, select `"stdin":"closed"`, and allow the exact
+argument vector. A Direct-only agent may set `namespaces` to an empty object
+and grant specific namespace IDs in the client access list. A mixed agent
+also checks the installation principal and retirement state.
+
+After mTLS and profile verification the agent starts a private copy of itself
+in guardian mode. The guardian requires an unpredictable 32-byte challenge
+echo before acquisition and requests another one a second after each echo.
+Each echo has a five-second host monotonic deadline. Loss of the pipe, stale
+echo or expiry withdraws authority and drives force and wait. This bounds
+authorization, not OS cleanup time. The guardian owns expiry even if the
+gateway stalls. There is no takeover, catalog entry or launch retry.
+
+Use `SubRemote.run(client, namespace_id, profile_id, args)`. Output is bounded
+to 64 KiB total, with termination on overflow and a two-second drain budget.
+Check the native result's cleanup, output completeness and root exit separately.
+For interactive streams, durable claims or recovery use Independent custody.

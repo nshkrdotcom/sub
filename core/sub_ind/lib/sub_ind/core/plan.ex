@@ -57,5 +57,4 @@ defmodule SubInd.Core.Plan do
     value = Map.drop(value, ["detach_policy", "lease_ms"])
     if environment_order == :profile, do: Map.update!(value, "env", &Enum.sort/1), else: value
   end
-
 end

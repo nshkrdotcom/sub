@@ -4,7 +4,12 @@ defmodule SubTest.Isolated do
   # Both isolated runtimes need the same base fixtures. Load only the selected
   # product and the extra scenarios requested by the caller.
   def fixtures(app, extras) do
-    dir = Path.expand("../../../#{if app == :sub, do: "apps", else: "core"}/#{app}/test_fixtures", __DIR__)
+    dir =
+      Path.expand(
+        "../../../#{if app == :sub, do: "apps", else: "core"}/#{app}/test_fixtures",
+        __DIR__
+      )
+
     common = [Path.join(__DIR__, "marker.exs"), Path.join(__DIR__, "signals.exs")]
 
     product =
@@ -23,8 +28,8 @@ defmodule SubTest.Isolated do
     products =
       Enum.flat_map(products, fn
         :sub_ind_local -> [:sub_ind_local, :sub_ind]
-        :sub -> [:sub,:sub_ind_local,:sub_ind]
-        :sub_remote -> [:sub_remote,:sub_ind]
+        :sub -> [:sub, :sub_ind_local, :sub_ind]
+        :sub_remote -> [:sub_remote, :sub_ind]
         app -> [app]
       end)
 

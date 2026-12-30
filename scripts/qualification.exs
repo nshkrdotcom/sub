@@ -26,7 +26,8 @@ defmodule SubBuild.Qualification do
     {"port_only", "SubPort", :sub_port_consumer, [:sub_core, :sub, :sub_ind, :sub_ind_local]},
     {"remote_only", "Remote", :remote_consumer, [:sub_core, :sub_ind, :sub_remote]},
     {"ind_only", "Independent", :independent_consumer, [:sub_core, :sub_ind, :sub_ind_local]},
-    {"combined", "Combined", :combined_consumer, [:sub_core, :sub, :sub_ind, :sub_ind_local, :sub_remote]}
+    {"combined", "Combined", :combined_consumer,
+     [:sub_core, :sub, :sub_ind, :sub_ind_local, :sub_remote]}
   ]
 
   def run(scope) when scope in [:routine, :full] do
@@ -391,7 +392,8 @@ defmodule SubBuild.Qualification do
         {:sub_source_root, quote(do: __DIR__)}
 
       {:{}, meta, [app, requirement, opts]}
-      when app in [:sub_core, :sub_ind, :sub_ind_local] and is_binary(requirement) and is_list(opts) ->
+      when app in [:sub_core, :sub_ind, :sub_ind_local] and is_binary(requirement) and
+             is_list(opts) ->
         unless Keyword.has_key?(opts, :path),
           do: raise("missing explicit development path for #{app}")
 
@@ -418,7 +420,7 @@ defmodule SubBuild.Qualification do
       copy_file!(@root, path, destination, Path.relative_to(path, source))
     end
 
-    if module in ["Independent","Combined"] do
+    if module in ["Independent", "Combined"] do
       copy_file!(
         @root,
         "integration/support/independent_release.ex",
@@ -564,7 +566,8 @@ defmodule SubBuild.Qualification do
     copy_sources!(@root, destination, paths)
 
     if member = @native[app] do
-      member = if app == :sub, do: ["direct","independent"], else: member
+      member = if app == :sub, do: ["direct", "independent"], else: member
+
       copy_sources!(
         @root,
         destination,
@@ -634,7 +637,7 @@ defmodule SubBuild.Qualification do
         end
 
       local =
-        if module in ["Independent","Combined"] do
+        if module in ["Independent", "Combined"] do
           fixture = Keyword.fetch!(opts, :fixture)
           local_release_environment!(fixture, dir) |> Map.new()
         else
@@ -797,7 +800,10 @@ defmodule SubBuild.Qualification do
         do: raise("remote-only client contains forbidden local input #{path}")
 
     compile_consumer!(root)
-    release_consumer!(root, "Remote", :remote_consumer, [:sub_core, :sub_ind, :sub_remote], remote?: true)
+
+    release_consumer!(root, "Remote", :remote_consumer, [:sub_core, :sub_ind, :sub_remote],
+      remote?: true
+    )
   end
 
   def verify_release!(release, products) do

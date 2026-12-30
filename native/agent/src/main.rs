@@ -1,6 +1,7 @@
 //! A host gateway has no workload state. The guardian authenticates and
 //! commits every attachment even after the service has restarted.
 mod control;
+mod direct;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{
@@ -123,10 +124,12 @@ struct Agent {
 type Tls = TlsStream<TcpStream>;
 fn main() -> io::Result<()> {
     let path = env::args_os().nth(1).ok_or_else(invalid)?;
+    if path == "--direct-owner" {
+        return direct::owner();
+    }
     let host: Host = serde_json::from_value(parse_control(&fs::read(path)?, LIMIT, 32)?)?;
     if host.host_id.is_empty()
         || host.host_id.len() > 256
-        || host.namespaces.is_empty()
         || host.profiles.contains_key("local-explicit")
     {
         return Err(invalid());
@@ -366,6 +369,12 @@ impl Agent {
         let deadline = received + Duration::from_millis(r.budget_ms);
         let mut response =
             json!({"v":1,"kind":"reply","trace":t,"method":r.method,"call_id":r.call_id});
+        if r.method == "direct" {
+            if reserved {
+                return Err(denied());
+            }
+            return self.direct(tls, access, r.body, response, deadline).await;
+        }
         let progress = matches!(
             r.method.as_str(),
             "inspect" | "reclaim" | "admission" | "resume_maintenance"

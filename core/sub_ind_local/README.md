@@ -1,21 +1,18 @@
 <p align="center">
-  <img src="assets/sub_ind_local.svg" width="200" height="200" alt="SubIndLocal" />
-</p>
-<p align="center">
   <a href="https://github.com/nshkrdotcom/sub"><img src="https://img.shields.io/badge/GitHub-sub-30363d?logo=github" alt="GitHub repository" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
 </p>
 
 # SubIndLocal · local Independent provider
 
-Install SubIndLocal when an Independent worker runs on the same host as its
+Sub installs this internal helper owner for use when an Independent worker runs on the same host as its
 BEAM controller. This package owns the verified `subd_ind` helper, its native
 compiler and manifest, local namespace management, Linux Unix sockets and the
 Windows named-pipe Port bridge. It depends on `:sub_ind` and `:sub_core` and
 uses their one controller runtime and canonical public contracts.
 
 ```elixir
-{:ok, client} = SubIndLocal.client()
+{:ok, client} = Sub.client()
 ```
 
 Creating the client performs no installation, discovery or native invocation.
@@ -74,8 +71,8 @@ live here. Slow, measurement and network gates are explicit. `mix qualify` at
 the workspace root selects the supported host matrix. A restricted Windows
 pass cannot establish unrestricted Independent placement.
 
-Replace implicit-local `SubInd.Client.new([])` and `route: :local` construction
-with `SubIndLocal.client()`, add this dependency and move namespace bindings
+Replace implicit-local `SubRemote.client([])` and `route: :local` construction
+with `Sub.client()`, add this dependency and move namespace bindings
 to the provider app. Preserve historical pins and live records. Missing or
 unbound provider errors precede admission; artifact errors occur only after
 an authorized provider is selected. There is no automatic fallback.

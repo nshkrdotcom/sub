@@ -20,10 +20,10 @@ only stderr keeps bounded diagnostics separate from that traffic.
 A program that needs an interactive terminal will need a PTY or ConPTY backend. See the
 [session guide](guides/sessions.md#terminal-requests) for how Sub handles that request.
 
-For a worker that must survive a VM restart, start with
-[SubInd](https://github.com/nshkrdotcom/sub/tree/main/core/sub_ind) and install
-the [local provider](https://github.com/nshkrdotcom/sub/tree/main/core/sub_ind_local)
-when the execution host is local.
+For a worker that must survive a VM restart, construct a local client with
+`Sub.client()` and follow the [Independent workflow](https://github.com/nshkrdotcom/sub/tree/main/core/sub_ind/guides/getting-started.md).
+Both verified helpers install together. Direct runs do not open a durable namespace.
+
 For Direct, choose the interface that matches how you intend to read output.
 
 | Interface | Input | Who controls the lifetime? |

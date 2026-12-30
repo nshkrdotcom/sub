@@ -11,7 +11,7 @@ defmodule SubInd.ClientTest do
   test "the controller constructor requires one explicit authenticated agent route" do
     route = route()
 
-    assert {:ok, %Client{host: "worker", route: ^route, provider: nil} = client} =
+    assert {:ok, %Client{host: "worker", route: ^route, provider: SubRemote} = client} =
              SubRemote.client(route: {:agent, "worker"}, routes: %{"worker" => route})
 
     assert inspect(client) =~ "worker"

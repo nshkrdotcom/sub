@@ -27,11 +27,12 @@ defmodule SubTest.Peer do
 
     priv = Path.join(app, "priv")
 
-    dependencies = case @app do
-:sub -> [:sub_ind_local]
-:sub_ind_local -> [:sub_ind]
-_ -> []
-end
+    dependencies =
+      case @app do
+        :sub -> [:sub_ind_local]
+        :sub_ind_local -> [:sub_ind]
+        _ -> []
+      end
 
     args_path =
       [~c"-pa", String.to_charlist(Path.join(app, "ebin")) | SubTest.Isolated.paths(dependencies)]
