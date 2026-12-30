@@ -94,7 +94,7 @@ mix test --warnings-as-errors
 
 Controller tests cover decisions, constructor refusals, deadlines and the
 one OTP runtime. Local artifact, placement, custody and carrier tests live in
-`apps/sub_remote_local`. Full qualification uses `mix qualify` from the workspace
+`core/sub_ind_local`. Full qualification uses `mix qualify` from the workspace
 root with provisioned host prerequisites.
 
 ## Guides
@@ -103,7 +103,7 @@ root with provisioned host prerequisites.
 - [Recovery and leases](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind/guides/recovery.md) — inspect original identity, take over and reconcile missing replies.
 - [Remote execution](guides/remote-agent.md) — configure mutual TLS and pinned stdin/profile policy.
 - [Windows networking](guides/windows-networking.md) — check listener, firewall and WSL connectivity.
-- [Local provider](https://github.com/nshkrdotcom/sub/blob/main/apps/sub_remote_local/guides/getting-started.md) — provision local namespaces and migrate existing local callers.
+- [Local provider](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind_local/guides/getting-started.md) — provision local namespaces and migrate existing local callers.
 - [Operations](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md) — qualify deployments and retire verified installations.
 
 ## License

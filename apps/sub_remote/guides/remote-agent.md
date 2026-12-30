@@ -9,7 +9,7 @@ attach, both sides check the original lease. A retained session has an
 explicit null lease on the wire. Omitting the field fails validation.
 
 A network timeout can leave a valid reservation on the host. Inspect the
-original session before retrying. The [recovery guide](recovery.md) shows
+original session before retrying. The [recovery guide](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind/guides/recovery.md) shows
 how to compare the saved launch and current attachment.
 
 ## Configure the host
@@ -55,7 +55,7 @@ An empty directory alone cannot serve an inventory request.
 
 ## Launch an approved profile
 
-Use the [launch sequence](getting-started.md) with the remote client and a
+Use the [launch sequence](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind/guides/getting-started.md) with the remote client and a
 profile selector in place of a local path. Match the profile's literal
 argument list and containment. This example assumes Linux root scope.
 
@@ -67,7 +67,7 @@ remote_opts = Keyword.put(opts, :containment, :root)
 Linux also supports eligible process groups with `:group`. Use `:strong`
 for a Windows Job. Persist the returned anchor, exact bytes and claim ID
 before preparing. Each attachment uses a dedicated TLS stream. After a lost
-connection, follow [controller recovery](recovery.md) against the same
+connection, follow [controller recovery](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind/guides/recovery.md) against the same
 verified host ID.
 
 ## Authorize input at launch

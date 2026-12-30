@@ -431,7 +431,7 @@ defmodule RemoteWitness do
       )
 
     {:error, _} =
-      I.Transport.Agent.call(
+      Agent.call(
         c,
         {:prepare, a, raw <> " "},
         [],

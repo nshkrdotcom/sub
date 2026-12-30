@@ -1,6 +1,6 @@
 # Combined consumer and authenticated host witnesses
 
-This consumer co-installs Direct, the Independent controller and its explicit
+This consumer co-installs Sub, SubRemote and the shared Independent engine and its
 local provider with one canonical SubCore. `mix qualify` at the repository root
 includes its ordinary tests and the detached release witness. The release
 starts a Direct command, prepares and starts local Independent work, detaches
@@ -36,7 +36,7 @@ directory must contain
 `peer.pem` (trusted CA), `client.pem`, `client.key`, and a separately unauthorized
 `other.pem` / `other.key` pair. Profile digests are the lowercase SHA-256 of the
 exact approved bytes. Configure the agent principal and namespace authorization
-as described in [the agent guide](../../core/sub_ind/guides/remote-agent.md).
+as described in [the agent guide](../../apps/sub_remote/guides/remote-agent.md).
 All endpoints must be explicitly permitted by the deployment; the fixture
 does not create a tunnel or change firewall policy.
 
@@ -66,7 +66,7 @@ For approved closed input and a hybrid application channel, provision two
 profiles named `closed-worker` and `pipe-worker` with otherwise matching
 executable, arguments, environment and containment. The former explicitly
 sets `"stdin":"closed"`; the latter omits stdin or sets `"pipe"`. Both must
-permit the fixture arguments `application MARKER TOKEN`. Run:
+authorize the separate `direct` right and permit `run-eof` as well as the fixture arguments `application MARKER TOKEN`. Run:
 
 ```sh
 MIX_ENV=test mix run test_fixtures/agent.exs closed CREDENTIAL_DIR AGENT_ADDRESS AGENT_PORT NAMESPACE_HEX CLOSED_PROFILE_SHA256 PIPE_PROFILE_SHA256 root EXECUTION_HOST_MARKER APPLICATION_TOKEN

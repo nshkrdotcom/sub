@@ -83,5 +83,5 @@ exceptions owned by the deployment after retiring the old installation.
    reached a TLS peer. Keep verification enabled.
 4. Verify the allowed principal, namespace and profile with an authenticated
    request. Confirm that an unauthorized identity fails. If a request may
-   have reached the agent, [reconcile the original operation](recovery.md)
+   have reached the agent, [reconcile the original operation](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind/guides/recovery.md)
    before submitting another launch.

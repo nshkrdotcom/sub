@@ -2,9 +2,7 @@
 
 ## [Unreleased]
 
-- Split the BEAM-only controller from the explicitly installed local provider.
-  `SubInd.Client.new/1` requires an agent route; local callers use
-  `SubIndLocal.client/0` or `/1` and move namespace configuration to the provider.
+- Construct authenticated clients with `SubRemote.client/1` and local clients with `Sub.client/1`.
 - Preserve one Session/Connection runtime while private adapters own TLS,
   Unix-socket and Windows bridge endpoint effects.
 - Accept profile-authorized closed stdin and reject a peer plan that changes

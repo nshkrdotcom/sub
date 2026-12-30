@@ -71,8 +71,8 @@ live here. Slow, measurement and network gates are explicit. `mix qualify` at
 the workspace root selects the supported host matrix. A restricted Windows
 pass cannot establish unrestricted Independent placement.
 
-Replace implicit-local `SubRemote.client([])` and `route: :local` construction
-with `Sub.client()`, add this dependency and move namespace bindings
+Replace implicit-local construction and `route: :local` construction
+with `Sub.client()`, add `:sub` and move namespace bindings
 to the provider app. Preserve historical pins and live records. Missing or
 unbound provider errors precede admission; artifact errors occur only after
 an authorized provider is selected. There is no automatic fallback.

@@ -3,7 +3,7 @@
 Choose the execution host explicitly. For a local worker install
 [SubIndLocal](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind_local/guides/getting-started.md)
 and construct `Sub.client()`. For a remote worker configure
-[an authenticated agent route](remote-agent.md) with a pinned approved profile
+[an authenticated agent route](https://github.com/nshkrdotcom/sub/blob/main/apps/sub_remote/guides/remote-agent.md) with a pinned approved profile
 and construct `SubRemote.client(route: {:agent, host}, routes: routes)`.
 Both routes use one `SubInd` controller runtime and the same recovery API.
 
