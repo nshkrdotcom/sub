@@ -859,7 +859,9 @@ defmodule SubBuild.Qualification do
       root,
       "Remote",
       :remote_consumer,
-      [:sub_core, :sub_agent, :sub_ind_core, :sub_ind_remote], remote?: true)
+      [:sub_core, :sub_agent, :sub_ind_core, :sub_ind_remote],
+      remote?: true
+    )
   end
 
   def verify_release!(release, products) do

@@ -6,7 +6,7 @@ defmodule SubTest.Isolated do
   def fixtures(app, extras) do
     dir =
       Path.expand(
-        "../../../#{if app == :sub, do: "apps", else: "core"}/#{app}/test_fixtures",
+        "../../../#{if app != :sub_ind_core, do: "apps", else: "core"}/#{app}/test_fixtures",
         __DIR__
       )
 
@@ -27,9 +27,9 @@ defmodule SubTest.Isolated do
   def paths(products) do
     products =
       Enum.flat_map(products, fn
-        :sub_ind -> [:sub_ind, :sub_ind_core]
-        :sub -> [:sub, :sub_ind, :sub_ind_core]
-        :sub_ind_remote -> [:sub_ind_remote, :sub_ind_core]
+        :sub_ind -> [:sub_ind, :sub_host, :sub_ind_core]
+        :sub -> [:sub, :sub_host]
+        :sub_ind_remote -> [:sub_ind_remote, :sub_agent, :sub_ind_core]
         app -> [app]
       end)
 

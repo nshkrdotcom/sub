@@ -29,8 +29,8 @@ defmodule SubTest.Peer do
 
     dependencies =
       case @app do
-        :sub -> [:sub_ind]
-        :sub_ind -> [:sub_ind_core]
+        :sub -> [:sub_host]
+        :sub_ind -> [:sub_host, :sub_ind_core]
         _ -> []
       end
 
