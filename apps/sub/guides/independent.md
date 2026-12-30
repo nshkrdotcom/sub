@@ -21,7 +21,7 @@ For a local installation, configure the binding before the app starts.
 Use absolute, normalized binary paths. For a current binding,
 `application_priv` must match the installed provider’s directory. In a
 running release you can check it with
-`Path.expand(to_string(:code.priv_dir(:sub_ind)))`. Pin the verified
+`Path.expand(to_string(:code.priv_dir(:sub)))`. Pin the verified
 helper’s SHA-256 as 64 lowercase hexadecimal characters and set
 `package_version` to the installed provider version.
 

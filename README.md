@@ -1,12 +1,19 @@
 <p align="center">
-  <img src="assets/sub.svg" alt="Sub" width="128">
+  <img src="assets/sub.svg" width="200" height="200" alt="Sub" />
+</p>
+<p align="center">
+  <a href="https://github.com/nshkrdotcom/sub"><img src="https://img.shields.io/badge/GitHub-sub-30363d?logo=github" alt="GitHub repository" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
 </p>
 
 # Sub
 
 Contained local and remote subprocess execution for Elixir with Direct (VM-bound) and Independent (crash-surviving) custody.
 
+Add `{:sub, path: "../sub/apps/sub"}` to a sibling Mix project. Keep the checkout intact so Mix can resolve the cores and native build inputs. See [all four modes in one VM](examples/README.md).
+
 ## Workspace layout
+
 
 Sub is a Blitz Elixir workspace organized into one public application (`apps/sub`) built on four internal core packages (`core/*`) and eight private Rust crates (`native/`):
 
@@ -51,3 +58,7 @@ mix ci
 mix qualify --routine
 mix qualify
 ```
+
+## License
+
+Copyright © 2026 nshkrdotcom. Released under the [MIT License](LICENSE).

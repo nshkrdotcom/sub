@@ -1,14 +1,6 @@
 # Combined consumer and authenticated host witnesses
 
-This consumer co-installs Sub, SubRemote, SubIndRemote and the Independent
-local provider SubInd.Local with one canonical SubCore. `mix qualify` at the repository root
-includes its ordinary tests and the detached release witness. The release
-starts a Direct command, prepares and starts local Independent work, detaches
-and takes over the same native PID, completes both commands and forgets their
-confirmed results. The qualification driver prepares private native namespace,
-audit and recovery-record directories outside the release. Restricted Windows
-placement exercises refusal and preserves the original release and records
-for reconciliation; it does not count as a live Independent launch.
+This test project exercises the four modes of `:sub` in one VM. Full qualification also builds separate local and remote-only releases from the checkout and the source archive. The live two-host checks below require explicit host setup.
 
 `test/application_channel_test.exs` adds a bounded application TCP fixture on
 loopback. It must observe stdin EOF before publishing readiness. Direct and

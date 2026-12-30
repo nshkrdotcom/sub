@@ -66,14 +66,20 @@ defmodule SubBuild.Qualification do
 
   defp full!(native, bin, fixture) do
     for args <- [
-          ~w(build --locked --release -p sub-native --bin subd --example startup_fixture),
+          ~w(build --locked --release -p sub-native --bin subd --example startup_fixture --example beam),
           ~w(build --locked --release -p sub-independent --bin subd_ind),
           ~w(build --locked --release -p sub-agent --bin sub-agent)
         ] do
       run!("cargo", args, native)
     end
 
-    for binary <- [bin.("subd"), bin.("subd_ind"), bin.("sub-agent"), fixture],
+    for binary <- [
+          bin.("subd"),
+          bin.("subd_ind"),
+          bin.("sub-agent"),
+          fixture,
+          bin.("examples/beam")
+        ],
         do: verify_development!(binary)
 
     run!(
@@ -126,6 +132,7 @@ defmodule SubBuild.Qualification do
       [{"MIX_ENV", "test"}]
     )
 
+    run!("elixir", ["examples/beam.exs", bin.("examples/beam")], native)
     releases(fixture)
     sources(fixture)
 

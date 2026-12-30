@@ -17,8 +17,7 @@ Run these commands from the workspace root on each supported host.
 Run the full workflow on the candidate revision before tagging a release.
 CI caches Cargo dependencies and Hex package downloads. An empty cache is
 supported. Full qualification resolves locked dependencies before the offline
-source checks. Each detached build removes its build directory before its
-sources so that Windows directory links still resolve during cleanup.
+source checks. Detached checks use fresh consumer builds.
 
 Start the Windows run inside `scripts/dev.ps1`. Keep the configured signed Cargo target
 directory. Finish any separate experiments using those binaries before
@@ -88,15 +87,7 @@ execution host separately installs verified `sub-agent` and `subd_ind`.
 | `apps/sub` (default `native: true`) | `Mix.Tasks.Compile.SubNative` / `:sub_native` | `:sub`, products `subd` (`priv/installed-subd.json`) and `subd_ind` (`priv/installed-subd_ind.json`) |
 | `apps/sub` (`config :sub, native: false`) | No-op (`:sub_native` skipped) | None (pure BEAM remote-only controller) |
 
-In the checkout each native project sets `sub_source_root` to the repository
-root. Detached assembly sets it to its own package root. Both owners use the
-same canonical `build_support/native.exs` and `prerequisites.exs` bytes, evaluated
-only at compilation into their product-scoped task namespaces. They track both
-external resources and their own manifests. Cleaning one product cannot remove
-the other product's installation. Keep the existing `SUB_IND_*` build settings
-for Independent; only the owning OTP application changes.
-
-After provisioning the pinned offline dependencies, assemble from the Sub root:
+Build from the checkout or assemble a source distribution into a new directory.
 
 ```sh
 elixir scripts/qualify.exs assemble /absolute/fresh/output
@@ -104,54 +95,26 @@ elixir scripts/qualify.exs sources
 elixir scripts/qualify.exs releases
 ```
 
-Assembly emits the eight package roots, their source tarballs, explicit consumers
-under `output/consumers/`, and a separate `remote-client.tar.gz`. That client
-bundle contains only `sub_core`, `sub_agent`, `sub_ind_core`, `sub_ind_remote`, its consumer and qualification
-drivers. Package metadata retains portable version requirements;
-only the generated consumers use explicit path overrides for the unpublished
-sources. No adjacent checkout is discovered during installation, and these
-commands make no Hex publication or registry-resolution claim.
+The output contains a staged tree and `sub.tar.gz`. Keep the unpacked
+`apps/sub`, four cores, build support, release hook and eight-crate workspace
+together. The archive includes Rust source even for remote controllers.
+This is a path dependency distribution. No Hex publication is implied.
+Git inventories include nonignored untracked files. Review them before
+distribution. Outside Git use a clean source tree without generated output.
 
-The source inventory includes modified tracked and nonignored new files,
-omits deleted files and ignored artifacts, and leaves Git's index untouched.
-Each native package has exactly six crates: core, custody, interaction, wire,
-guardian and its selected Direct or Independent product. Agent, the opposite
-product, test features and unrelated binaries are excluded from production.
-A separate test projection carries required native fixtures and vectors.
+Each helper is built with the workspace lock and checked separately for
+unwanted custody, TLS and test features. Release assembly selects only
+the two manifest-bound helpers and verifies their copies. To change an
+existing consumer to remote-only mode, set the build configuration above
+and run `MIX_ENV=prod mix deps.compile sub --force` before assembly.
+The release option `:sub_native`, if supplied, must agree with compilation.
 
-The full eight-member `native/Cargo.lock` is the immutable seed. Assembly copies
-it into fresh staging and permits one `cargo metadata --offline` normalization
-there. Every staged external identity and checksum must already occur in the
-seed. Assembly then freezes and checks that lock with `--locked --offline`,
-compares repeat projections, and leaves the root lock unchanged. Installation
-never normalizes a lock or downloads missing offline inputs as a fallback.
-The source gate independently unpacks packages and builds their actual roots.
-
-Compilers install content-addressed helpers under their own application's
-`priv/native/`, selected only by `priv/installed-subd.json` and `priv/installed-subd_ind.json`. Verify product,
-target, package version, protocol, size and digest. Never choose by scanning
-for an executable or fall back to the controller's former priv directory.
-
-Release examples cover `integration/local_consumer` (native enabled: `subd` + `subd_ind`),
-`integration/remote_only` (`config :sub, native: false`, zero native staging), and `integration/combined`.
-Assembly uses a fresh release directory, checks the expected application set,
-and stages only the selected verified native products. A remote-only release
-requires no native staging. Keep the remote server deployment separate.
-
-The exact no-Rust controller check is an additional gate. In a prepared
-controller environment with `cargo`, `rustc` and `rustup` absent from PATH,
-extract `remote-client.tar.gz` into a fresh private directory. From that
-directory, use:
-
-```sh
-elixir scripts/qualify.exs remote /absolute/remote-client/consumers/remote_only
-```
-
-Provision the authenticated host and the `SUB_AGENT_*` inputs described in
-[the remote consumer](../integration/remote_only/README.md) before this command.
-Normal workspace qualification cannot establish this clean-install property
-while Rust remains installed. Both source closure and the actual remote
-operation must pass; a loopback fixture does not prove cross-host reachability.
+Full qualification exercises local commands and verifies both remote
+constructors with Rust tools removed from PATH in a separate controller
+build. On restricted Windows it checks Independent refusal and preserves
+the reservation for reconciliation. Failed retirement also preserves
+namespace and audit evidence. For real network operations follow the
+[two-host procedure](../integration/combined/README.md).
 
 ## Custody and failure boundaries
 
@@ -523,6 +486,6 @@ cargo build --locked --release -p sub-agent --no-default-features --features ind
 
 Direct-only requires an empty namespaces map and explicit namespace grants on the client. Independent-only requires subd_ind and rejects Direct. The default build accepts both modes with separate rights. Use the signed environment on Windows.
 
-## Migration from the two-product graph
+## Migration to one public application
 
 Use `SubInd.Local.client()` from `apps/sub` and configure local installations under `:sub` (`:independent_namespaces`). The shared controller runs in `core/sub_ind_core`. Retain original immutable installation paths and digests for existing workloads. Use `SubIndRemote.client` for Independent and `SubRemote.client` for Direct with the same authenticated route options, setting `config :sub, native: false` on remote-only controllers. Both Independent providers use the same `SubInd` workflow. No custody mode is inferred from credentials.

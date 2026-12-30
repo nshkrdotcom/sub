@@ -8,15 +8,13 @@ The pure exchange computes state and effects from explicit inputs. The
 session interpreter handles timers, monitors and lazy reads. Each product
 supplies its own read and ACK operations and retains control of its lifetime.
 
-SubCore is the canonical dependency of all four products (`sub`, `sub_ind`,
-`sub_remote`, `sub_ind_remote`). It has no application callback, native
+SubCore supplies shared contracts for all four execution modes. It has no application callback, native
 compiler, Cargo source or executable requirement. `sub_host` owns the local
 Host boundary and `sub_agent` owns remote TLS and authenticated exchange. The Context module owns
 request randomness separately from pure frame decisions. ETS, clocks and
 monitors remain explicit coordination effects.
 
-Build the selected products and their supporting projects from the same reviewed revision, or use
-their detached versioned dependencies. To check the shared contracts here,
+Build the workspace from one reviewed revision. To check the shared contracts here,
 run `mix deps.get --check-locked` and `mix test --warnings-as-errors`.
 See [protocol and evidence](https://github.com/nshkrdotcom/sub/blob/main/docs/foundation.md#protocol-and-evidence)
 for the native boundary.

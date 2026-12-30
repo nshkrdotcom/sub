@@ -6,7 +6,7 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
 </p>
 
-# Sub · local execution
+# Sub · local and remote execution
 
 Use Sub to run a command, process a large file or talk to a worker from
 Elixir. With Direct custody, a native guardian watches the VM and stops the workload if the VM
@@ -22,7 +22,7 @@ A program that needs an interactive terminal will need a PTY or ConPTY backend. 
 
 For a worker that must survive a VM restart, construct a local client with
 `SubInd.Local.client()` and follow the [Independent workflow](https://github.com/nshkrdotcom/sub/tree/main/core/sub_ind_core/guides/getting-started.md).
-Install `:sub_ind` separately for that workflow. Direct runs do not open a durable namespace.
+The same application supplies both providers. See [local setup](guides/independent.md) and [remote execution](guides/remote-agent.md) for authorized profiles, including bounded Direct commands with closed stdin. Direct runs do not open a durable namespace.
 
 For Direct, choose the interface that matches how you intend to read output.
 
@@ -167,7 +167,7 @@ your approved signing certificate.
 
 Keep the [workspace](https://github.com/nshkrdotcom/sub) layout intact.
 Add `{:sub, path: "../sub/apps/sub"}` to a sibling project's dependencies.
-Mix builds and verifies `subd` from the checkout. To run the app tests from
+Mix builds and verifies `subd` and `subd_ind` from the checkout. Set `config :sub, native: false` at build time for remote-only use. To run the app tests from
 the repository root, use the following commands.
 
 ```sh
