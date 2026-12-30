@@ -218,6 +218,7 @@ defmodule SubBuild.Qualification do
       out = cmd!(rel_bin, ["eval", eval], dir, release_environment())
       unless out =~ "LOCAL_CONSUMER_RELEASE_OK", do: raise("local release check failed: #{out}")
     after
+      System.cmd(fixture, ["wait-retired", ns_dir], cd: dir, stderr_to_stdout: true)
       File.rm_rf!(ns_dir)
       File.rm_rf!(audit_dir)
     end
