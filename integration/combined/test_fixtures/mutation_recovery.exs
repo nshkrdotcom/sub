@@ -641,7 +641,7 @@ defmodule SubInd.TestMutationRecovery do
     assert :ok =
              :telemetry.attach(
                handler,
-               [:sub_ind_core, :native, :failure],
+               [:sub_ind, :native, :failure],
                &__MODULE__.observe_failure/4,
                {observer, worker}
              )

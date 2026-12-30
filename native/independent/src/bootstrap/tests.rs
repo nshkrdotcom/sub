@@ -420,11 +420,10 @@ fn bootstrap_byte_limit_below_resident_limit() -> io::Result<()> {
 }
 
 #[test]
-fn bootstrap_seal_guard_contention_and_clock() -> io::Result<()> {
+fn bootstrap_seal_guard_contention() -> io::Result<()> {
     isolated_namespace!();
     let f = fixture()?;
     let mut owner = f.reserve_and_claim()?;
-    let at = owner.claim_at().unwrap();
     let guard = f.hold_admission()?;
     assert_eq!(owner.seal(DEFAULT_SCOPE)?, SealOutcome::Busy);
     assert!(!owner.never_started()?);
@@ -445,6 +444,17 @@ fn bootstrap_seal_guard_contention_and_clock() -> io::Result<()> {
     assert_eq!(refused["body"]["error"], "busy");
     drop(guard);
     f.assert_state("prepared", true)?;
+    // The timed-out inspection can still acquire and release its lock after return.
+    // Never use its namespace for an uncontended transition assertion.
+    Ok(())
+}
+
+#[test]
+fn bootstrap_seal_claim_clock() -> io::Result<()> {
+    isolated_namespace!();
+    let f = fixture()?;
+    let mut owner = f.reserve_and_claim()?;
+    let at = owner.claim_at().unwrap();
     // A deterministic boundary: first comparison is before expiry; the
     // second occurs with the guard held, after metadata validation.
     let mut calls = 0;

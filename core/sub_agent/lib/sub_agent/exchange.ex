@@ -172,7 +172,7 @@ defmodule SubAgent.Exchange do
     end
   end
 
-  if Mix.env() == :test do
+  if Application.compile_env(:sub_agent, :agent_deadline_test_hook, false) do
     def boundary_now(boundary) do
       case :persistent_term.get({__MODULE__, :clock, self()}, nil) do
         nil -> now()

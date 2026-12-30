@@ -43,7 +43,7 @@ defmodule SubInd.Runtime.Session do
          start_deadline: config.start_deadline,
          startup_timer: startup_timer,
          registry: @registry,
-         product: :sub_ind_core,
+         product: :sub_ind,
          calls: %{},
          watchers: %{},
          owner_ref: nil,

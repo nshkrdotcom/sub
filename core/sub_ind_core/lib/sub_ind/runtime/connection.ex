@@ -233,7 +233,7 @@ defmodule SubInd.Runtime.Connection do
 
   defp disconnect(s, code) do
     if s.conn do
-      :telemetry.execute([:sub_ind_core, :native, :failure], %{count: 1}, %{
+      :telemetry.execute([:sub_ind, :native, :failure], %{count: 1}, %{
         stage: :transport,
         outcome: code,
         transport: s.conn.adapter,
