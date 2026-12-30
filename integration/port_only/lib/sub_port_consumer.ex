@@ -83,10 +83,12 @@ defmodule SubPortConsumer do
     :ok = smoke!()
     started = Application.started_applications() |> Enum.map(&elem(&1, 0))
     apps = Application.spec(:sub, :applications)
+    nil = Process.whereis(SubInd.Runtime.Root)
+    false = Code.ensure_loaded?(SubRemote.Agent)
 
     false =
       Enum.any?(
-        [:ssl, :public_key, :inets, :sub_ind, :sub_ind_local],
+        [:ssl, :public_key, :inets, :sub_remote],
         &(&1 in started or &1 in apps)
       )
 

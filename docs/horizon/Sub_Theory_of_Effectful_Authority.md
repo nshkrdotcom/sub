@@ -347,7 +347,7 @@ The corresponding language-specific encoders need not generate identical JSON ob
 
 Refinement allows a catalog migration, buffer implementation change, new driver scheduling arrangement or direct-correlated read response to change concrete mechanics while preserving the semantic contract. It makes architectural deletion safe: tests of discarded implementation details need not survive if the replacement independently establishes the abstract property. It also makes change expensive in the right place: a public semantic change must explicitly update the law rather than accidentally leak out of a shell convention.
 
-**Code anchors.** `native/wire/src/protocol.rs`, `native/wire/src/spec.rs`, `native/interaction/src/lib.rs::credit`, `apps/sub_ind/lib/sub_ind/runtime/connection.ex::reply`, `SubCore.Delivery.parse`, shared `native/tests/contracts/frames.json`. These are current native frame seams; the proposed typed transaction model changes concrete messages, not the semantic observations the laws require.
+**Code anchors.** `native/wire/src/protocol.rs`, `native/wire/src/spec.rs`, `native/interaction/src/lib.rs::credit`, `core/sub_ind/lib/sub_ind/runtime/connection.ex::reply`, `SubCore.Delivery.parse`, shared `native/tests/contracts/frames.json`. These are current native frame seams; the proposed typed transaction model changes concrete messages, not the semantic observations the laws require.
 
 ## 8. Linearizability and the limits of a transaction
 

@@ -20,7 +20,7 @@ defmodule SubInd.Isolated do
   end
 
   def run_vm(phase, ns, dir, outcome \\ :normal) do
-    paths = Enum.map(SubTest.Isolated.paths([:sub_ind_local, :sub]), &List.to_string/1)
+    paths = Enum.map(SubTest.Isolated.paths([:sub_ind_local, :sub, :sub_remote]), &List.to_string/1)
 
     support = :persistent_term.get({__MODULE__, :ebin})
 

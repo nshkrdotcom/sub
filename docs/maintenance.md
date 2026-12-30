@@ -3,7 +3,7 @@
 Use this guide when installing helpers, recovering a disconnected worker or
 checking whether a reservation can be released. For a first launch, see the
 [Direct examples](../apps/sub/guides/getting-started.md) or the
-[Independent setup guide](../apps/sub_ind/guides/getting-started.md).
+[Independent setup guide](../core/sub_ind/guides/getting-started.md).
 
 ## Qualification
 
@@ -316,7 +316,7 @@ transition. The record alone cannot establish that launch succeeded.
 A plan and its recovery anchor do not carry a BEAM PID. Supply a fresh attach_id on
 connect and both a fresh attach_id and expected_epoch on takeover. Bootstrap
 accepts trace and a timeout or deadline up to 60 seconds. Unknown or duplicate
-options fail validation. See the [client guide](../apps/sub_ind/README.md).
+options fail validation. See the [client guide](../core/sub_ind/README.md).
 Direct spawn keeps its owner, owner-death, transport and timeout options, but
 duplicate spawn keywords are invalid rather than silently selecting one value.
 

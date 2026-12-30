@@ -2,8 +2,8 @@
 
 ## [Unreleased]
 
-See the [Direct](apps/sub/CHANGELOG.md), [Independent](apps/sub_ind/CHANGELOG.md)
-and [local provider](apps/sub_ind_local/CHANGELOG.md)
+See the [Direct](apps/sub/CHANGELOG.md), [Independent](core/sub_ind/CHANGELOG.md)
+and [local provider](core/sub_ind_local/CHANGELOG.md)
 changelogs for API and deployment details.
 
 - Split the BEAM-only Independent controller from its explicit local provider.

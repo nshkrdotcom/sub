@@ -272,7 +272,7 @@ A reservation is an obligation, not merely a live PID or a row that happens to e
 
 Use a resource ledger as a finite map keyed by exact identities, with each charge nonnegative. Admission is a checked atomic add; discharge is a matching evidence-backed subtract at most once. Prove limits and no-forgiveness by induction across crashes and generation changes. Require a refinement of durable transactions under A3 and exclude unbounded physical artifacts via separate adapter accounting. A proof over a count alone cannot recover which obligation was discharged.
 
-Current anchors: native/independent/src/admission.rs Phase::charge, permits, successor; native/independent/src/bootstrap.rs reserve_with_byte_limit, settlement; apps/sub/lib/sub/core/admission.ex; apps/sub/lib/sub/runtime/ledger.ex; docs/maintenance.md “Record turnover and retirement”. Witnesses: bootstrap_contested_byte_budget, bootstrap_capacity_census_preserves_debt, foundation_turnover_two_rotations_with_live_reservation; apps/sub/test/conformance/ledger_restart_test.exs and apps/sub_ind/test/conformance/ledger_restart_test.exs actor/owner cuts.
+Current anchors: native/independent/src/admission.rs Phase::charge, permits, successor; native/independent/src/bootstrap.rs reserve_with_byte_limit, settlement; apps/sub/lib/sub/core/admission.ex; apps/sub/lib/sub/runtime/ledger.ex; docs/maintenance.md “Record turnover and retirement”. Witnesses: bootstrap_contested_byte_budget, bootstrap_capacity_census_preserves_debt, foundation_turnover_two_rotations_with_live_reservation; apps/sub/test/conformance/ledger_restart_test.exs and core/sub_ind/test/conformance/ledger_restart_test.exs actor/owner cuts.
 
 ## Progress is not a promise of omnipotence
 
@@ -294,7 +294,7 @@ The uploaded working tree permits one stop request to pass an outstanding exchan
 
 First prove safety with arbitrary event ordering. Then prove bounded local queue disposition using a finite ranking measure and explicitly scheduled deadline events. Prove conditional native progress with fairness for relevant enabled actions and assumptions on effect completion. Test saturation, stalled sinks, delayed catalog completion and caller abandonment. If a synchronous effect can indefinitely block the reactor, no unconditional cancellation bound is justified.
 
-Current anchors: docs/foundation.md “Effects and cancellation”; core/sub_core/lib/sub_core/exchange.ex pump, expire; apps/sub_ind/lib/sub_ind/runtime/connection.ex; native/guardian/src/workload.rs next and step; native/direct/src/startup.rs serve; native/core/src/lifecycle.rs Grace. Witnesses: transport_test.exs “a stop reaches a blocked peer before the first reply, then receipts arrive in order”; direct_test.exs “full ordinary admission cannot starve cancellation and dead parked callers release”.
+Current anchors: docs/foundation.md “Effects and cancellation”; core/sub_core/lib/sub_core/exchange.ex pump, expire; core/sub_ind/lib/sub_ind/runtime/connection.ex; native/guardian/src/workload.rs next and step; native/direct/src/startup.rs serve; native/core/src/lifecycle.rs Grace. Witnesses: transport_test.exs “a stop reaches a blocked peer before the first reply, then receipts arrive in order”; direct_test.exs “full ordinary admission cannot starve cancellation and dead parked callers release”.
 
 ## From reviewed laws to Lean
 

@@ -27,7 +27,11 @@ defmodule SubTest.Peer do
 
     priv = Path.join(app, "priv")
 
-    dependencies = if @app == :sub_ind_local, do: [:sub_ind], else: []
+    dependencies = case @app do
+:sub -> [:sub_ind_local]
+:sub_ind_local -> [:sub_ind]
+_ -> []
+end
 
     args_path =
       [~c"-pa", String.to_charlist(Path.join(app, "ebin")) | SubTest.Isolated.paths(dependencies)]
@@ -37,6 +41,7 @@ defmodule SubTest.Peer do
 
     try do
       {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [@app])
+      if @app == :sub_ind, do: :ok = :peer.call(peer, SubInd.Runtime, :ensure_started, [])
       {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:ex_unit])
       ^priv = :peer.call(peer, :code, :priv_dir, [@app]) |> to_string() |> Path.expand()
 

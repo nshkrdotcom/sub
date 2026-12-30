@@ -8,8 +8,8 @@ defmodule IndependentConsumer do
     {:ok, %{path: path}} = Artifacts.verified()
     {"subd_ind " <> _, 0} = System.cmd(path, ["version"])
     started = Application.started_applications() |> Enum.map(&elem(&1, 0))
-    true = Enum.all?([:sub_ind_local, :sub_ind, :sub_core, :ssl, :public_key], &(&1 in started))
-    false = Enum.any?([:inets, :sub], &(&1 in started))
+    true = Enum.all?([:sub_ind_local, :sub_ind, :sub_core], &(&1 in started))
+    false = Enum.any?([:inets, :sub, :ssl, :public_key, :sub_remote], &(&1 in started))
     false = File.exists?(Path.join(to_string(:code.priv_dir(:sub_ind)), "installed-native.json"))
 
     IO.puts([

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/sub.svg" width="200" height="200" alt="Sub" />
+  <img src="assets/harbor.svg" width="200" height="200" alt="Sub" />
 </p>
 <p align="center">
   <a href="https://github.com/nshkrdotcom/sub"><img src="https://img.shields.io/badge/GitHub-sub-30363d?logo=github" alt="GitHub repository" /></a>
@@ -20,7 +20,7 @@ The first decision is what should happen to the program if your Elixir VM stops.
 | If your application needs to… | Use | When the controller exits |
 | --- | --- | --- |
 | Run a command, transform a file or manage a worker tied to the current VM | [Sub · Direct](apps/sub/README.md) | The guardian watches the original VM and stops the owned workload on VM loss. |
-| Keep a service available across controller restarts | [SubInd · Independent](apps/sub_ind/README.md) | The guardian can retain the session for a new controller or stop it when its lease expires. |
+| Keep a service available across controller restarts | [SubInd · Independent](core/sub_ind/README.md) | The guardian can retain the session for a new controller or stop it when its lease expires. |
 
 Start with Direct for ordinary commands. Choose Independent when you can
 persist a launch record and want to recover control of the same workload.
@@ -51,10 +51,10 @@ pipeline. For a conversation with a running child, open a session and control
 when to send input, acknowledge output and close stdin.
 
 - [Direct examples](apps/sub/guides/getting-started.md) cover commands, streaming and two-way I/O.
-- [Local Independent setup](apps/sub_ind_local/README.md) covers the native provider and private storage.
-- [Independent workflow](apps/sub_ind/guides/getting-started.md) covers planning and the first launch.
-- [Controller recovery](apps/sub_ind/guides/recovery.md) explains what to do after losing a reply or a connection.
-- [Remote execution](apps/sub_ind/guides/remote-agent.md) uses an authenticated native agent and approved profiles on a host without Erlang.
+- [Local Independent setup](core/sub_ind_local/README.md) covers the native provider and private storage.
+- [Independent workflow](core/sub_ind/guides/getting-started.md) covers planning and the first launch.
+- [Controller recovery](core/sub_ind/guides/recovery.md) explains what to do after losing a reply or a connection.
+- [Remote execution](core/sub_ind/guides/remote-agent.md) uses an authenticated native agent and approved profiles on a host without Erlang.
 
 ## Choose an interface
 
@@ -83,8 +83,8 @@ controller runtime. The two execution APIs remain `Sub` and `SubInd`.
 | --- | --- | --- |
 | [`sub_core`](core/sub_core/README.md) | Shared contracts, wire and session algorithms | BEAM code only; no native compiler |
 | [`sub`](apps/sub/README.md) | Direct local custody | `sub_core`, verified `subd` |
-| [`sub_ind`](apps/sub_ind/README.md) | Independent controller for remote and local workers | `sub_core`, OTP TLS; no native installation |
-| [`sub_ind_local`](apps/sub_ind_local/README.md) | Local Independent custody | `sub_ind`, `sub_core`, verified `subd_ind` |
+| [`sub_ind`](core/sub_ind/README.md) | Independent controller for remote and local workers | `sub_core`, OTP TLS; no native installation |
+| [`sub_ind_local`](core/sub_ind_local/README.md) | Local Independent custody | `sub_ind`, `sub_core`, verified `subd_ind` |
 
 The remote execution host separately deploys `sub-agent` and `subd_ind`.
 Direct remains local. All products can be installed together without a
@@ -114,8 +114,8 @@ directly calls both public APIs can declare all three dependencies explicitly.
 defp deps do
   [
     {:sub, path: "../sub/apps/sub"},
-    {:sub_ind, path: "../sub/apps/sub_ind"},
-    {:sub_ind_local, path: "../sub/apps/sub_ind_local"}
+    {:sub_ind, path: "../sub/core/sub_ind"},
+    {:sub_ind_local, path: "../sub/core/sub_ind_local"}
   ]
 end
 ```

@@ -15,6 +15,7 @@ defmodule Sub do
   use Boundary,
     type: :strict,
     deps: [
+      SubIndLocal,
       SubCore,
       SubCore.Host,
       SubCore.Context,
@@ -26,6 +27,9 @@ defmodule Sub do
       Contract.Handle,
       Contract.SpawnSpec
     ]
+
+  @doc "Construct a local Independent client for the SubInd planning and recovery API."
+  defdelegate client(opts \\ []), to: SubIndLocal
 
   alias Sub.Contract.Handle
 

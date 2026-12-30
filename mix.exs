@@ -27,8 +27,9 @@ defmodule Sub.Workspace.MixProject do
         projects: [
           "core/sub_core",
           "apps/sub",
-          "apps/sub_ind",
-          "apps/sub_ind_local",
+          "core/sub_ind",
+          "core/sub_ind_local",
+          "apps/sub_remote",
           "integration/combined"
         ],
         tasks: [

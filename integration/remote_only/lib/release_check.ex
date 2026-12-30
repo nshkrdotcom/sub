@@ -2,15 +2,16 @@ defmodule RemoteConsumer do
   @moduledoc false
 
   def verify do
-    {:ok, _} = Application.ensure_all_started(:sub_ind)
+    {:ok, _} = Application.ensure_all_started(:sub_remote)
     started = Application.started_applications() |> Enum.map(&elem(&1, 0))
-    true = Enum.all?([:sub_core, :sub_ind, :ssl, :public_key], &(&1 in started))
+    true = Enum.all?([:sub_core, :sub_ind, :sub_remote, :ssl, :public_key], &(&1 in started))
     false = Enum.any?([:sub, :sub_ind_local], &(&1 in started))
     false = Code.ensure_loaded?(Sub)
     false = Code.ensure_loaded?(SubIndLocal)
     false = Code.ensure_loaded?(Mix)
 
-    for app <- [:sub_core, :sub_ind] do
+    false = Code.ensure_loaded?(SubCore.Host.Artifact)
+    for app <- [:sub_core, :sub_ind, :sub_remote] do
       case :code.priv_dir(app) do
         {:error, :bad_name} -> :ok
         dir -> false = File.exists?(Path.join(to_string(dir), "installed-native.json"))
@@ -29,7 +30,7 @@ defmodule RemoteConsumer do
         end)
     end
 
-    {:error, %{code: :invalid_spec, stage: :route, retry: :never}} = SubInd.Client.new([])
+    {:error, %{code: :invalid_spec, stage: :route, retry: :never}} = SubRemote.client([])
 
     unbound = %SubInd.Client{host: "local", route: :local, provider: nil}
 
@@ -58,7 +59,7 @@ defmodule RemoteConsumer do
     true = byte_size(namespace) == 16
     args = System.get_env("SUB_AGENT_ARGS_JSON", "[]") |> JSON.decode!()
     true = is_list(args) and Enum.all?(args, &is_binary/1)
-    {:ok, client} = SubInd.Client.new(route: {:agent, host}, routes: %{host => route})
+    {:ok, client} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
     {:ok, _} = SubInd.capabilities(client, namespace)
 
     stdin =

@@ -21,8 +21,8 @@ A program that needs an interactive terminal will need a PTY or ConPTY backend. 
 [session guide](guides/sessions.md#terminal-requests) for how Sub handles that request.
 
 For a worker that must survive a VM restart, start with
-[SubInd](https://github.com/nshkrdotcom/sub/tree/main/apps/sub_ind) and install
-the [local provider](https://github.com/nshkrdotcom/sub/tree/main/apps/sub_ind_local)
+[SubInd](https://github.com/nshkrdotcom/sub/tree/main/core/sub_ind) and install
+the [local provider](https://github.com/nshkrdotcom/sub/tree/main/core/sub_ind_local)
 when the execution host is local.
 For Direct, choose the interface that matches how you intend to read output.
 

@@ -8,10 +8,10 @@ defmodule RemoteConsumer.MixProject do
       app: :remote_consumer,
       version: "0.1.0",
       elixir: ">= 1.18.0",
-      deps: [{:sub_ind, "~> 0.1.0", path: "../../apps/sub_ind"}],
+      deps: [{:sub_remote, "~> 0.1.0", path: "../../apps/sub_remote"}],
       releases: [
         remote_consumer: [
-          sub_products: [:sub_core, :sub_ind],
+          sub_products: [:sub_core, :sub_ind, :sub_remote],
           steps: [&SubBuild.Release.prepare!/1, :assemble, &SubBuild.Release.finish!/1]
         ]
       ]

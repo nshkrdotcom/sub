@@ -14,7 +14,7 @@ defmodule SubBuild.Release do
 
     actual =
       Enum.filter(
-        [:sub_core, :sub, :sub_ind, :sub_ind_local],
+        [:sub_core, :sub, :sub_ind, :sub_ind_local, :sub_remote],
         &Map.has_key?(release.applications, &1)
       )
       |> Enum.sort()
@@ -83,7 +83,7 @@ defmodule SubBuild.Release do
   def finish!(%Mix.Release{} = release) do
     for binding <- Keyword.fetch!(release.options, @binding), do: finish_product(release, binding)
 
-    for product <- [:sub_core, :sub_ind], Map.has_key?(release.applications, product) do
+    for product <- [:sub_core, :sub_ind, :sub_remote], Map.has_key?(release.applications, product) do
       app = Map.fetch!(release.applications, product)
       version = app |> Keyword.fetch!(:vsn) |> to_string()
       priv = Path.join([release.path, "lib", "#{product}-#{version}", "priv"])

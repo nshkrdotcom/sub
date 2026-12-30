@@ -15,19 +15,7 @@ defmodule SubCore.Wire.Codec do
   def decode(binary) when is_binary(binary) and byte_size(binary) <= @max, do: parse(binary, 16)
   def decode(_), do: {:error, :invalid_json}
 
-  def agent(binary) when is_binary(binary) and byte_size(binary) <= 524_288 do
-    with {:ok, v} <- parse(binary, 32),
-         true <- nodes(v) <= 16_384,
-         do: {:ok, v},
-         else: (_ -> {:error, :invalid_json})
-  end
-
-  def agent(_), do: {:error, :invalid_json}
-  defp nodes(v) when is_map(v), do: nodes(Map.values(v))
-  defp nodes(v) when is_list(v), do: Enum.reduce(v, 1, &(nodes(&1) + &2))
-  defp nodes(_), do: 1
-
-  defp parse(binary, max_depth) do
+  def parse(binary, max_depth) do
     decoders = [
       object_start: fn old -> {depth(old) + 1, %{}} |> limit_depth(max_depth) end,
       object_push: fn k, v, {d, map} ->

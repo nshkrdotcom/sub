@@ -36,7 +36,7 @@ directory must contain
 `peer.pem` (trusted CA), `client.pem`, `client.key`, and a separately unauthorized
 `other.pem` / `other.key` pair. Profile digests are the lowercase SHA-256 of the
 exact approved bytes. Configure the agent principal and namespace authorization
-as described in [the agent guide](../../apps/sub_ind/guides/remote-agent.md).
+as described in [the agent guide](../../core/sub_ind/guides/remote-agent.md).
 All endpoints must be explicitly permitted by the deployment; the fixture
 does not create a tunnel or change firewall policy.
 

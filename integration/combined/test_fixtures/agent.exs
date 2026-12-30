@@ -9,7 +9,7 @@ Code.require_file("slow_attach.exs", __DIR__)
 defmodule RemoteWitness do
   alias SubInd, as: I
   alias SubInd.Contract.RecoveryAnchor
-  alias SubInd.Transport.Agent
+  alias SubRemote.Agent
   defp id, do: :crypto.strong_rand_bytes(16)
   defp hex(b), do: Base.encode16(b, case: :lower)
 
@@ -242,7 +242,7 @@ defmodule RemoteWitness do
   end
 
   def run(["closed", dir, address, port, ns, closed_pin, pipe_pin, scope, marker, token]) do
-    {:ok, _} = Application.ensure_all_started(:sub_ind)
+    {:ok, _} = Application.ensure_all_started(:sub_remote)
     host = "exec.test"
 
     route = %{
@@ -254,7 +254,7 @@ defmodule RemoteWitness do
       certfile: Path.join(dir, "client.pem")
     }
 
-    {:ok, client} = I.Client.new(route: {:agent, host}, routes: %{host => route})
+    {:ok, client} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
     namespace = Base.decode16!(ns, case: :lower)
 
     containment =
@@ -358,7 +358,7 @@ defmodule RemoteWitness do
 
   def run([dir, address, port, ns, digest, scope, marker]) do
     {:ok, _} = Application.ensure_all_started(:ssl)
-    {:ok, _} = Application.ensure_all_started(:sub_ind)
+    {:ok, _} = Application.ensure_all_started(:sub_remote)
     host = "exec.test"
 
     route = %{
@@ -370,7 +370,7 @@ defmodule RemoteWitness do
       certfile: Path.join(dir, "client.pem")
     }
 
-    {:ok, c} = I.Client.new(route: {:agent, host}, routes: %{host => route})
+    {:ok, c} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
     ns = Base.decode16!(ns, case: :lower)
     scope = if scope == "strong", do: :strong, else: :root
     sid = id()

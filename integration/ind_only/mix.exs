@@ -10,8 +10,8 @@ defmodule IndependentConsumer.MixProject do
       elixir: ">= 1.18.0",
       elixirc_paths: ["lib", Path.expand("../support", __DIR__)],
       deps: [
-        {:sub_ind, "~> 0.1.0", path: "../../apps/sub_ind"},
-        {:sub_ind_local, "~> 0.1.0", path: "../../apps/sub_ind_local"}
+        {:sub_ind, "~> 0.1.0", path: "../../core/sub_ind"},
+        {:sub_ind_local, "~> 0.1.0", path: "../../core/sub_ind_local"}
       ],
       releases: [
         independent_consumer: [

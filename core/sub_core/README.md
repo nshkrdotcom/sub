@@ -1,6 +1,6 @@
 # SubCore
 
-[Direct](https://github.com/nshkrdotcom/sub/blob/main/apps/sub/README.md) and [Independent](https://github.com/nshkrdotcom/sub/blob/main/apps/sub_ind/README.md)
+[Direct](https://github.com/nshkrdotcom/sub/blob/main/apps/sub/README.md) and [Independent](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind/README.md)
 share SubCore’s frame codec, request limits, delivery rules and session
 transitions. Applications use the product that owns their workload.
 
