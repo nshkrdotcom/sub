@@ -21,8 +21,8 @@ A program that needs an interactive terminal will need a PTY or ConPTY backend. 
 [session guide](guides/sessions.md#terminal-requests) for how Sub handles that request.
 
 For a worker that must survive a VM restart, construct a local client with
-`Sub.client()` and follow the [Independent workflow](https://github.com/nshkrdotcom/sub/tree/main/core/sub_ind/guides/getting-started.md).
-Both verified helpers install together. Direct runs do not open a durable namespace.
+`SubInd.Local.client()` and follow the [Independent workflow](https://github.com/nshkrdotcom/sub/tree/main/core/sub_ind_core/guides/getting-started.md).
+Install `:sub_ind` separately for that workflow. Direct runs do not open a durable namespace.
 
 For Direct, choose the interface that matches how you intend to read output.
 

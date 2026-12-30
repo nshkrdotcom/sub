@@ -12,13 +12,13 @@ for {name, phases} <- [
   defmodule name do
     use ExUnit.Case, async: true
     @moduletag :slow
-    @moduletag SubIndLocal.TestFixture.placement_tags(:requires_independent_placement)
+    @moduletag SubInd.Local.TestFixture.placement_tags(:requires_independent_placement)
     @phases phases
     @tag timeout: 90_000
     test "preserves native ownership and reconciles #{hd(@phases)}" do
-      SubIndLocal.TestFixture.require_live_placement!()
-      ns = SubIndLocal.TestFixture.private_dir!()
-      dir = SubIndLocal.TestFixture.private_dir!(:installation)
+      SubInd.Local.TestFixture.require_live_placement!()
+      ns = SubInd.Local.TestFixture.private_dir!()
+      dir = SubInd.Local.TestFixture.private_dir!(:installation)
       for phase <- @phases, do: SubInd.Isolated.run_vm(phase, ns, dir)
     end
   end
@@ -28,15 +28,15 @@ defmodule SubIndMutationTest do
   use ExUnit.Case, async: true
   @moduletag :slow
   import SubInd.Isolated, only: [run_vm: 4]
-  @moduletag SubIndLocal.TestFixture.placement_tags(:requires_independent_placement)
+  @moduletag SubInd.Local.TestFixture.placement_tags(:requires_independent_placement)
 
   @tag timeout: 120_000
   test "hard VM death kills the direct root but preserves independent pressure and fences stale epoch" do
-    SubIndLocal.TestFixture.require_live_placement!()
+    SubInd.Local.TestFixture.require_live_placement!()
 
     for wave <- 1..2 do
-      ns = SubIndLocal.TestFixture.private_dir!()
-      dir = SubIndLocal.TestFixture.private_dir!(:installation)
+      ns = SubInd.Local.TestFixture.private_dir!()
+      dir = SubInd.Local.TestFixture.private_dir!(:installation)
       task = Task.async(fn -> run_vm("lose_pressure", ns, dir, :terminated) end)
       cut = await_pressure_cut!(dir, System.monotonic_time(:millisecond) + 25_000)
 
@@ -67,7 +67,7 @@ defmodule SubIndMutationTest do
       assert :ok = Task.await(task, 10_000)
       assert os_identity!(cut.pid) == cut.root
 
-      if SubIndLocal.TestFixture.evidence?(),
+      if SubInd.Local.TestFixture.evidence?(),
         do:
           IO.puts([
             "external VM and direct-root death witnesses: ",
@@ -82,7 +82,7 @@ defmodule SubIndMutationTest do
           ])
 
       if wave == 2 do
-        for _ <- 1..2, do: :ok = SubIndLocal.TestRecords.rotate!(ns)
+        for _ <- 1..2, do: :ok = SubInd.Local.TestRecords.rotate!(ns)
         assert os_identity!(cut.pid) == cut.root
       end
 
@@ -99,7 +99,7 @@ defmodule SubIndMutationTest do
         elapsed = System.monotonic_time(:millisecond) - started
         finish_witness!(independent)
 
-        if SubIndLocal.TestFixture.evidence?(),
+        if SubInd.Local.TestFixture.evidence?(),
           do:
             IO.puts([
               "external independent-root death witness: ",
@@ -124,7 +124,7 @@ defmodule SubIndMutationTest do
 
   defp await_barrier!(path, deadline) do
     SubTest.Marker.expect!(
-      SubIndLocal.TestFixture.path(),
+      SubInd.Local.TestFixture.path(),
       path,
       "ready\n",
       deadline - System.monotonic_time(:millisecond)
@@ -146,7 +146,7 @@ defmodule SubIndMutationTest do
 
   defp open_death_witness!(mode, pid) do
     port =
-      Port.open({:spawn_executable, String.to_charlist(SubIndLocal.TestFixture.path())}, [
+      Port.open({:spawn_executable, String.to_charlist(SubInd.Local.TestFixture.path())}, [
         :binary,
         :hide,
         :use_stdio,

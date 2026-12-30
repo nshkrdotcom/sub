@@ -10,14 +10,24 @@ defmodule CombinedConsumer.MixProject do
       elixir: ">= 1.18.0",
       elixirc_paths: ["lib", Path.expand("../support", __DIR__)],
       deps: [
-        {:sub, "~> 0.1.0", path: "../../apps/sub", env: Mix.env()},
         {:sub_remote, "~> 0.1.0", path: "../../apps/sub_remote", env: Mix.env()},
-        {:sub_ind, "~> 0.1.0", path: "../../core/sub_ind", env: Mix.env()},
-        {:sub_ind_local, "~> 0.1.0", path: "../../core/sub_ind_local", env: Mix.env()}
+        {:sub, "~> 0.1.0", path: "../../apps/sub", env: Mix.env()},
+        {:sub_ind_remote, "~> 0.1.0", path: "../../apps/sub_ind_remote", env: Mix.env()},
+        {:sub_ind_core, "~> 0.1.0", path: "../../core/sub_ind_core", env: Mix.env()},
+        {:sub_ind, "~> 0.1.0", path: "../../apps/sub_ind", env: Mix.env()}
       ],
       releases: [
         combined_consumer: [
-          sub_products: [:sub_core, :sub, :sub_ind, :sub_ind_local, :sub_remote],
+          sub_products: [
+            :sub_core,
+            :sub_host,
+            :sub_agent,
+            :sub_ind_core,
+            :sub,
+            :sub_ind,
+            :sub_remote,
+            :sub_ind_remote
+          ],
           steps: [&SubBuild.Release.prepare!/1, :assemble, &SubBuild.Release.finish!/1]
         ]
       ]

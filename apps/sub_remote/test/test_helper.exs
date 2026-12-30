@@ -1,1 +1,1 @@
-ExUnit.start(exclude: [:slow, :measurement, :network])
+ExUnit.start()

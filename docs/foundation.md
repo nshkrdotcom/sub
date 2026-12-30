@@ -11,10 +11,10 @@ For deployment and incident recovery, see [maintenance](maintenance.md).
 
 ## Products and native owners
 
-The two products share `sub_core` and the Independent controller `sub_ind`.
-Only `sub_remote` starts OTP SSL and supplies agent framing and profile policy.
+The two products share `sub_core` and the Independent controller `sub_ind_core`.
+Only `sub_ind_remote` starts OTP SSL and supplies agent framing and profile policy.
 Only `sub` installs native helpers, delegating `subd_ind` and host effects to
-`sub_ind_local`. The Independent ledger and session tree start on demand.
+`sub_ind`. The Independent ledger and session tree start on demand.
 Remote Direct uses a private agent child, challenge renewal and the same
 guardian workload engine. Its authority ends on connection loss or expiry.
 

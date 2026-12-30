@@ -9,11 +9,16 @@ publish = false
 name = "sub-agent"
 path = "src/main.rs"
 
+[features]
+default = ["direct", "independent"]
+direct = ["dep:sub-native", "dep:sub-guardian"]
+independent = ["dep:sub-independent"]
+
 [dependencies]
-sub-independent = { path = "../independent" }
+sub-independent = { optional = true, path = "../independent" }
 sub-core = { path = "../core" }
-sub-native = { path = "../direct" }
-sub-guardian = { path = "../guardian" }
+sub-native = { optional = true, path = "../direct" }
+sub-guardian = { optional = true, path = "../guardian" }
 sub-custody = { path = "../custody" }
 sub-wire = { path = "../wire" }
 tokio = { version = "1.54.2", features = ["net", "process", "rt-multi-thread", "time", "io-util", "sync"] }

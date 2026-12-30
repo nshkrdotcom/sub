@@ -10,7 +10,7 @@ defmodule Sub.MixProject do
       compilers: [:boundary] ++ Mix.compilers() ++ [:sub_native],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      description: "Local subprocesses with Direct or Independent custody for Elixir",
+      description: "Local subprocesses with Direct custody for Elixir",
       source_url: "https://github.com/nshkrdotcom/sub",
       package: [
         licenses: ["MIT"],
@@ -57,7 +57,7 @@ defmodule Sub.MixProject do
 
   defp deps do
     [
-      {:sub_ind_local, "~> 0.1.0", path: "../../core/sub_ind_local", env: Mix.env()},
+      {:sub_host, "~> 0.1.0", path: "../../core/sub_host", env: Mix.env()},
       {:sub_core, "~> 0.1.0", path: "../../core/sub_core"},
       {:boundary, "~> 0.12", runtime: false},
       {:telemetry, "~> 1.0"},

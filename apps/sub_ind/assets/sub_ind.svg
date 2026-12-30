@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="200" viewBox="0 0 200 200" role="img" aria-labelledby="title desc">
+  <title id="title">SubInd.Local</title>
+  <desc id="desc">A brass submarine sends a short signal near a lighthouse under a crescent moon.</desc>
+  <defs>
+    <path id="badge" d="M100 2 184.87 51v98L100 198 15.13 149V51Z"/>
+    <clipPath id="frame"><use xlink:href="#badge"/></clipPath>
+    <linearGradient id="night" x2="0" y2="1">
+      <stop stop-color="#101831"/><stop offset=".46" stop-color="#234f65"/><stop offset="1" stop-color="#081826"/>
+    </linearGradient>
+    <linearGradient id="hull" x2=".08" y2="1">
+      <stop stop-color="#ffeb99"/><stop offset=".35" stop-color="#f0b23e"/><stop offset=".68" stop-color="#c57822"/><stop offset="1" stop-color="#673a1e"/>
+    </linearGradient>
+    <pattern id="hatch" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(32)">
+      <path stroke="#291b16" stroke-width="1.4" d="M0 0v4"/>
+    </pattern>
+    <g id="light" stroke="#101d2a" stroke-width="2.6">
+      <circle r="10" fill="#ffe38c"/><circle r="6.7" fill="#246577"/>
+      <path d="M-4 1q0-5 5-5" fill="none" stroke="#b5fff1" stroke-width="2"/>
+    </g>
+    <path id="wave" d="M12 79q11-7 22 0t22 0 22 0 22 0 22 0 22 0 22 0 22 0"/>
+    <path id="star" d="M0-5 1-1 4 0 1 1 0 5-1 1-4 0-1-1Z"/>
+  </defs>
+  <g clip-path="url(#frame)">
+    <use xlink:href="#badge" fill="url(#night)"/>
+    <g fill="#ffe5a0">
+      <path d="M72 37a18 18 0 1 0 13 26A19 19 0 0 1 72 37Z"/>
+      <use xlink:href="#star" x="90" y="33"/><use xlink:href="#star" x="128" y="36"/>
+      <use xlink:href="#star" x="38" y="63"/><circle cx="81" cy="48" r="1.8"/>
+    </g>
+    <g stroke="#101d2a" stroke-width="2" stroke-linejoin="round">
+      <path d="M152 52 126 47v11l26-3Z" fill="#ffce65" opacity=".3" stroke="none"/>
+      <path d="M151 57h8l3 17h-14Z" fill="#ffe5a0"/>
+      <path d="M151 62h8l1 5h-10Z" fill="#c57822" stroke="none"/>
+      <path d="M151 50h8v7h-8Z" fill="#ffce65"/>
+      <path d="M149 50l6-5 6 5Zm-1 7h14" fill="#c57822"/>
+      <path d="M134 80l9-7 8-2 11 2 8-5 16 4v9Z" fill="#101d2a"/>
+    </g>
+    <use xlink:href="#wave" stroke="#94e8dc" stroke-width="1.8" fill="none"/>
+    <use xlink:href="#wave" y="6" stroke="#539799" stroke-width="1.5" fill="none"/>
+    <g stroke="#0b1922" stroke-width="3" stroke-linejoin="round">
+      <path d="M102 78V56h6v22" fill="#ffce65"/>
+      <path d="M76 103 81 81q1-5 6-5h29q6 0 7 6l5 21" fill="url(#hull)"/>
+      <path d="M89 86h26" stroke-dasharray="6 4" stroke-width="5"/>
+      <path d="m51 111-18-14h-6l6 20-6 18h7l18-12" fill="url(#hull)"/>
+      <path d="M43 110Q77 94 106 95h28c38 0 47 33 13 40-32 7-76 0-104-13Z" fill="url(#hull)"/>
+    </g>
+    <path d="M45 117q67 23 119 1-4 18-43 18-35 0-76-15Z" fill="url(#hatch)"/>
+    <path d="M60 106q44-15 86-6" stroke="#ffedb2" stroke-width="2" fill="none"/>
+    <path d="M55 114h12m-12 5h12" stroke="#4e301b" stroke-width="2"/>
+    <use xlink:href="#light" x="86" y="116"/><use xlink:href="#light" x="112" y="116"/><use xlink:href="#light" x="138" y="116"/>
+    <circle cx="105" cy="55" r="5" fill="#ffb548" stroke="#101d2a" stroke-width="2"/>
+    <g stroke="#98ffed" stroke-linecap="round" fill="none">
+      <path d="M115 45q9 10 0 20" stroke-width="3"/>
+      <path d="M54 144h25m57-2h15m-88 9h9m54-2h12" opacity=".7"/>
+      <path d="M84 148q16 17 32 0m-39 6q23 24 46 0" stroke-width="2.5"/>
+    </g>
+    <circle cx="100" cy="146" r="4" fill="#ffcf63"/>
+    <use xlink:href="#badge" fill="none" stroke="#081320" stroke-width="12"/>
+    <use xlink:href="#badge" fill="none" stroke="#d7ae5f" stroke-width="1.8" transform="translate(5 5) scale(.95)"/>
+  </g>
+</svg>

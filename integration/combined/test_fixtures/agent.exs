@@ -9,7 +9,7 @@ Code.require_file("slow_attach.exs", __DIR__)
 defmodule RemoteWitness do
   alias SubInd, as: I
   alias SubInd.Contract.RecoveryAnchor
-  alias SubRemote.Agent
+  alias SubIndRemote.Agent
   defp id, do: :crypto.strong_rand_bytes(16)
   defp hex(b), do: Base.encode16(b, case: :lower)
 
@@ -242,7 +242,7 @@ defmodule RemoteWitness do
   end
 
   def run(["closed", dir, address, port, ns, closed_pin, pipe_pin, scope, marker, token]) do
-    {:ok, _} = Application.ensure_all_started(:sub_remote)
+    {:ok, _} = Application.ensure_all_started(:sub_ind_remote)
     host = "exec.test"
 
     route = %{
@@ -254,12 +254,13 @@ defmodule RemoteWitness do
       certfile: Path.join(dir, "client.pem")
     }
 
-    {:ok, client} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
+    {:ok, client} = SubIndRemote.client(route: {:agent, host}, routes: %{host => route})
+    {:ok, direct} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
     namespace = Base.decode16!(ns, case: :lower)
     nil = Process.whereis(SubInd.Runtime.Root)
 
     {:error, %{code: :unauthorized, retry: :never}} =
-      SubRemote.run(client, namespace, "pipe-worker", ["run-eof"])
+      SubRemote.run(direct, namespace, "pipe-worker", ["run-eof"])
 
     {:ok,
      %{
@@ -267,7 +268,7 @@ defmodule RemoteWitness do
        stdout: "",
        stderr: ""
      }} =
-      SubRemote.run(client, namespace, "closed-worker", ["run-eof"])
+      SubRemote.run(direct, namespace, "closed-worker", ["run-eof"])
 
     nil = Process.whereis(SubInd.Runtime.Root)
     IO.puts("Remote Direct confirmed without Independent activation")
@@ -373,7 +374,7 @@ defmodule RemoteWitness do
 
   def run([dir, address, port, ns, digest, scope, marker]) do
     {:ok, _} = Application.ensure_all_started(:ssl)
-    {:ok, _} = Application.ensure_all_started(:sub_remote)
+    {:ok, _} = Application.ensure_all_started(:sub_ind_remote)
     host = "exec.test"
 
     route = %{
@@ -385,7 +386,7 @@ defmodule RemoteWitness do
       certfile: Path.join(dir, "client.pem")
     }
 
-    {:ok, c} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
+    {:ok, c} = SubIndRemote.client(route: {:agent, host}, routes: %{host => route})
     ns = Base.decode16!(ns, case: :lower)
     scope = if scope == "strong", do: :strong, else: :root
     sid = id()

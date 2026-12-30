@@ -14,8 +14,8 @@ defmodule SubTest.Isolated do
 
     product =
       case app do
-        :sub_ind -> []
-        :sub_ind_local -> ~w(fixture.exs records.exs)
+        :sub_ind_core -> []
+        :sub_ind -> ~w(fixture.exs records.exs)
         :sub -> ~w(fixture.exs)
       end
 
@@ -27,9 +27,9 @@ defmodule SubTest.Isolated do
   def paths(products) do
     products =
       Enum.flat_map(products, fn
-        :sub_ind_local -> [:sub_ind_local, :sub_ind]
-        :sub -> [:sub, :sub_ind_local, :sub_ind]
-        :sub_remote -> [:sub_remote, :sub_ind]
+        :sub_ind -> [:sub_ind, :sub_ind_core]
+        :sub -> [:sub, :sub_ind, :sub_ind_core]
+        :sub_ind_remote -> [:sub_ind_remote, :sub_ind_core]
         app -> [app]
       end)
 

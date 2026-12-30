@@ -6,19 +6,19 @@ defmodule SubInd.TestMutationRecovery do
   alias SubInd.Contract.Handle
   alias SubInd.{Runtime, Transport}
   alias SubInd.Runtime.Ledger, as: Namespace
-  alias SubIndLocal.{Artifacts, Independent}
+  alias SubInd.Local.{Artifacts, Independent}
   import SubTest.Signals, only: [await: 3]
 
   def main do
     {:ok, _} = Application.ensure_all_started(:elixir)
     [phase, ns, dir, fixture, priv] = Enum.map(:init.get_plain_arguments(), &List.to_string/1)
     {:ok, _} = Application.ensure_all_started(:ex_unit)
-    Application.put_env(:sub_ind, :transport_reply_loss_test_hook, true, persistent: true)
-    {:ok, _} = Application.ensure_all_started(:sub_ind_local)
+    Application.put_env(:sub_ind_core, :transport_reply_loss_test_hook, true, persistent: true)
+    {:ok, _} = Application.ensure_all_started(:sub_ind)
     :ok = Runtime.ensure_started()
     {:ok, _} = Application.ensure_all_started(:sub)
-    ^priv = Path.expand(to_string(:code.priv_dir(:sub_ind_local)))
-    entry = SubIndLocal.TestFixture.bind!(ns)
+    ^priv = Path.expand(to_string(:code.priv_dir(:sub_ind)))
+    entry = SubInd.Local.TestFixture.bind!(ns)
     {:ok, selected} = Artifacts.verified()
     assert selected.sha256 == entry.sha256
     run(phase, ns, dir, fixture)
@@ -40,7 +40,7 @@ defmodule SubInd.TestMutationRecovery do
     marker = Path.join(dir, "root")
 
     assert {:ok, anchor, raw} =
-             SubIndLocal.TestFixture.plan(
+             SubInd.Local.TestFixture.plan(
                ns,
                fixture,
                ["dialogue", marker],
@@ -50,8 +50,8 @@ defmodule SubInd.TestMutationRecovery do
              )
 
     save(dir, "anchor", anchor)
-    assert {:ok, ^anchor} = SubInd.prepare(SubIndLocal.TestFixture.client(), anchor, raw)
-    assert {:ok, h} = SubIndLocal.TestFixture.connect(anchor)
+    assert {:ok, ^anchor} = SubInd.prepare(SubInd.Local.TestFixture.client(), anchor, raw)
+    assert {:ok, h} = SubInd.Local.TestFixture.connect(anchor)
     {reply, _} = lose_reply(h, anchor, :start, fn -> SubInd.start(h, raw, timeout: 10_000) end)
     %{"pid" => pid, "startup_operation" => op} = reply.payload["result"]
     assert op == hex(anchor.operation_id)
@@ -62,7 +62,7 @@ defmodule SubInd.TestMutationRecovery do
   def run("recover_start", _ns, dir, _fixture) do
     anchor = load(dir, "anchor")
     {pid, root} = load(dir, "cut")
-    assert {:ok, h} = SubIndLocal.TestFixture.recover(anchor)
+    assert {:ok, h} = SubInd.Local.TestFixture.recover(anchor)
 
     assert {:ok, %Status{pid: ^pid, attachment_epoch: 2, phase: :running}} =
              SubInd.reconcile_start(h)
@@ -88,7 +88,7 @@ defmodule SubInd.TestMutationRecovery do
     ]
 
     assert {:ok, anchor, raw} =
-             SubIndLocal.TestFixture.plan(
+             SubInd.Local.TestFixture.plan(
                ns,
                fixture,
                ["gated_echo", marker],
@@ -100,9 +100,9 @@ defmodule SubInd.TestMutationRecovery do
     save(dir, "anchor", anchor)
 
     assert {:ok, ^anchor} =
-             SubInd.prepare(SubIndLocal.TestFixture.client(), anchor, raw, timeout: 10_000)
+             SubInd.prepare(SubInd.Local.TestFixture.client(), anchor, raw, timeout: 10_000)
 
-    assert {:ok, h} = SubIndLocal.TestFixture.connect(anchor)
+    assert {:ok, h} = SubInd.Local.TestFixture.connect(anchor)
 
     assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
              Runtime.start_independent(h, raw)
@@ -178,7 +178,7 @@ defmodule SubInd.TestMutationRecovery do
     assert identity(pid) == root
     assert File.read!(marker) == "#{pid} #{hex(id)}\n"
     refute File.exists?(marker <> ".read-go")
-    assert {:ok, ^h} = SubIndLocal.TestFixture.recover(anchor)
+    assert {:ok, ^h} = SubInd.Local.TestFixture.recover(anchor)
     assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
 
     assert %Status{
@@ -335,13 +335,15 @@ defmodule SubInd.TestMutationRecovery do
       }
     ]
 
-    assert {:ok, anchor, raw} = SubIndLocal.TestFixture.plan(ns, exe, args, opts, fresh(), 15_000)
+    assert {:ok, anchor, raw} =
+             SubInd.Local.TestFixture.plan(ns, exe, args, opts, fresh(), 15_000)
+
     save(dir, "anchor", anchor)
 
     assert {:ok, ^anchor} =
-             SubInd.prepare(SubIndLocal.TestFixture.client(), anchor, raw, timeout: 10_000)
+             SubInd.prepare(SubInd.Local.TestFixture.client(), anchor, raw, timeout: 10_000)
 
-    assert {:ok, h} = SubIndLocal.TestFixture.connect(anchor)
+    assert {:ok, h} = SubInd.Local.TestFixture.connect(anchor)
 
     assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
              Runtime.start_independent(h, raw)
@@ -461,7 +463,7 @@ defmodule SubInd.TestMutationRecovery do
     assert {:ok, vm} = Sub.Transport.vm_identity(self())
     refute vm == old_vm
     refute System.pid() == old_vm_pid
-    assert {:ok, ^h} = SubIndLocal.TestFixture.recover(anchor)
+    assert {:ok, ^h} = SubInd.Local.TestFixture.recover(anchor)
     assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
 
     assert {:ok, %Status{pid: ^pid, incarnation: ^inc, attachment_epoch: 2}} =
@@ -608,7 +610,7 @@ defmodule SubInd.TestMutationRecovery do
     ]
 
     assert {:ok, anchor, raw} =
-             SubIndLocal.TestFixture.plan(
+             SubInd.Local.TestFixture.plan(
                ns,
                fixture,
                ["dialogue_hold_after_eof", marker],
@@ -618,9 +620,9 @@ defmodule SubInd.TestMutationRecovery do
              )
 
     assert {:ok, ^anchor} =
-             SubInd.prepare(SubIndLocal.TestFixture.client(), anchor, raw, timeout: 10_000)
+             SubInd.prepare(SubInd.Local.TestFixture.client(), anchor, raw, timeout: 10_000)
 
-    assert {:ok, h} = SubIndLocal.TestFixture.connect(anchor)
+    assert {:ok, h} = SubInd.Local.TestFixture.connect(anchor)
 
     assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
              Runtime.start_independent(h, raw)
@@ -639,7 +641,7 @@ defmodule SubInd.TestMutationRecovery do
     assert :ok =
              :telemetry.attach(
                handler,
-               [:sub_ind, :native, :failure],
+               [:sub_ind_core, :native, :failure],
                &__MODULE__.observe_failure/4,
                {observer, worker}
              )
@@ -690,7 +692,7 @@ defmodule SubInd.TestMutationRecovery do
       # dialogue and original receipt prove that neither caller timeout nor
       # a queued CLOSE destroyed the accepted bytes or closed input.
       :persistent_term.erase({Transport, worker})
-      assert {:ok, ^h} = SubIndLocal.TestFixture.recover(anchor)
+      assert {:ok, ^h} = SubInd.Local.TestFixture.recover(anchor)
       inc = h.incarnation
 
       assert [{^actor, {^h, _, ^anchor}}] =
@@ -927,7 +929,7 @@ defmodule SubInd.TestMutationRecovery do
       marker = Path.join(dir, Atom.to_string(mode))
       close_requested = mode == :blocked
 
-      assert {:ok, ^h} = SubIndLocal.TestFixture.recover(anchor)
+      assert {:ok, ^h} = SubInd.Local.TestFixture.recover(anchor)
 
       assert %Status{
                id: ^id,
@@ -1033,7 +1035,7 @@ defmodule SubInd.TestMutationRecovery do
       op = fresh()
 
       assert {:ok, anchor, raw} =
-               SubIndLocal.TestFixture.plan(
+               SubInd.Local.TestFixture.plan(
                  ns,
                  fixture,
                  ["gated_echo", marker],
@@ -1043,12 +1045,12 @@ defmodule SubInd.TestMutationRecovery do
                )
 
       assert {:ok, ^anchor} =
-               SubInd.prepare(SubIndLocal.TestFixture.client(), anchor, raw, timeout: 10_000)
+               SubInd.prepare(SubInd.Local.TestFixture.client(), anchor, raw, timeout: 10_000)
 
       h = anchor.handle
 
       {owner, owner_down, {:ok, ^h}} =
-        held_client(fn -> SubIndLocal.TestFixture.connect(anchor) end)
+        held_client(fn -> SubInd.Local.TestFixture.connect(anchor) end)
 
       assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
                Runtime.start_independent(h, raw)
@@ -1135,7 +1137,7 @@ defmodule SubInd.TestMutationRecovery do
     marker = Path.join(dir, "pressure")
 
     assert {:ok, anchor, raw} =
-             SubIndLocal.TestFixture.plan(
+             SubInd.Local.TestFixture.plan(
                ns,
                fixture,
                ["both_stream_pressure", marker],
@@ -1147,9 +1149,9 @@ defmodule SubInd.TestMutationRecovery do
     save(dir, "anchor", anchor)
 
     assert {:ok, ^anchor} =
-             SubInd.prepare(SubIndLocal.TestFixture.client(), anchor, raw, timeout: 10_000)
+             SubInd.prepare(SubInd.Local.TestFixture.client(), anchor, raw, timeout: 10_000)
 
-    assert {:ok, h} = SubIndLocal.TestFixture.connect(anchor)
+    assert {:ok, h} = SubInd.Local.TestFixture.connect(anchor)
 
     assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
              Runtime.start_independent(h, raw)
@@ -1276,7 +1278,7 @@ defmodule SubInd.TestMutationRecovery do
       assert {:ok, snapshot, %{epoch: 2} = conn} =
                Independent.connect(
                  anchor,
-                 SubIndLocal.TestFixture.claim(true),
+                 SubInd.Local.TestFixture.claim(true),
                  System.monotonic_time(:millisecond) + 10_000,
                  System.monotonic_time(:millisecond) + 10_000,
                  self()
@@ -1308,7 +1310,7 @@ defmodule SubInd.TestMutationRecovery do
       Process.flag(:trap_exit, previous_flag)
     end
 
-    assert {:ok, ^h} = SubIndLocal.TestFixture.recover(anchor)
+    assert {:ok, ^h} = SubInd.Local.TestFixture.recover(anchor)
 
     assert %Status{
              pid: ^pid,
@@ -1388,7 +1390,7 @@ defmodule SubInd.TestMutationRecovery do
     op = fresh()
 
     assert {:ok, anchor, raw} =
-             SubIndLocal.TestFixture.plan(
+             SubInd.Local.TestFixture.plan(
                ns,
                fixture,
                ["gated_echo", marker],
@@ -1398,13 +1400,13 @@ defmodule SubInd.TestMutationRecovery do
              )
 
     assert {:ok, ^anchor} =
-             SubInd.prepare(SubIndLocal.TestFixture.client(), anchor, raw, timeout: 10_000)
+             SubInd.prepare(SubInd.Local.TestFixture.client(), anchor, raw, timeout: 10_000)
 
     {owner, owner_ref, {:ok, h}} =
       if mode == :detached do
-        held_client(fn -> SubIndLocal.TestFixture.connect(anchor) end)
+        held_client(fn -> SubInd.Local.TestFixture.connect(anchor) end)
       else
-        {self(), nil, SubIndLocal.TestFixture.connect(anchor)}
+        {self(), nil, SubInd.Local.TestFixture.connect(anchor)}
       end
 
     assert {:ok, %Status{phase: :running, pid: pid, attachment_epoch: 1}} =
@@ -1484,7 +1486,7 @@ defmodule SubInd.TestMutationRecovery do
           SubTest.Signals.restart_child!(SubInd.Runtime, failed)
         end)
 
-      if SubIndLocal.TestFixture.evidence?(), do: IO.write(log)
+      if SubInd.Local.TestFixture.evidence?(), do: IO.write(log)
     else
       SubTest.Signals.restart_child!(SubInd.Runtime, failed)
     end
@@ -1600,7 +1602,7 @@ defmodule SubInd.TestMutationRecovery do
 
   defp recover_wave(anchor, {id, op, pid, root}, {mode, wave}, marker, data, vm) do
     h = anchor.handle
-    assert {:ok, ^h} = SubIndLocal.TestFixture.recover(anchor)
+    assert {:ok, ^h} = SubInd.Local.TestFixture.recover(anchor)
     close_requested = mode == :disconnected_monitor
     epoch = if close_requested, do: 3, else: 2
 
@@ -1856,7 +1858,7 @@ defmodule SubInd.TestMutationRecovery do
         assert {:ok, _, %{epoch: 2} = replacement} =
                  Independent.connect(
                    anchor,
-                   SubIndLocal.TestFixture.claim(true),
+                   SubInd.Local.TestFixture.claim(true),
                    System.monotonic_time(:millisecond) + 10_000,
                    System.monotonic_time(:millisecond) + 10_000,
                    self()
@@ -1966,7 +1968,7 @@ defmodule SubInd.TestMutationRecovery do
   defp await_marker(path, expected) do
     fixture =
       Path.join([
-        to_string(:code.priv_dir(:sub_ind_local)),
+        to_string(:code.priv_dir(:sub_ind)),
         "test-fixtures",
         if(windows?(), do: "startup_fixture.exe", else: "startup_fixture")
       ])

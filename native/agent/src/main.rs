@@ -1,24 +1,22 @@
 //! A host gateway has no workload state. The guardian authenticates and
 //! commits every attachment even after the service has restarted.
+#[cfg(feature = "independent")]
 mod control;
+#[cfg(feature = "direct")]
 mod direct;
+mod profile;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use futures_util::{
-    SinkExt, TryStreamExt,
-    future::{Either, select},
-};
+use futures_util::future::{Either, select};
+#[cfg(feature = "independent")]
+use futures_util::{SinkExt, TryStreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    env, fs, io,
-    path::PathBuf,
-    pin::pin,
-    sync::Arc,
-    time::Duration,
-};
+#[cfg(feature = "independent")]
+use std::collections::VecDeque;
+use std::{collections::BTreeMap, env, fs, io, path::PathBuf, pin::pin, sync::Arc, time::Duration};
+#[cfg(feature = "independent")]
 use sub_independent::{bootstrap, handshake};
 use sub_wire::*;
 use tokio::{
@@ -91,8 +89,12 @@ struct Host {
     key: PathBuf,
     profiles: BTreeMap<String, File>,
     clients: BTreeMap<String, Access>,
+    #[cfg(feature = "independent")]
     namespaces: BTreeMap<String, Installation>,
+    #[cfg(not(feature = "independent"))]
+    namespaces: BTreeMap<String, serde::de::IgnoredAny>,
 }
+#[cfg(feature = "independent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Installation {
@@ -112,29 +114,39 @@ struct Access {
 }
 struct Agent {
     host: Host,
+    #[cfg(feature = "independent")]
     id: String,
     relay: Arc<Semaphore>,
+    #[cfg(feature = "independent")]
     ordinary: Arc<Semaphore>,
+    #[cfg(feature = "independent")]
     control: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     progress_bytes: Arc<Semaphore>,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "independent"))]
     authorization_barrier: Option<Arc<AuthorizationBarrier>>,
 }
 type Tls = TlsStream<TcpStream>;
 fn main() -> io::Result<()> {
     let path = env::args_os().nth(1).ok_or_else(invalid)?;
+    #[cfg(feature = "direct")]
     if path == "--direct-owner" {
         return direct::owner();
     }
     let host: Host = serde_json::from_value(parse_control(&fs::read(path)?, LIMIT, 32)?)?;
+    #[cfg(not(feature = "independent"))]
+    if !host.namespaces.is_empty() {
+        return Err(denied());
+    }
     if host.host_id.is_empty()
         || host.host_id.len() > 256
         || host.profiles.contains_key("local-explicit")
     {
         return Err(invalid());
     }
+    #[cfg(feature = "independent")]
     let mut locks = Vec::new();
+    #[cfg(feature = "independent")]
     for (ns, installation) in &host.namespaces {
         let guardian = &installation.guardian;
         verified(&guardian.path, &guardian.sha256)?;
@@ -195,13 +207,16 @@ fn main() -> io::Result<()> {
     let accept = TlsAcceptor::from(Arc::new(config));
     let agent = Arc::new(Agent {
         host,
+        #[cfg(feature = "independent")]
         id: hex::encode(&sub_custody::random()?[..16]),
         relay: Arc::new(Semaphore::new(64)),
+        #[cfg(feature = "independent")]
         ordinary: Arc::new(Semaphore::new(24)),
+        #[cfg(feature = "independent")]
         control: Arc::new(Semaphore::new(8)),
         bytes: Arc::new(Semaphore::new(56 * 1024 * 1024)),
         progress_bytes: Arc::new(Semaphore::new(8 * 2 * LIMIT)),
-        #[cfg(test)]
+        #[cfg(all(test, feature = "independent"))]
         authorization_barrier: None,
     });
     tokio::runtime::Builder::new_multi_thread()
@@ -288,12 +303,13 @@ fn management_budget(ms: u64) -> bool {
     (1..=60_000).contains(&ms)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "independent"))]
 struct AuthorizationBarrier {
     entered: tokio::sync::mpsc::Sender<()>,
     resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
+#[cfg(feature = "independent")]
 struct RelayAuthorization {
     frame: Frame,
     deadline: Instant,
@@ -301,6 +317,7 @@ struct RelayAuthorization {
     stop: Option<(Frame, Instant)>,
 }
 
+#[cfg(feature = "independent")]
 enum RelayEvent {
     Native(Option<Bytes>),
     Peer(Option<Bytes>),
@@ -367,131 +384,144 @@ impl Agent {
             return Err(invalid());
         }
         let deadline = received + Duration::from_millis(r.budget_ms);
-        let mut response =
+        let response =
             json!({"v":1,"kind":"reply","trace":t,"method":r.method,"call_id":r.call_id});
+        #[cfg(feature = "direct")]
         if r.method == "direct" {
             if reserved {
                 return Err(denied());
             }
             return self.direct(tls, access, r.body, response, deadline).await;
         }
-        let progress = matches!(
-            r.method.as_str(),
-            "inspect" | "reclaim" | "admission" | "resume_maintenance"
-        );
-        let permits = if progress {
-            &self.control
-        } else {
-            &self.ordinary
-        };
-        let result = async {
-            if reserved && !progress {
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            let pool = if progress {
-                &self.progress_bytes
+        #[cfg(not(feature = "independent"))]
+        {
+            drop(memory);
+            Err(denied())
+        }
+        #[cfg(feature = "independent")]
+        {
+            let mut response = response;
+            let progress = matches!(
+                r.method.as_str(),
+                "inspect" | "reclaim" | "admission" | "resume_maintenance"
+            );
+            let permits = if progress {
+                &self.control
             } else {
-                &self.bytes
+                &self.ordinary
             };
-            let response_credit = pool
-                .clone()
-                .try_acquire_many_owned(LIMIT as u32)
-                .map_err(|_| io::ErrorKind::WouldBlock)?;
-            let slot = permits
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| io::ErrorKind::WouldBlock)?;
-            let relay = if r.method == "attach" {
-                Some((
-                    self.relay
-                        .clone()
-                        .try_acquire_owned()
-                        .map_err(|_| io::ErrorKind::WouldBlock)?,
-                    self.bytes
-                        .clone()
-                        .try_acquire_many_owned(4 * (sub_wire::MAX_PACKET as u32 + 4) + 8192)
-                        .map_err(|_| io::ErrorKind::WouldBlock)?,
-                ))
-            } else {
-                None
-            };
-            let a = self.clone();
-            let b = r.body.clone();
-            let m = r.method.clone();
-            let out = tokio::spawn(async move {
-                let _held = (slot, memory);
-                if Instant::now() >= deadline {
-                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+            let result = async {
+                if reserved && !progress {
+                    return Err(io::ErrorKind::WouldBlock.into());
                 }
-                a.control(&a.host.clients[&pin], &m, &b, deadline)
-                    .await
-                    .map(|out| (out, response_credit))
-            })
-            .await
-            .map_err(io::Error::other)??;
-            Ok::<_, io::Error>((out, relay))
-        };
-        let result = timeout_at(deadline, result)
-            .await
-            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-        match result {
-            Ok((((body, None), _credit), _)) => {
-                response["status"] = json!("ok");
-                response["body"] = body;
-                send(&mut tls, &response).await
-            }
-            Ok((((mut body, Some((endpoint, authority))), credit), Some(_permits))) => {
-                let b = &r.body;
-                let expected = b["expected_epoch"].as_str().map(str::to_owned);
-                let (input, out, attached) = timeout_at(
-                    deadline,
-                    handshake(
-                        &endpoint,
-                        &authority,
-                        text(&b["mode"])?,
-                        expected,
-                        Some(id(&b["attach_id"])?.into()),
-                    ),
-                )
-                .await??;
-                let epoch = text(&attached["attachment_epoch"])?
-                    .parse::<u64>()
-                    .map_err(|_| invalid())?;
-                body["attachment_epoch"] = json!(epoch.to_string());
-                response["status"] = json!("ok");
-                response["body"] = body;
-                send(&mut tls, &response).await?;
-                drop(credit);
-                self.clone().relay(tls, input, out, epoch, b, access).await
-            }
-            Err(e) => {
-                let endpoint_refused = e
-                    .get_ref()
-                    .is_some_and(|error| error.is::<control::EndpointRefused>());
-                let (status, code, retry, detail) = if endpoint_refused {
-                    (
-                        "rejected",
-                        "invalid_spec",
-                        "never",
-                        json!({"effect":"not_reserved_by_attempt","reason":"invalid_endpoint"}),
-                    )
+                let pool = if progress {
+                    &self.progress_bytes
                 } else {
-                    let (status, code, retry) = match e.kind() {
-                        io::ErrorKind::PermissionDenied => ("rejected", "unauthorized", "never"),
-                        io::ErrorKind::WouldBlock => ("rejected", "busy", "safe"),
-                        io::ErrorKind::QuotaExceeded => ("rejected", "quota_exceeded", "safe"),
-                        _ => ("unknown", "outcome_unknown", "reconcile"),
-                    };
-                    (status, code, retry, json!({}))
+                    &self.bytes
                 };
-                response["status"] = json!(status);
-                response["error"] =
-                    json!({"code":code,"stage":r.method,"retry":retry,"detail":detail});
-                send(&mut tls, &response).await
+                let response_credit = pool
+                    .clone()
+                    .try_acquire_many_owned(LIMIT as u32)
+                    .map_err(|_| io::ErrorKind::WouldBlock)?;
+                let slot = permits
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| io::ErrorKind::WouldBlock)?;
+                let relay = if r.method == "attach" {
+                    Some((
+                        self.relay
+                            .clone()
+                            .try_acquire_owned()
+                            .map_err(|_| io::ErrorKind::WouldBlock)?,
+                        self.bytes
+                            .clone()
+                            .try_acquire_many_owned(4 * (sub_wire::MAX_PACKET as u32 + 4) + 8192)
+                            .map_err(|_| io::ErrorKind::WouldBlock)?,
+                    ))
+                } else {
+                    None
+                };
+                let a = self.clone();
+                let b = r.body.clone();
+                let m = r.method.clone();
+                let out = tokio::spawn(async move {
+                    let _held = (slot, memory);
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::from(io::ErrorKind::TimedOut));
+                    }
+                    a.control(&a.host.clients[&pin], &m, &b, deadline)
+                        .await
+                        .map(|out| (out, response_credit))
+                })
+                .await
+                .map_err(io::Error::other)??;
+                Ok::<_, io::Error>((out, relay))
+            };
+            let result = timeout_at(deadline, result)
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+            match result {
+                Ok((((body, None), _credit), _)) => {
+                    response["status"] = json!("ok");
+                    response["body"] = body;
+                    send(&mut tls, &response).await
+                }
+                Ok((((mut body, Some((endpoint, authority))), credit), Some(_permits))) => {
+                    let b = &r.body;
+                    let expected = b["expected_epoch"].as_str().map(str::to_owned);
+                    let (input, out, attached) = timeout_at(
+                        deadline,
+                        handshake(
+                            &endpoint,
+                            &authority,
+                            text(&b["mode"])?,
+                            expected,
+                            Some(id(&b["attach_id"])?.into()),
+                        ),
+                    )
+                    .await??;
+                    let epoch = text(&attached["attachment_epoch"])?
+                        .parse::<u64>()
+                        .map_err(|_| invalid())?;
+                    body["attachment_epoch"] = json!(epoch.to_string());
+                    response["status"] = json!("ok");
+                    response["body"] = body;
+                    send(&mut tls, &response).await?;
+                    drop(credit);
+                    self.clone().relay(tls, input, out, epoch, b, access).await
+                }
+                Err(e) => {
+                    let endpoint_refused = e
+                        .get_ref()
+                        .is_some_and(|error| error.is::<control::EndpointRefused>());
+                    let (status, code, retry, detail) = if endpoint_refused {
+                        (
+                            "rejected",
+                            "invalid_spec",
+                            "never",
+                            json!({"effect":"not_reserved_by_attempt","reason":"invalid_endpoint"}),
+                        )
+                    } else {
+                        let (status, code, retry) = match e.kind() {
+                            io::ErrorKind::PermissionDenied => {
+                                ("rejected", "unauthorized", "never")
+                            }
+                            io::ErrorKind::WouldBlock => ("rejected", "busy", "safe"),
+                            io::ErrorKind::QuotaExceeded => ("rejected", "quota_exceeded", "safe"),
+                            _ => ("unknown", "outcome_unknown", "reconcile"),
+                        };
+                        (status, code, retry, json!({}))
+                    };
+                    response["status"] = json!(status);
+                    response["error"] =
+                        json!({"code":code,"stage":r.method,"retry":retry,"detail":detail});
+                    send(&mut tls, &response).await
+                }
+                _ => Err(invalid()),
             }
-            _ => Err(invalid()),
         }
     }
+    #[cfg(feature = "independent")]
     async fn relay(
         self: Arc<Self>,
         peer: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -723,4 +753,5 @@ fn growth_after_open_fails_even_with_matching_prefix_digest() -> io::Result<()> 
 }
 
 #[cfg(test)]
+#[cfg(feature = "independent")]
 mod relay_tests;

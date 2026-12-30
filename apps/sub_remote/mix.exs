@@ -10,7 +10,7 @@ defmodule SubRemote.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      description: "Authenticated Direct and Independent remote subprocess execution",
+      description: "Remote Direct execution",
       source_url: "https://github.com/nshkrdotcom/sub",
       package: [
         licenses: ["MIT"],
@@ -58,7 +58,7 @@ defmodule SubRemote.MixProject do
 
   defp deps do
     [
-      {:sub_ind, "~> 0.1.0", path: "../../core/sub_ind", env: Mix.env()},
+      {:sub_agent, "~> 0.1.0", path: "../../core/sub_agent", env: Mix.env()},
       {:sub_core, "~> 0.1.0", path: "../../core/sub_core"},
       {:boundary, "~> 0.12", runtime: false},
       {:telemetry, "~> 1.0"},

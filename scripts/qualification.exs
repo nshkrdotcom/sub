@@ -4,30 +4,49 @@ defmodule SubBuild.Qualification do
   @moduledoc false
   @root Path.expand("..", __DIR__)
   @projects %{
+    sub_host: "core/sub_host",
+    sub_agent: "core/sub_agent",
+    sub_remote: "apps/sub_remote",
     sub_core: "core/sub_core",
     sub: "apps/sub",
-    sub_remote: "apps/sub_remote",
-    sub_ind: "core/sub_ind",
-    sub_ind_local: "core/sub_ind_local"
+    sub_ind_remote: "apps/sub_ind_remote",
+    sub_ind_core: "core/sub_ind_core",
+    sub_ind: "apps/sub_ind"
   }
   @closures %{
+    sub_host: [:sub_core, :sub_host],
+    sub_agent: [:sub_core, :sub_agent],
+    sub_remote: [:sub_core, :sub_agent, :sub_remote],
     sub_core: [:sub_core],
-    sub: [:sub_core, :sub, :sub_ind, :sub_ind_local],
-    sub_ind: [:sub_core, :sub_ind],
-    sub_remote: [:sub_core, :sub_ind, :sub_remote],
-    sub_ind_local: [:sub_core, :sub_ind, :sub_ind_local]
+    sub: [:sub_core, :sub_host, :sub],
+    sub_ind_core: [:sub_core, :sub_ind_core],
+    sub_ind_remote: [:sub_core, :sub_agent, :sub_ind_core, :sub_ind_remote],
+    sub_ind: [:sub_core, :sub_host, :sub_ind_core, :sub_ind]
   }
-  @native %{sub: "direct", sub_ind_local: "independent"}
+  @native %{sub: "direct", sub_ind: "independent"}
   @shared ~w(core custody interaction wire guardian)
   @package_paths ~w(lib assets guides mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE)
   @signing ~w(scripts/sign.ps1 scripts/dev.ps1 scripts/rustc-sign-wrapper.rs)
   @consumers [
     {"core_only", "Core", :core_consumer, [:sub_core]},
-    {"port_only", "SubPort", :sub_port_consumer, [:sub_core, :sub, :sub_ind, :sub_ind_local]},
-    {"remote_only", "Remote", :remote_consumer, [:sub_core, :sub_ind, :sub_remote]},
-    {"ind_only", "Independent", :independent_consumer, [:sub_core, :sub_ind, :sub_ind_local]},
+    {"port_only", "SubPort", :sub_port_consumer, [:sub_core, :sub_host, :sub]},
+    {"direct_remote", "DirectRemote", :direct_remote_consumer,
+     [:sub_core, :sub_agent, :sub_remote]},
+    {"remote_only", "Remote", :remote_consumer,
+     [:sub_core, :sub_agent, :sub_ind_core, :sub_ind_remote]},
+    {"ind_only", "Independent", :independent_consumer,
+     [:sub_core, :sub_host, :sub_ind_core, :sub_ind]},
     {"combined", "Combined", :combined_consumer,
-     [:sub_core, :sub, :sub_ind, :sub_ind_local, :sub_remote]}
+     [
+       :sub_core,
+       :sub_host,
+       :sub_agent,
+       :sub_ind_core,
+       :sub,
+       :sub_ind,
+       :sub_remote,
+       :sub_ind_remote
+     ]}
   ]
 
   def run(scope) when scope in [:routine, :full] do
@@ -38,6 +57,13 @@ defmodule SubBuild.Qualification do
     bin = fn name -> Path.join([target, "release", name <> suffix()]) end
     fixture = bin.("examples/startup_fixture")
     verify_products!(native)
+
+    for {mode, excluded} <- [{"direct", "sub-independent "}, {"independent", "sub-native "}] do
+      args = ~w(--locked -p sub-agent --no-default-features --features) ++ [mode]
+      tree = cmd!("cargo", ["tree" | args], native, [])
+      if tree =~ excluded, do: raise("unexpected #{excluded} in #{mode} agent")
+      run!("cargo", ["check" | args], native)
+    end
 
     for args <- [
           ~w(fmt --all --check),
@@ -153,7 +179,16 @@ defmodule SubBuild.Qualification do
     File.mkdir!(destination)
     seed = seed!()
 
-    for app <- [:sub_core, :sub, :sub_ind, :sub_ind_local, :sub_remote] do
+    for app <- [
+          :sub_core,
+          :sub_host,
+          :sub_agent,
+          :sub_ind_core,
+          :sub,
+          :sub_ind,
+          :sub_remote,
+          :sub_ind_remote
+        ] do
       package = Path.join(destination, Atom.to_string(app))
       stage_package!(app, package, seed)
       archive!(package, package <> ".tar.gz")
@@ -163,7 +198,7 @@ defmodule SubBuild.Qualification do
     client = Path.join(destination, "remote-client")
     File.mkdir!(client)
 
-    for app <- [:sub_core, :sub_ind, :sub_remote] do
+    for app <- [:sub_core, :sub_agent, :sub_ind_core, :sub_ind_remote] do
       name = Atom.to_string(app)
       File.cp_r!(Path.join(destination, name), Path.join(client, name))
     end
@@ -190,7 +225,16 @@ defmodule SubBuild.Qualification do
       unpacked = Path.join(dir, "unpacked")
       File.mkdir!(unpacked)
 
-      for app <- [:sub_core, :sub, :sub_ind, :sub_ind_local, :sub_remote] do
+      for app <- [
+            :sub_core,
+            :sub_host,
+            :sub_agent,
+            :sub_ind_core,
+            :sub,
+            :sub_ind,
+            :sub_remote,
+            :sub_ind_remote
+          ] do
         archive = Path.join(packages, Atom.to_string(app) <> ".tar.gz")
         target = Path.join(unpacked, Atom.to_string(app))
         File.mkdir!(target)
@@ -205,7 +249,7 @@ defmodule SubBuild.Qualification do
       end
 
       locks =
-        for app <- [:sub, :sub_ind_local], into: %{} do
+        for app <- [:sub, :sub_ind], into: %{} do
           path = Path.join([unpacked, Atom.to_string(app), "native/Cargo.lock"])
           {path, File.read!(path)}
         end
@@ -226,7 +270,16 @@ defmodule SubBuild.Qualification do
 
       incompatible_version!(packages)
 
-      for app <- [:sub_core, :sub, :sub_ind, :sub_ind_local, :sub_remote] do
+      for app <- [
+            :sub_core,
+            :sub_host,
+            :sub_agent,
+            :sub_ind_core,
+            :sub,
+            :sub_ind,
+            :sub_remote,
+            :sub_ind_remote
+          ] do
         detached_test!(app, Path.join(dir, "tests-#{app}"))
       end
     end)
@@ -392,7 +445,8 @@ defmodule SubBuild.Qualification do
         {:sub_source_root, quote(do: __DIR__)}
 
       {:{}, meta, [app, requirement, opts]}
-      when app in [:sub_core, :sub_ind, :sub_ind_local] and is_binary(requirement) and
+      when app in [:sub_core, :sub_host, :sub_agent, :sub_ind_core, :sub_ind] and
+             is_binary(requirement) and
              is_list(opts) ->
         unless Keyword.has_key?(opts, :path),
           do: raise("missing explicit development path for #{app}")
@@ -460,13 +514,15 @@ defmodule SubBuild.Qualification do
 
   defp incompatible_version!(packages) do
     reviewed =
-      for app <- [:sub_core, :sub_ind, :sub_remote], name <- ["mix.exs", "mix.lock"], into: %{} do
+      for app <- [:sub_core, :sub_agent, :sub_ind_core, :sub_ind_remote],
+          name <- ["mix.exs", "mix.lock"],
+          into: %{} do
         path = Path.join([packages, Atom.to_string(app), name])
         {path, File.read!(path)}
       end
 
     scratch(fn dir ->
-      for app <- [:sub_core, :sub_ind, :sub_remote] do
+      for app <- [:sub_core, :sub_agent, :sub_ind_core, :sub_ind_remote] do
         name = Atom.to_string(app)
         target = Path.join(dir, name)
         File.mkdir!(target)
@@ -536,7 +592,7 @@ defmodule SubBuild.Qualification do
   defp clean_products!(root) do
     env = build_environment(root, "prod")
 
-    for {removed, retained} <- [{:sub, :sub_ind_local}, {:sub_ind_local, :sub}] do
+    for {removed, retained} <- [{:sub, :sub_ind}, {:sub_ind, :sub}] do
       priv = Path.join([root, "_build/prod/lib", Atom.to_string(retained), "priv"])
       before = tree_snapshot!(priv)
       run!("mix", ["deps.clean", Atom.to_string(removed), "--build"], root, env)
@@ -566,8 +622,6 @@ defmodule SubBuild.Qualification do
     copy_sources!(@root, destination, paths)
 
     if member = @native[app] do
-      member = if app == :sub, do: ["direct", "independent"], else: member
-
       copy_sources!(
         @root,
         destination,
@@ -795,21 +849,32 @@ defmodule SubBuild.Qualification do
 
     packages = Path.expand("../..", root)
 
-    for path <- ~w(sub sub_ind_local native build_support),
+    for path <- ~w(sub sub_host sub_ind native build_support),
         File.exists?(Path.join(packages, path)),
         do: raise("remote-only client contains forbidden local input #{path}")
 
     compile_consumer!(root)
 
-    release_consumer!(root, "Remote", :remote_consumer, [:sub_core, :sub_ind, :sub_remote],
-      remote?: true
-    )
+    release_consumer!(
+      root,
+      "Remote",
+      :remote_consumer,
+      [:sub_core, :sub_agent, :sub_ind_core, :sub_ind_remote], remote?: true)
   end
 
   def verify_release!(release, products) do
     apps = File.ls!(Path.join(release, "lib"))
 
-    for product <- [:sub_core, :sub, :sub_ind, :sub_ind_local, :sub_remote] do
+    for product <- [
+          :sub_core,
+          :sub_host,
+          :sub_agent,
+          :sub_ind_core,
+          :sub,
+          :sub_ind,
+          :sub_remote,
+          :sub_ind_remote
+        ] do
       count = if product in products, do: 1, else: 0
       ^count = Enum.count(apps, &String.starts_with?(&1, "#{product}-"))
     end

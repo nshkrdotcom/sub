@@ -11,7 +11,7 @@ defmodule SubPortConsumer.MixProject do
       deps: [{:sub, "~> 0.1.0", path: "../../apps/sub"}],
       releases: [
         sub_port_consumer: [
-          sub_products: [:sub_core, :sub, :sub_ind, :sub_ind_local],
+          sub_products: [:sub_core, :sub_host, :sub],
           steps: [&SubBuild.Release.prepare!/1, :assemble, &SubBuild.Release.finish!/1]
         ]
       ]

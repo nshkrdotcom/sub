@@ -5,15 +5,15 @@ defmodule SubTest.Peer do
   @app Mix.Project.config()[:app]
   @fixture (case @app do
               :sub -> Sub.TestFixture
-              :sub_ind -> nil
-              :sub_ind_local -> SubIndLocal.TestFixture
+              :sub_ind_core -> nil
+              :sub_ind -> SubInd.Local.TestFixture
             end)
   @support SubTest.Isolated.fixtures(
              @app,
              case @app do
                :sub -> ~w(ledger.exs isolated.exs)
-               :sub_ind -> ~w(ledger.exs provider.exs)
-               :sub_ind_local -> ~w(isolated.exs)
+               :sub_ind_core -> ~w(ledger.exs provider.exs)
+               :sub_ind -> ~w(isolated.exs)
              end
            )
 
@@ -29,8 +29,8 @@ defmodule SubTest.Peer do
 
     dependencies =
       case @app do
-        :sub -> [:sub_ind_local]
-        :sub_ind_local -> [:sub_ind]
+        :sub -> [:sub_ind]
+        :sub_ind -> [:sub_ind_core]
         _ -> []
       end
 
@@ -42,7 +42,7 @@ defmodule SubTest.Peer do
 
     try do
       {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [@app])
-      if @app == :sub_ind, do: :ok = :peer.call(peer, SubInd.Runtime, :ensure_started, [])
+      if @app == :sub_ind_core, do: :ok = :peer.call(peer, SubInd.Runtime, :ensure_started, [])
       {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:ex_unit])
       ^priv = :peer.call(peer, :code, :priv_dir, [@app]) |> to_string() |> Path.expand()
 

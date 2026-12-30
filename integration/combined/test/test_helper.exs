@@ -3,14 +3,14 @@ Code.require_file("../../../core/sub_core/test_support/isolated.exs", __DIR__)
 
 defmodule SubInd.Isolated do
   @moduledoc false
-  @support SubTest.Isolated.fixtures(:sub_ind_local, [
+  @support SubTest.Isolated.fixtures(:sub_ind, [
              Path.expand("../test_fixtures/mutation_recovery.exs", __DIR__)
            ])
 
   # Destructive VM tests need a real OS process and its exit status. Share
   # the exact same compiled fixtures as the :peer cases, once per suite.
   def install_support! do
-    dir = SubIndLocal.TestFixture.private_dir!(:installation)
+    dir = SubInd.Local.TestFixture.private_dir!(:installation)
 
     for {module, _, beam} <- @support do
       File.write!(Path.join(dir, Atom.to_string(module) <> ".beam"), beam, [:exclusive])
@@ -21,7 +21,7 @@ defmodule SubInd.Isolated do
 
   def run_vm(phase, ns, dir, outcome \\ :normal) do
     paths =
-      Enum.map(SubTest.Isolated.paths([:sub_ind_local, :sub, :sub_remote]), &List.to_string/1)
+      Enum.map(SubTest.Isolated.paths([:sub_ind, :sub, :sub_ind_remote]), &List.to_string/1)
 
     support = :persistent_term.get({__MODULE__, :ebin})
 
@@ -35,8 +35,8 @@ defmodule SubInd.Isolated do
           phase,
           ns,
           dir,
-          Path.expand(SubIndLocal.TestFixture.path()),
-          Path.expand(to_string(:code.priv_dir(:sub_ind_local)))
+          Path.expand(SubInd.Local.TestFixture.path()),
+          Path.expand(to_string(:code.priv_dir(:sub_ind)))
         ]
 
     {output, status} =
@@ -50,10 +50,10 @@ defmodule SubInd.Isolated do
       raise "#{phase} VM exited with status #{status}, expected #{outcome}\n#{output}"
     end
 
-    if SubIndLocal.TestFixture.evidence?(), do: IO.write(output)
+    if SubInd.Local.TestFixture.evidence?(), do: IO.write(output)
     :ok
   end
 end
 
-SubIndLocal.TestFixture.configure_placement!()
+SubInd.Local.TestFixture.configure_placement!()
 SubInd.Isolated.install_support!()

@@ -1,6 +1,6 @@
 # Combined consumer and authenticated host witnesses
 
-This consumer co-installs Sub, SubRemote and the shared Independent engine and its
+This consumer co-installs Sub, SubIndRemote and the shared Independent engine and its
 local provider with one canonical SubCore. `mix qualify` at the repository root
 includes its ordinary tests and the detached release witness. The release
 starts a Direct command, prepares and starts local Independent work, detaches
@@ -36,7 +36,7 @@ directory must contain
 `peer.pem` (trusted CA), `client.pem`, `client.key`, and a separately unauthorized
 `other.pem` / `other.key` pair. Profile digests are the lowercase SHA-256 of the
 exact approved bytes. Configure the agent principal and namespace authorization
-as described in [the agent guide](../../apps/sub_remote/guides/remote-agent.md).
+as described in [the agent guide](../../apps/sub_ind_remote/guides/remote-agent.md).
 All endpoints must be explicitly permitted by the deployment; the fixture
 does not create a tunnel or change firewall policy.
 

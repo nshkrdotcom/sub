@@ -40,7 +40,7 @@ quote do
   defp definition do
     case product() do
       :sub -> %{binary: "subd", member: "direct", package: "sub-native"}
-      :sub_ind_local -> %{binary: "subd_ind", member: "independent", package: "sub-independent"}
+      :sub_ind -> %{binary: "subd_ind", member: "independent", package: "sub-independent"}
       other -> Mix.raise("unknown native product: #{inspect(other)}")
     end
   end
@@ -147,7 +147,7 @@ quote do
   end
 
   defp install_peers(report, target_dir, suffix, target, provenance, signing) do
-    if product() == :sub_ind_local and System.get_env("SUB_TEST_PEER_BUILD") == "1" do
+    if product() == :sub_ind and System.get_env("SUB_TEST_PEER_BUILD") == "1" do
       # Only the debug binary depends on the fixture package version.
       # Share the native library, dependency cache and signing session.
       for {dir, label} <- [{"sub-peer", nil}, {"sub-peer-alt", version() <> "-fixture"}] do

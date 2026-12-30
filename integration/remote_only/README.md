@@ -1,6 +1,6 @@
 # Remote-only Independent consumer
 
-This consumer depends on `sub_remote`, `sub_ind` and the canonical `sub_core`. It starts OTP
+This consumer depends on `sub_ind_remote`, `sub_ind_core` and the canonical `sub_core`. It starts OTP
 TLS but contains no local Sub product, local provider, installed guardian or
 native build support. `RemoteConsumer.verify/0` inspects the assembled runtime
 and controller module imports. It also checks that an unbound local client

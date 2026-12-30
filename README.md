@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/harbor.svg" width="200" height="200" alt="Sub" />
+  <img src="assets/sub.svg" width="200" height="200" alt="Sub" />
 </p>
 <p align="center">
   <a href="https://github.com/nshkrdotcom/sub"><img src="https://img.shields.io/badge/GitHub-sub-30363d?logo=github" alt="GitHub repository" /></a>
@@ -13,7 +13,12 @@ stream a large file through a program, or keep a worker running across
 controller restarts. A native guardian starts the process, owns its exact
 execution scope, manages the streams you select and reports how it exited.
 
-Install [Sub](apps/sub/README.md) for local execution or [SubRemote](apps/sub_remote/README.md) for an authenticated execution host. Choose custody per workload.
+Choose the smallest package for each workload. All four can coexist in [one Mix project](examples/README.md).
+
+| Custody | Local | Remote |
+| --- | --- | --- |
+| Direct | [Sub](apps/sub/README.md) | [SubRemote](apps/sub_remote/README.md) |
+| Independent | [SubInd.Local](apps/sub_ind/README.md) | [SubIndRemote](apps/sub_ind_remote/README.md) |
 
 ## Choose a lifetime
 
@@ -21,7 +26,7 @@ Install [Sub](apps/sub/README.md) for local execution or [SubRemote](apps/sub_re
 | --- | --- | --- |
 | Run a command, transform a file or manage a worker tied to the current VM | [Sub · Direct](apps/sub/README.md) | The guardian watches the original VM and stops the owned workload on VM loss. |
 | Run a bounded command on another host | [SubRemote · Direct](apps/sub_remote/README.md) | The host stops the workload on connection loss or expiry of its five-second authority. |
-| Keep a service available across controller restarts | [SubInd · Independent](core/sub_ind/README.md) | The guardian can retain the session for a new controller or stop it when its lease expires. |
+| Keep a service available across controller restarts | [SubInd · Independent](core/sub_ind_core/README.md) | The guardian can retain the session for a new controller or stop it when its lease expires. |
 
 Start with Direct for ordinary commands. Choose Independent when you can
 persist a launch record and want to recover control of the same workload.
@@ -52,10 +57,10 @@ pipeline. For a conversation with a running child, open a session and control
 when to send input, acknowledge output and close stdin.
 
 - [Direct examples](apps/sub/guides/getting-started.md) cover commands, streaming and two-way I/O.
-- [Local Independent setup](core/sub_ind_local/README.md) covers the native provider and private storage.
-- [Independent workflow](core/sub_ind/guides/getting-started.md) covers planning and the first launch.
-- [Controller recovery](core/sub_ind/guides/recovery.md) explains what to do after losing a reply or a connection.
-- [Remote execution](apps/sub_remote/guides/remote-agent.md) uses an authenticated native agent and approved profiles on a host without Erlang.
+- [Local Independent setup](apps/sub_ind/README.md) covers the native provider and private storage.
+- [Independent workflow](core/sub_ind_core/guides/getting-started.md) covers planning and the first launch.
+- [Controller recovery](core/sub_ind_core/guides/recovery.md) explains what to do after losing a reply or a connection.
+- [Remote execution](apps/sub_ind_remote/guides/remote-agent.md) uses an authenticated native agent and approved profiles on a host without Erlang.
 
 ## Choose an interface
 
@@ -77,14 +82,14 @@ need a PTY, which Sub does not yet provide.
 
 ## How ownership works
 
-Both products share the BEAM contracts in `sub_core` and the Independent API in `sub_ind`. Independent runtime workers start on demand.
+All products share BEAM contracts. Only Independent installations include `sub_ind_core`. Independent runtime workers start on demand.
 
-| Product | Direct | Independent |
+| Location | Direct | Independent |
 | --- | --- | --- |
-| Sub | `Sub.run/3` via verified `subd` | `Sub.client/1` and `SubInd` via verified `subd_ind` |
-| SubRemote | `SubRemote.run/4` with renewable host authority | `SubRemote.client/1` and `SubInd` with durable authenticated attachment |
+| Local | `Sub.run/3` via verified `subd` | `SubInd.Local.client/1` and `SubInd` via verified `subd_ind` |
+| Remote | `SubRemote.run/4` with renewable host authority | `SubIndRemote.client/1` and `SubInd` with durable authenticated attachment |
 
-Local builds include the internal installation owner `sub_ind_local`. They have no agent transport or TLS dependency. The remote controller uses OTP TLS and ships no native code. Remote Direct runs bounded closed-input commands. Save an Independent launch record when recovery is required.
+Local builds install only the selected guardian. They have no agent transport or TLS dependency. The remote controller uses OTP TLS and ships no native code. Remote Direct runs bounded closed-input commands. Save an Independent launch record when recovery is required.
 
 On Linux the default scope is the root process. An explicit process group
 also covers descendants that stay in that group. On Windows a private Job
@@ -105,7 +110,8 @@ For checkout development keep the layout intact. Use either or both dependencies
 
 ```elixir
 defp deps do
-  [{:sub, path: "../sub/apps/sub"}, {:sub_remote, path: "../sub/apps/sub_remote"}]
+  [{:sub, path: "../sub/apps/sub"}, {:sub_ind, path: "../sub/apps/sub_ind"},
+   {:sub_remote, path: "../sub/apps/sub_remote"}, {:sub_ind_remote, path: "../sub/apps/sub_ind_remote"}]
 end
 ```
 
@@ -129,20 +135,20 @@ combinations. It does not publish anything to Hex.
 Add `:sub`, then construct local clients explicitly:
 
 ```elixir
-{:ok, local} = Sub.client()
-{:ok, named_local} = Sub.client(host_id: "worker-host")
+{:ok, local} = SubInd.Local.client()
+{:ok, named_local} = SubInd.Local.client(host_id: "worker-host")
 ```
 
-`SubRemote.client/1` requires an explicit authenticated agent route.
+`SubIndRemote.client/1` requires an explicit authenticated agent route.
 Missing or `:local` routes return `:invalid_spec` at `:route`. A manually
 constructed local client without the trusted provider returns
 `:unsupported_capability` at `:route` before admission or discovery.
 There is no route fallback. Keep anchors as data; never persist clients or
 their provider and credential fields.
 
-Move `:independent_namespaces` configuration to `:sub_ind_local`. The existing
-host default remains `Application.get_env(:sub_ind, :host_id, "local")`.
-Use `:code.priv_dir(:sub_ind_local)` for the current Independent installation.
+Move `:independent_namespaces` configuration to `:sub_ind`. The existing
+host default remains `Application.get_env(:sub_ind_core, :host_id, "local")`.
+Use `:code.priv_dir(:sub_ind)` for the current Independent installation.
 Retain original installations and pins for live or unresolved work; a new
 filename or application name is not evidence that the binary is compatible.
 See [maintenance](docs/maintenance.md#custody-and-failure-boundaries).

@@ -931,7 +931,7 @@ defmodule SubCore.Exchange do
 
     {%{s | cleanup_reported?: true},
      [
-       {:telemetry, [if(s.lifetime == :independent, do: :sub_ind, else: :sub), :cleanup, :stop],
+       {:telemetry, [if(s.lifetime == :independent, do: :sub_ind_core, else: :sub), :cleanup, :stop],
         measurements, %{confirmation: confirmation, reason: reason, lifetime: s.lifetime}}
      ]}
   end

@@ -1,9 +1,7 @@
 defmodule Sub do
   @moduledoc """
-  Run local programs with Direct or Independent custody.
+  Run local programs with Direct custody.
 
-  Use `client/0` with `SubInd` for workers that can survive a VM restart.
-  The Direct interfaces below tie the workload to this VM.
 
   Use `run/3` for a bounded result, `stream!/2` for a single pass over stdout,
   or `reduce/4` to keep an accumulator and the exit status. For two-way I/O,
@@ -18,7 +16,6 @@ defmodule Sub do
   use Boundary,
     type: :strict,
     deps: [
-      SubIndLocal,
       SubCore,
       SubCore.Host,
       SubCore.Context,
@@ -30,9 +27,6 @@ defmodule Sub do
       Contract.Handle,
       Contract.SpawnSpec
     ]
-
-  @doc "Construct a local Independent client for the SubInd planning and recovery API."
-  defdelegate client(opts \\ []), to: SubIndLocal
 
   alias Sub.Contract.Handle
 

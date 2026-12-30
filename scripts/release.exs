@@ -14,7 +14,16 @@ defmodule SubBuild.Release do
 
     actual =
       Enum.filter(
-        [:sub_core, :sub, :sub_ind, :sub_ind_local, :sub_remote],
+        [
+          :sub_core,
+          :sub_host,
+          :sub_agent,
+          :sub_ind_core,
+          :sub,
+          :sub_ind,
+          :sub_remote,
+          :sub_ind_remote
+        ],
         &Map.has_key?(release.applications, &1)
       )
       |> Enum.sort()
@@ -25,7 +34,7 @@ defmodule SubBuild.Release do
           "unexpected Sub application set: #{inspect(actual)}; expected #{inspect(expected)}"
         )
 
-    products = Enum.filter([:sub, :sub_ind_local], &(&1 in actual))
+    products = Enum.filter([:sub, :sub_ind], &(&1 in actual))
     root = Path.expand(release.path)
     File.mkdir_p!(Path.dirname(root))
 
@@ -83,7 +92,7 @@ defmodule SubBuild.Release do
   def finish!(%Mix.Release{} = release) do
     for binding <- Keyword.fetch!(release.options, @binding), do: finish_product(release, binding)
 
-    for product <- [:sub_core, :sub_ind, :sub_remote],
+    for product <- [:sub_core, :sub_host, :sub_agent, :sub_ind_core, :sub_remote, :sub_ind_remote],
         Map.has_key?(release.applications, product) do
       app = Map.fetch!(release.applications, product)
       version = app |> Keyword.fetch!(:vsn) |> to_string()

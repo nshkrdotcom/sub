@@ -9,18 +9,18 @@ defmodule CombinedConsumer.ApplicationChannelTest do
     end
   end
 
-  @tag SubIndLocal.TestFixture.placement_tags(:requires_independent_placement)
+  @tag SubInd.Local.TestFixture.placement_tags(:requires_independent_placement)
   @tag :tmp_dir
   test "an Independent service keeps its application channel across control detach and takeover",
        %{
          tmp_dir: dir
        } do
-    SubIndLocal.TestFixture.require_live_placement!()
+    SubInd.Local.TestFixture.require_live_placement!()
     exercise(:independent, :capture, Path.join(dir, "independent"))
   end
 
   defp exercise(lifetime, diagnostics, marker) do
-    fixture = SubIndLocal.TestFixture.path()
+    fixture = SubInd.Local.TestFixture.path()
     token = Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
 
     opts = [
@@ -128,9 +128,9 @@ defmodule CombinedConsumer.ApplicationChannelTest do
   end
 
   defp launch(:independent, fixture, args, opts) do
-    namespace = SubIndLocal.TestFixture.private_dir!()
+    namespace = SubInd.Local.TestFixture.private_dir!()
     namespace_id = namespace |> Path.basename() |> Base.decode16!(case: :lower)
-    {:ok, client} = SubIndLocal.client()
+    {:ok, client} = SubInd.Local.client()
 
     opts =
       Keyword.merge(opts,

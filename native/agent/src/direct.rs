@@ -42,12 +42,16 @@ impl Agent {
             || !access.rights.iter().any(|r| r == "direct")
             || !access.namespaces.iter().any(|n| n == ns)
             || access.principal.is_empty()
-            || (!self.host.namespaces.is_empty()
-                && !self
-                    .host
-                    .namespaces
-                    .get(ns)
-                    .is_some_and(|i| !i.retired && i.principal == access.principal))
+        {
+            return Err(denied());
+        }
+        #[cfg(feature = "independent")]
+        if !self.host.namespaces.is_empty()
+            && !self
+                .host
+                .namespaces
+                .get(ns)
+                .is_some_and(|i| !i.retired && i.principal == access.principal)
         {
             return Err(denied());
         }

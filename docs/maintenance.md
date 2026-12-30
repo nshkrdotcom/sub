@@ -3,7 +3,7 @@
 Use this guide when installing helpers, recovering a disconnected worker or
 checking whether a reservation can be released. For a first launch, see the
 [Direct examples](../apps/sub/guides/getting-started.md) or the
-[Independent setup guide](../core/sub_ind/guides/getting-started.md).
+[Independent setup guide](../core/sub_ind_core/guides/getting-started.md).
 
 ## Qualification
 
@@ -61,7 +61,7 @@ Local network tests do not exercise a separately provisioned two-host agent.
 
 When upgrading a pre-split checkout, preserve any live installations and
 recovery records first. Start with fresh Mix build directories for the
-consumers. An old `_build/prod/lib/sub_ind/priv` can still contain the local
+consumers. An old `_build/prod/lib/sub_ind_core/priv` can still contain the local
 helper. The release check rejects that stale controller installation.
 
 The release checks launch the installed system outside the checkout with
@@ -74,7 +74,7 @@ separately from those partial results.
 
 This workspace has two public products and three supporting Mix projects. Direct and the local Independent
 provider support native source builds on x86-64 Linux GNU and Windows MSVC.
-SubRemote is BEAM-only and starts OTP TLS without
+SubIndRemote is BEAM-only and starts OTP TLS without
 Cargo, a native tree or a local helper. The execution host separately installs
 verified `sub-agent` and, for Independent workloads, `subd_ind`.
 
@@ -82,9 +82,9 @@ verified `sub-agent` and, for Independent workloads, `subd_ind`.
 | --- | --- | --- |
 | `sub_core` | None | None |
 | `sub` | `Mix.Tasks.Compile.SubNative` / `:sub_native` | `:sub`, product `subd` |
-| `sub_ind` | None | None |
-| `sub_remote` | None | None |
-| `sub_ind_local` | `Mix.Tasks.Compile.SubIndLocalNative` / `:sub_ind_local_native` | `:sub_ind_local`, product `subd_ind` |
+| `sub_ind_core` | None | None |
+| `sub_ind_remote` | None | None |
+| `sub_ind` | `Mix.Tasks.Compile.SubIndNative` / `:sub_ind_native` | `:sub_ind`, product `subd_ind` |
 
 In the checkout each native project sets `sub_source_root` to the repository
 root. Detached assembly sets it to its own package root. Both owners use the
@@ -104,7 +104,7 @@ elixir scripts/qualify.exs releases
 
 Assembly emits the five package roots, their source tarballs, explicit consumers
 under `output/consumers/`, and a separate `remote-client.tar.gz`. That client
-bundle contains only `sub_core`, `sub_ind`, `sub_remote`, its consumer and qualification
+bundle contains only `sub_core`, `sub_ind_core`, `sub_ind_remote`, its consumer and qualification
 drivers. Package metadata retains portable version requirements;
 only the generated consumers use explicit path overrides for the unpublished
 sources. No adjacent checkout is discovered during installation, and these
@@ -168,26 +168,26 @@ owner-only 0700 directories. Windows requires private ACLs on a local fixed
 drive. Never take these paths from a workload.
 
 ```elixir
-config :sub_ind_local, :independent_namespaces, [
+config :sub_ind, :independent_namespaces, [
   %{id: namespace_id, path: namespace_path, priv: application_priv,
     package_version: "0.1.0", sha256: verified_helper_digest,
     mode: :current, audit_dir: private_audit_directory}
 ]
 ```
 
-Local clients are constructed with `Sub.client/0,1`. Move namespace
-configuration from `:sub_ind` to `:sub_ind_local` explicitly; there is no
-automatic configuration fallback. The host default remains under `:sub_ind`.
+Local clients are constructed with `SubInd.Local.client/0,1`. Move namespace
+configuration from `:sub_ind_core` to `:sub_ind` explicitly; there is no
+automatic configuration fallback. The host default remains under `:sub_ind_core`.
 For current bindings, `application_priv` is the expanded
-`:code.priv_dir(:sub_ind_local)` path and the package version belongs to that app.
+`:code.priv_dir(:sub_ind)` path and the package version belongs to that app.
 Keep old immutable priv paths only as explicit retained bindings. Do not rename
 historical pins or replace a binary beneath its live owner.
 
 External callers such as `Snakepit.Sub.Independent.valid?/1` and its `route?`
 helper must adopt the provider binding with the constructor change. The local
 route discriminator remains `:local`, but that atom alone is insufficient:
-the client must carry the trusted provider. Remote clients bind `SubRemote`.
-Use `Sub.client()` for local operation and retain the canonical
+the client must carry the trusted provider. Remote clients bind `SubIndRemote`.
+Use `SubInd.Local.client()` for local operation and retain the canonical
 `SubInd.Client` struct; the private adapters are not a consumer extension API.
 
 Current bindings use the bundled installation. Verify and pin the digest at
@@ -317,7 +317,7 @@ transition. The record alone cannot establish that launch succeeded.
 A plan and its recovery anchor do not carry a BEAM PID. Supply a fresh attach_id on
 connect and both a fresh attach_id and expected_epoch on takeover. Bootstrap
 accepts trace and a timeout or deadline up to 60 seconds. Unknown or duplicate
-options fail validation. See the [client guide](../core/sub_ind/README.md).
+options fail validation. See the [client guide](../core/sub_ind_core/README.md).
 Direct spawn keeps its owner, owner-death, transport and timeout options, but
 duplicate spawn keywords are invalid rather than silently selecting one value.
 
@@ -507,5 +507,20 @@ real fixture. It confirms a renewal then observes exact root death on gateway
 EOF and silent lease expiry. This intentionally slow test is excluded from
 ordinary tests and routine CI. The [two-host witness](../integration/combined/README.md)
 additionally exercises profile rejection, mTLS, Direct completion and dormant
-Independent state before testing durable takeover. See [Direct custody](../apps/sub_remote/guides/remote-agent.md#direct-custody)
+Independent state before testing durable takeover. See [Direct custody](../apps/sub_ind_remote/guides/remote-agent.md#direct-custody)
 for rights and the Direct-only configuration.
+
+## Single-custody agents
+
+Run from native with the pinned toolchain. Deploy the resulting sub-agent binary from a separate target directory per role.
+
+```sh
+cargo build --locked --release -p sub-agent --no-default-features --features direct --target-dir target/direct-agent
+cargo build --locked --release -p sub-agent --no-default-features --features independent --target-dir target/independent-agent
+```
+
+Direct-only requires an empty namespaces map and explicit namespace grants on the client. Independent-only requires subd_ind and rejects Direct. The default build accepts both modes with separate rights. Use the signed environment on Windows.
+
+## Migration from the two-product graph
+
+Replace Sub.client with SubInd.Local.client from apps/sub_ind and configure local installations under :sub_ind. The shared controller now runs as :sub_ind_core. Retain original immutable installation paths and digests for existing workloads. Use SubIndRemote.client for Independent and SubRemote.client for Direct with the same authenticated route options. Both Independent providers use the same SubInd workflow. No custody mode is inferred from credentials.

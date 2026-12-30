@@ -2,24 +2,30 @@ defmodule RemoteConsumer do
   @moduledoc false
 
   def verify do
-    {:ok, _} = Application.ensure_all_started(:sub_remote)
+    {:ok, _} = Application.ensure_all_started(:sub_ind_remote)
     started = Application.started_applications() |> Enum.map(&elem(&1, 0))
-    true = Enum.all?([:sub_core, :sub_ind, :sub_remote, :ssl, :public_key], &(&1 in started))
-    false = Enum.any?([:sub, :sub_ind_local], &(&1 in started))
+
+    true =
+      Enum.all?(
+        [:sub_core, :sub_agent, :sub_ind_core, :sub_ind_remote, :ssl, :public_key],
+        &(&1 in started)
+      )
+
+    false = Enum.any?([:sub, :sub_ind], &(&1 in started))
     false = Code.ensure_loaded?(Sub)
-    false = Code.ensure_loaded?(SubIndLocal)
+    false = Code.ensure_loaded?(SubInd.Local)
     false = Code.ensure_loaded?(Mix)
 
     false = Code.ensure_loaded?(SubCore.Host.Artifact)
 
-    for app <- [:sub_core, :sub_ind, :sub_remote] do
+    for app <- [:sub_core, :sub_agent, :sub_ind_core, :sub_ind_remote] do
       case :code.priv_dir(app) do
         {:error, :bad_name} -> :ok
         dir -> false = File.exists?(Path.join(to_string(dir), "installed-native.json"))
       end
     end
 
-    for module <- Application.spec(:sub_ind, :modules) do
+    for module <- Application.spec(:sub_ind_core, :modules) do
       {:ok, {^module, [imports: imports]}} = :beam_lib.chunks(:code.which(module), [:imports])
 
       false =
@@ -27,11 +33,11 @@ defmodule RemoteConsumer do
           name = Atom.to_string(target)
 
           String.starts_with?(name, "Elixir.SubCore.Host") or
-            String.starts_with?(name, "Elixir.SubIndLocal")
+            String.starts_with?(name, "Elixir.SubInd.Local")
         end)
     end
 
-    {:error, %{code: :invalid_spec, stage: :route, retry: :never}} = SubRemote.client([])
+    {:error, %{code: :invalid_spec, stage: :route, retry: :never}} = SubIndRemote.client([])
 
     unbound = %SubInd.Client{host: "local", route: :local, provider: nil}
 
@@ -60,7 +66,7 @@ defmodule RemoteConsumer do
     true = byte_size(namespace) == 16
     args = System.get_env("SUB_AGENT_ARGS_JSON", "[]") |> JSON.decode!()
     true = is_list(args) and Enum.all?(args, &is_binary/1)
-    {:ok, client} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
+    {:ok, client} = SubIndRemote.client(route: {:agent, host}, routes: %{host => route})
     {:ok, _} = SubInd.capabilities(client, namespace)
 
     stdin =

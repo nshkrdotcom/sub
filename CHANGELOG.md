@@ -2,15 +2,15 @@
 
 ## [Unreleased]
 
-See the [SubRemote](apps/sub_remote/CHANGELOG.md), [Sub](apps/sub/CHANGELOG.md), [Independent](core/sub_ind/CHANGELOG.md)
-and [local provider](core/sub_ind_local/CHANGELOG.md)
+See the [SubIndRemote](apps/sub_ind_remote/CHANGELOG.md), [Sub](apps/sub/CHANGELOG.md), [Independent](core/sub_ind_core/CHANGELOG.md)
+and [local provider](apps/sub_ind/CHANGELOG.md)
 changelogs for API and deployment details.
 
 - Split the BEAM-only Independent controller from its explicit local provider.
-  Use `Sub.client()` locally and `SubRemote.client/1` for authenticated hosts.
+  Use `SubInd.Local.client()` locally and `SubIndRemote.client/1` for authenticated hosts.
 - Run remote Direct commands with `SubRemote.run/4` under renewable host authority.
   Independent runtime resources start on demand.
-- Move native compiler and installation ownership to `:sub_ind_local`, keeping
+- Move native compiler and installation ownership to `:sub_ind`, keeping
   the `subd_ind` binary identity and original recovery records intact.
 - Separate native custody, interaction, wire and guardian ownership into eight
   private crates. Closed stdin with discarded output uses no managed I/O engine.

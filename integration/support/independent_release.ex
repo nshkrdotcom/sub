@@ -7,22 +7,22 @@ defmodule SubConsumer.Independent do
     records = System.fetch_env!("SUB_CONSUMER_RECORD_DIR")
     namespace = namespace_path |> Path.basename() |> Base.decode16!(case: :lower)
     true = byte_size(namespace) == 16
-    {:ok, %{sha256: digest}} = SubIndLocal.Artifacts.verified()
-    priv = :code.priv_dir(:sub_ind_local) |> to_string() |> Path.expand()
+    {:ok, %{sha256: digest}} = SubInd.Local.Artifacts.verified()
+    priv = :code.priv_dir(:sub_ind) |> to_string() |> Path.expand()
 
-    Application.put_env(:sub_ind_local, :independent_namespaces, [
+    Application.put_env(:sub_ind, :independent_namespaces, [
       %{
         id: namespace,
         path: namespace_path,
         priv: priv,
-        package_version: to_string(Application.spec(:sub_ind_local, :vsn)),
+        package_version: to_string(Application.spec(:sub_ind, :vsn)),
         sha256: digest,
         mode: :current,
         audit_dir: audit
       }
     ])
 
-    {:ok, client} = SubIndLocal.client(host_id: "release-local")
+    {:ok, client} = SubInd.Local.client(host_id: "release-local")
     {executable, input} = command()
     session = :crypto.strong_rand_bytes(16)
 
