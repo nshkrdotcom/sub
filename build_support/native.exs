@@ -1,6 +1,16 @@
 quote do
   @moduledoc false
   @max_bytes 64 * 1024 * 1024
+  @products [
+    %{binary: "subd", member: "direct", package: "sub-native", fixture: "startup_fixture"},
+    %{
+      binary: "subd_ind",
+      member: "independent",
+      package: "sub-independent",
+      fixture: "startup_fixture_ind"
+    }
+  ]
+
   def priv do
     project!()
     Path.join(Mix.Project.app_path(), "priv") |> Path.expand()
@@ -11,91 +21,121 @@ quote do
   defp project! do
     project = Mix.Project.config()
 
-    unless project[:app] == @product,
-      do: Mix.raise("native compiler #{@product} cannot own #{inspect(project[:app])}")
+    unless project[:app] == :sub,
+      do: Mix.raise("native compiler :sub cannot own #{inspect(project[:app])}")
 
     project
   end
 
-  def compile, do: {source!(), []}
-  def manifests, do: [Path.join(priv(), "installed-native.json")]
+  def native_enabled? do
+    case {Application.get_env(:sub, :native, true), System.get_env("SUB_NATIVE_MODE")} do
+      {false, _} ->
+        false
+
+      {_, "none"} ->
+        false
+
+      {true, mode} when mode in [nil, "source"] ->
+        true
+
+      {true, other} ->
+        Mix.raise("unsupported SUB_NATIVE_MODE=#{inspect(other)}; expected source or none")
+
+      {other, _} ->
+        Mix.raise("config :sub, :native must be boolean, got: #{inspect(other)}")
+    end
+  end
+
+  def compile do
+    if native_enabled?() do
+      {source!(), []}
+    else
+      {:noop, []}
+    end
+  end
+
+  def manifests do
+    if native_enabled?() do
+      Enum.map(@products, &Path.join(priv(), "installed-#{&1.binary}.json"))
+    else
+      []
+    end
+  end
 
   def clean do
-    File.rm(hd(manifests()))
+    for p <- @products, do: File.rm(Path.join(priv(), "installed-#{p.binary}.json"))
     :ok
   end
 
   def mode do
-    if System.get_env(if(product() == :sub, do: "SUB_NATIVE_MODE", else: "SUB_IND_NATIVE_MODE")) not in [
-         nil,
-         "source"
-       ],
-       do: Mix.raise("this foundation is source-build only")
-
-    "source"
+    if native_enabled?(), do: "source", else: "none"
   end
-
-  defp product, do: Keyword.fetch!(project!(), :app)
-
-  defp definition do
-    case product() do
-      :sub -> %{binary: "subd", member: "direct", package: "sub-native"}
-      :sub_ind -> %{binary: "subd_ind", member: "independent", package: "sub-independent"}
-      other -> Mix.raise("unknown native product: #{inspect(other)}")
-    end
-  end
-
-  defp binary_name, do: definition().binary
 
   def source! do
     project!()
-    mode()
 
-    case @prerequisites.check(%{}) do
-      {:ok, report} ->
-        target = source_target!(report)
+    if not native_enabled?() do
+      :noop
+    else
+      case @prerequisites.check(%{}) do
+        {:ok, report} ->
+          target = source_target!(report)
+          signing = report.signing
+          provenance = if signing, do: "source-development-signed", else: "source"
 
-        workspace =
-          Path.join(report.workspace, definition().member)
+          results =
+            for defn <- @products do
+              workspace = Path.join(report.workspace, defn.member)
+              prod_report = %{report | workspace: workspace}
+              lock = Path.expand("../Cargo.lock", workspace)
+              require_inputs!(workspace, lock)
 
-        report = %{report | workspace: workspace}
-        lock = Path.expand("../Cargo.lock", workspace)
+              build_fixture? =
+                Mix.env() == :test and
+                  File.regular?(Path.join(workspace, "../examples/startup_fixture.rs"))
 
-        require_inputs!(workspace, lock)
+              {target_dir, suffix, guardian, fixture_source} =
+                build!(prod_report, defn, target, build_fixture?)
 
-        build_fixture? =
-          Mix.env() == :test and
-            File.regular?(Path.join(report.workspace, "../examples/startup_fixture.rs"))
+              installed =
+                install!(
+                  File.read!(guardian),
+                  target,
+                  provenance,
+                  signing,
+                  priv(),
+                  version(),
+                  defn.binary
+                )
 
-        signing = report.signing
+              fixture_status =
+                if build_fixture? do
+                  install_fixture(
+                    prod_report,
+                    defn,
+                    fixture_source,
+                    target_dir,
+                    suffix,
+                    target,
+                    provenance,
+                    signing
+                  )
+                else
+                  :noop
+                end
 
-        {target_dir, suffix, guardian, fixture_source} = build!(report, target, build_fixture?)
-        provenance = if signing, do: "source-development-signed", else: "source"
-        installed = install!(File.read!(guardian), target, provenance, signing)
+              status([installed, fixture_status])
+            end
 
-        fixture_status =
-          if build_fixture? do
-            install_fixture(
-              report,
-              fixture_source,
-              target_dir,
-              suffix,
-              target,
-              provenance,
-              signing
-            )
-          else
-            :noop
-          end
+          status(results)
 
-        status([installed, fixture_status])
-
-      {:error, reason} ->
-        Mix.raise("sub source prerequisites: #{reason}")
+        {:error, reason} ->
+          Mix.raise("sub source prerequisites: #{reason}")
+      end
     end
   end
 
-  defp build!(report, target, build_fixture?) do
+  defp build!(report, defn, target, build_fixture?) do
     workspace = report.workspace
     signing = report.signing
     cargo = fn args -> cargo!(report, args) end
@@ -110,28 +150,34 @@ quote do
       "--release",
       "--locked",
       "-p",
-      definition().package,
+      defn.package,
       "--target-dir",
       target_dir
     ]
 
-    fixture_name = if product() == :sub, do: "startup_fixture", else: "startup_fixture_ind"
-    # The witness can enable Cargo dev features. Keep them out of the
-    # production helper even when building the test installation.
-    # Cargo is the linker and freshness authority; no disposable probe build.
-    cargo.(build ++ ["--bin", binary_name()])
-    if build_fixture?, do: cargo.(build ++ ["--example", fixture_name])
+    # Cargo is the linker and freshness authority; keep dev features out of production helpers.
+    cargo.(build ++ ["--bin", defn.binary])
+    if build_fixture?, do: cargo.(build ++ ["--example", defn.fixture])
     base = Path.join(target_dir, "release")
     suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
-    guardian = Path.join(base, binary_name() <> suffix)
-    fixture_source = Path.join([base, "examples", fixture_name <> suffix])
+    guardian = Path.join(base, defn.binary <> suffix)
+    fixture_source = Path.join([base, "examples", defn.fixture <> suffix])
     verify_development_artifact!(signing, guardian)
     if build_fixture?, do: verify_development_artifact!(signing, fixture_source)
     {target_dir, suffix, guardian, fixture_source}
   end
 
-  defp install_fixture(report, fixture_source, target_dir, suffix, target, provenance, signing) do
-    fixture = Path.join([priv(), "test-fixtures", "startup_fixture" <> suffix])
+  defp install_fixture(
+         report,
+         defn,
+         fixture_source,
+         target_dir,
+         suffix,
+         target,
+         provenance,
+         signing
+       ) do
+    fixture = Path.join([priv(), "test-fixtures", defn.fixture <> suffix])
     File.mkdir_p!(Path.dirname(fixture))
     bytes = File.read!(fixture_source)
     copied = write_if_changed!(fixture, bytes)
@@ -141,23 +187,21 @@ quote do
     mode = executable!(fixture)
 
     peers =
-      install_peers(report, target_dir, suffix, target, provenance, signing)
+      install_peers(report, defn, target_dir, suffix, target, provenance, signing)
 
     status([copied, mode | peers])
   end
 
-  defp install_peers(report, target_dir, suffix, target, provenance, signing) do
-    if product() == :sub_ind and System.get_env("SUB_TEST_PEER_BUILD") == "1" do
-      # Only the debug binary depends on the fixture package version.
-      # Share the native library, dependency cache and signing session.
+  defp install_peers(report, defn, target_dir, suffix, target, provenance, signing) do
+    if defn.binary == "subd_ind" and System.get_env("SUB_TEST_PEER_BUILD") == "1" do
       for {dir, label} <- [{"sub-peer", nil}, {"sub-peer-alt", version() <> "-fixture"}] do
         cargo!(
           report,
-          ["build", "--locked", "--target-dir", target_dir, "--bin", binary_name()],
+          ["build", "--locked", "--target-dir", target_dir, "--bin", defn.binary],
           label
         )
 
-        peer = Path.join([target_dir, "debug", binary_name() <> suffix])
+        peer = Path.join([target_dir, "debug", defn.binary <> suffix])
         verify_development_artifact!(signing, peer)
 
         install!(
@@ -166,7 +210,8 @@ quote do
           provenance,
           signing,
           Path.join(Mix.Project.build_path(), dir),
-          label || version()
+          label || version(),
+          defn.binary
         )
       end
     else
@@ -177,11 +222,8 @@ quote do
   defp source_target!(report) do
     target = report.target
 
-    if System.get_env(
-         if(product() == :sub, do: "SUB_TARGET", else: "SUB_IND_TARGET"),
-         target
-       ) != target,
-       do: Mix.raise("source target does not match running BEAM")
+    if System.get_env("SUB_TARGET", target) != target,
+      do: Mix.raise("source target does not match running BEAM")
 
     target
   end
@@ -247,12 +289,13 @@ quote do
         provenance,
         signing \\ nil,
         destination \\ priv(),
-        label \\ version()
+        label \\ version(),
+        binary_name \\ "subd"
       )
-      when byte_size(binary) in 1..@max_bytes do
+      when byte_size(binary) in 1..@max_bytes and binary_name in ["subd", "subd_ind"] do
     hash = digest(binary)
     suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
-    name = "#{binary_name()}-#{label}-#{target}-#{hash}#{suffix}"
+    name = "#{binary_name}-#{label}-#{target}-#{hash}#{suffix}"
     dir = Path.join(destination, "native")
     File.mkdir_p!(dir)
     path = Path.join(dir, name)
@@ -272,7 +315,7 @@ quote do
 
     case SubCore.Host.NativeCommand.run(path, ["version"], deadline) do
       {:ok, output} ->
-        unless String.trim(output) == "#{binary_name()} #{label} protocol 2.0",
+        unless String.trim(output) == "#{binary_name} #{label} protocol 2.0",
           do: Mix.raise("native executable version mismatch")
 
       {:error, detail} ->
@@ -282,7 +325,7 @@ quote do
     manifest =
       Map.merge(asset, %{
         "schema" => 1,
-        "product" => binary_name(),
+        "product" => binary_name,
         "name" => name,
         "target" => target,
         "protocol_major" => 2,
@@ -291,7 +334,10 @@ quote do
       })
 
     recorded =
-      write_if_changed!(Path.join(destination, "installed-native.json"), JSON.encode!(manifest))
+      write_if_changed!(
+        Path.join(destination, "installed-#{binary_name}.json"),
+        JSON.encode!(manifest)
+      )
 
     status([copied, mode, recorded])
   end

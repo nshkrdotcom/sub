@@ -1,3 +1,0 @@
-# SubAgent
-
-Authenticated remote exchange.

@@ -1,13 +1,9 @@
-# Sub development
+# Sub Repository Guidelines
 
-## Active scope
-
-The root `mix.exs` (`blitz_workspace`) is authoritative: `projects` lists
-routine QC; its comments identify active qualification-only fixtures. Other
-child Mix projects are future work. Keep them out of active dependencies, shared
-tests, CI, formatting and analysis. Future projects may run their own tests.
-Promote a project only after its implemented integration is reviewed.
-
-Preserve asynchronous tests, causal synchronization and the separate Direct and
-Independent custody contracts. Use the existing native development signing and
-qualification commands; do not bypass artifact verification.
+- Single Mix package `:sub` at repo root (`mix.exs`).
+- Internal architectural boundaries (`SubCore`, `SubCore.Host`, `SubAgent`, `Sub`, `SubInd`, `SubInd.Local`, `SubRemote`, `SubIndRemote`, `Sub.Mix`) are enforced at compile time via `:boundary`.
+- Local native binaries (`subd`, `subd_ind`) live under `native/` (8 private Rust crates with independent production feature closures) and install into `priv/installed-subd.json` and `priv/installed-subd_ind.json`.
+- Remote-only controllers set `config :sub, native: false` (or `SUB_NATIVE_MODE=none`) to compile and release `:sub` with zero Rust toolchain and zero native binaries.
+- All four SVG logo variations live in top-level `assets/`.
+- Keep all ExUnit tests `async: true` with deterministic synchronization (no sleeps or flaky polling).
+- Run `mix ci` for routine Elixir checks and `mix qualify --routine` / `mix qualify` for full Rust + Elixir + release qualification.

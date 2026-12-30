@@ -1,4 +1,4 @@
-# Load from integration/combined with iex -S mix and c("../../examples/all_four.exs").
+# Load from the repository root with `iex -S mix` and `c("examples/all_four.exs")`.
 defmodule AllFour do
   def run(local_ns, remote_ns, route, profile, args) do
     {:ok, local} = SubInd.Local.client()

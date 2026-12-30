@@ -2,8 +2,8 @@
 
 Use this guide when installing helpers, recovering a disconnected worker or
 checking whether a reservation can be released. For a first launch, see the
-[Direct examples](../apps/sub/guides/getting-started.md) or the
-[Independent setup guide](../core/sub_ind_core/guides/getting-started.md).
+[Direct examples](../guides/getting-started.md) or the
+[Independent setup guide](../guides/independent.md).
 
 ## Qualification
 
@@ -61,7 +61,7 @@ Local network tests do not exercise a separately provisioned two-host agent.
 
 When upgrading a pre-split checkout, preserve any live installations and
 recovery records first. Start with fresh Mix build directories for the
-consumers. An old `_build/prod/lib/sub_ind_core/priv` can still contain the local
+consumers. An old `_build/prod/lib/sub/priv` can still contain the local
 helper. The release check rejects that stale controller installation.
 
 The release checks launch the installed system outside the checkout with
@@ -72,22 +72,19 @@ separately from those partial results.
 
 ## Supported deployment
 
-This workspace has four public products and four supporting Mix projects. Direct and the local Independent
-provider support native source builds on x86-64 Linux GNU and Windows MSVC.
-SubRemote and SubIndRemote are BEAM-only and start OTP TLS without
-Cargo, a native tree or a local helper. The execution host separately installs
-verified `sub-agent` and, for Independent workloads, `subd_ind`.
+Sub is a single Mix package (`:sub`) providing all four execution modes
+(`Sub`, `SubInd` with `SubInd.Local`, `SubRemote`, and `SubIndRemote`) under
+strict compile-time `Boundary` separation. Local Direct and Independent modes
+support native source builds on x86-64 Linux GNU and Windows MSVC. Remote-only
+controllers set `config :sub, native: false` (or `SUB_NATIVE_MODE=none`) to
+skip Rust compilation and start OTP TLS without Cargo or local helpers. The
+remote execution host separately installs verified `sub-agent` and, for
+Independent workloads, `subd_ind`.
 
-| Product | Native compiler | Installed native owner |
+| Configuration | Native compiler | Installed native owner |
 | --- | --- | --- |
-| `sub_core` | None | None |
-| `sub_agent` | None | None |
-| `sub_host` | None | None |
-| `sub_remote` | None | None |
-| `sub` | `Mix.Tasks.Compile.SubNative` / `:sub_native` | `:sub`, product `subd` |
-| `sub_ind_core` | None | None |
-| `sub_ind_remote` | None | None |
-| `sub_ind` | `Mix.Tasks.Compile.SubIndNative` / `:sub_ind_native` | `:sub_ind`, product `subd_ind` |
+| `:sub` (default `native: true`) | `Mix.Tasks.Compile.SubNative` / `:sub_native` | `:sub`, products `subd` (`priv/installed-subd.json`) and `subd_ind` (`priv/installed-subd_ind.json`) |
+| `:sub` (`config :sub, native: false` or `SUB_NATIVE_MODE=none`) | No-op (`:sub_native` skipped) | None (pure BEAM remote-only controller) |
 
 In the checkout each native project sets `sub_source_root` to the repository
 root. Detached assembly sets it to its own package root. Both owners use the
@@ -105,10 +102,10 @@ elixir scripts/qualify.exs sources
 elixir scripts/qualify.exs releases
 ```
 
-Assembly emits the eight package roots, their source tarballs, explicit consumers
-under `output/consumers/`, and a separate `remote-client.tar.gz`. That client
-bundle contains only `sub_core`, `sub_agent`, `sub_ind_core`, `sub_ind_remote`, its consumer and qualification
-drivers. Package metadata retains portable version requirements;
+Assembly emits the single `sub` package root, its `sub.tar.gz` source tarball,
+explicit consumers under `output/consumers/` (`local_consumer` and `remote_only`),
+and a separate `remote-client.tar.gz`. That remote consumer uses `config :sub, native: false`
+and verifies zero `priv/native` artifacts and zero Rust toolchain usage. Package metadata retains portable version requirements;
 only the generated consumers use explicit path overrides for the unpublished
 sources. No adjacent checkout is discovered during installation, and these
 commands make no Hex publication or registry-resolution claim.
@@ -129,12 +126,12 @@ never normalizes a lock or downloads missing offline inputs as a fallback.
 The source gate independently unpacks packages and builds their actual roots.
 
 Compilers install content-addressed helpers under their own application's
-`priv/native/`, selected only by `priv/installed-native.json`. Verify product,
+`priv/native/`, selected only by `priv/installed-subd.json` and `priv/installed-subd_ind.json`. Verify product,
 target, package version, protocol, size and digest. Never choose by scanning
 for an executable or fall back to the controller's former priv directory.
 
-Release examples cover `integration/core_only`, `port_only`, `remote_only`,
-`ind_only` and `combined`. `ind_only` explicitly includes the local provider.
+Release examples cover `integration/local_consumer` (native enabled: both `subd` and `subd_ind`)
+and `integration/remote_only` (`config :sub, native: false`, zero native staging).
 Assembly uses a fresh release directory, checks the expected application set,
 and stages only the selected verified native products. A remote-only release
 requires no native staging. Keep the remote server deployment separate.
@@ -149,7 +146,7 @@ elixir scripts/qualify.exs remote /absolute/remote-client/consumers/remote_only
 ```
 
 Provision the authenticated host and the `SUB_AGENT_*` inputs described in
-[the remote consumer](../integration/remote_only/README.md) before this command.
+[the remote agent guide](../guides/remote-agent.md) before this command.
 Normal workspace qualification cannot establish this clean-install property
 while Rust remains installed. Both source closure and the actual remote
 operation must pass; a loopback fixture does not prove cross-host reachability.
@@ -171,18 +168,18 @@ owner-only 0700 directories. Windows requires private ACLs on a local fixed
 drive. Never take these paths from a workload.
 
 ```elixir
-config :sub_ind, :independent_namespaces, [
+config :sub, :independent_namespaces, [
   %{id: namespace_id, path: namespace_path, priv: application_priv,
     package_version: "0.1.0", sha256: verified_helper_digest,
     mode: :current, audit_dir: private_audit_directory}
 ]
 ```
 
-Local clients are constructed with `SubInd.Local.client/0,1`. Move namespace
-configuration from `:sub_ind_local` to `:sub_ind` explicitly; there is no
-automatic configuration fallback. The host default remains under `:sub_ind_core`.
+Local clients are constructed with `SubInd.Local.client/0,1`. Configure
+`:independent_namespaces` under `:sub` explicitly; there is no
+automatic configuration fallback. The host default is also under `:sub`.
 For current bindings, `application_priv` is the expanded
-`:code.priv_dir(:sub_ind)` path and the package version belongs to that app.
+`:code.priv_dir(:sub)` path and the package version belongs to `:sub`.
 Keep old immutable priv paths only as explicit retained bindings. Do not rename
 historical pins or replace a binary beneath its live owner.
 
@@ -320,7 +317,7 @@ transition. The record alone cannot establish that launch succeeded.
 A plan and its recovery anchor do not carry a BEAM PID. Supply a fresh attach_id on
 connect and both a fresh attach_id and expected_epoch on takeover. Bootstrap
 accepts trace and a timeout or deadline up to 60 seconds. Unknown or duplicate
-options fail validation. See the [client guide](../core/sub_ind_core/README.md).
+options fail validation. See the [client guide](../README.md).
 Direct spawn keeps its owner, owner-death, transport and timeout options, but
 duplicate spawn keywords are invalid rather than silently selecting one value.
 
@@ -510,7 +507,7 @@ real fixture. It confirms a renewal then observes exact root death on gateway
 EOF and silent lease expiry. This intentionally slow test is excluded from
 ordinary tests and routine CI. The [two-host witness](../integration/combined/README.md)
 additionally exercises profile rejection, mTLS, Direct completion and dormant
-Independent state before testing durable takeover. See [Direct custody](../apps/sub_ind_remote/guides/remote-agent.md#direct-custody)
+Independent state before testing durable takeover. See [Direct custody](../guides/remote-agent.md#direct-custody)
 for rights and the Direct-only configuration.
 
 ## Single-custody agents
@@ -526,4 +523,4 @@ Direct-only requires an empty namespaces map and explicit namespace grants on th
 
 ## Migration from the two-product graph
 
-Replace Sub.client with SubInd.Local.client from apps/sub_ind and configure local installations under :sub_ind. The shared controller now runs as :sub_ind_core. Retain original immutable installation paths and digests for existing workloads. Use SubIndRemote.client for Independent and SubRemote.client for Direct with the same authenticated route options. Both Independent providers use the same SubInd workflow. No custody mode is inferred from credentials.
+Use `SubInd.Local.client()` from `:sub` and configure local installations under `:sub` (`:independent_namespaces`). Retain original immutable installation paths and digests for existing workloads. Use `SubIndRemote.client` for remote Independent and `SubRemote.client` for remote Direct with the same authenticated route options, setting `config :sub, native: false` on remote-only controllers. Both Independent providers use the same `SubInd` workflow. No custody mode is inferred from credentials.

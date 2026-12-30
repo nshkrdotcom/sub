@@ -11,10 +11,13 @@ For deployment and incident recovery, see [maintenance](maintenance.md).
 
 ## Products and native owners
 
-All four products share `sub_core`. The two Independent products use `sub_ind_core`.
-The remote clients share `sub_agent` for OTP SSL and authenticated exchange.
-The local products share `sub_host` for artifact verification and command execution.
-Only `sub` installs `subd`. Only `sub_ind` installs `subd_ind`. Independent sessions start on demand.
+All four execution modes (`Sub`, `SubInd` with `SubInd.Local`, `SubRemote`, and `SubIndRemote`)
+live in the single `:sub` Mix package with strict compile-time `Boundary` separation across
+`SubCore`, `SubCore.Host`, `SubAgent`, `Sub`, `SubInd`, `SubInd.Local`, `SubRemote`, and
+`SubIndRemote`. When native helpers are enabled (the default), `:sub` compiles and verifies
+both `subd` (`priv/installed-subd.json`) and `subd_ind` (`priv/installed-subd_ind.json`).
+Remote-only controllers can opt out with `config :sub, native: false` or `SUB_NATIVE_MODE=none`
+so no Rust toolchain or native binaries are required or bundled. Independent sessions start on demand.
 Remote Direct uses a private agent child, challenge renewal and the same
 guardian workload engine. Its authority ends on connection loss or expiry.
 

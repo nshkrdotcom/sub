@@ -1,40 +1,17 @@
 defmodule SubBuild.Release do
   @moduledoc false
 
-  # A release is a fresh assembly output, never an in-place update of a live
-  # installation. Mix may copy all of the build priv directory during assemble.
-  # Stage the two authorized files first, then replace only that fresh copy.
   @stage ".sub-current-priv"
   @binding :sub_current_native_assembly
-  @manifest "installed-native.json"
+  @binaries ["subd", "subd_ind"]
 
   def prepare!(%Mix.Release{} = release) do
     unless Mix.env() == :prod, do: Mix.raise("Sub release assembly requires MIX_ENV=prod")
-    expected = Keyword.fetch!(release.options, :sub_products) |> Enum.sort()
 
-    actual =
-      Enum.filter(
-        [
-          :sub_core,
-          :sub_host,
-          :sub_agent,
-          :sub_ind_core,
-          :sub,
-          :sub_ind,
-          :sub_remote,
-          :sub_ind_remote
-        ],
-        &Map.has_key?(release.applications, &1)
-      )
-      |> Enum.sort()
+    unless Map.has_key?(release.applications, :sub),
+      do: Mix.raise("Sub release assembly requires :sub in release applications")
 
-    unless actual == expected and :sub_core in actual,
-      do:
-        Mix.raise(
-          "unexpected Sub application set: #{inspect(actual)}; expected #{inspect(expected)}"
-        )
-
-    products = Enum.filter([:sub, :sub_ind], &(&1 in actual))
+    native? = Keyword.get(release.options, :sub_native, Application.get_env(:sub, :native, true))
     root = Path.expand(release.path)
     File.mkdir_p!(Path.dirname(root))
 
@@ -43,140 +20,124 @@ defmodule SubBuild.Release do
       {:error, reason} -> Mix.raise("release output must be new: #{inspect(reason)}")
     end
 
-    bindings = Enum.map(products, &prepare_product(release, &1, root))
-    %{release | options: Keyword.put(release.options, @binding, bindings)}
+    binding = if native?, do: prepare_native!(release, root), else: :none
+    %{release | options: Keyword.put(release.options, @binding, {native?, binding})}
   end
 
-  defp prepare_product(release, product, root) do
-    unless Mix.env() == :prod, do: Mix.raise("Sub release assembly requires MIX_ENV=prod")
-
-    case Application.load(product) do
+  defp prepare_native!(release, root) do
+    case Application.load(:sub) do
       :ok -> :ok
-      {:error, {:already_loaded, ^product}} -> :ok
-      other -> Mix.raise("cannot load current Sub application: #{inspect(other)}")
+      {:error, {:already_loaded, :sub}} -> :ok
+      other -> Mix.raise("cannot load :sub application: #{inspect(other)}")
     end
 
     {:ok, _} = Application.ensure_all_started(:telemetry)
     {:ok, _} = Application.ensure_all_started(:crypto)
-    app = Map.fetch!(release.applications, product)
+    app = Map.fetch!(release.applications, :sub)
     version = app |> Keyword.fetch!(:vsn) |> to_string()
     source = app |> Keyword.fetch!(:path) |> to_string() |> Path.join("priv") |> Path.expand()
     %File.Stat{type: :directory} = File.lstat!(source)
-
-    executable = if product == :sub, do: "subd", else: "subd_ind"
-    {:ok, %{path: helper, sha256: digest}} = SubCore.Host.Artifact.installed(product, executable)
-
-    helper = Path.expand(helper)
-    true = same_path?(Path.dirname(Path.dirname(helper)), source)
-    raw = read_manifest!(source)
-    manifest = JSON.decode!(raw)
-    name = Path.basename(helper)
-
-    %{"schema" => 1, "name" => ^name, "sha256" => ^digest, "package_version" => ^version} =
-      manifest
-
-    # Mix copies priv recursively. Reject linked/special residue rather than
-    # following it. Historical file contents are not interpreted or selected.
     plain_tree!(source)
-    stage = Path.join(root, @stage <> Atom.to_string(product))
+
+    stage = Path.join(root, @stage)
     File.mkdir!(stage)
     File.mkdir!(Path.join(stage, "native"))
-    File.write!(Path.join(stage, @manifest), raw, [:exclusive])
-    File.cp!(helper, Path.join([stage, "native", name]))
-    verify_copy!(stage, raw, manifest)
-    true = read_manifest!(source) == raw
 
-    %{product: product, source: source, version: version, raw: raw, manifest: manifest}
+    items =
+      for binary <- @binaries do
+        {:ok, %{path: helper, sha256: digest}} = SubCore.Host.Artifact.installed(:sub, binary)
+        helper = Path.expand(helper)
+        true = same_path?(Path.dirname(Path.dirname(helper)), source)
+        mfile = "installed-#{binary}.json"
+        raw = read_regular!(Path.join(source, mfile))
+        manifest = JSON.decode!(raw)
+        name = Path.basename(helper)
+
+        %{
+          "schema" => 1,
+          "product" => ^binary,
+          "name" => ^name,
+          "sha256" => ^digest,
+          "package_version" => ^version
+        } = manifest
+
+        File.write!(Path.join(stage, mfile), raw, [:exclusive])
+        File.cp!(helper, Path.join([stage, "native", name]))
+        verify_copy!(stage, mfile, raw, manifest)
+        %{binary: binary, mfile: mfile, raw: raw, manifest: manifest}
+      end
+
+    %{source: source, version: version, items: items}
   end
 
   def finish!(%Mix.Release{} = release) do
-    for binding <- Keyword.fetch!(release.options, @binding), do: finish_product(release, binding)
+    case Keyword.fetch!(release.options, @binding) do
+      {true, binding} ->
+        finish_native!(release, binding)
 
-    for product <- [:sub_core, :sub_host, :sub_agent, :sub_ind_core, :sub_remote, :sub_ind_remote],
-        Map.has_key?(release.applications, product) do
-      app = Map.fetch!(release.applications, product)
-      version = app |> Keyword.fetch!(:vsn) |> to_string()
-      priv = Path.join([release.path, "lib", "#{product}-#{version}", "priv"])
+      {false, :none} ->
+        app = Map.fetch!(release.applications, :sub)
+        version = app |> Keyword.fetch!(:vsn) |> to_string()
+        priv = Path.join([release.path, "lib", "sub-#{version}", "priv"])
 
-      if File.exists?(Path.join(priv, @manifest)) or File.dir?(Path.join(priv, "native")),
-        do: Mix.raise("BEAM-only application contains native assets: #{product}")
+        if File.dir?(Path.join(priv, "native")) or
+             Enum.any?(@binaries, &File.exists?(Path.join(priv, "installed-#{&1}.json"))) do
+          Mix.raise("remote-only :sub release unexpectedly contains native assets in #{priv}")
+        end
     end
 
     %{release | options: Keyword.delete(release.options, @binding)}
   end
 
-  defp finish_product(release, %{
-         product: product,
-         source: source,
-         version: version,
-         raw: raw,
-         manifest: manifest
-       }) do
+  defp finish_native!(release, %{source: source, version: version, items: items}) do
     root = Path.expand(release.path)
-    stage = Path.join(root, @stage <> Atom.to_string(product))
-    lib = Path.join(root, "lib")
-    app = Path.join(lib, "#{product}-#{version}")
-    priv = Path.join(app, "priv")
+    stage = Path.join(root, @stage)
+    target = Path.join([root, "lib", "sub-#{version}", "priv"])
+    File.rm_rf!(target)
+    File.rename!(stage, target)
 
-    for dir <- [root, lib, app, priv, stage] do
-      %File.Stat{type: :directory} = File.lstat!(dir)
+    for %{mfile: mfile, raw: raw, manifest: manifest} <- items do
+      verify_copy!(target, mfile, raw, manifest)
+      true = read_regular!(Path.join(source, mfile)) == raw
     end
 
-    false = same_path?(priv, source)
-    true = read_manifest!(source) == raw
-    verify_copy!(stage, raw, manifest)
-
-    # Only the newly assembled copy is replaced. Never remove build-cache
-    # helpers, receipts, a previous release, or a running executable.
-    File.rm_rf!(priv)
-    File.rename!(stage, priv)
-    verify_copy!(priv, raw, manifest)
-    Mix.shell().info("SUB_RELEASE_CURRENT_NATIVE #{manifest["sha256"]}")
+    expected_top = Enum.sort(["native" | Enum.map(items, & &1.mfile)])
+    true = Enum.sort(File.ls!(target)) == expected_top
+    expected_bins = Enum.sort(Enum.map(items, & &1.manifest["name"]))
+    true = Enum.sort(File.ls!(Path.join(target, "native"))) == expected_bins
   end
 
-  defp verify_copy!(dir, raw, %{"name" => name} = manifest) do
-    %File.Stat{type: :directory} = File.lstat!(dir)
-    true = Enum.sort(File.ls!(dir)) == [@manifest, "native"]
-    native = Path.join(dir, "native")
-    %File.Stat{type: :directory} = File.lstat!(native)
-    true = File.ls!(native) == [name]
-    true = read_manifest!(dir) == raw
-    helper = Path.join(native, name)
-    true = File.stat!(helper).size == manifest["size"]
+  defp verify_copy!(priv, mfile, raw, manifest) do
+    true = read_regular!(Path.join(priv, mfile)) == raw
+    helper = Path.join([priv, "native", manifest["name"]])
+    bytes = read_regular!(helper)
+    size = manifest["size"]
+    digest = manifest["sha256"]
+    true = byte_size(bytes) == size
+    true = Base.encode16(:crypto.hash(:sha256, bytes), case: :lower) == digest
 
-    true =
-      Base.encode16(:crypto.hash(:sha256, File.read!(helper)), case: :lower) == manifest["sha256"]
-
-    %File.Stat{type: :regular, mode: mode} = File.lstat!(helper)
-    true = match?({:win32, _}, :os.type()) or :erlang.band(mode, 0o100) != 0
-    :ok
-  end
-
-  defp read_manifest!(dir) do
-    path = Path.join(dir, @manifest)
-    %File.Stat{type: :regular, size: size} = File.lstat!(path)
-    true = size in 1..8192
-    {:ok, bytes} = File.open(path, [:read, :binary], &IO.binread(&1, size + 1))
-    true = is_binary(bytes) and byte_size(bytes) == size
-    bytes
-  end
-
-  defp plain_tree!(path) do
-    case File.lstat!(path) do
-      %File.Stat{type: :regular} ->
-        :ok
-
-      %File.Stat{type: :directory} ->
-        Enum.each(File.ls!(path), &plain_tree!(Path.join(path, &1)))
-
-      _ ->
-        Mix.raise("linked or special file in build priv: #{Path.basename(path)}")
+    unless match?({:win32, _}, :os.type()) do
+      %File.Stat{mode: mode} = File.lstat!(helper)
+      true = Bitwise.band(mode, 0o100) != 0
     end
   end
 
-  defp same_path?(left, right) do
-    if match?({:win32, _}, :os.type()),
-      do: String.downcase(left) == String.downcase(right),
-      else: left == right
+  defp read_regular!(path) do
+    %File.Stat{type: :regular} = File.lstat!(path)
+    File.read!(path)
   end
+
+  defp plain_tree!(dir) do
+    for name <- File.ls!(dir) do
+      path = Path.join(dir, name)
+
+      case File.lstat!(path) do
+        %File.Stat{type: :regular} -> :ok
+        %File.Stat{type: :directory} -> plain_tree!(path)
+        %File.Stat{type: other} -> Mix.raise("refusing #{other} in priv tree: #{path}")
+      end
+    end
+  end
+
+  defp same_path?(a, b), do: String.downcase(Path.expand(a)) == String.downcase(Path.expand(b))
 end
