@@ -6,10 +6,10 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
 </p>
 
-# Sub · Direct
+# Sub · local execution
 
 Use Sub to run a command, process a large file or talk to a worker from
-Elixir. A native guardian watches the VM and stops the workload if the VM
+Elixir. With Direct custody, a native guardian watches the VM and stops the workload if the VM
 exits. Within the VM, the session’s owner policy determines what happens
 when a calling process dies.
 

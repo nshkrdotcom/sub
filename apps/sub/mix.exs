@@ -10,7 +10,7 @@ defmodule Sub.MixProject do
       compilers: [:boundary] ++ Mix.compilers() ++ [:sub_native],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      description: "Direct native subprocess ownership and binary I/O for Elixir",
+      description: "Local subprocesses with Direct or Independent custody for Elixir",
       source_url: "https://github.com/nshkrdotcom/sub",
       package: [
         licenses: ["MIT"],

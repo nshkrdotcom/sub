@@ -2,19 +2,21 @@
 
 ## [Unreleased]
 
-See the [Direct](apps/sub/CHANGELOG.md), [Independent](core/sub_ind/CHANGELOG.md)
+See the [SubRemote](apps/sub_remote/CHANGELOG.md), [Sub](apps/sub/CHANGELOG.md), [Independent](core/sub_ind/CHANGELOG.md)
 and [local provider](core/sub_ind_local/CHANGELOG.md)
 changelogs for API and deployment details.
 
 - Split the BEAM-only Independent controller from its explicit local provider.
-  Local callers use `SubIndLocal.client/0,1`; implicit local construction is removed.
+  Use `Sub.client()` locally and `SubRemote.client/1` for authenticated hosts.
+- Run remote Direct commands with `SubRemote.run/4` under renewable host authority.
+  Independent runtime resources start on demand.
 - Move native compiler and installation ownership to `:sub_ind_local`, keeping
   the `subd_ind` binary identity and original recovery records intact.
 - Separate native custody, interaction, wire and guardian ownership into eight
   private crates. Closed stdin with discarded output uses no managed I/O engine.
 - Authorize remote closed stdin through an exactly pinned profile and validate
   the returned layout before preparation. Pipe remains the profile default.
-- Assemble four ordinary Mix products with isolated native inputs, locked
+- Assemble two products and three support libraries with isolated native inputs, locked
   projections and explicit detached consumers. No Weld integration is included.
 
 - Share lazy session reads across both products. Return credit on the next

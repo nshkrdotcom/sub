@@ -74,9 +74,9 @@ separately from those partial results.
 
 This workspace has two public products and three supporting Mix projects. Direct and the local Independent
 provider support native source builds on x86-64 Linux GNU and Windows MSVC.
-The Independent remote controller is BEAM-only and starts OTP TLS without
+SubRemote is BEAM-only and starts OTP TLS without
 Cargo, a native tree or a local helper. The execution host separately installs
-verified `sub-agent` and `subd_ind` binaries.
+verified `sub-agent` and, for Independent workloads, `subd_ind`.
 
 | Product | Native compiler | Installed native owner |
 | --- | --- | --- |
@@ -186,8 +186,8 @@ historical pins or replace a binary beneath its live owner.
 External callers such as `Snakepit.Sub.Independent.valid?/1` and its `route?`
 helper must adopt the provider binding with the constructor change. The local
 route discriminator remains `:local`, but that atom alone is insufficient:
-the client must carry the trusted provider. Remote clients carry `provider: nil`.
-Declare the provider dependency for local operation and retain the canonical
+the client must carry the trusted provider. Remote clients bind `SubRemote`.
+Use `Sub.client()` for local operation and retain the canonical
 `SubInd.Client` struct; the private adapters are not a consumer extension API.
 
 Current bindings use the bundled installation. Verify and pin the digest at
@@ -420,7 +420,7 @@ Use a dedicated service identity with exclusive access to its namespace,
 audit directory, sibling lock and private key. Do not register its namespace
 for local callers. Protect configuration and all pinned files from replacement
 including by workloads. Admit only trusted executables and literal arguments.
-The service is not a sandbox. Independent placement must be available.
+The service is not a sandbox. Independent workloads require Independent placement.
 
 Example JSON templates use lowercase hex SHA-256 placeholders and absolute paths.
 Install an immutable profile, pin its exact file bytes, and replace the client

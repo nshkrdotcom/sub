@@ -20,6 +20,7 @@ Install [Sub](apps/sub/README.md) for local execution or [SubRemote](apps/sub_re
 | If your application needs to… | Use | When the controller exits |
 | --- | --- | --- |
 | Run a command, transform a file or manage a worker tied to the current VM | [Sub · Direct](apps/sub/README.md) | The guardian watches the original VM and stops the owned workload on VM loss. |
+| Run a bounded command on another host | [SubRemote · Direct](apps/sub_remote/README.md) | The host stops the workload on connection loss or expiry of its five-second authority. |
 | Keep a service available across controller restarts | [SubInd · Independent](core/sub_ind/README.md) | The guardian can retain the session for a new controller or stop it when its lease expires. |
 
 Start with Direct for ordinary commands. Choose Independent when you can
@@ -29,7 +30,7 @@ responsible for its own state.
 
 ## Run a command
 
-With Direct installed, use an absolute executable path and pass arguments
+With Sub installed, use an absolute executable path and pass arguments
 as a list. This example assumes Git is on a trusted PATH.
 
 ```elixir

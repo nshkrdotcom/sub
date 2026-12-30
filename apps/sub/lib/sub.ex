@@ -1,6 +1,9 @@
 defmodule Sub do
   @moduledoc """
-  Run external programs with a lifetime tied to this Elixir VM.
+  Run local programs with Direct or Independent custody.
+
+  Use `client/0` with `SubInd` for workers that can survive a VM restart.
+  The Direct interfaces below tie the workload to this VM.
 
   Use `run/3` for a bounded result, `stream!/2` for a single pass over stdout,
   or `reduce/4` to keep an accumulator and the exit status. For two-way I/O,
