@@ -302,6 +302,8 @@ defmodule SubInd.PlacementRefusalTest do
   defp await_local_retired!(handle), do: await_retired!(Handle.key(handle))
 
   defp await_retired!(key) do
+    :ok = SubInd.Runtime.ensure_started()
+
     SubTest.Signals.await(
       Process.whereis(Namespace),
       fn ->
