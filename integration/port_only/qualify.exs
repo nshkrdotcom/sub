@@ -46,6 +46,7 @@ defmodule SubPortConsumer.Qualification do
       )
 
       checked!(mix, ["release", "--path", release], @consumer, prod_env, @build_ms)
+      SubBuild.Qualification.verify_release!(release, [:sub_core, :sub])
 
       launcher =
         case :os.type() do

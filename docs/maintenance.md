@@ -7,8 +7,20 @@ checking whether a reservation can be released. For a first launch, see the
 
 ## Qualification
 
-Use `mix qualify` at the workspace root on each supported host. Start the
-Windows run inside `scripts/dev.ps1`. Keep the configured signed Cargo target
+Run these commands from the workspace root on each supported host.
+
+| Command | Coverage | GitHub Actions |
+| --- | --- | --- |
+| `mix qualify --routine` | Production feature checks, rustfmt, Clippy, default Rust tests and `mix ci` | Branch pushes and pull requests |
+| `mix qualify` | Routine checks plus slow, network and measurement cases, custody, wire, startup, release and detached source checks | Tag pushes and manual runs |
+
+Run the full workflow on the candidate revision before tagging a release.
+CI caches Cargo dependencies and Hex package downloads. An empty cache is
+supported. Full qualification resolves locked dependencies before the offline
+source checks. Each detached build removes its build directory before its
+sources so that Windows directory links still resolve during cleanup.
+
+Start the Windows run inside `scripts/dev.ps1`. Keep the configured signed Cargo target
 directory. Finish any separate experiments using those binaries before
 rebuilding, since a running Windows process can hold its executable open.
 

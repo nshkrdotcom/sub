@@ -26,11 +26,24 @@ jobs:
           version-type: strict
       - shell: bash
         run: rustup toolchain install "$(tr -d '\r\n' < rust-toolchain)" --profile minimal --component rustfmt --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: native
+          cache-bin: false
+      - uses: actions/cache@v4
+        with:
+          path: ~/.hex/packages
+          key: hex-${{ runner.os }}-${{ hashFiles('**/mix.lock') }}
       - name: Record hosted Windows evidence scope
         if: runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: Write-Output 'Hosted Windows uses unsigned source artifacts. Development-signed Windows qualification requires the operator provisioned scripts/dev.ps1 session; this job does not establish that gate.'
-      - name: Run Sub platform qualification
+      - name: Run routine platform checks
+        if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
+        working-directory: .
+        run: mix qualify --routine
+      - name: Run full release qualification
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         working-directory: .
         run: mix qualify

@@ -2,7 +2,10 @@ Code.require_file("qualification.exs", __DIR__)
 
 case System.argv() do
   ["all"] ->
-    SubBuild.Qualification.all()
+    SubBuild.Qualification.run(:full)
+
+  ["all", "--routine"] ->
+    SubBuild.Qualification.run(:routine)
 
   ["sources"] ->
     SubBuild.Qualification.sources()
@@ -17,5 +20,5 @@ case System.argv() do
     SubBuild.Qualification.remote(consumer)
 
   _ ->
-    raise "usage: elixir scripts/qualify.exs all|sources|releases|assemble DESTINATION|remote CONSUMER"
+    raise "usage: elixir scripts/qualify.exs all [--routine]|sources|releases|assemble DESTINATION|remote CONSUMER"
 end

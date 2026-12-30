@@ -27,7 +27,7 @@ defmodule SubBuild.Qualification do
     {"combined", "Combined", :combined_consumer, [:sub_core, :sub, :sub_ind, :sub_ind_local]}
   ]
 
-  def all do
+  def run(scope) when scope in [:routine, :full] do
     native = Path.join(@root, "native")
     target = Path.expand(System.get_env("CARGO_TARGET_DIR", "target"), native)
     System.put_env("CARGO_TARGET_DIR", target)
@@ -39,7 +39,26 @@ defmodule SubBuild.Qualification do
     for args <- [
           ~w(fmt --all --check),
           ~w(clippy --workspace --locked --all-targets -- -D warnings),
-          ~w(test --workspace --locked),
+          ~w(test --workspace --locked)
+        ] do
+      run!("cargo", args, native)
+    end
+
+    if scope == :full do
+      full!(native, bin, fixture)
+    else
+      workspace!([], [{"MIX_ENV", "test"}])
+    end
+  end
+
+  defp workspace!(selectors, env) do
+    test = [{"SUB_TEST_EVIDENCE", "1"} | env]
+    run!("mix", ~w(deps.get --check-locked), @root, test)
+    run!("mix", ["ci" | selectors], @root, test)
+  end
+
+  defp full!(native, bin, fixture) do
+    for args <- [
           ~w(test --locked -p sub-independent -- --ignored),
           ~w(test --locked -p sub-native --features qualification --test custody),
           ~w(build --locked --release -p sub-native --example beam --example startup_fixture),
@@ -52,9 +71,9 @@ defmodule SubBuild.Qualification do
         do: verify_development!(bin.(name))
 
     run!("elixir", ["examples/beam.exs", bin.("examples/beam")], native)
-    test = [{"MIX_ENV", "test"}, {"SUB_TEST_PEER_BUILD", "1"}, {"SUB_TEST_EVIDENCE", "1"}]
-    run!("mix", ~w(deps.get --check-locked), @root, test)
-    run!("mix", ~w(ci --include slow --include measurement --include network), @root, test)
+    test = [{"MIX_ENV", "test"}, {"SUB_TEST_PEER_BUILD", "1"}]
+
+    workspace!(~w(--include slow --include measurement --include network), test)
 
     for {script, args} <- [
           {"wire", [bin.("subd")]},
@@ -69,7 +88,6 @@ defmodule SubBuild.Qualification do
     end
 
     releases(fixture)
-    run!("elixir", ["qualify.exs", fixture], Path.join(@root, "integration/port_only"))
     sources(fixture)
 
     IO.puts(
@@ -196,13 +214,14 @@ defmodule SubBuild.Qualification do
         compile_consumer!(root)
         if name == "combined", do: clean_products!(root)
         release_consumer!(root, module, app, products, fixture: fixture)
+        remove_build!(root)
 
         for {path, expected} <- locks do
           unless File.read!(path) == expected, do: raise("consumer changed frozen Cargo.lock")
         end
       end
 
-      incompatible_version!(packages, Path.join(unpacked, "consumers/remote_only"))
+      incompatible_version!(packages)
 
       for app <- [:sub_core, :sub, :sub_ind, :sub_ind_local] do
         detached_test!(app, Path.join(dir, "tests-#{app}"))
@@ -435,7 +454,7 @@ defmodule SubBuild.Qualification do
     run!("mix", ~w(compile --warnings-as-errors), root, env)
   end
 
-  defp incompatible_version!(packages, compatible_consumer) do
+  defp incompatible_version!(packages) do
     reviewed =
       for app <- [:sub_core, :sub_ind], name <- ["mix.exs", "mix.lock"], into: %{} do
         path = Path.join([packages, Atom.to_string(app), name])
@@ -469,11 +488,12 @@ defmodule SubBuild.Qualification do
       File.write!(project, Macro.to_string(changed) <> "\n")
       stage_consumer!(dir, Enum.find(@consumers, &(elem(&1, 0) == "remote_only")))
       consumer = Path.join(dir, "consumers/remote_only")
-      File.cp_r!(Path.join(compatible_consumer, "deps"), Path.join(consumer, "deps"))
       env = build_environment(consumer, "prod")
       # Give Mix real .app version evidence in this consumer's isolated build
       # path; an absent app file must not masquerade as a version refusal.
-      run!("mix", ~w(compile --warnings-as-errors), Path.join(dir, "sub_core"), env)
+      core = Path.join(dir, "sub_core")
+      run!("mix", ~w(deps.get --only prod --check-locked), core, env)
+      run!("mix", ~w(compile --warnings-as-errors), core, env)
 
       # Pass a file path through the Windows batch launcher, never source text.
       check = Path.join(dir, "check_version.exs")
@@ -500,6 +520,8 @@ defmodule SubBuild.Qualification do
       IO.puts(
         "SUB_PACKAGE_VERSION_REFUSAL sub_core=0.2.0 required=~>0.1.0 compile_exit=#{status}"
       )
+
+      remove_build!(consumer)
     end)
 
     for {path, bytes} <- reviewed do
@@ -558,6 +580,7 @@ defmodule SubBuild.Qualification do
     env = if @native[app], do: env, else: [{"RUSTUP_TOOLCHAIN", "absent"} | env]
     run!("mix", ~w(deps.get --check-locked), root, env)
     run!("mix", ~w(test --warnings-as-errors), root, env)
+    remove_build!(root)
   end
 
   def releases(fixture \\ nil) do
@@ -565,8 +588,14 @@ defmodule SubBuild.Qualification do
 
     for {name, module, app, products} <- @consumers do
       root = Path.join([@root, "integration", name])
-      run!("mix", ~w(deps.get --only prod --check-locked), root, [{"MIX_ENV", "prod"}])
-      release_consumer!(root, module, app, products, fixture: fixture)
+
+      if app == :sub_port_consumer do
+        # The external VM-death witness also verifies the checkout release.
+        run!("elixir", ["qualify.exs", fixture], root)
+      else
+        run!("mix", ~w(deps.get --only prod --check-locked), root, [{"MIX_ENV", "prod"}])
+        release_consumer!(root, module, app, products, fixture: fixture)
+      end
     end
   end
 
@@ -576,14 +605,7 @@ defmodule SubBuild.Qualification do
     scratch(fn dir ->
       release = Path.join(dir, "release")
       run!("mix", ["release", "--path", release], root, build_environment(root, "prod"))
-      apps = File.ls!(Path.join(release, "lib"))
-
-      for product <- [:sub_core, :sub, :sub_ind, :sub_ind_local] do
-        count = if product in products, do: 1, else: 0
-        ^count = Enum.count(apps, &String.starts_with?(&1, "#{product}-"))
-      end
-
-      assert_unique_modules!(release)
+      verify_release!(release, products)
 
       launcher =
         Path.join([release, "bin", Atom.to_string(app) <> if(windows?(), do: ".bat", else: "")])
@@ -775,7 +797,14 @@ defmodule SubBuild.Qualification do
     release_consumer!(root, "Remote", :remote_consumer, [:sub_core, :sub_ind], remote?: true)
   end
 
-  defp assert_unique_modules!(release) do
+  def verify_release!(release, products) do
+    apps = File.ls!(Path.join(release, "lib"))
+
+    for product <- [:sub_core, :sub, :sub_ind, :sub_ind_local] do
+      count = if product in products, do: 1, else: 0
+      ^count = Enum.count(apps, &String.starts_with?(&1, "#{product}-"))
+    end
+
     modules = Path.wildcard(Path.join([release, "lib", "*", "ebin", "*.beam"]))
 
     duplicates =
@@ -926,21 +955,9 @@ defmodule SubBuild.Qualification do
       else: "/usr/bin:/bin"
   end
 
-  # Windows can leave a child pending deletion. File.rm_rf! then reports
-  # :eexist on the nonempty parent. Only retry that cleanup failure.
-  defp remove_scratch!(path, delays) do
-    File.rm_rf!(path)
-  rescue
-    error in File.Error ->
-      case {error.reason, delays} do
-        {:eexist, [delay | rest]} ->
-          Process.sleep(delay)
-          remove_scratch!(path, rest)
-
-        _ ->
-          reraise error, __STACKTRACE__
-      end
-  end
+  # Remove build links while their dependency sources still exist. Windows
+  # cannot reliably classify a dangling directory link during recursive removal.
+  defp remove_build!(root), do: File.rm_rf!(Path.join(root, "_build"))
 
   defp scratch(fun) do
     base = if windows?(), do: System.tmp_dir!(), else: "/tmp"
@@ -955,7 +972,7 @@ defmodule SubBuild.Qualification do
           result
 
         result ->
-          remove_scratch!(path, if(windows?(), do: [10, 50, 200, 750], else: []))
+          File.rm_rf!(path)
           result
       end
     rescue

@@ -179,8 +179,11 @@ in one release.
 
 Run `mix ci` from the repository root for routine workspace checks.
 Use `mix test --warnings-as-errors` inside an app for a focused run.
-For the full Linux or Windows check, run the same command as GitHub Actions
-from the repository root.
+Branch pushes and pull requests run `mix qualify --routine` on Linux and
+Windows. This adds native feature checks, formatting, Clippy and the default
+Rust tests to the workspace checks. For the full release matrix, run the
+following command from the repository root, or choose **Run workflow** in
+GitHub Actions. Tag pushes also run the full matrix.
 
 ```sh
 mix qualify
