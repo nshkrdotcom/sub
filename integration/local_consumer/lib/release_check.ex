@@ -13,12 +13,12 @@ defmodule LocalConsumer.ReleaseCheck do
     true = byte_size(subd_sha) == 64 and byte_size(ind_sha) == 64
 
     # 1. Local Direct execution
-    exe =
-      if match?({:win32, _}, :os.type()),
-        do: System.find_executable("cmd") || System.find_executable("git"),
-        else: System.find_executable("git") || "/bin/echo"
+    exe = System.find_executable("git") || System.find_executable("cmd") || "/bin/echo"
 
-    args = if Path.basename(exe) =~ "cmd", do: ["/c", "echo", "ok"], else: ["--version"]
+    args =
+      if String.downcase(Path.basename(exe)) =~ "cmd",
+        do: ["/c", "echo", "ok"],
+        else: ["--version"]
 
     {:ok, %{result: %{root_exit: exit_status}}} =
       Sub.run(exe, args, timeout: 10_000, max_input_bytes: 0, max_output_bytes: 8192)
