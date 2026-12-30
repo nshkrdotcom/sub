@@ -1,10 +1,10 @@
 # Remote execution with the native agent
 
 Use an agent when the subprocess runs on a different host. The execution
-host runs `sub-agent` and `subd_ind`. It needs no Erlang runtime. Keep the
+host runs `sub-agent` and adds `subd_ind` for Independent custody. It needs no Erlang runtime. Keep the
 agent's namespace separate from namespaces available to local clients.
 
-Deploy the controller and agent from the same revision. During prepare and
+Deploy the controller and agent from the same revision. For Independent prepare and
 attach, both sides check the original lease. A retained session has an
 explicit null lease on the wire. Omitting the field fails validation.
 

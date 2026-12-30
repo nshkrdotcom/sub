@@ -147,8 +147,8 @@ replies require reconciliation of that same operation.
 
 ## Migrate an existing local controller
 
-Add the `:sub_ind_local` dependency, use `Sub.client()` instead of the
-removed implicit-local `SubRemote.client([])` or `route: :local` form, and
+Add the `:sub` dependency, use `Sub.client()` instead of the
+removed implicit-local constructor or `route: :local` form, and
 move `:independent_namespaces` configuration to `:sub_ind_local`. The optional
 host default remains `config :sub_ind, :host_id, "local"`; an explicit
 `Sub.client(host_id: host)` overrides it. No other constructor option

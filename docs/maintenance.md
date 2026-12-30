@@ -499,3 +499,13 @@ authorization one stop may queue under its own end; failed or expired
 authorization never forwards an unauthorized START or skips its request ID.
 Async management jobs retain admission through actual child exit or bounded
 filesystem work completion, including after a caller stops waiting.
+
+## Remote Direct qualification
+
+The full `mix qualify` startup gate runs the signed agent guardian against a
+real fixture. It confirms a renewal then observes exact root death on gateway
+EOF and silent lease expiry. This intentionally slow test is excluded from
+ordinary tests and routine CI. The [two-host witness](../integration/combined/README.md)
+additionally exercises profile rejection, mTLS, Direct completion and dormant
+Independent state before testing durable takeover. See [Direct custody](../apps/sub_remote/guides/remote-agent.md#direct-custody)
+for rights and the Direct-only configuration.

@@ -15,7 +15,7 @@ For local workloads install [Sub](https://github.com/nshkrdotcom/sub/tree/main/a
 ## Select a route explicitly
 
 A remote client needs an authenticated agent route. The execution host runs
-separately provisioned `sub-agent` and `subd_ind` and needs no Erlang runtime.
+`sub-agent` and, for Independent custody, `subd_ind`. It needs no Erlang runtime.
 The controller starts OTP SSL through its application dependencies.
 Supply absolute paths to the client certificate, key and CA file, plus the
 lowercase SHA-256 hex digest of the approved profile. Replace the example
@@ -46,8 +46,8 @@ bytes, never clients, route secrets or provider modules. Missing routes and
 
 ```elixir
 {:ok, result} = SubRemote.run(client, namespace_id, "worker", ["report"])
-%{"root_exit" => [_, 0], "cleanup" => ["confirmed", _], "output_complete" => true} = result
-IO.binwrite(result["stdout"])
+%{root_exit: {_, 0}, cleanup: {:confirmed, _}, output_complete?: true} = result.result
+IO.binwrite(result.stdout)
 ```
 
 Grant the separate `direct` right only to authorized clients. The profile must

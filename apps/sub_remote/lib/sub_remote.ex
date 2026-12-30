@@ -7,11 +7,12 @@ defmodule SubRemote do
   @doc """
   Run an approved closed-stdin profile under connection-bound Direct custody.
   The host captures at most 64 KiB across both channels and terminates on
-  overflow. Returns binary output and the native result with string keys.
+  overflow. Returns the same output and result structure as local Direct execution.
   A lost reply is uncertain. Never repeat a launch automatically.
   """
   @spec run(SubInd.Client.t(), <<_::128>>, binary(), [binary()]) ::
-          {:ok, map()} | {:error, Error.t()}
+          {:ok, %{result: SubCore.Contract.Result.t(), stdout: binary(), stderr: binary()}}
+          | {:error, Error.t()}
   def run(client, namespace, profile, args) do
     with {:ok, :agent} <- SubInd.Route.validate(client),
          true <- match?(<<_::128>>, namespace) and namespace != <<0::128>>,

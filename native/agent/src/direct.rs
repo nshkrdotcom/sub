@@ -35,20 +35,8 @@ fn expiry_and_stale_echo_cannot_renew() {
 }
 
 impl Agent {
-    pub(super) async fn direct(
-        self: &Arc<Self>,
-        mut tls: Tls,
-        access: &Access,
-        b: Value,
-        mut reply: Value,
-        deadline: Instant,
-    ) -> io::Result<()> {
-        let _slot = self.relay.try_acquire().map_err(|_| denied())?;
-        let _bytes = self
-            .bytes
-            .try_acquire_many(4 * LIMIT as u32)
-            .map_err(|_| denied())?;
-        keys(&b, "host_id namespace_id profile_id profile_sha256 args")?;
+    async fn authorize_direct(self: &Arc<Self>, access: &Access, b: &Value) -> io::Result<Value> {
+        keys(b, "host_id namespace_id profile_id profile_sha256 args")?;
         let ns = id(&b["namespace_id"])?;
         if b["host_id"] != self.host.host_id
             || !access.rights.iter().any(|r| r == "direct")
@@ -63,10 +51,32 @@ impl Agent {
         {
             return Err(denied());
         }
-        let spec = self
-            .profile_async(access, &b)
-            .await?
-            .direct_spec(&b["args"])?;
+        self.profile_async(access, b).await?.direct_spec(&b["args"])
+    }
+
+    pub(super) async fn direct(
+        self: &Arc<Self>,
+        mut tls: Tls,
+        access: &Access,
+        b: Value,
+        mut reply: Value,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let _slot = self.relay.try_acquire().map_err(|_| denied())?;
+        let _bytes = self
+            .bytes
+            .try_acquire_many(4 * LIMIT as u32)
+            .map_err(|_| denied())?;
+        let spec = match self.authorize_direct(access, &b).await {
+            Ok(spec) => spec,
+            Err(_) => {
+                reply["status"] = json!("rejected");
+                reply["error"] =
+                    json!({"code":"unauthorized","stage":"direct","retry":"never","detail":{}});
+                return send(&mut tls, &reply).await;
+            }
+        };
+        let ns = id(&b["namespace_id"])?;
         let start = serde_json::to_vec(
             &json!({"op_id":reply["call_id"],"spec_digest":hash(&serde_json::to_vec(&spec)?),"spec":spec}),
         )?;
@@ -87,7 +97,7 @@ impl Agent {
                 tx.write_u32(start.len() as u32).await?;
                 tx.write_all(&start).await?;
                 reply["status"] = json!("ok");
-                reply["body"] = json!({"host_id":self.host.host_id,"namespace_id":ns});
+                reply["body"] = json!({"host_id":self.host.host_id,"namespace_id":ns,"session_id":reply["call_id"]});
                 send(&mut tls, &reply).await
             })
             .await??;
@@ -113,6 +123,7 @@ impl Agent {
                     }
                     let mut echo = [0; 32];
                     tls.read_exact(&mut echo).await?;
+                    tx.write_u32(32).await?;
                     tx.write_all(&echo).await
                 })
                 .await??;
@@ -162,7 +173,10 @@ pub(super) fn owner() -> io::Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     std::thread::spawn(move || {
         let mut echo = [0; 32];
-        while io::stdin().read_exact(&mut echo).is_ok() {
+        while io::stdin().read_exact(&mut len).is_ok()
+            && u32::from_be_bytes(len) == 32
+            && io::stdin().read_exact(&mut echo).is_ok()
+        {
             if tx.blocking_send(echo).is_err() {
                 break;
             }
@@ -172,42 +186,40 @@ pub(super) fn owner() -> io::Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let (ready, admitted) = tokio::sync::oneshot::channel();
-            let mut ready = Some(ready);
-            let renew = async {
-                loop {
-                    let challenge = sub_custody::random()?;
-                    let end = Instant::now() + IO;
-                    emit(&challenge)?;
-                    accept(
-                        &challenge,
-                        timeout_at(end, rx.recv()).await?,
-                        Instant::now(),
-                        end,
-                    )?;
-                    if let Some(signal) = ready.take() {
-                        signal.send(end).map_err(|_| invalid())?;
-                    }
-                    match timeout(RENEW, rx.recv()).await {
-                        Ok(_) => return Err::<Value, _>(denied()),
-                        Err(_) => continue,
-                    }
-                }
-            };
-            let outcome = match select(
-                pin!(renew),
-                pin!(async {
-                    owner.acquisition_at = Some(admitted.await.map_err(|_| invalid())?);
-                    execute(&mut owner).await
-                }),
-            )
-            .await
+            let first = renew(&mut rx, Instant::now() + IO).await?;
+            owner.acquisition_at = Some(first);
+            let outcome = match select(pin!(watch(&mut rx, first)), pin!(execute(&mut owner))).await
             {
                 Either::Left((r, _)) | Either::Right((r, _)) => r,
             };
             finish_owner(&mut owner, Termination::Cancelled).await;
             emit(&serde_json::to_vec(&outcome?)?)
         })
+}
+
+type Echoes = tokio::sync::mpsc::Receiver<[u8; 32]>;
+
+async fn renew(rx: &mut Echoes, end: Instant) -> io::Result<Instant> {
+    if Instant::now() >= end {
+        return Err(denied());
+    }
+    let challenge = sub_custody::random()?;
+    emit(&challenge)?;
+    let echo = timeout_at(end, rx.recv()).await?;
+    let now = Instant::now();
+    accept(&challenge, echo, now, end)?;
+    Ok(now + IO)
+}
+
+async fn watch(rx: &mut Echoes, mut end: Instant) -> io::Result<Value> {
+    loop {
+        // EOF or unsolicited data withdraws authority. Scheduler stalls
+        // never push out the deadline granted by the last accepted echo.
+        if timeout(RENEW, rx.recv()).await.is_ok() {
+            return Err(denied());
+        }
+        end = renew(rx, end).await?;
+    }
 }
 
 async fn execute(owner: &mut Workload) -> io::Result<Value> {

@@ -80,7 +80,7 @@ defmodule SubBuild.Qualification do
 
     for {script, args} <- [
           {"wire", [bin.("subd")]},
-          {"startup", [bin.("subd"), fixture, bin.("subd_ind")]}
+          {"startup", [bin.("subd"), fixture, bin.("subd_ind"), bin.("sub-agent")]}
         ] do
       run!(
         "mix",

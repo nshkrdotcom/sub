@@ -16,16 +16,18 @@ defmodule SubRemote.Agent do
       args: args
     }
 
-    exchange(client, :direct, ns, fields, nil, at, at, fn socket, _, _ -> collect(socket) end)
+    exchange(client, :direct, ns, fields, nil, at, at, fn socket, body, _ ->
+      collect(socket, body["session_id"])
+    end)
   end
 
   # The guardian generates a fresh nonce. Only this calling process renews,
   # so a dead caller cannot leave a background renewer behind.
-  defp collect(socket) do
+  defp collect(socket, session) do
     case TLS.receive_bytes(socket, 10_000) do
       {:ok, <<_::256>> = challenge} ->
         case TLS.send_bytes(socket, challenge) do
-          :ok -> collect(socket)
+          :ok -> collect(socket, session)
           _ -> unknown()
         end
 
@@ -35,14 +37,16 @@ defmodule SubRemote.Agent do
                 "stdout" => out,
                 "stderr" => err,
                 "cleanup" => [_, _ | _],
-                "root_exit" => [_, _],
+                "root_exit" => [_, _ | _],
+                "id" => ^session,
                 "output_complete" => complete
               } = result} <- agent(bytes),
              true <- is_boolean(complete),
              {:ok, stdout} <- Base.decode64(out),
              {:ok, stderr} <- Base.decode64(err),
              true <- byte_size(stdout) + byte_size(stderr) <= 65_536 do
-          {:ok, %{result | "stdout" => stdout, "stderr" => stderr}}
+          {:ok,
+           %{result: SubCore.Contract.Result.from_wire(result), stdout: stdout, stderr: stderr}}
         else
           _ -> unknown()
         end
@@ -288,7 +292,9 @@ defmodule SubRemote.Agent do
     case reply do
       %{"status" => "ok", "body" => %{"host_id" => host, "namespace_id" => ns} = value}
       when host == c.host and ns == body.namespace_id ->
-        done.(socket, value, progress)
+        if method == "direct" and value["session_id"] != reply["call_id"],
+          do: unknown(),
+          else: done.(socket, value, progress)
 
       %{
         "status" => "rejected",
