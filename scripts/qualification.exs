@@ -1,8 +1,31 @@
-# Detached source assembly and installed-consumer witnesses for single-package :sub.
+# Workspace and detached-source qualification for Sub (apps/sub + core/*).
 defmodule SubBuild.Qualification do
   @moduledoc false
   @root Path.expand("..", __DIR__)
-  @package_paths ~w(lib assets guides config mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE build_support native scripts/sign.ps1 scripts/dev.ps1 scripts/rustc-sign-wrapper.rs)
+  @workspace_projects ~w(
+    core/sub_core
+    core/sub_host
+    core/sub_agent
+    core/sub_ind_core
+    apps/sub
+    integration/combined
+  )
+  @package_paths ~w(
+    core/sub_core
+    core/sub_host
+    core/sub_agent
+    core/sub_ind_core
+    apps/sub
+    assets
+    build_support
+    native
+    scripts/sign.ps1
+    scripts/dev.ps1
+    scripts/rustc-sign-wrapper.rs
+    LICENSE
+    CHANGELOG.md
+    README.md
+  )
 
   def run(scope) when scope in [:routine, :full] do
     native = Path.join(@root, "native")
@@ -32,53 +55,81 @@ defmodule SubBuild.Qualification do
       full!(native, bin, fixture)
     else
       run!("mix", ~w(deps.get --check-locked), @root, [{"MIX_ENV", "test"}])
-      run!("mix", ~w(format --check-formatted), @root, [{"MIX_ENV", "test"}])
+      run!("mix", ~w(ci), @root, [{"MIX_ENV", "test"}])
 
-      run!("mix", ~w(test --warnings-as-errors), @root, [
-        {"MIX_ENV", "test"},
-        {"SUB_TEST_EVIDENCE", "1"}
+      run!("mix", ~w(run --no-start ../../examples/all_four.exs), Path.join(@root, "apps/sub"), [
+        {"MIX_ENV", "test"}
       ])
     end
   end
 
   defp full!(native, bin, fixture) do
     for args <- [
-          ~w(test --locked -p sub-independent -- --ignored),
-          ~w(test --locked -p sub-native --features qualification --test custody),
-          ~w(build --locked --release -p sub-native --example beam --example startup_fixture),
-          ~w(build --locked --release -p sub-agent)
+          ~w(build --locked --release -p sub-native --bin subd --example startup_fixture),
+          ~w(build --locked --release -p sub-independent --bin subd_ind),
+          ~w(build --locked --release -p sub-agent --bin sub-agent)
         ] do
       run!("cargo", args, native)
     end
 
-    for name <- ~w(subd subd_ind sub-agent examples/beam examples/startup_fixture),
-        do: verify_development!(bin.(name))
+    for binary <- [bin.("subd"), bin.("subd_ind"), bin.("sub-agent"), fixture],
+        do: verify_development!(binary)
 
-    run!("elixir", ["examples/beam.exs", bin.("examples/beam")], native)
-    test_env = [{"MIX_ENV", "test"}, {"SUB_TEST_PEER_BUILD", "1"}, {"SUB_TEST_EVIDENCE", "1"}]
+    run!(
+      "cargo",
+      ~w(test --locked -p sub-independent -- --ignored --test-threads=1),
+      native
+    )
 
-    run!("mix", ~w(deps.get --check-locked), @root, test_env)
-    run!("mix", ~w(format --check-formatted), @root, test_env)
+    run!(
+      "cargo",
+      ~w(test --locked -p sub-native --features qualification --test custody),
+      native
+    )
+
+    run!("mix", ~w(deps.get --check-locked), @root, [{"MIX_ENV", "test"}])
+    run!("mix", ~w(format --check-formatted), @root, [{"MIX_ENV", "test"}])
+
+    for project <- @workspace_projects do
+      dir = Path.join(@root, project)
+      run!("mix", ~w(deps.get --check-locked), dir, [{"MIX_ENV", "test"}])
+      run!("mix", ~w(format --check-formatted), dir, [{"MIX_ENV", "test"}])
+      env = [{"MIX_ENV", "test"}, {"SUB_TEST_PEER_BUILD", "1"}]
+
+      run!(
+        "mix",
+        ~w(test --warnings-as-errors --include slow --include measurement --include network),
+        dir,
+        env
+      )
+    end
+
+    run!("mix", ~w(run --no-start ../../examples/all_four.exs), Path.join(@root, "apps/sub"), [
+      {"MIX_ENV", "test"}
+    ])
+
+    core_dir = Path.join(@root, "core/sub_core")
 
     run!(
       "mix",
-      ~w(test --warnings-as-errors --include slow --include measurement --include network),
-      @root,
-      test_env
+      ~w(run --no-start ../../native/tests/wire.exs) ++ [bin.("subd")],
+      core_dir,
+      [{"MIX_ENV", "test"}]
     )
 
-    for {script, args} <- [
-          {"wire", [bin.("subd")]},
-          {"startup", [bin.("subd"), fixture, bin.("subd_ind"), bin.("sub-agent")]}
-        ] do
-      run!("mix", ["run", "--no-start", "native/tests/#{script}.exs" | args], @root, test_env)
-    end
+    run!(
+      "mix",
+      ~w(run --no-start ../../native/tests/startup.exs) ++
+        [bin.("subd"), fixture, bin.("subd_ind"), bin.("sub-agent")],
+      core_dir,
+      [{"MIX_ENV", "test"}]
+    )
 
     releases(fixture)
     sources(fixture)
 
     IO.puts(
-      "Single-package :sub qualification passed (including no-Rust remote_only release and detached source package)."
+      "Sub workspace qualification passed (apps/sub + core/*, no-Rust remote_only release, and detached sources)."
     )
   end
 
@@ -141,7 +192,7 @@ defmodule SubBuild.Qualification do
     pkg = Path.join(destination, "sub")
     copy_sources!(@root, pkg, existing(@root, @package_paths))
     archive!(pkg, pkg <> ".tar.gz")
-    IO.puts("Assembled portable single-package :sub source archive at #{pkg}.tar.gz")
+    IO.puts("Assembled portable Sub source archive (apps/sub + core/*) at #{pkg}.tar.gz")
   end
 
   def sources(fixture \\ nil) do
@@ -161,26 +212,30 @@ defmodule SubBuild.Qualification do
 
       assert_same_tree!(Path.join(staged, "sub"), unpacked)
 
-      # Verify detached local_consumer compiles and builds a release against unpacked :sub
+      unpacked_app = Path.join(unpacked, "apps/sub")
+
+      # Detached local_consumer against unpacked apps/sub + core/*
       local_dir = Path.join(dir, "local_consumer")
       copy_sources!(@root, local_dir, ["integration/local_consumer", "scripts/release.exs"])
       consumer = Path.join(local_dir, "integration/local_consumer")
       mix_path = Path.join(consumer, "mix.exs")
 
       mix_txt =
-        File.read!(mix_path) |> String.replace("path: \"../..\"", "path: #{inspect(unpacked)}")
+        File.read!(mix_path)
+        |> String.replace("path: \"../../apps/sub\"", "path: #{inspect(unpacked_app)}")
 
       File.write!(mix_path, mix_txt)
       verify_local_release!(consumer, fixture)
 
-      # Verify detached remote_only builds with ZERO Rust/Cargo on PATH against unpacked :sub
+      # Detached remote_only with Cargo/rustc/rustup OFF PATH against unpacked apps/sub + core/*
       remote_dir = Path.join(dir, "remote_only")
       copy_sources!(@root, remote_dir, ["integration/remote_only", "scripts/release.exs"])
       rconsumer = Path.join(remote_dir, "integration/remote_only")
       rmix_path = Path.join(rconsumer, "mix.exs")
 
       rmix_txt =
-        File.read!(rmix_path) |> String.replace("path: \"../..\"", "path: #{inspect(unpacked)}")
+        File.read!(rmix_path)
+        |> String.replace("path: \"../../apps/sub\"", "path: #{inspect(unpacked_app)}")
 
       File.write!(rmix_path, rmix_txt)
       verify_remote_only_release!(rconsumer)

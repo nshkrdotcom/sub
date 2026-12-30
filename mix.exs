@@ -1,85 +1,42 @@
-defmodule Sub.MixProject do
+defmodule Sub.Workspace.MixProject do
   use Mix.Project
 
   def project do
     [
-      app: :sub,
+      app: :sub_workspace,
       version: "0.1.0",
       elixir: ">= 1.18.0",
-      sub_source_root: __DIR__,
-      elixirc_paths: elixirc_paths(Mix.env()),
-      compilers: [:boundary] ++ Mix.compilers() ++ [:sub_native],
-      start_permanent: Mix.env() == :prod,
-      deps: deps(),
-      aliases: aliases(),
-      description:
-        "Contained local and remote subprocesses with Direct and Independent custody for Elixir",
-      source_url: "https://github.com/nshkrdotcom/sub",
-      package: [
-        licenses: ["MIT"],
-        files:
-          ~w(lib assets guides mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE build_support native scripts/sign.ps1 scripts/dev.ps1 scripts/rustc-sign-wrapper.rs),
-        links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"}
+      elixirc_paths: [],
+      deps: [{:blitz, "== 0.5.0", only: [:dev, :test], runtime: false}],
+      aliases: [
+        qualify: ["cmd elixir scripts/qualify.exs all"],
+        setup: ["deps.get", "blitz.workspace deps_get"],
+        test: ["blitz.workspace test"],
+        ci: [
+          "blitz.workspace deps_get",
+          "format --check-formatted",
+          "blitz.workspace format",
+          "blitz.workspace test"
+        ]
       ],
-      boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],
-      docs: [
-        main: "readme",
-        logo: "assets/sub.svg",
-        assets: %{"assets" => "assets"},
-        source_ref: "main",
-        source_url_pattern: "https://github.com/nshkrdotcom/sub/blob/main/%{path}#L%{line}",
-        extras:
-          ["README.md", "CHANGELOG.md", {"LICENSE", [title: "License", filename: "license"]}] ++
-            guides(),
-        groups_for_extras: [
-          "Getting started": ["README.md"],
-          Guides: ~r/^guides\//,
-          Project: ["CHANGELOG.md", "LICENSE"]
+      blitz_workspace: [
+        root: __DIR__,
+        # Active qualification-only consumers: integration/{local_consumer,remote_only}.
+        # Active isolated fixture: apps/sub/test_fixtures/boundary.
+        projects: [
+          "core/sub_core",
+          "core/sub_host",
+          "core/sub_agent",
+          "core/sub_ind_core",
+          "apps/sub",
+          "integration/combined"
         ],
-        groups_for_modules: [
-          "Direct API": [Sub, SubRemote],
-          "Independent API": [SubInd, SubInd.Local, SubIndRemote],
-          "Core & Contracts": ~r/^(SubCore|SubAgent|Sub\.Contract|SubInd\.Contract)/
+        tasks: [
+          deps_get: [args: ["deps.get", "--check-locked"], preflight?: false],
+          format: [args: ["format", "--check-formatted"]],
+          test: [args: ["test", "--warnings-as-errors"], mix_env: "test"]
         ]
       ]
-    ]
-  end
-
-  def cli do
-    [preferred_envs: [ci: :test]]
-  end
-
-  def application do
-    [
-      mod: {Sub.Application, []},
-      extra_applications: [:logger, :crypto, :ssl]
-    ]
-  end
-
-  defp elixirc_paths(:test),
-    do: ["lib", "test_fixtures/direct", "test_fixtures/independent", "test_fixtures/combined"]
-
-  defp elixirc_paths(_), do: ["lib"]
-
-  defp guides,
-    do:
-      Path.wildcard(Path.join(__DIR__, "guides/*.md"))
-      |> Enum.map(&Path.relative_to(&1, __DIR__))
-      |> Enum.sort()
-
-  defp aliases do
-    [
-      qualify: ["cmd elixir scripts/qualify.exs all"],
-      ci: ["deps.get --check-locked", "format --check-formatted", "test --warnings-as-errors"]
-    ]
-  end
-
-  defp deps do
-    [
-      {:boundary, "~> 0.12", runtime: false},
-      {:telemetry, "~> 1.0"},
-      {:stream_data, "~> 1.0", only: [:dev, :test], runtime: false},
-      {:ex_doc, "~> 0.40", only: :dev, runtime: false}
     ]
   end
 end

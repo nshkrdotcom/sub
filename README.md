@@ -1,64 +1,53 @@
 <p align="center">
-  <img src="assets/sub.svg" alt="Sub" width="200">
+  <img src="assets/sub.svg" alt="Sub" width="128">
 </p>
 
 # Sub
 
-Contained local and remote subprocesses for Elixir, shipped as **one single Hex package (`:sub`)** with strict internal module boundaries and zero-Rust opt-out for remote-only controllers.
+Contained local and remote subprocess execution for Elixir with Direct (VM-bound) and Independent (crash-surviving) custody.
 
-## Four execution modes, one dependency
+## Workspace layout
 
-Add `{:sub, "~> 0.1.0"}` to `mix.exs`:
+Sub is a Blitz Elixir workspace organized into one public application (`apps/sub`) built on four internal core packages (`core/*`) and eight private Rust crates (`native/`):
 
-| Mode | Public API | Custody & native host |
-| --- | --- | --- |
-| **Local Direct** | `Sub.run/3`, `Sub.stream!/2`, `Sub.reduce/4`, `Sub.spawn/3` | VM-coupled `subd` guardian (`priv/installed-subd.json`), Linux cgroup/PGID or Windows Job Object |
-| **Local Independent** | `SubInd.Local.client/0,1` + `SubInd.*` | Crash-recoverable `subd_ind` guardian (`priv/installed-subd_ind.json`) with private namespaces, leases, and reclaim |
-| **Remote Direct** | `SubRemote.client/1`, `SubRemote.run/4` | Authenticated mTLS `sub-agent` (`direct` feature), closed-stdin bounded capture |
-| **Remote Independent** | `SubIndRemote.client/1` + `SubInd.*` | Authenticated mTLS `sub-agent` (`independent` feature) + remote `subd_ind` |
+- **`apps/sub`** (`:sub`) — Single public application providing all four execution modes:
+  - `Sub` — Local Direct custody (`subd`)
+  - `SubInd.Local` — Local Independent custody (`subd_ind`, via `SubInd`)
+  - `SubRemote` — Remote Direct custody over OTP `:ssl` (`SubAgent`)
+  - `SubIndRemote` — Remote Independent custody over OTP `:ssl` (`SubAgent` + `SubInd`)
+- **`core/sub_core`** (`:sub_core`) — Pure wire codec, exchange, delivery, observation, and shared contracts
+- **`core/sub_host`** (`:sub_host`) — Native artifact verification (`priv/installed-subd.json`, `priv/installed-subd_ind.json`) and host identity
+- **`core/sub_agent`** (`:sub_agent`) — OTP `:ssl` authenticated remote route client and transport
+- **`core/sub_ind_core`** (`:sub_ind_core`) — BEAM-only Independent controller (`SubInd`)
+- **`assets/`** — All four logo variants (`sub.svg`, `sub-independent.svg`, `sub-remote.svg`, `sub-independent-remote.svg`)
+- **`native/`** — Eight Rust crates (`sub-core`, `sub-custody`, `sub-interaction`, `sub-wire`, `sub-guardian`, `sub-native`, `sub-independent`, `sub-agent`)
 
-### Zero-Rust remote-only controllers
+## Zero-Rust remote-only builds
 
-For BEAM controllers that only talk to remote `sub-agent` hosts and should neither require Cargo/Rust nor ship local binaries in their OTP release:
+By default, `:sub` builds and installs verified `subd` and `subd_ind` native helpers under `priv/native/`. Controllers that only talk to remote agents (`SubRemote` / `SubIndRemote`) can opt out of Rust compilation and native artifact bundling:
 
 ```elixir
-# config/config.exs
 config :sub, native: false
 ```
 
-(Or set `SUB_NATIVE_MODE=none` at build time.) `mix compile` and `mix release` succeed with Cargo/rustc/rustup absent from `PATH` and ship zero `priv/native/` files; local native calls fail closed with `:artifact_missing`.
+Or set `SUB_NATIVE_MODE=none` in the build environment.
 
-## Logo variations (`assets/`)
+## Guides & docs
 
-All four SVG logo variations live in `assets/`:
-- `assets/sub.svg` — primary Sub mark
-- `assets/sub-independent.svg` — Independent variation
-- `assets/sub-remote.svg` — Remote Direct variation
-- `assets/sub-independent-remote.svg` — Remote Independent variation
+- [Getting started (Direct)](apps/sub/guides/getting-started.md)
+- [Direct sessions](apps/sub/guides/sessions.md)
+- [Local Independent custody](apps/sub/guides/independent.md)
+- [Independent recovery](core/sub_ind_core/guides/recovery.md)
+- [Remote agent](apps/sub/guides/remote-agent.md)
+- [Windows networking](apps/sub/guides/windows-networking.md)
+- [Foundation boundaries](docs/foundation.md)
+- [Operator & maintenance guide](docs/maintenance.md)
 
-## Verification
+## Commands
 
 ```sh
-mix ci               # locked deps, format check, strict Boundary + ExUnit (--warnings-as-errors)
-mix qualify --routine # Rust workspace checks + feature closures + Elixir CI
-mix qualify          # Full Rust + slow/measurement/network Elixir + local & no-Rust remote releases + detached source archive
+mix setup
+mix ci
+mix qualify --routine
+mix qualify
 ```
-
-On Windows, run inside a development-signed session:
-
-```powershell
-.\scripts\dev.ps1 -Run { mix.bat qualify --routine }
-```
-
-## Guides & Docs
-
-- [Getting started](guides/getting-started.md)
-- [Direct sessions](guides/sessions.md)
-- [Independent custody](guides/independent.md)
-- [Crash recovery](guides/recovery.md)
-- [Remote agent](guides/remote-agent.md)
-- [Windows networking](guides/windows-networking.md)
-
-## License
-
-MIT — see [LICENSE](LICENSE).

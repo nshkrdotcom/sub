@@ -5,11 +5,12 @@
 **/erl_crash.dump
 /native/target/
 /native/*/target/
-/priv/native/
-/priv/installed-*.json
-/priv/test-fixtures/
-/tmp/
-/integration/*/tmp/
+/apps/sub/priv/native/
+/apps/sub/priv/installed-*.json
+/apps/sub/priv/test-fixtures/
+/apps/sub/tmp/
 /dist/
 *.ez
 *.tar
+/.blitz/
+/integration/*/tmp/

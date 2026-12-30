@@ -11,13 +11,14 @@ For deployment and incident recovery, see [maintenance](maintenance.md).
 
 ## Products and native owners
 
-All four execution modes (`Sub`, `SubInd` with `SubInd.Local`, `SubRemote`, and `SubIndRemote`)
-live in the single `:sub` Mix package with strict compile-time `Boundary` separation across
-`SubCore`, `SubCore.Host`, `SubAgent`, `Sub`, `SubInd`, `SubInd.Local`, `SubRemote`, and
-`SubIndRemote`. When native helpers are enabled (the default), `:sub` compiles and verifies
-both `subd` (`priv/installed-subd.json`) and `subd_ind` (`priv/installed-subd_ind.json`).
-Remote-only controllers can opt out with `config :sub, native: false` or `SUB_NATIVE_MODE=none`
-so no Rust toolchain or native binaries are required or bundled. Independent sessions start on demand.
+All four execution modes (`Sub`, `SubInd.Local`, `SubRemote`, and `SubIndRemote`)
+are exposed by the single public application `apps/sub` (`:sub`) built over the four
+internal core packages (`core/sub_core`, `core/sub_host`, `core/sub_agent`, and
+`core/sub_ind_core`). When native helpers are enabled (default), `apps/sub` compiles
+and verifies both `subd` (`priv/installed-subd.json`) and `subd_ind`
+(`priv/installed-subd_ind.json`). Remote-only controllers opt out with
+`config :sub, native: false` or `SUB_NATIVE_MODE=none` so no Rust toolchain or local
+helpers are required. Independent sessions start on demand.
 Remote Direct uses a private agent child, challenge renewal and the same
 guardian workload engine. Its authority ends on connection loss or expiry.
 

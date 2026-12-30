@@ -1,5 +1,5 @@
 # Use the compiled SubCore codec against the actual native guardians.
-Code.require_file("../../test_support/marker.exs", __DIR__)
+Code.require_file("../../core/sub_core/test_support/marker.exs", __DIR__)
 
 defmodule NativeStartupTest do
   alias SubCore.Contract.WriteReceipt

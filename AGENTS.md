@@ -1,9 +1,9 @@
-# Sub Repository Guidelines
+# Sub Workspace Guide
 
-- Single Mix package `:sub` at repo root (`mix.exs`).
-- Internal architectural boundaries (`SubCore`, `SubCore.Host`, `SubAgent`, `Sub`, `SubInd`, `SubInd.Local`, `SubRemote`, `SubIndRemote`, `Sub.Mix`) are enforced at compile time via `:boundary`.
-- Local native binaries (`subd`, `subd_ind`) live under `native/` (8 private Rust crates with independent production feature closures) and install into `priv/installed-subd.json` and `priv/installed-subd_ind.json`.
-- Remote-only controllers set `config :sub, native: false` (or `SUB_NATIVE_MODE=none`) to compile and release `:sub` with zero Rust toolchain and zero native binaries.
-- All four SVG logo variations live in top-level `assets/`.
-- Keep all ExUnit tests `async: true` with deterministic synchronization (no sleeps or flaky polling).
-- Run `mix ci` for routine Elixir checks and `mix qualify --routine` / `mix qualify` for full Rust + Elixir + release qualification.
+- Workspace structure: root Blitz `mix.exs` orchestrating `core/{sub_core,sub_host,sub_agent,sub_ind_core}`, single public app `apps/sub`, and `integration/combined`.
+- Qualification-only release consumers live in `integration/{local_consumer,remote_only}`.
+- Top-level `assets/` holds all four SVG logo variants (`sub.svg`, `sub-independent.svg`, `sub-remote.svg`, `sub-independent-remote.svg`).
+- Native workspace under `native/` has 8 Rust crates with strict production feature closures (`subd` excludes `sub-independent`/TLS; `subd_ind` excludes `sub-native`/TLS).
+- Remote-only consumers disable native builds via `config :sub, native: false` or `SUB_NATIVE_MODE=none`.
+- All ExUnit suites must stay `async: true` with strict `:boundary` checks and zero sleeps/polling.
+- Routine gate: `mix ci` and `mix qualify --routine`. Full gate: `mix qualify`. On Windows, run inside `scripts/dev.ps1`.

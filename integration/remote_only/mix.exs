@@ -8,7 +8,7 @@ defmodule RemoteConsumer.MixProject do
       app: :remote_consumer,
       version: "0.1.0",
       elixir: ">= 1.18.0",
-      deps: [{:sub, "~> 0.1.0", path: "../.."}],
+      deps: [{:sub, "~> 0.1.0", path: "../../apps/sub"}],
       releases: [
         remote_consumer: [
           sub_native: false,
