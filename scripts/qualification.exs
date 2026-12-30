@@ -193,7 +193,16 @@ defmodule SubBuild.Qualification do
 
   defp verify_local_release!(dir, fixture) do
     remove_build!(dir)
-    env = [{"MIX_ENV", "prod"}, {"HEX_OFFLINE", "1"}]
+
+    extra_env =
+      if windows?() and System.get_env("SUB_DEV_SIGNING") == "required" and
+           is_nil(System.get_env("SUB_DEV_CACHE_ROOT")) do
+        [{"SUB_DEV_CACHE_ROOT", Path.dirname(System.fetch_env!("CARGO_TARGET_DIR"))}]
+      else
+        []
+      end
+
+    env = [{"MIX_ENV", "prod"}, {"HEX_OFFLINE", "1"} | extra_env]
     run!("mix", ~w(deps.get --check-locked), dir, env)
     run!("mix", ~w(release --overwrite), dir, env)
 
