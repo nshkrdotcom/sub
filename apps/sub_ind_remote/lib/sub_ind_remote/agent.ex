@@ -14,7 +14,7 @@ defmodule SubIndRemote.Agent do
          {:ok, progress} <- SubCore.Deadline.watchdog(at, boundary_now(:watchdog)) do
       {method, ns, fields} = body(client, cmd, opts)
 
-      exchange(client, method, ns, fields, opts[:trace], at, progress, fn _, reply, _ ->
+      exchange(client, method, ns, fields, opts[:trace], at, progress, fn _, reply, _, _ ->
         decode(cmd, client, reply, opts)
       end)
     else
@@ -79,7 +79,7 @@ defmodule SubIndRemote.Agent do
       claim.trace,
       at,
       progress,
-      fn socket, reply, progress ->
+      fn socket, reply, progress, _ ->
         with %{
                "anchor" => ^a,
                "sp_major" => 2,

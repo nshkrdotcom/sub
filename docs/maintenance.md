@@ -72,15 +72,18 @@ separately from those partial results.
 
 ## Supported deployment
 
-This workspace has two public products and three supporting Mix projects. Direct and the local Independent
+This workspace has four public products and four supporting Mix projects. Direct and the local Independent
 provider support native source builds on x86-64 Linux GNU and Windows MSVC.
-SubIndRemote is BEAM-only and starts OTP TLS without
+SubRemote and SubIndRemote are BEAM-only and start OTP TLS without
 Cargo, a native tree or a local helper. The execution host separately installs
 verified `sub-agent` and, for Independent workloads, `subd_ind`.
 
 | Product | Native compiler | Installed native owner |
 | --- | --- | --- |
 | `sub_core` | None | None |
+| `sub_agent` | None | None |
+| `sub_host` | None | None |
+| `sub_remote` | None | None |
 | `sub` | `Mix.Tasks.Compile.SubNative` / `:sub_native` | `:sub`, product `subd` |
 | `sub_ind_core` | None | None |
 | `sub_ind_remote` | None | None |
@@ -102,9 +105,9 @@ elixir scripts/qualify.exs sources
 elixir scripts/qualify.exs releases
 ```
 
-Assembly emits the five package roots, their source tarballs, explicit consumers
+Assembly emits the eight package roots, their source tarballs, explicit consumers
 under `output/consumers/`, and a separate `remote-client.tar.gz`. That client
-bundle contains only `sub_core`, `sub_ind_core`, `sub_ind_remote`, its consumer and qualification
+bundle contains only `sub_core`, `sub_agent`, `sub_ind_core`, `sub_ind_remote`, its consumer and qualification
 drivers. Package metadata retains portable version requirements;
 only the generated consumers use explicit path overrides for the unpublished
 sources. No adjacent checkout is discovered during installation, and these
@@ -176,7 +179,7 @@ config :sub_ind, :independent_namespaces, [
 ```
 
 Local clients are constructed with `SubInd.Local.client/0,1`. Move namespace
-configuration from `:sub_ind_core` to `:sub_ind` explicitly; there is no
+configuration from `:sub_ind_local` to `:sub_ind` explicitly; there is no
 automatic configuration fallback. The host default remains under `:sub_ind_core`.
 For current bindings, `application_priv` is the expanded
 `:code.priv_dir(:sub_ind)` path and the package version belongs to that app.

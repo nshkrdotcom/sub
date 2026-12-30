@@ -2,7 +2,10 @@ defmodule SubRemote do
   @moduledoc "Direct commands on an authenticated execution host."
   use Boundary, type: :strict, deps: [SubAgent, SubCore]
   alias SubCore.Contract.Error
-  defdelegate client(opts), to: SubAgent
+
+  @doc "Validate a pinned agent route without opening a connection."
+  @spec client(keyword()) :: {:ok, SubAgent.t()} | {:error, Error.t()}
+  def client(opts), do: SubAgent.client(opts)
 
   @doc """
   Run an approved closed-stdin profile under connection-bound Direct custody.
@@ -10,7 +13,7 @@ defmodule SubRemote do
   overflow. Returns the same output and result structure as local Direct execution.
   A lost reply is uncertain. Never repeat a launch automatically.
   """
-  @spec run(%SubAgent{}, <<_::128>>, binary(), [binary()]) ::
+  @spec run(SubAgent.t(), <<_::128>>, binary(), [binary()]) ::
           {:ok, %{result: SubCore.Contract.Result.t(), stdout: binary(), stderr: binary()}}
           | {:error, Error.t()}
   def run(client, namespace, profile, args) do

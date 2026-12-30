@@ -65,8 +65,8 @@ A connection cannot reconstruct application state or replace a lost guardian.
 
 Use Elixir 1.18 or later built for OTP 28 or later, with the repository pins
 in `.tool-versions`. In a checkout, add
-`{:sub_ind_remote, path: "../sub/apps/sub_ind_remote"}`. Its internal dependencies are `:sub_ind_core` and
-`:sub_core`; neither requires Rust or native sources. The ordinary source
+`{:sub_ind_remote, path: "../sub/apps/sub_ind_remote"}`. Its internal dependencies are `:sub_ind_core`, `:sub_agent` and
+`:sub_core`; none requires Rust or native sources. The ordinary source
 assembly path described in the workspace maintenance guide supplies detached
 portable dependency declarations. Registry publication is separate.
 

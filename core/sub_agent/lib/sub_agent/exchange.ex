@@ -129,17 +129,11 @@ defmodule SubAgent.Exchange do
     end
   end
 
-  defp accepted("direct", id, %{"session_id" => id} = body, socket, progress, done),
-    do: done.(socket, body, progress)
-
-  defp accepted("direct", _, _, _, _, _), do: unknown()
-  defp accepted(_, _, body, socket, progress, done), do: done.(socket, body, progress)
-
   defp dispatch_reply(reply, raw, c, method, body, socket, progress, done) do
     case reply do
       %{"status" => "ok", "body" => %{"host_id" => host, "namespace_id" => ns} = value}
       when host == c.host and ns == body.namespace_id ->
-        accepted(method, reply["call_id"], value, socket, progress, done)
+        done.(socket, value, progress, reply["call_id"])
 
       %{
         "status" => "rejected",

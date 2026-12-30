@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- Run bounded Direct profiles under a renewable host guardian with `SubRemote.run/4`.
+- Move Direct commands to the standalone `sub_remote` package.
 - Construct authenticated clients with `SubIndRemote.client/1` and local clients with `SubInd.Local.client/1`.
 - Preserve one Session/Connection runtime while private adapters own TLS,
   Unix-socket and Windows bridge endpoint effects.

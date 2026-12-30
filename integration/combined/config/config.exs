@@ -5,4 +5,4 @@ config :sub, :transport_reply_loss_test_hook, config_env() == :test
 config :sub, :run_cleanup_test_hook, config_env() == :test
 config :sub_ind_core, :transport_reply_loss_test_hook, config_env() == :test
 
-config :sub_ind_remote, :agent_deadline_test_hook, config_env() == :test
+config :sub_agent, :agent_deadline_test_hook, config_env() == :test

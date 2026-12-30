@@ -139,7 +139,7 @@ defmodule RemoteWitness do
   # Invoke this witness from a MIX_ENV=test build, so the private boundary
   # clock is present. It never changes production clock/deadline semantics.
   defp deadline_cuts(c, a, raw) do
-    key = {Agent, :clock, self()}
+    key = {SubAgent.Exchange, :clock, self()}
     at = System.monotonic_time(:millisecond) + 10_000
 
     try do
@@ -185,7 +185,7 @@ defmodule RemoteWitness do
     {:ok, ^a} = I.prepare(c, a, raw)
     k = claim(c, 0)
     at = System.monotonic_time(:millisecond) + 10_000
-    key = {Agent, :clock, self()}
+    key = {SubAgent.Exchange, :clock, self()}
 
     :persistent_term.put(key, fn boundary ->
       if boundary == :attach_transfer,

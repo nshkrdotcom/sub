@@ -15,7 +15,7 @@ Host boundary and the remote package owns TLS. The Context module owns
 request randomness separately from pure frame decisions. ETS, clocks and
 monitors remain explicit coordination effects.
 
-Build the two products and their supporting projects from the same reviewed revision, or use
+Build the selected products and their supporting projects from the same reviewed revision, or use
 their detached versioned dependencies. To check the shared contracts here,
 run `mix deps.get --check-locked` and `mix test --warnings-as-errors`.
 See [protocol and evidence](https://github.com/nshkrdotcom/sub/blob/main/docs/foundation.md#protocol-and-evidence)

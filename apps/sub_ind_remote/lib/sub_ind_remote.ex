@@ -41,7 +41,7 @@ defmodule SubIndRemote do
       out[:overflow] in [:drop_oldest, :block] and out[:retention_ms] in 1..60_000
   end
 
-  @spec client(keyword()) :: {:ok, SubInd.Client.t()} | {:error, Error.t()}
+  @spec client(keyword()) :: {:ok, SubInd.Client.t()} | {:error, SubCore.Contract.Error.t()}
   def client(opts) do
     with {:ok, c} <- SubAgent.client(opts),
          do: {:ok, %SubInd.Client{host: c.host, route: c.route, provider: __MODULE__}}

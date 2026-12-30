@@ -132,7 +132,7 @@ combinations. It does not publish anything to Hex.
 
 ## Migrate local Independent callers
 
-Add `:sub`, then construct local clients explicitly:
+Add `:sub_ind`, then construct local clients explicitly:
 
 ```elixir
 {:ok, local} = SubInd.Local.client()
@@ -162,7 +162,7 @@ mix ci
 
 See [deployment and maintenance](docs/maintenance.md) for verified helper
 installation, namespace provisioning and release assembly. The
-[combined example](integration/combined/mix.exs) demonstrates both products
+[combined example](integration/combined/mix.exs) demonstrates all four products
 in one release.
 
 ## Testing and qualification

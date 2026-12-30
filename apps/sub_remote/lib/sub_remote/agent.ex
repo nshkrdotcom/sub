@@ -12,8 +12,8 @@ defmodule SubRemote.Agent do
       args: args
     }
 
-    exchange(client, :direct, ns, fields, nil, at, at, fn socket, body, _ ->
-      collect(socket, body["session_id"])
+    exchange(client, :direct, ns, fields, nil, at, at, fn socket, body, _, id ->
+      if body["session_id"] == id, do: collect(socket, id), else: unknown()
     end)
   end
 

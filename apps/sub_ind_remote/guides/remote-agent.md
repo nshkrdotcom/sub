@@ -116,7 +116,7 @@ echo or expiry withdraws authority and drives force and wait. This bounds
 authorization, not OS cleanup time. The guardian owns expiry even if the
 gateway stalls. There is no takeover, catalog entry or launch retry.
 
-Use `SubRemote.run(client, namespace_id, profile_id, args)`. Output is bounded
+Construct a separate Direct client with `SubRemote.client(route_options)`. Use `SubRemote.run(client, namespace_id, profile_id, args)`. Output is bounded
 to 64 KiB total, with termination on overflow and a two-second drain budget.
 Check the native result's cleanup, output completeness and root exit separately.
 For interactive streams, durable claims or recovery use Independent custody.

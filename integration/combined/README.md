@@ -1,7 +1,7 @@
 # Combined consumer and authenticated host witnesses
 
-This consumer co-installs Sub, SubIndRemote and the shared Independent engine and its
-local provider with one canonical SubCore. `mix qualify` at the repository root
+This consumer co-installs Sub, SubRemote, SubIndRemote and the Independent
+local provider SubInd.Local with one canonical SubCore. `mix qualify` at the repository root
 includes its ordinary tests and the detached release witness. The release
 starts a Direct command, prepares and starts local Independent work, detaches
 and takes over the same native PID, completes both commands and forgets their

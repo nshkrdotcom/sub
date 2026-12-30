@@ -31,7 +31,7 @@ operations continue to use `SubInd`.
 ## Install and configure
 
 In the repository layout, declare
-`{:sub, path: "../sub/apps/sub"}`. The product
+`{:sub_ind, path: "../sub/apps/sub_ind"}`. The product
 includes the shared `SubInd` controller. Use Elixir
 1.18 or later with the pinned OTP and Rust toolchains. Source builds support
 x86-64 Linux GNU and Windows MSVC. Windows native development runs inside the

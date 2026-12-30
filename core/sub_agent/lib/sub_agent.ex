@@ -4,6 +4,7 @@ defmodule SubAgent do
   alias SubCore.Contract.Error
   @derive {Inspect, only: [:host]}
   defstruct [:host, :route]
+  @type t :: %__MODULE__{host: binary(), route: map()}
 
   def valid_launch?(c, {:profile, name}, args) do
     Map.has_key?(c.route.profiles, name) and is_list(args) and length(args) <= 256 and
