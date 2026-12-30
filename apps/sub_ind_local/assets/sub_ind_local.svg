@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="200" viewBox="0 0 200 200" role="img" aria-labelledby="title desc">
-  <title id="title">SubInd</title>
-  <desc id="desc">A brass submarine beneath a crescent moon, sending a signal above the waves.</desc>
+  <title id="title">SubIndLocal</title>
+  <desc id="desc">A brass submarine sends a short signal near a lighthouse under a crescent moon.</desc>
   <defs>
     <path id="badge" d="M100 2 184.87 51v98L100 198 15.13 149V51Z"/>
     <clipPath id="frame"><use xlink:href="#badge"/></clipPath>
@@ -24,8 +24,16 @@
     <use xlink:href="#badge" fill="url(#night)"/>
     <g fill="#ffe5a0">
       <path d="M72 37a18 18 0 1 0 13 26A19 19 0 0 1 72 37Z"/>
-      <use xlink:href="#star" x="90" y="33"/><use xlink:href="#star" x="157" y="62"/>
+      <use xlink:href="#star" x="90" y="33"/><use xlink:href="#star" x="128" y="36"/>
       <use xlink:href="#star" x="38" y="63"/><circle cx="81" cy="48" r="1.8"/>
+    </g>
+    <g stroke="#101d2a" stroke-width="2" stroke-linejoin="round">
+      <path d="M152 52 126 47v11l26-3Z" fill="#ffce65" opacity=".3" stroke="none"/>
+      <path d="M151 57h8l3 17h-14Z" fill="#ffe5a0"/>
+      <path d="M151 62h8l1 5h-10Z" fill="#c57822" stroke="none"/>
+      <path d="M151 50h8v7h-8Z" fill="#ffce65"/>
+      <path d="M149 50l6-5 6 5Zm-1 7h14" fill="#c57822"/>
+      <path d="M134 80l9-7 8-2 11 2 8-5 16 4v9Z" fill="#101d2a"/>
     </g>
     <use xlink:href="#wave" stroke="#94e8dc" stroke-width="1.8" fill="none"/>
     <use xlink:href="#wave" y="6" stroke="#539799" stroke-width="1.5" fill="none"/>
@@ -42,7 +50,7 @@
     <use xlink:href="#light" x="86" y="116"/><use xlink:href="#light" x="112" y="116"/><use xlink:href="#light" x="138" y="116"/>
     <circle cx="105" cy="55" r="5" fill="#ffb548" stroke="#101d2a" stroke-width="2"/>
     <g stroke="#98ffed" stroke-linecap="round" fill="none">
-      <path d="M115 45q9 10 0 20m7-27q16 17 0 34m7-40q22 22 3 44" stroke-width="3"/>
+      <path d="M115 45q9 10 0 20" stroke-width="3"/>
       <path d="M54 144h25m57-2h15m-88 9h9m54-2h12" opacity=".7"/>
       <path d="M84 148q16 17 32 0m-39 6q23 24 46 0" stroke-width="2.5"/>
     </g>
