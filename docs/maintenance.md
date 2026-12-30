@@ -72,7 +72,7 @@ separately from those partial results.
 
 ## Supported deployment
 
-This workspace has four ordinary Mix products. Direct and the local Independent
+This workspace has two public products and three supporting Mix projects. Direct and the local Independent
 provider support native source builds on x86-64 Linux GNU and Windows MSVC.
 The Independent remote controller is BEAM-only and starts OTP TLS without
 Cargo, a native tree or a local helper. The execution host separately installs
@@ -83,6 +83,7 @@ verified `sub-agent` and `subd_ind` binaries.
 | `sub_core` | None | None |
 | `sub` | `Mix.Tasks.Compile.SubNative` / `:sub_native` | `:sub`, product `subd` |
 | `sub_ind` | None | None |
+| `sub_remote` | None | None |
 | `sub_ind_local` | `Mix.Tasks.Compile.SubIndLocalNative` / `:sub_ind_local_native` | `:sub_ind_local`, product `subd_ind` |
 
 In the checkout each native project sets `sub_source_root` to the repository
@@ -101,7 +102,7 @@ elixir scripts/qualify.exs sources
 elixir scripts/qualify.exs releases
 ```
 
-Assembly emits the four package roots, their source tarballs, explicit consumers
+Assembly emits the five package roots, their source tarballs, explicit consumers
 under `output/consumers/`, and a separate `remote-client.tar.gz`. That client
 bundle contains only `sub_core`, `sub_ind`, `sub_remote`, its consumer and qualification
 drivers. Package metadata retains portable version requirements;

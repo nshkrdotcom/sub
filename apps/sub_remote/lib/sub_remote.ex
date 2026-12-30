@@ -31,7 +31,19 @@ defmodule SubRemote do
   @impl true
   def platform, do: nil
   @doc false
-  def remote_options?(opts) do
+  @impl true
+  def matches?(client, anchor),
+    do: client.route.profiles[anchor.profile_id] == anchor.profile_sha256
+
+  @impl true
+  def valid_plan?(client, launch, args, opts, common) do
+    keys = ~w(session_id deadline_ms drain_timeout_ms stdin stdout stderr output containment)a
+
+    valid_launch?(client, launch, args) and remote_options?(opts) and
+      Keyword.keys(opts) -- (common ++ keys) == []
+  end
+
+  defp remote_options?(opts) do
     out = opts[:output]
 
     (opts[:deadline_ms] in 1..86_400_000 or opts[:deadline_ms] == :infinity) and
@@ -48,7 +60,7 @@ defmodule SubRemote do
       out[:overflow] in [:drop_oldest, :block] and out[:retention_ms] in 1..60_000
   end
 
-  def valid_launch?(c, {:profile, name}, args) do
+  defp valid_launch?(c, {:profile, name}, args) do
     Map.has_key?(c.route.profiles, name) and is_list(args) and length(args) <= 256 and
       Enum.all?(
         args,
@@ -57,7 +69,7 @@ defmodule SubRemote do
       )
   end
 
-  def valid_launch?(_, _, _), do: false
+  defp valid_launch?(_, _, _), do: false
 
   @spec client(keyword()) :: {:ok, SubInd.Client.t()} | {:error, Error.t()}
   def client(opts) do

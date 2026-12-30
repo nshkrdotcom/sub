@@ -8,40 +8,31 @@ defmodule SubInd.Route do
   # any provider operation. Client construction does not load the provider.
   @local_provider :"Elixir.SubIndLocal.Provider"
   @remote :"Elixir.SubRemote"
-  @callbacks [execute: 4, connect: 5, platform: 0]
-
   def validate(%Client{host: host, route: :local, provider: provider}) do
     cond do
-      not Client.host?(host) ->
-        invalid()
-
-      provider != @local_provider ->
-        unavailable()
-
-      not Code.ensure_loaded?(@local_provider) ->
-        unavailable()
-
-      not Enum.all?(@callbacks, fn {name, arity} ->
-        function_exported?(@local_provider, name, arity)
-      end) ->
-        unavailable()
-
-      true ->
-        {:ok, :local}
+      not Client.host?(host) -> invalid()
+      provider != @local_provider or not installed?(provider) -> unavailable()
+      true -> {:ok, :local}
     end
   end
 
-  def validate(%Client{host: host, route: route, provider: provider}) when provider == @remote do
-    if Client.host?(host) and Code.ensure_loaded?(@remote) and valid_route?(provider, route),
-      do: {:ok, :agent},
-      else: invalid()
+  def validate(%Client{host: host, route: route, provider: provider}) do
+    if Client.host?(host) and provider == @remote and installed?(provider) and
+         valid_route?(provider, route),
+       do: {:ok, :agent},
+       else: invalid()
   end
 
   def validate(_), do: invalid()
-  defp valid_route?(provider, route), do: provider.route?(route)
 
-  def local?(%Client{route: :local}), do: true
-  def local?(_), do: false
+  defp installed?(module) do
+    Code.ensure_loaded?(module) and
+      Enum.all?(SubInd.Provider.behaviour_info(:callbacks), fn {name, arity} ->
+        function_exported?(module, name, arity)
+      end)
+  end
+
+  defp valid_route?(provider, route), do: provider.route?(route)
 
   def platform(client) do
     with {:ok, _} <- validate(client), do: {:ok, client.provider.platform()}

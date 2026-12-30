@@ -125,12 +125,9 @@ defmodule SubInd.Runtime do
   defp route_matches(c, cmd) do
     case elem(cmd, 1) do
       %RecoveryAnchor{} = anchor ->
-        valid =
-          if Route.local?(c),
-            do: anchor.profile_id == "local-explicit",
-            else: c.route.profiles[anchor.profile_id] == anchor.profile_sha256
-
-        if valid, do: :ok, else: {:error, Error.new(:profile_mismatch, :validation)}
+        if c.provider.matches?(c, anchor),
+          do: :ok,
+          else: {:error, Error.new(:profile_mismatch, :validation)}
 
       _ ->
         :ok
@@ -161,26 +158,19 @@ defmodule SubInd.Runtime do
 
   @common [:timeout, :deadline, :trace]
   defp validate_command(c, {:plan, ns, launch, args}, opts) do
-    local = Route.local?(c)
-
-    keys =
-      if local,
-        do: SubCore.Parameters.keys(),
-        else: ~w(session_id deadline_ms drain_timeout_ms stdin stdout stderr output containment)a
-
     policy = Keyword.get(opts, :detach_policy, :retain)
 
     valid =
-      if(local,
-        do: is_binary(launch) and is_list(args),
-        else: c.provider.valid_launch?(c, launch, args)
+      c.provider.valid_plan?(
+        c,
+        launch,
+        args,
+        opts,
+        @common ++ [:operation_id, :claim_ms, :detach_policy, :lease_ms]
       ) and
         Enum.all?([ns, opts[:session_id], opts[:operation_id]], &id?/1) and
         Keyword.get(opts, :claim_ms, 10_000) in 100..30_000 and
-        detach_policy?(policy, opts) and
-        (local or c.provider.remote_options?(opts)) and
-        Keyword.keys(opts) --
-          (@common ++ keys ++ [:operation_id, :claim_ms, :detach_policy, :lease_ms]) == []
+        detach_policy?(policy, opts)
 
     if valid, do: :ok, else: invalid()
   end

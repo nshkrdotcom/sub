@@ -3,11 +3,11 @@ defmodule CombinedConsumer do
   alias SubIndLocal.Artifacts
 
   def verify do
-    {:ok, _} = Application.ensure_all_started(:sub_ind_local)
-    {:ok, %SubInd.Client{route: :local, provider: SubIndLocal.Provider}} = SubIndLocal.client()
+    {:ok, _} = Application.ensure_all_started(:sub_remote)
+    {:ok, _} = Application.ensure_all_started(:sub)
+    {:ok, %SubInd.Client{route: :local, provider: SubIndLocal.Provider}} = Sub.client()
     {:ok, %{path: path}} = Artifacts.verified()
     {"subd_ind " <> _, 0} = System.cmd(path, ["version"])
-    {:ok, _} = Application.ensure_all_started(:sub)
     {:ok, _} = Sub.capabilities()
     false = :code.priv_dir(:sub) == :code.priv_dir(:sub_ind_local)
 

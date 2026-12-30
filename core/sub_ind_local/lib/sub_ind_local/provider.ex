@@ -5,6 +5,15 @@ defmodule SubIndLocal.Provider do
   alias SubIndLocal.{Artifacts, Independent, Management, Plan}
 
   @impl true
+  def matches?(_, anchor), do: anchor.profile_id == "local-explicit"
+
+  @impl true
+  def valid_plan?(_, path, args, opts, common) do
+    is_binary(path) and is_list(args) and
+      Keyword.keys(opts) -- (common ++ SubCore.Parameters.keys()) == []
+  end
+
+  @impl true
   def platform do
     case :os.type() do
       {:win32, _} -> "windows"

@@ -8,32 +8,31 @@ defmodule SubInd.TestProviderBinding do
   # This VM has only the controller and its dependencies on the code path.
   # Install an intentionally incomplete trusted-name module only in this peer;
   # no suite-wide module, configuration or provider implementation is changed.
-  def missing_callback(missing) when missing in [:execute, :connect, :platform] do
+  def missing_callback(missing) do
     refute Code.ensure_loaded?(@trusted)
     client = %Client{host: "local", route: :local, provider: @trusted}
     unavailable!(client)
 
-    execute =
-      quote do
-        def execute(_, _, _, _), do: raise("incomplete provider was dispatched")
+    definitions =
+      for {name, arity} <- SubInd.Provider.behaviour_info(:callbacks), name != missing do
+        args = List.duplicate({:_, [], nil}, arity)
+
+        quote do
+          def unquote(name)(unquote_splicing(args)),
+            do: raise("incomplete provider was dispatched")
+        end
       end
 
-    connect =
-      quote do
-        def connect(_, _, _, _, _), do: raise("incomplete provider was dispatched")
-      end
-
-    platform =
-      quote do
-        def platform, do: raise("incomplete provider was dispatched")
-      end
-
-    definitions = [execute: execute, connect: connect, platform: platform]
-    definitions = Keyword.delete(definitions, missing) |> Keyword.values()
     body = {:__block__, [], definitions}
     {:module, @trusted, _, _} = Module.create(@trusted, body, Macro.Env.location(__ENV__))
     assert Code.ensure_loaded?(@trusted)
-    refute function_exported?(@trusted, missing, %{execute: 4, connect: 5, platform: 0}[missing])
+
+    refute function_exported?(
+             @trusted,
+             missing,
+             SubInd.Provider.behaviour_info(:callbacks)[missing]
+           )
+
     unavailable!(client)
     :ok
   end

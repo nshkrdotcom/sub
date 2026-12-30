@@ -1,6 +1,6 @@
 # Getting started with local Independent custody
 
-Install `:sub_ind_local` to run a local worker. It brings in the BEAM-only
+Install `:sub` to run a local worker. Its internal `:sub_ind_local` dependency brings in the BEAM-only
 `:sub_ind` controller and owns the native compiler and verified `subd_ind`
 installation. Give the worker private storage, save its launch record, then
 start it through the shared `SubInd` API. Remote execution uses the separate
