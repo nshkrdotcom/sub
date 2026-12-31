@@ -2,6 +2,20 @@
 use std::io;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+/// Boot-relative time is comparable across the agent and its child. A relative
+/// timeout computed before a delayed spawn would grant extra startup time.
+#[cfg(target_os="linux")]
+pub fn monotonic_millis()->io::Result<u64> {
+    let mut value=std::mem::MaybeUninit::<libc::timespec>::uninit();
+    if unsafe{libc::clock_gettime(libc::CLOCK_MONOTONIC,value.as_mut_ptr())}!=0{return Err(io::Error::last_os_error());}
+    let value=unsafe{value.assume_init()};
+    let seconds=u64::try_from(value.tv_sec).map_err(|_|io::ErrorKind::InvalidData)?;
+    seconds.checked_mul(1000).and_then(|n|n.checked_add(value.tv_nsec as u64/1_000_000))
+        .ok_or_else(||io::ErrorKind::InvalidData.into())
+}
+#[cfg(windows)]
+pub fn monotonic_millis()->io::Result<u64> {Ok(unsafe{windows_sys::Win32::System::SystemInformation::GetTickCount64()})}
+
 #[cfg(target_os = "linux")]
 mod endpoint {
     use super::*;
@@ -168,122 +182,145 @@ mod endpoint {
 #[cfg(windows)]
 mod endpoint {
     use super::*;
-    use std::{path::Path, pin::Pin, sync::{Arc, atomic::{AtomicUsize, Ordering}}, task::{Context, Poll}, os::windows::io::AsRawHandle};
-    use tokio::{io::ReadBuf, net::windows::named_pipe::{NamedPipeServer, ServerOptions}};
-    pub struct Listener { name: String, waiting: Option<NamedPipeServer>, charges: Arc<AtomicUsize> }
+    use std::{path::Path,pin::Pin,sync::{Arc,atomic::{AtomicUsize,Ordering}},task::{Context,Poll}};
+    use crate::windows_pipe::Pipe;
+    pub struct Listener {name:String,waiting:Option<Pipe>,charges:Arc<AtomicUsize>}
     impl Listener {
-        pub fn bind(incarnation: &str, _root: Option<&Path>) -> io::Result<Self> {
-            if incarnation.len() != 32 || !incarnation.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            let random = crate::random()?;
-            let suffix: String = random[..16].iter().map(|byte| format!("{byte:02x}")).collect();
-            let name = format!(r"\\.\pipe\sub-v3-{incarnation}-{suffix}-data");
-            let waiting = Self::create(&name, true)?;
-            Ok(Self { name, waiting: Some(waiting), charges: Arc::new(AtomicUsize::new(1)) })
+        pub fn bind(incarnation:&str,_root:Option<&Path>)->io::Result<Self> {
+            if incarnation.len()!=32||!incarnation.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(io::ErrorKind::InvalidInput.into());}
+            let suffix:String=crate::random()?[..16].iter().map(|byte|format!("{byte:02x}")).collect();
+            let name=format!(r"\\.\pipe\sub-v3-{incarnation}-{suffix}-data");
+            let waiting=Pipe::server(&name,true,true,true,3)?;
+            Ok(Self{name,waiting:Some(waiting),charges:Arc::new(AtomicUsize::new(1))})
         }
-        fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
-            crate::windows_create::with_private_security(|attributes| unsafe {
-                ServerOptions::new().first_pipe_instance(first).max_instances(3)
-                    .access_inbound(true).access_outbound(true).reject_remote_clients(true)
-                    .create_with_security_attributes_raw(name, (attributes as *mut windows_sys::Win32::Security::SECURITY_ATTRIBUTES).cast())
-            })
-        }
-        pub fn endpoint(&self) -> &str { &self.name }
-        pub fn bind_independent(path: &Path, incarnation: &str) -> io::Result<Self> { Self::bind(incarnation, Some(path)) }
-        pub fn charged_instances(&self) -> usize { self.charges.load(Ordering::Acquire) }
-        pub async fn accept(&mut self) -> io::Result<Peer> {
-            if self.waiting.is_none() {
-                if self.charges.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 3).then_some(n + 1)).is_err() {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                match Self::create(&self.name, false) {
-                    Ok(server) => self.waiting = Some(server),
-                    Err(error) => { self.charges.fetch_sub(1, Ordering::AcqRel); return Err(error); }
-                }
+        pub fn endpoint(&self)->&str{&self.name}
+        pub fn bind_independent(path:&Path,incarnation:&str)->io::Result<Self>{Self::bind(incarnation,Some(path))}
+        pub fn charged_instances(&self)->usize{self.charges.load(Ordering::Acquire)}
+        pub async fn accept(&mut self)->io::Result<Peer>{
+            if self.waiting.is_none(){
+                self.charges.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<3).then_some(n+1)).map_err(|_|io::ErrorKind::WouldBlock)?;
+                match Pipe::server(&self.name,false,true,true,3){Ok(pipe)=>self.waiting=Some(pipe),Err(error)=>{self.charges.fetch_sub(1,Ordering::AcqRel);return Err(error);}}
             }
-            self.waiting.as_ref().unwrap().connect().await?;
-            Ok(Peer { stream: self.waiting.take(), charges: Arc::clone(&self.charges), retiring: false,
-                read_pending: false, dirty: false, released: false })
+            self.waiting.as_mut().unwrap().connect().await?;
+            Ok(Peer{stream:self.waiting.take(),charges:self.charges.clone(),released:false})
         }
     }
-    impl Drop for Listener {
-        fn drop(&mut self) {
-            if let Some(server) = self.waiting.take() {
-                unsafe { windows_sys::Win32::System::IO::CancelIoEx(server.as_raw_handle(), std::ptr::null()); }
-                let _ = server.disconnect();
-                // A cancelled connect is not a physical completion receipt.
-                // No future listener can reuse this generation's charge.
-                drop(server);
-            }
-        }
-    }
-    pub struct Peer {
-        stream: Option<NamedPipeServer>, charges: Arc<AtomicUsize>, retiring: bool,
-        read_pending: bool, dirty: bool, released: bool,
-    }
+    pub struct Peer{stream:Option<Pipe>,charges:Arc<AtomicUsize>,released:bool}
     impl Peer {
-        pub fn begin_retirement(&mut self) {
-            if self.retiring { return; }
-            self.retiring = true;
-            if let Some(server) = &self.stream {
-                unsafe { windows_sys::Win32::System::IO::CancelIoEx(server.as_raw_handle(), std::ptr::null()); }
-                let _ = server.disconnect();
-            }
-        }
-        pub fn poll_retired(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            if self.released { return Poll::Ready(Ok(())); }
-            if !self.retiring { return Poll::Pending; }
-            if self.read_pending {
-                let mut byte = [0];
-                let mut buffer = ReadBuf::new(&mut byte);
-                match Pin::new(self.stream.as_mut().unwrap()).poll_read(cx, &mut buffer) {
-                    Poll::Ready(_) => self.read_pending = false,
-                    Poll::Pending => {}
+        pub fn begin_retirement(&mut self){if let Some(pipe)=&mut self.stream{pipe.begin_retirement();}}
+        pub fn poll_retired(&mut self,cx:&mut Context<'_>)->Poll<io::Result<()>>{
+            if self.released{return Poll::Ready(Ok(()));}
+            match self.stream.as_mut().unwrap().poll_retired(cx){
+                Poll::Pending=>Poll::Pending,Poll::Ready(Err(error))=>Poll::Ready(Err(error)),Poll::Ready(Ok(receipt))=>{
+                    if !receipt.retired{return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));}
+                    self.stream=None;self.charges.fetch_sub(1,Ordering::AcqRel);self.released=true;Poll::Ready(Ok(()))
                 }
             }
-            if self.dirty && Pin::new(self.stream.as_mut().unwrap()).poll_flush(cx).is_ready() { self.dirty = false; }
-            if self.read_pending || self.dirty { return Poll::Pending; }
-            self.stream = None;
-            self.charges.fetch_sub(1, Ordering::AcqRel);
-            self.released = true;
-            Poll::Ready(Ok(()))
         }
     }
-    impl Drop for Peer {
-        fn drop(&mut self) {
-            self.begin_retirement();
-            // Unexpected owner destruction leaves an unresolved counted
-            // instance. The native generation cannot over-admit replacements.
-            // Tokio/Mio retain their pending OVERLAPPED buffers until disposal.
+    impl Drop for Peer{fn drop(&mut self){self.begin_retirement();/* An unexpected drop never decrements the original charge. */}}
+    impl AsyncRead for Peer{
+        fn poll_read(mut self:Pin<&mut Self>,cx:&mut Context<'_>,buf:&mut tokio::io::ReadBuf<'_>)->Poll<io::Result<()>>{
+            match &mut self.stream{Some(pipe)=>Pin::new(pipe).poll_read(cx,buf),None=>Poll::Ready(Err(io::ErrorKind::NotConnected.into()))}
         }
     }
-    impl AsyncRead for Peer {
-        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-            if self.retiring { return Poll::Ready(Err(io::ErrorKind::NotConnected.into())); }
-            let result = Pin::new(self.stream.as_mut().unwrap()).poll_read(cx, buf);
-            self.read_pending = result.is_pending(); result
+    impl AsyncWrite for Peer{
+        fn poll_write(mut self:Pin<&mut Self>,cx:&mut Context<'_>,bytes:&[u8])->Poll<io::Result<usize>>{
+            match &mut self.stream{Some(pipe)=>Pin::new(pipe).poll_write(cx,bytes),None=>Poll::Ready(Err(io::ErrorKind::NotConnected.into()))}
         }
-    }
-    impl AsyncWrite for Peer {
-        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-            if self.retiring { return Poll::Ready(Err(io::ErrorKind::NotConnected.into())); }
-            let result = Pin::new(self.stream.as_mut().unwrap()).poll_write(cx, bytes);
-            if matches!(result, Poll::Ready(Ok(n)) if n > 0) { self.dirty = true; }
-            result
+        fn poll_flush(mut self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<io::Result<()>>{
+            match &mut self.stream{Some(pipe)=>Pin::new(pipe).poll_flush(cx),None=>Poll::Ready(Err(io::ErrorKind::NotConnected.into()))}
         }
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            let result = Pin::new(self.stream.as_mut().unwrap()).poll_flush(cx);
-            if result.is_ready() { self.dirty = false; } result
-        }
-        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            self.begin_retirement(); self.poll_retired(cx)
-        }
+        fn poll_shutdown(mut self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<io::Result<()>>{self.begin_retirement();self.poll_retired(cx)}
     }
 }
 
 #[cfg(any(target_os = "linux", windows))]
 pub use endpoint::{Listener, Peer};
+
+/// An agent connects only the exact endpoint received on the authenticated
+/// native control attachment. The data Hello still carries the native fence.
+#[cfg(target_os="linux")]
+pub struct Client(tokio::net::UnixStream);
+#[cfg(target_os="linux")]
+impl Client {
+    pub async fn connect(endpoint:&str,end:tokio::time::Instant)->io::Result<Self> {
+        if !std::path::Path::new(endpoint).is_absolute() || endpoint.len()>107 {return Err(io::ErrorKind::InvalidInput.into());}
+        let stream=tokio::time::timeout_at(end,tokio::net::UnixStream::connect(endpoint)).await??;
+        if stream.peer_cred()?.uid()!=unsafe{libc::geteuid()}{return Err(io::ErrorKind::PermissionDenied.into());}
+        Ok(Self(stream))
+    }
+    pub async fn retire(self)->io::Result<()> {drop(self);Ok(())}
+}
+#[cfg(target_os="linux")]
+impl AsyncRead for Client {
+    fn poll_read(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>,buf:&mut tokio::io::ReadBuf<'_>)->std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx,buf)
+    }
+}
+#[cfg(target_os="linux")]
+impl AsyncWrite for Client {
+    fn poll_write(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>,bytes:&[u8])->std::task::Poll<io::Result<usize>> {std::pin::Pin::new(&mut self.0).poll_write(cx,bytes)}
+    fn poll_flush(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<io::Result<()>> {std::pin::Pin::new(&mut self.0).poll_flush(cx)}
+    fn poll_shutdown(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<io::Result<()>> {std::pin::Pin::new(&mut self.0).poll_shutdown(cx)}
+}
+#[cfg(windows)]
+pub struct Client(crate::windows_pipe::Pipe);
+#[cfg(windows)]
+impl Client {
+    pub async fn connect(endpoint:&str,end:tokio::time::Instant)->io::Result<Self>{
+        if !endpoint.starts_with(r"\\.\pipe\sub-v3-")||!endpoint.ends_with("-data")||endpoint.len()>256||endpoint.as_bytes().contains(&0)
+            ||tokio::time::Instant::now()>=end{return Err(io::ErrorKind::InvalidInput.into());}
+        let stream=crate::windows_pipe::Pipe::open(endpoint,true,true)?;let mut server=0;
+        if unsafe{windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId(stream.raw_handle(),&mut server)}==0||server==0{return Err(io::ErrorKind::PermissionDenied.into());}
+        Ok(Self(stream))
+    }
+    pub async fn retire(self)->io::Result<()>{self.0.retire().await.map(|_|())}
+}
+#[cfg(windows)]
+impl AsyncRead for Client{
+    fn poll_read(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>,buf:&mut tokio::io::ReadBuf<'_>)->std::task::Poll<io::Result<()>>{std::pin::Pin::new(&mut self.0).poll_read(cx,buf)}
+}
+#[cfg(windows)]
+impl AsyncWrite for Client{
+    fn poll_write(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>,bytes:&[u8])->std::task::Poll<io::Result<usize>>{std::pin::Pin::new(&mut self.0).poll_write(cx,bytes)}
+    fn poll_flush(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<io::Result<()>>{std::pin::Pin::new(&mut self.0).poll_flush(cx)}
+    fn poll_shutdown(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<io::Result<()>>{std::pin::Pin::new(&mut self.0).poll_shutdown(cx)}
+}
+
+/// Agent-owned standalone helpers inherit asynchronous client handles on both
+/// sides. This is distinct from OTP's server-input/client-output Port layout.
+#[cfg(windows)]
+pub fn inherited_clients()->io::Result<(crate::windows_pipe::Pipe,crate::windows_pipe::Pipe)>{inherited()}
+#[cfg(target_os="linux")]
+pub fn inherited_clients() -> io::Result<(impl AsyncRead + Unpin, impl AsyncWrite + Unpin)> { inherited() }
+
+/// Both parent and child ends are overlapped, unlike the one-shot bootstrap
+/// reader. The child receives only its private duplicate in the explicit
+/// restricted inheritance transaction; the parent never toggles inheritance.
+#[cfg(windows)]
+pub async fn inherited_pipe_pair(read:bool,end:tokio::time::Instant)->io::Result<(crate::windows_pipe::Pipe,std::fs::File)>{
+    pipe_pair(read,end,true).await
+}
+#[cfg(windows)]
+async fn pipe_pair(read:bool,end:tokio::time::Instant,overlapped_child:bool)->io::Result<(crate::windows_pipe::Pipe,std::fs::File)>{
+    use std::os::windows::fs::OpenOptionsExt;
+    let nonce=u128::from_le_bytes(crate::random()?[..16].try_into().expect("nonce"));
+    let name=format!(r"\\.\pipe\sub-v3-control-{nonce:032x}");
+    let mut server=crate::windows_pipe::Pipe::server(&name,true,read,!read,1)?;
+    let mut options=std::fs::OpenOptions::new();options.read(!read).write(read);
+    if overlapped_child{options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED);}
+    let child=match options.open(&name){
+        Ok(child)=>child,
+        Err(error)=>{server.retire().await?;return Err(error);}
+    };
+    let result=tokio::time::timeout_at(end,server.connect()).await;
+    if !matches!(result,Ok(Ok(()))){server.retire().await?;return Err(io::ErrorKind::TimedOut.into());}
+    let mut peer=0;
+    if unsafe{windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(server.raw_handle(),&mut peer)}==0||peer!=std::process::id(){
+        server.retire().await?;return Err(io::ErrorKind::PermissionDenied.into());}
+    Ok((server,child))
+}
 
 #[cfg(target_os = "linux")]
 pub fn inherited() -> io::Result<(impl AsyncRead + Unpin, impl AsyncWrite + Unpin)> {
@@ -294,74 +331,36 @@ pub fn inherited() -> io::Result<(impl AsyncRead + Unpin, impl AsyncWrite + Unpi
 }
 
 #[cfg(windows)]
-pub fn inherited() -> io::Result<(impl AsyncRead + Unpin, impl AsyncWrite + Unpin)> {
-    use std::os::windows::io::{AsHandle, AsRawHandle, IntoRawHandle, OwnedHandle};
-    use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
-    fn pipe(stream: impl AsHandle) -> io::Result<OwnedHandle> {
-        let handle = stream.as_handle().try_clone_to_owned()?;
-        if unsafe { GetFileType(handle.as_raw_handle()) } != FILE_TYPE_PIPE {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        Ok(handle)
-    }
-    let input = pipe(io::stdin())?;
-    let output = pipe(io::stdout())?;
-    // OTP creates an inbound overlapped server and outbound client. Ownership
-    // transfers exactly once; neither original stdio descriptor is used again.
-    unsafe { Ok((NamedPipeServer::from_raw_handle(input.into_raw_handle())?,
-        NamedPipeClient::from_raw_handle(output.into_raw_handle())?)) }
+pub fn inherited()->io::Result<(crate::windows_pipe::Pipe,crate::windows_pipe::Pipe)>{
+    use std::os::windows::io::{AsHandle,AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE,GetFileType};
+    let input=io::stdin().as_handle().try_clone_to_owned()?;let output=io::stdout().as_handle().try_clone_to_owned()?;
+    if unsafe{GetFileType(input.as_raw_handle())}!=FILE_TYPE_PIPE||unsafe{GetFileType(output.as_raw_handle())}!=FILE_TYPE_PIPE{return Err(io::ErrorKind::InvalidInput.into());}
+    Ok((crate::windows_pipe::Pipe::from_handle(input)?,crate::windows_pipe::Pipe::from_handle(output)?))
 }
-
 #[cfg(windows)]
-pub async fn private_pipe_pair(read: bool, end: tokio::time::Instant)
-    -> io::Result<(tokio::net::windows::named_pipe::NamedPipeServer, std::fs::File)>
-{
-    use std::{fs::OpenOptions, os::windows::io::AsRawHandle};
-    let random = crate::random()?;
-    let nonce = u128::from_le_bytes(random[..16].try_into().expect("nonce"));
-    let name = format!(r"\\.\pipe\sub-v3-bootstrap-{nonce:032x}");
-    let server = crate::windows_create::with_private_security(|attributes| unsafe {
-        tokio::net::windows::named_pipe::ServerOptions::new()
-            .first_pipe_instance(true).max_instances(1)
-            .access_inbound(read).access_outbound(!read).reject_remote_clients(true)
-            .create_with_security_attributes_raw(&name, (attributes as *mut windows_sys::Win32::Security::SECURITY_ATTRIBUTES).cast())
-    })?;
-    let child = OpenOptions::new().read(!read).write(read).open(&name)?;
-    tokio::time::timeout_at(end, server.connect()).await??;
-    let mut peer = 0;
-    if unsafe { windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
-        server.as_raw_handle(), &mut peer) } == 0 { return Err(io::Error::last_os_error()); }
-    if peer != std::process::id() { return Err(io::ErrorKind::PermissionDenied.into()); }
-    Ok((server, child))
+pub async fn private_pipe_pair(read:bool,end:tokio::time::Instant)->io::Result<(crate::windows_pipe::Pipe,std::fs::File)>{
+    pipe_pair(read,end,false).await
 }
 
 /// Windows data-only adapter. It never receives START, a reservation key,
 /// launch parameters or a parent-created inherited workload handle.
 #[cfg(windows)]
-pub async fn data_bridge(endpoint: &str, connect_ms: u64) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use tokio::net::windows::named_pipe::ClientOptions;
-    if !(1..=10_000).contains(&connect_ms) || endpoint.len() > 256
-        || !endpoint.starts_with(r"\\.\pipe\sub-v3-") || !endpoint.ends_with("-data")
-        || endpoint.as_bytes().contains(&0) { return Err(io::ErrorKind::InvalidInput.into()); }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(connect_ms);
-    let pipe = ClientOptions::new().open(endpoint)?;
-    let mut server = 0;
-    if unsafe { windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) } == 0 || server == 0 {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    if tokio::time::Instant::now() >= deadline { return Err(io::ErrorKind::TimedOut.into()); }
-    let (mut input, mut output) = inherited()?;
-    let (mut native_read, mut native_write) = tokio::io::split(pipe);
-    let mut upstream = std::pin::pin!(tokio::io::copy(&mut input, &mut native_write));
-    let mut downstream = std::pin::pin!(tokio::io::copy(&mut native_read, &mut output));
-    // Select without detached tasks; the opposite future and owned pipe are
-    // dropped only as this same adapter process retires.
-    std::future::poll_fn(|cx| {
-        use std::{future::Future, task::Poll};
-        if let Poll::Ready(result) = upstream.as_mut().poll(cx) { return Poll::Ready(result.map(|_| ())); }
-        if let Poll::Ready(result) = downstream.as_mut().poll(cx) { return Poll::Ready(result.map(|_| ())); }
-        Poll::Pending
-    }).await
+pub async fn data_bridge(endpoint:&str,connect_ms:u64)->io::Result<()>{
+    if !(1..=10_000).contains(&connect_ms){return Err(io::ErrorKind::InvalidInput.into());}
+    let deadline=tokio::time::Instant::now()+std::time::Duration::from_millis(connect_ms);
+    let mut pipe=Client::connect(endpoint,deadline).await?;
+    let (mut input,mut output)=inherited()?;
+    let result={
+        let (mut native_read,mut native_write)=tokio::io::split(&mut pipe);
+        let mut upstream=std::pin::pin!(tokio::io::copy(&mut input,&mut native_write));
+        let mut downstream=std::pin::pin!(tokio::io::copy(&mut native_read,&mut output));
+        std::future::poll_fn(|cx|{use std::{future::Future,task::Poll};
+            if let Poll::Ready(result)=upstream.as_mut().poll(cx){return Poll::Ready(result.map(|_|()));}
+            if let Poll::Ready(result)=downstream.as_mut().poll(cx){return Poll::Ready(result.map(|_|()));}Poll::Pending
+        }).await
+    };
+    // EOF/exit is published only after the exact three original carriers have
+    // observed all entered operation completions, including cancelled writes.
+    pipe.retire().await?;input.retire().await?;output.retire().await?;result
 }

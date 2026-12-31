@@ -45,156 +45,84 @@ defmodule SubCore.Host.NativeCommand do
     _ -> {:error, Error.new(:artifact_missing, :transport)}
   end
 
-  # OTP's Windows port driver can report exit before its pending stdout read.
-  # Our one-line native commands optionally wait for a receipt so that both
-  # complete stdout and the real exit status are available to the caller.
-  def run(path, args, deadline, opts \\ []) do
-    case SubCore.Deadline.remaining(deadline, System.monotonic_time(:millisecond)) do
-      {:ok, _} -> run_command(path, args, deadline, opts)
-      :expired -> {:error, %{reason: :probe_timeout, effect: :not_applied}}
-    end
-  end
+  # One finite retained owner performs each command. A logical caller timeout
+  # never closes the original Port or releases its process/pipe admission.
+  def run(path, args, deadline, opts \\ []), do: execute(:native, path, args, deadline, opts)
+  def run_external(path, args, deadline, opts \\ []), do: execute(:external, path, args, deadline, opts)
 
-  # Established platform tools do not implement the native receipt command.
-  # Observe both EOF and exit status, in either order, before publishing their
-  # result. In particular, Windows exit notification cannot discard earlier
-  # stdout evidence or be converted into a successful empty response.
-  def run_external(path, args, deadline, opts \\ []) do
-    with {:ok, _} <- SubCore.Deadline.remaining(deadline, System.monotonic_time(:millisecond)),
-         true <- is_binary(path) and Path.type(path) == :absolute do
-      platform = if match?({:win32, _}, :os.type()), do: [:overlapped_io], else: []
-      port = Port.open({:spawn_executable, String.to_charlist(path)}, platform ++
-        [:binary, :eof, :exit_status, :use_stdio, :hide, :stderr_to_stdout,
-         args: args, env: Keyword.get(opts, :env, [])])
-      monitor = :erlang.monitor(:port, port)
-      controller = Keyword.get(opts, :controller)
-      if is_nil(controller), do: :erlang.unlink(port)
-      try do
-        external_read(port, monitor, controller, deadline, Keyword.get(opts, :max_bytes, 65_536), <<>>, nil, false)
-      after
-        close(port)
-        :erlang.demonitor(monitor, [:flush])
-      end
-    else
-      _ -> {:error, %{reason: :probe_timeout, effect: :not_applied}}
-    end
-  rescue
-    _ -> {:error, %{reason: :probe_failed, effect: :possible}}
-  end
-
-  defp external_read(_, _, _, _, _, bytes, 0, true), do: {:ok, bytes}
-  defp external_read(_, _, _, _, _, _, code, true) when is_integer(code),
-    do: {:error, %{reason: :probe_exit, exit_status: code}}
-  defp external_read(port, monitor, controller, deadline, limit, bytes, code, eof) do
-    receive do
-      {^port, {:data, chunk}} when byte_size(bytes) + byte_size(chunk) <= limit ->
-        external_read(port, monitor, controller, deadline, limit, bytes <> chunk, code, eof)
-      {^port, {:data, _}} -> {:error, %{reason: :probe_oversize, effect: :possible}}
-      {^port, :eof} -> external_read(port, monitor, controller, deadline, limit, bytes, code, true)
-      {^port, {:exit_status, status}} -> external_read(port, monitor, controller, deadline, limit, bytes, status, eof)
-      {:DOWN, ^monitor, :port, ^port, _} -> {:error, %{reason: :probe_closed, effect: :possible}}
-      {:EXIT, ^controller, _} when is_pid(controller) -> exit(:shutdown)
-      {:EXIT, ^port, _} -> {:error, %{reason: :probe_closed, effect: :possible}}
-    after
-      max(deadline - System.monotonic_time(:millisecond), 0) ->
-        {:error, %{reason: :probe_timeout, effect: :possible}}
-    end
-  end
-
-  defp run_command(path, args, deadline, opts) do
-    max_bytes = Keyword.get(opts, :max_bytes, 16_384)
-    controller = Keyword.get(opts, :controller)
-
-    port =
-      Port.open({:spawn_executable, String.to_charlist(path)}, [
-        :binary,
-        :exit_status,
-        :use_stdio,
-        :hide,
-        env: Keyword.get(opts, :env, []),
-        args: args ++ ["--await-receipt"]
-      ])
-
-    monitor = :erlang.monitor(:port, port)
-    if is_nil(controller), do: :erlang.unlink(port)
-
-    try do
-      read(port, monitor, <<>>, false, deadline, max_bytes, controller)
-    after
-      close(port)
-      :erlang.demonitor(monitor, [:flush])
-
-      receive do
-        {:EXIT, ^port, _} -> :ok
-      after
-        0 -> :ok
-      end
-    end
-  rescue
-    _ -> {:error, %{reason: :probe_failed}}
-  end
-
-  defp read(port, monitor, acc, received?, deadline, max_bytes, controller) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    if remaining <= 0 do
-      {:error, %{reason: :probe_timeout}}
-    else
-      read_next(port, monitor, acc, received?, deadline, max_bytes, remaining, controller)
-    end
-  end
-
-  defp read_next(port, monitor, acc, received?, deadline, max_bytes, remaining, controller) do
-    receive do
-      {^port, {:data, data}} when byte_size(acc) + byte_size(data) <= max_bytes ->
-        response = acc <> data
-
-        if not received? and :binary.match(response, "\n") != :nomatch do
-          case receipt(port) do
-            :ok -> read(port, monitor, response, true, deadline, max_bytes, controller)
-            :busy -> {:error, %{reason: :probe_receipt_busy}}
-          end
-        else
-          read(port, monitor, response, received?, deadline, max_bytes, controller)
+  defp execute(kind, path, args, deadline, opts) do
+    now = System.monotonic_time(:millisecond)
+    cond do
+      not is_integer(deadline) or deadline <= now ->
+        {:error, %{reason: :probe_timeout, effect: :not_applied}}
+      not valid?(path, args, deadline, opts, now) ->
+        {:error, %{reason: :probe_failed, effect: :not_applied}}
+      true ->
+        command = %{kind: kind, path: path, args: args, env: Keyword.get(opts, :env, []),
+          controller: Keyword.get(opts, :controller), observer: observer(opts),
+          limit: Keyword.get(opts, :max_bytes, if(kind == :native, do: 16_384, else: 65_536))}
+        case SubCore.Host.NativeCommand.Owner.execute(command, deadline) do
+          {:native_command_controller_down, reason} -> exit(reason)
+          {:error, %Error{code: :timeout}} -> timeout(kind)
+          {:error, %Error{code: :busy}} -> {:error, %{reason: :probe_busy, effect: :not_applied}}
+          {:error, %Error{}} -> {:error, %{reason: :probe_closed, effect: :possible}}
+          {:error, reason} when is_atom(reason) -> {:error, %{reason: :probe_busy, effect: :not_applied}}
+          result -> result
         end
-
-      {^port, {:data, _}} ->
-        {:error, %{reason: :probe_oversize}}
-
-      {^port, {:exit_status, 0}} when received? ->
-        {:ok, acc}
-
-      {^port, {:exit_status, 0}} ->
-        {:error, %{reason: :probe_incomplete_response, received_bytes: byte_size(acc)}}
-
-      {^port, {:exit_status, code}} ->
-        {:error, %{reason: :probe_exit, exit_status: code}}
-
-      {:DOWN, ^monitor, :port, ^port, _} ->
-        {:error, %{reason: :probe_closed}}
-
-      {:EXIT, ^port, _} ->
-        {:error, %{reason: :probe_closed}}
-
-      {:EXIT, ^controller, _} when is_pid(controller) ->
-        exit(:shutdown)
-    after
-      remaining ->
-        {:error, %{reason: :probe_timeout}}
     end
   end
 
-  defp receipt(port) do
-    if Port.command(port, <<1>>, [:nosuspend]), do: :ok, else: :busy
-  rescue
-    # The port can close before the receipt write. A complete response and
-    # actual successful exit status are still required.
-    ArgumentError -> :ok
+  defp valid?(path, args, deadline, opts, now) do
+    is_binary(path) and Path.type(path) == :absolute and byte_size(path) <= 32_768 and
+      not String.contains?(path, <<0>>) and is_list(args) and length(args) <= 4096 and
+      Enum.all?(args, &(is_binary(&1) and not String.contains?(&1, <<0>>))) and
+      Enum.reduce(args, 0, &(byte_size(&1) + &2)) <= 1_048_576 and
+      Keyword.keyword?(opts) and length(opts) == length(Keyword.keys(opts) |> Enum.uniq()) and
+      Keyword.get(opts, :max_bytes, 16_384) in 1..8_388_608 and deadline <= now + 86_400_000 and
+      (is_nil(opts[:controller]) or is_pid(opts[:controller])) and valid_env?(Keyword.get(opts, :env, []))
   end
 
-  defp close(port) do
-    Port.close(port)
+  defp valid_env?(env) when is_list(env) and length(env) <= 4096 do
+    Enum.reduce_while(env, 0, fn
+      {key, value}, total ->
+        with {:ok, key} <- env_text(key),
+             true <- byte_size(key) in 1..32_768 and not String.contains?(key, [<<0>>, "="]),
+             {:ok, value} <- if(value == false, do: {:ok, <<>>}, else: env_text(value)),
+             true <- not String.contains?(value, <<0>>) and total + byte_size(key) + byte_size(value) <= 1_048_576 do
+          {:cont, total + byte_size(key) + byte_size(value)}
+        else
+          _ -> {:halt, :invalid}
+        end
+      _, _ -> {:halt, :invalid}
+    end) != :invalid
+  end
+  defp valid_env?(_), do: false
+  defp env_text(value) when is_binary(value) and byte_size(value) <= 1_048_576,
+    do: if(String.valid?(value), do: {:ok, value}, else: :error)
+  defp env_text(value) when is_list(value) and length(value) <= 1_048_576 do
+    case :unicode.characters_to_binary(value) do
+      bytes when is_binary(bytes) and byte_size(bytes) <= 1_048_576 -> {:ok, bytes}
+      _ -> :error
+    end
   rescue
-    ArgumentError -> :ok
+    ArgumentError -> :error
+  end
+  defp env_text(_), do: :error
+
+  defp timeout(:native), do: {:error, %{reason: :probe_timeout}}
+  defp timeout(:external), do: {:error, %{reason: :probe_timeout, effect: :possible}}
+
+  @doc false
+  def obligations do
+    with {:ok, {pid, _}} <- SubCore.Host.NativeCommand.Owner.connection(),
+      do: GenServer.call(pid, :obligations)
+  end
+
+  if Application.compile_env(:sub_host, :native_command_test_hook, false) do
+    defp observer(opts), do: Keyword.get(opts, :test_observer)
+    def test_release(grant), do: GenServer.call(SubCore.Host.NativeCommand.Owner, {:test_release, grant})
+    def test_state(grant), do: GenServer.call(SubCore.Host.NativeCommand.Owner, {:test_state, grant})
+  else
+    defp observer(_), do: nil
   end
 end

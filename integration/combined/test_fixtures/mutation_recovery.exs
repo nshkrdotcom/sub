@@ -1297,7 +1297,8 @@ defmodule SubInd.TestMutationRecovery do
                    request,
                    1,
                    %{scope: "containment"},
-                   :binary.copy(<<1>>, 48)
+                   :binary.copy(<<1>>, 48),
+                   conn.subject
                  )
 
         deadline = System.monotonic_time(:millisecond) + 3000
@@ -1953,6 +1954,7 @@ defmodule SubInd.TestMutationRecovery do
       Enum.find_value(messages, fn
         {^port, {:data, bytes}} when is_port(port) -> bytes
         {:tcp, ^port, bytes} -> bytes
+        {:ssl, ^port, bytes} -> bytes
         _ -> nil
       end)
 
@@ -1960,6 +1962,7 @@ defmodule SubInd.TestMutationRecovery do
       case Wire.decode(bytes) do
         {:ok, %{kind: :reply, request: ^request, epoch: ^epoch} = frame} -> {frame, bytes}
         {:ok, %{kind: :event, request: 0, epoch: ^epoch}} -> :event
+        {:ok, %{kind: :data_offer, request: ^request, epoch: ^epoch}} -> :event
         other -> flunk("unexpected frame before mutation reply: #{inspect(other)}")
       end
     end

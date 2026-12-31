@@ -207,7 +207,10 @@ defmodule NativeWireTest do
     do: <<2, 48, 1::16, 1::64, 9::64, 0::32, :binary.copy(<<1>>, 48)::binary, payload::binary>>
 
   defp encode(k, r, e, p) do
-    {:ok, packet} = Frame.encode(k, r, e, p, :binary.copy(<<1>>, 48))
+    role = if k in [:write, :close_stdin, :credit, :output, :ack, :gap, :stream_end], do: :data, else: :control
+    subject = Frame.subject(%{namespace: :binary.copy(<<1>>, 16), id: :binary.copy(<<2>>, 16),
+      incarnation: :binary.copy(<<3>>, 16)}, role, if(role == :data, do: 1, else: 0))
+    {:ok, packet} = Frame.encode(k, r, e, p, :binary.copy(<<1>>, 48), subject)
     packet
   end
 

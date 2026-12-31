@@ -2,7 +2,7 @@ defmodule Sub.Transport do
   @moduledoc false
   use Boundary,
     type: :strict,
-    deps: [SubCore.Host, SubCore.Context, SubCore, Sub.Contract],
+    deps: [SubCore.Host, SubCore.Context, SubCore, Sub.Contract, SubAgent],
     exports: []
 
   alias Sub.Transport.Artifacts
@@ -15,6 +15,8 @@ defmodule Sub.Transport do
   defdelegate channel(c), to: Wire
 
   defdelegate direct(controller, deadline), to: Artifacts
+
+  def open(%{remote: plan}, h, deadline), do: SubAgent.Direct.open(plan, h, deadline, nil)
 
   def open(%{binding: %{path: path} = binding, vm_identity: identity}, h, deadline) do
     hello = %{
@@ -43,6 +45,11 @@ defmodule Sub.Transport do
   defp hex(b), do: Base.encode16(b, case: :lower)
 
   def close(nil), do: :ok
+
+  def close(%{adapter: :tls, port: socket}) do
+    SubAgent.TLS.close_socket(socket)
+    :ok
+  end
 
   def close(%{port: port}) do
     Port.close(port)
@@ -75,6 +82,15 @@ defmodule Sub.Transport do
            effect: :possible,
            request: conn.request + 1
          })}
+    end
+  end
+
+  defp send_frame(%{adapter: :tls, port: socket}, frame, deadline) do
+    left = deadline - System.monotonic_time(:millisecond)
+    if left <= 0 do
+      {:error, :timeout}
+    else
+      with :ok <- SubAgent.TLS.timeout(socket, left), do: SubAgent.TLS.send_bytes(socket, frame)
     end
   end
 

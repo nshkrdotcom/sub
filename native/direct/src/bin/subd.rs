@@ -65,11 +65,11 @@ fn main() -> io::Result<()> {
                 pid.parse().map_err(|_| invalid())?,
                 identity,
             )),
-        ["remote-owner", host, namespace, session, incarnation, agent_pid, agent_identity, lease_ms, startup_ms] =>
+        ["remote-owner", host, namespace, session, incarnation, agent_pid, agent_identity, lease_ms, startup_end_tick] =>
             Builder::new_current_thread().enable_all().build()?.block_on(sub_native::remote::owner(
                 [namespace.to_string(), session.to_string(), incarnation.to_string()],
                 host.to_string(), agent_pid.parse().map_err(|_| invalid())?, agent_identity,
-                lease_ms.parse().map_err(|_| invalid())?, startup_ms.parse().map_err(|_| invalid())?)),
+                lease_ms.parse().map_err(|_| invalid())?, startup_end_tick.parse().map_err(|_| invalid())?)),
         ["wire-check", count] => wire_check(
             count
                 .parse::<u16>()

@@ -8,6 +8,8 @@ pub mod windows;
 pub mod windows_create;
 pub mod bootstrap;
 pub mod local_channel;
+#[cfg(windows)]
+pub mod windows_pipe;
 #[cfg(target_os = "linux")]
 pub use linux::{Root, vm_identity};
 #[cfg(windows)]

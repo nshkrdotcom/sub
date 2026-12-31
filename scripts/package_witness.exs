@@ -78,7 +78,7 @@ defmodule Sub.PackageWitness do
     {:ok, direct_client} = SubRemote.client(options)
     direct = input["direct"]
     {:ok, value} = SubRemote.run(direct_client, fixed_id(direct["namespace_id"]),
-      direct["profile_id"], direct["args"])
+      direct["profile_id"], direct["args"], timeout: @timeout, max_input_bytes: 0, max_output_bytes: 65_536)
     assert_result(value, direct)
     {:ok, independent_client} = SubIndRemote.client(options)
     independent = input["independent"]
@@ -133,7 +133,7 @@ defmodule Sub.PackageWitness do
   end
 
   defp route(input) do
-    fields = ~w(address port certfile keyfile cacertfile profiles)a
+    fields = ~w(address port data_address data_port server_name certfile keyfile cacertfile profiles)a
     Map.new(fields, fn key -> {key, Map.fetch!(input, Atom.to_string(key))} end)
   end
   defp scope("root"), do: :root

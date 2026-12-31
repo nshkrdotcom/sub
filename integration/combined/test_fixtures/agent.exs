@@ -35,9 +35,9 @@ defmodule RemoteWitness do
           :binary,
           active: false,
           verify: :verify_peer,
-          server_name_indication: String.to_charlist(c.host),
+          server_name_indication: String.to_charlist(r.server_name),
           versions: [:"tlsv1.3"],
-          alpn_advertised_protocols: ["sub-agent/1"],
+          alpn_advertised_protocols: ["sub-agent-control/2"],
           certfile: String.to_charlist(r.certfile),
           keyfile: String.to_charlist(r.keyfile),
           cacertfile: String.to_charlist(r.cacertfile)
@@ -56,7 +56,7 @@ defmodule RemoteWitness do
     send_packet(
       s,
       JSON.encode!(%{
-        v: 1,
+        v: 2,
         kind: "request",
         method: method,
         call_id: hex(id()),
@@ -241,13 +241,16 @@ defmodule RemoteWitness do
     IO.puts("transfer expiry reconciled without START")
   end
 
-  def run(["closed", dir, address, port, ns, closed_pin, pipe_pin, scope, marker, token]) do
+  def run(["closed", dir, address, port, data_address, data_port, server_name, ns, closed_pin, pipe_pin, scope, marker, token]) do
     {:ok, _} = Application.ensure_all_started(:sub)
     host = "exec.test"
 
     route = %{
       address: address,
       port: String.to_integer(port),
+      data_address: data_address,
+      data_port: String.to_integer(data_port),
+      server_name: server_name,
       profiles: %{"closed-worker" => closed_pin, "pipe-worker" => pipe_pin},
       cacertfile: Path.join(dir, "peer.pem"),
       keyfile: Path.join(dir, "client.key"),
@@ -259,16 +262,18 @@ defmodule RemoteWitness do
     namespace = Base.decode16!(ns, case: :lower)
     nil = Process.whereis(SubInd.Runtime.Root)
 
+    direct_options = [timeout: 5000, stdin: :closed, stdout: :capture, stderr: :capture,
+      deadline_ms: 30_000, drain_timeout_ms: 2000, cancel_plan: [kill: 0],
+      output: %{bytes: 65_536, overflow: :block, retention_ms: 30_000}]
     {:error, %{code: :unauthorized, retry: :never}} =
-      SubRemote.run(direct, namespace, "pipe-worker", ["run-eof"])
-
-    {:ok,
-     %{
-       result: %{cleanup: {:confirmed, _}, root_exit: {_, 0}, output_complete?: true},
-       stdout: "",
-       stderr: ""
-     }} =
-      SubRemote.run(direct, namespace, "closed-worker", ["run-eof"])
+      SubRemote.spawn(direct, namespace, "pipe-worker", ["run-eof"], direct_options)
+    {:ok, handle} = SubRemote.spawn(direct, namespace, "closed-worker", ["run-eof"], direct_options)
+    {:ok, %{cleanup: {:confirmed, _}, root_exit: {_, 0}, output_complete?: true}} =
+      SubRemote.wait(handle, timeout: 10_000)
+    for channel <- [:stdout, :stderr] do
+      {:ok, %{data: "", eof?: true, gap: nil}} = SubRemote.read(handle, channel, 0)
+    end
+    :ok = SubRemote.forget(handle)
 
     nil = Process.whereis(SubInd.Runtime.Root)
     IO.puts("Remote Direct confirmed without Independent activation")
@@ -372,7 +377,7 @@ defmodule RemoteWitness do
     IO.puts("closed stdin, independent control and hybrid application channel confirmed")
   end
 
-  def run([dir, address, port, ns, digest, scope, marker]) do
+  def run([dir, address, port, data_address, data_port, server_name, ns, digest, scope, marker]) do
     {:ok, _} = Application.ensure_all_started(:ssl)
     {:ok, _} = Application.ensure_all_started(:sub)
     host = "exec.test"
@@ -380,6 +385,9 @@ defmodule RemoteWitness do
     route = %{
       address: address,
       port: String.to_integer(port),
+      data_address: data_address,
+      data_port: String.to_integer(data_port),
+      server_name: server_name,
       profiles: %{"worker" => digest},
       cacertfile: Path.join(dir, "peer.pem"),
       keyfile: Path.join(dir, "client.key"),
@@ -462,24 +470,7 @@ defmodule RemoteWitness do
 
     :ok = SubInd.SlowAttachWitness.run(c, a)
 
-    {:ok, _, conn} =
-      Agent.attach(
-        a,
-        claim(c, 0),
-        System.monotonic_time(:millisecond) + 10_000,
-        System.monotonic_time(:millisecond) + 10_000,
-        self()
-      )
-
-    :ok = :ssl.setopts(conn.port, active: false, packet: 0)
-
-    payload =
-      "{\"op_id\":\"" <>
-        hex(a.operation_id) <> ~s(","spec_digest":") <> a.digest <> "\",\"spec\":" <> raw <> "}"
-
-    {:ok, frame} = SubCore.Wire.encode(:start, 4, 1, {:encoded, payload}, :binary.copy(<<1>>, 48))
-    send_packet(conn.port, frame)
-    drop_body(conn.port)
+    :ok = cut_start(c, a, raw)
 
     {:ok, %{"record" => %{"phase" => "sealed"}, "attachment_epoch" => "1"}} =
       I.inspect(c, ns, sid)
@@ -554,6 +545,46 @@ defmodule RemoteWitness do
     {:error, _} = I.write(f, "x", op_id: id(), expected_offset: 0)
     {:ok, %{"count" => 3}} = I.list(c, ns)
     IO.puts("expiry confirmed #{scope}")
+  end
+
+  defp cut_start(client, anchor, raw) do
+    {:ok, handle} = I.connect(client, anchor, attach_id: id())
+    [{actor, {^handle, _, ^anchor}}] = Registry.lookup(SubInd.Runtime.Registry, SubInd.Contract.Handle.key(handle))
+    worker = :sys.get_state(actor).worker
+    observer = self()
+    key = {SubInd.Transport, worker}
+    :persistent_term.put(key, fn conn, kind, deadline ->
+      if kind == :start do
+        socket = conn.port
+        receive do
+          {:ssl, ^socket, bytes} = message ->
+            {:ok, frame} = SubCore.Wire.decode(bytes)
+            case SubCore.Wire.response(conn, :start, frame) do
+              {:ok, %{"status" => _}, _, _} -> raise "unexpected nested START envelope"
+              {:ok, %{"pid" => pid}, _, _} when is_integer(pid) ->
+                send(observer, {:actual_start_reply_cut, self(), frame.request, pid})
+                SubInd.Transport.close(conn)
+              _ -> send(self(), message)
+            end
+          {:ssl_closed, ^socket} = message -> send(self(), message)
+          {:ssl_error, ^socket, _} = message -> send(self(), message)
+        after
+          max(0, deadline - System.monotonic_time(:millisecond)) -> raise "original START cut deadline"
+        end
+      end
+    end)
+    try do
+      task = Task.async(fn -> I.start(handle, raw, timeout: 10_000) end)
+      receive do
+        {:actual_start_reply_cut, ^worker, request, pid} when request > 0 and pid > 0 -> :ok
+      after
+        10_000 -> raise "missing actual correlated START reply"
+      end
+      {:error, %{retry: :reconcile}} = Task.await(task, 12_000)
+      :ok = I.disconnect(handle)
+    after
+      :persistent_term.erase(key)
+    end
   end
 
   defp application_socket(address, port) do

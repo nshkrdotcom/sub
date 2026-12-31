@@ -11,54 +11,9 @@ defmodule NativeStartupTest do
   @op String.duplicate("04", 16)
   @other_op String.duplicate("05", 16)
   @cancel %{scope: "containment"}
-  # Full qualification only. Pin the actual root before cutting the gateway
-  # pipe or withholding renewal. No assertion depends on elapsed wall time.
-  defp direct_authority(agent, helper, fixture, dir) do
-    for loss <- [:eof, :expiry] do
-      marker = Path.join(dir, "direct-#{loss}")
-      p = open(agent, ["--direct-owner", @namespace], [:exit_status, {:packet, 4}])
-
-      try do
-        intent = %{
-          spec(fixture, dir, marker)
-          | stdout: "capture",
-            stderr: "capture",
-            output_bytes: 65536,
-            overflow: "terminate"
-        }
-
-        true = Port.command(p, JSON.encode!(start(intent)))
-        {:data, <<_::256>> = nonce} = event(p)
-        true = Port.command(p, nonce)
-        :ok = SubTest.Marker.wait!(fixture, marker, 1, 7000)
-        {pid, " test=value\n"} = Integer.parse(File.read!(marker))
-        original = line(helper, ["vm-identity", Integer.to_string(pid)])
-        watcher = open(fixture, ["watch", Integer.to_string(pid)], [:exit_status, {:line, 64}])
-
-        try do
-          {:data, {:eol, "ready"}} = event(watcher)
-          ^original = line(helper, ["vm-identity", Integer.to_string(pid)])
-          {:data, <<_::256>> = next} = event(p)
-          true = next != nonce
-          true = Port.command(p, next)
-          {:data, <<_::256>>} = event(p)
-          if loss == :eof, do: close(p)
-          {:data, {:eol, "exited"}} = event(watcher)
-          true = Port.command(watcher, <<1>>)
-          {:exit_status, 0} = event(watcher)
-          if loss == :expiry, do: {:exit_status, 1} = event(p)
-          gone(helper, pid, original)
-        after
-          close(watcher)
-        end
-      after
-        close(p)
-      end
-    end
-
-    IO.puts("REMOTE DIRECT renewal, gateway loss and silent expiry stopped pinned roots")
-  end
-
+  # Remote Direct authority is exercised by the standalone native remote
+  # tests and Q-07's two-host original-proof-loss fixture. The former inline
+  # agent collector is intentionally not an accepted executable path.
   def run(helper, fixture, independent, agent) do
     dir =
       Path.join(
@@ -89,7 +44,7 @@ defmodule NativeStartupTest do
       watched_prepared(helper, fixture)
       watched_exit(helper, fixture, dir)
       controller_loss(helper, fixture, dir, owner, identity)
-      direct_authority(agent, helper, fixture, dir)
+      true = String.contains?(line(agent, ["version"]), "agent 2.0 protocol 3.0")
       natural_exit(helper, fixture, dir, owner, identity)
       duplex(helper, fixture, dir, owner, identity)
       block_resume(helper, fixture, dir, owner, identity)
@@ -1014,7 +969,9 @@ defmodule NativeStartupTest do
   end
 
   defp send_frame(p, k, r, e, v) do
-    {:ok, bytes} = Frame.encode(k, r, e, v, :binary.copy(<<1>>, 48))
+    subject = Frame.subject(%{namespace: Base.decode16!(@namespace, case: :lower),
+      id: Base.decode16!(@session, case: :lower), incarnation: Base.decode16!(@incarnation, case: :lower)})
+    {:ok, bytes} = Frame.encode(k, r, e, v, :binary.copy(<<1>>, 48), subject)
     true = Port.command(p, bytes)
   end
 

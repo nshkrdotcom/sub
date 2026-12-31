@@ -1,6 +1,6 @@
 //! Production relay exercised over bounded in-memory byte streams. Only the
 //! filesystem authorization barrier is test-specific; framing, admission,
-//! pending descriptors, FIFO correlation, deadlines and EOF use the real loop.
+//! three exact correlation classes, original deadlines and EOF use the real loop.
 use super::*;
 use tokio::io::DuplexStream;
 
@@ -42,31 +42,16 @@ impl Fixture {
             "namespace_id":"aa".repeat(16), "session_id":"bb".repeat(16),
             "generation":"cc".repeat(16), "operation_id":"dd".repeat(16),
             "intent_sha256":hash(&spec), "profile_id":"worker", "profile_sha256":pin}});
-        let agent = Arc::new(Agent {
-            host: Host {
-                listen: String::new(),
-                host_id: "test".into(),
-                ca: PathBuf::new(),
-                cert: PathBuf::new(),
-                key: PathBuf::new(),
-                clients: BTreeMap::new(),
-                namespaces: BTreeMap::new(),
-                profiles: BTreeMap::from([(
-                    "worker".into(),
-                    File {
-                        path: profile_path,
-                        sha256: pin,
-                    },
-                )]),
-            },
-            id: "test".into(),
-            relay: Arc::new(Semaphore::new(1)),
-            ordinary: Arc::new(Semaphore::new(1)),
-            control: Arc::new(Semaphore::new(1)),
-            bytes: Arc::new(Semaphore::new(4 * LIMIT)),
-            progress_bytes: Arc::new(Semaphore::new(2 * LIMIT)),
-            authorization_barrier: None,
-        });
+        let mut agent = Agent::new(Host {
+            control_listen: "127.0.0.1:1".parse().unwrap(),
+            data_listen: "127.0.0.1:2".parse().unwrap(),
+            data_endpoint: "tls://127.0.0.1:2".into(),
+            host_id: "test".into(), ca: PathBuf::new(), cert: PathBuf::new(), key: PathBuf::new(),
+            clients: BTreeMap::new(), namespaces: BTreeMap::new(), direct_helpers: BTreeMap::new(),
+            profiles: BTreeMap::from([("worker".into(), File {path: profile_path,sha256: pin})]),
+        })?;
+        agent.ordinary=Arc::new(Semaphore::new(1));
+        let agent=Arc::new(agent);
         Ok(Self {
             directory,
             agent,
@@ -102,16 +87,11 @@ impl Fixture {
         let agent = self.agent.clone();
         let (claim, access) = (self.claim.clone(), self.access.clone());
         let job = tokio::spawn(async move {
-            agent
-                .relay(
-                    relay_peer,
-                    sub_wire::packets(rd),
-                    sub_wire::writer(wr),
-                    1,
-                    &claim,
-                    &access,
-                )
-                .await
+            let mut input=sub_wire::packets(rd);let mut output=sub_wire::writer(wr);
+            let mut route=crate::relay::Route {id:"test-control".into(),pin:"test-pin".into(),access,
+                profile:"worker".into(),subject:test_subject(SNAPSHOT),epoch:1,next:3,claim,
+                direct_spec:None,startup_end:Instant::now()+IO};
+            agent.relay(relay_peer,&mut input,&mut output,&mut route,&mut crate::relay::Evidence::default()).await
         });
         Harness { peer, native, job }
     }
@@ -218,29 +198,25 @@ fn queued_stop_has_its_own_send_end_but_never_replaces_front_evidence() -> io::R
 }
 
 #[test]
-fn later_stop_reply_cannot_skip_an_unobserved_front() -> io::Result<()> {
+fn later_stop_reply_keeps_the_unobserved_progress_correlation() -> io::Result<()> {
     runtime()?.block_on(async {
         let fixture = Fixture::new()?;
         let mut h = fixture.start(1 << 20);
         h.ready(&fixture.claim).await?;
         put(&mut h.peer, encode(PING, 4, 1, b"{}")?).await?;
         put(&mut h.peer, encode(KILL, 5, 1, b"{}")?).await?;
-        assert_eq!(get(&mut h.native).await?.request, 4);
-        let stop = get(&mut h.native).await?;
-        put(
-            &mut h.native,
-            stop.respond(REPLY, 1, json!({"status":"ok","result":{}}))?,
-        )
-        .await?;
-        assert_eq!(
-            timeout(IO, h.job)
-                .await?
-                .map_err(io::Error::other)?
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(get(&mut h.peer).await.is_err());
+        let proof=get(&mut h.native).await?;
+        let stop=get(&mut h.native).await?;
+        assert_eq!((proof.request,stop.request),(4,5));
+        put(&mut h.native,stop.respond(REPLY,1,json!({"status":"ok","result":{}}))?).await?;
+        assert_eq!(get(&mut h.peer).await?.request,5);
+        // The protected stop receipt cannot consume proof's descriptor. Its
+        // later exact PONG remains independently authenticated and forwarded.
+        put(&mut h.native,proof.respond(PONG,1,json!({}))?).await?;
+        let reply=get(&mut h.peer).await?;
+        assert_eq!((reply.kind,reply.request),(PONG,4));
+        h.peer.shutdown().await?;
+        assert!(timeout(IO,h.job).await?.map_err(io::Error::other)?.is_err());
         Ok(())
     })
 }
@@ -270,6 +246,38 @@ fn blocked_authorization_observes_peer_eof_and_retains_its_real_permit() -> io::
             .await?
             .map_err(io::Error::other)?;
         drop(permit);
+        Ok(())
+    })
+}
+
+#[test]
+fn protected_progress_passes_an_entered_authorization_without_releasing_it() -> io::Result<()> {
+    runtime()?.block_on(async {
+        let mut fixture=Fixture::new()?;
+        let (mut seen,resume)=fixture.block_authorization();
+        let mut h=fixture.start(1 << 20);
+        h.ready(&fixture.claim).await?;
+        put(&mut h.peer,fixture.start_packet()?).await?;
+        authorization_entered(&mut seen).await?;
+        assert_eq!(fixture.agent.ordinary.available_permits(),0);
+        // START is held at the entered filesystem boundary. The protected
+        // request gets the next native sequence while retaining its original
+        // client correlation; no second task or ordinary admission is needed.
+        put(&mut h.peer,encode(PING,5,1,b"{}")?).await?;
+        let proof=get(&mut h.native).await?;
+        assert_eq!((proof.kind,proof.request),(PING,4));
+        put(&mut h.native,proof.respond(PONG,1,json!({}))?).await?;
+        let observed=get(&mut h.peer).await?;
+        assert_eq!((observed.kind,observed.request),(PONG,5));
+        assert_eq!(fixture.agent.ordinary.available_permits(),0);
+        resume.send(()).map_err(io::Error::other)?;
+        let start=get(&mut h.native).await?;
+        assert_eq!((start.kind,start.request),(START,5));
+        put(&mut h.native,start.respond(REPLY,1,json!({"status":"ok","result":{}}))?).await?;
+        assert_eq!(get(&mut h.peer).await?.request,4);
+        assert_eq!(fixture.agent.ordinary.available_permits(),1);
+        h.peer.shutdown().await?;
+        assert!(timeout(IO,h.job).await?.map_err(io::Error::other)?.is_err());
         Ok(())
     })
 }

@@ -1,7 +1,7 @@
 # Remote execution with the native agent
 
 Use an agent when the subprocess runs on a different host. The execution
-host runs `sub-agent` and adds `subd_ind` for Independent custody. It needs no Erlang runtime. Keep the
+host runs `sub-agent` with separately pinned `subd` and/or `subd_ind` helpers. It needs no Erlang runtime. Keep the
 agent's namespace separate from namespaces available to local clients.
 
 Deploy the controller and agent from the same revision. For Independent prepare and
@@ -20,8 +20,11 @@ the exact bytes of each approved profile and restrict the executable,
 arguments and containment. The agent runs trusted programs with its service
 identity. It does not provide a sandbox.
 
-Use mutual TLS 1.3 with ALPN `sub-agent/1`. The server certificate must
-cover the stable DNS host ID. Authorize the client certificate on the host.
+Use separate physical mutual TLS 1.3 listeners with ALPN `sub-agent-control/2`
+and `sub-agent-data/2`. The server certificate must cover the independent
+`server_name` identity. Configure numeric control/data routes and authorize the
+client certificate fingerprint on the host. Neither role accepts the other
+role or any agent1/SP2 message.
 Keep private keys and native IPC credentials on their respective hosts.
 
 If the execution host runs Windows, follow the
@@ -40,6 +43,9 @@ host = "exec.example.org"
 route = %{
   address: "192.0.2.10",
   port: 9443,
+  data_address: "192.0.2.10",
+  data_port: 9444,
+  server_name: "exec.example.org",
   certfile: client_cert,
   keyfile: client_key,
   cacertfile: server_ca,
@@ -102,21 +108,51 @@ on the application's behalf.
 
 ## Direct custody
 
-Grant `direct` separately from Independent launch and attachment rights. Pin
-the executable and profile, select `"stdin":"closed"`, and allow the exact
-argument vector. A Direct-only agent may set `namespaces` to an empty object
-and grant specific namespace IDs in the client access list. A mixed agent
-also checks the installation principal and retirement state.
+Grant `direct` separately from Independent rights. Each profile has a closed
+`direct` policy: helper `variant`, `lease_ms`, allowed stdin/stdout/stderr and
+overflow lists, output and retention ceilings, workload/idle permissions and
+exact cancel plans. The host's `direct_helpers` table pins each configured
+standalone `subd` executable by absolute path and SHA-256. Profile pins cover
+all these decisions. The agent never launches an inline copy of itself as a
+custody engine.
 
-After mTLS and profile verification the agent starts a private copy of itself
-in guardian mode. The guardian requires an unpredictable 32-byte challenge
-echo before acquisition and requests another one a second after each echo.
-Each echo has a five-second host monotonic deadline. Loss of the pipe, stale
-echo or expiry withdraws authority and drives force and wait. This bounds
-authorization, not OS cleanup time. The guardian owns expiry even if the
-gateway stalls. There is no takeover, catalog entry or launch retry.
+```elixir
+{:ok, direct} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
+{:ok, ticket} = SubRemote.spawn_async(direct, namespace_id, "worker", args,
+  timeout: 5000, stdin: :closed, stdout: :discard, stderr: :capture,
+  deadline_ms: 60_000, cancel_plan: [kill: 0],
+  output: %{bytes: 65_536, overflow: :block, retention_ms: 30_000})
+{:ok, handle} = SubRemote.await(ticket, 5000)
+{:ok, status} = Sub.status(handle)
+{:ok, final} = SubRemote.wait(handle, timeout: 60_000)
+:ok = SubRemote.forget(handle)
+```
 
-Construct a separate Direct client with `SubRemote.client(route_options)`. Use `SubRemote.run(client, namespace_id, profile_id, args)`. Output is bounded
-to 64 KiB total, with termination on overflow and a two-second drain budget.
-Check the native result's cleanup, output completeness and root exit separately.
-For interactive streams, durable claims or recovery use Independent custody.
+`spawn/5` waits for the same admitted operation. `run/5` uses the common bounded
+Direct collector and requires `timeout`, `max_input_bytes` and
+`max_output_bytes`, as local `Sub.run/3` does. It uses managed stdin/stdout/stderr
+and the profile must authorize those selections. The returned Remote Direct
+handle works with the complete `Sub` API and the corresponding `SubRemote`
+facades, including asynchronous bind/submit/await, write reconciliation,
+cursors/ACKs, monitors, wait, monotone stop and forget. Custody-only
+closed/discard/discard and hybrid diagnostic/application arrangements use the
+same acquisition and handle; they do not allocate managed resources they did
+not select. Executable, cwd and environment remain profile-owned.
+
+The standalone native owner issues unpredictable CHALLENGE records. Only the
+original controller replies on protected control PING/PONG. A successful first
+proof is required before any OS create. Later challenges use the original
+native lease end; duplicate proof does not extend it, and a late OS create is
+committed to its original owner and cleaned up under that expired authority.
+The default lease is five seconds; profiles may choose 1–60 seconds. Data
+traffic cannot renew authority. Lease expiry, parent loss and control loss
+initiate native cleanup; the original reader may still consume cleanup-only
+evidence. A timeout is not evidence that the process or its scope ceased.
+
+The control and managed data paths have independent capacities. Managed DATA
+association uses the same leaf fingerprint, authorized principal/profile,
+namespace/session/incarnation, control epoch and one-use generation binding.
+Retiring and unresolved data resources remain charged; late EOF from an old
+lane cannot unbind its successor. Local lookup is restricted to the original
+controller actor. Remote Direct has no takeover, durable reservation catalog
+or automatic retry that creates a second workload.

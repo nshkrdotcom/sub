@@ -10,7 +10,7 @@ use std::{
 use sub_core::retention::Delivery;
 use tokio::time::Sleep;
 
-// One bounded FIFO of already constructed frames; one frame in the sink.
+// One bounded queue of already constructed frames; one frame in the sink.
 // The read's exact delivery ticket settles only after its frame flush. A
 // stalled writer cannot suspend the command reader or native pipe reactor.
 use futures_util::Sink;
@@ -21,6 +21,7 @@ struct Queued {
     bytes: Bytes,
     ticket: Option<Delivery>,
     protected: bool,
+    overtake: bool,
 }
 struct Flight { size: usize, ticket: Option<Delivery>, protected: bool }
 #[derive(Debug)]
@@ -54,10 +55,13 @@ impl Outbox {
     pub fn data() -> Self { Self { data: true, ..Self::new() } }
     pub fn is_empty(&self) -> bool { self.queue.is_empty() && self.flight.is_none() }
     pub fn push(&mut self, bytes: Bytes, ticket: Option<Delivery>) -> io::Result<()> {
-        self.enqueue(bytes, ticket, false)
+        self.enqueue(bytes, ticket, false, false)
     }
-    pub fn protected(&mut self, bytes: Bytes) -> io::Result<()> { self.enqueue(bytes, None, true) }
-    fn enqueue(&mut self, bytes: Bytes, ticket: Option<Delivery>, protected: bool) -> io::Result<()> {
+    pub fn protected(&mut self, bytes: Bytes) -> io::Result<()> { self.enqueue(bytes, None, true, true) }
+    // Commands share a strictly increasing wire sequence. Reserve their
+    // protected capacity without moving request N+1 before request N.
+    pub fn protected_ordered(&mut self, bytes: Bytes) -> io::Result<()> { self.enqueue(bytes, None, true, false) }
+    fn enqueue(&mut self, bytes: Bytes, ticket: Option<Delivery>, protected: bool, overtake: bool) -> io::Result<()> {
         if (!self.data && ticket.is_some()) || (protected && (self.data || bytes.len() > 4096)) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -77,6 +81,7 @@ impl Outbox {
             ticket,
             deadline,
             protected,
+            overtake,
         });
         if self.timer.is_none() {
             self.timer = Some(Box::pin(tokio::time::sleep_until(deadline)));
@@ -103,7 +108,7 @@ impl Outbox {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(result) => result?,
             }
-            let position = self.queue.iter().position(|item| item.protected).unwrap_or(0);
+            let position = self.queue.iter().position(|item| item.overtake).unwrap_or(0);
             let q = self.queue.remove(position).unwrap();
             let n = q.bytes.len();
             Pin::new(&mut *out).start_send(q.bytes)?;
@@ -141,6 +146,31 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Recorder(Vec<Bytes>);
+    impl Sink<Bytes> for Recorder {
+        type Error=io::Error;
+        fn poll_ready(self:Pin<&mut Self>,_:&mut Context<'_>)->Poll<io::Result<()>>{Poll::Ready(Ok(()))}
+        fn start_send(mut self:Pin<&mut Self>,bytes:Bytes)->io::Result<()>{self.0.push(bytes);Ok(())}
+        fn poll_flush(self:Pin<&mut Self>,_:&mut Context<'_>)->Poll<io::Result<()>>{Poll::Ready(Ok(()))}
+        fn poll_close(self:Pin<&mut Self>,_:&mut Context<'_>)->Poll<io::Result<()>>{Poll::Ready(Ok(()))}
+    }
+
+    #[test]
+    fn protected_command_capacity_preserves_native_request_order()->io::Result<()> {
+        tokio::runtime::Builder::new_current_thread().enable_time().build()?.block_on(async {
+            let mut queue=Outbox::new();
+            for value in 1..=28{queue.push(Bytes::from(vec![value;16*1024]),None)?;}
+            assert!(queue.push(Bytes::from_static(b"ordinary overflow"),None).is_err());
+            for value in 29..=32{queue.protected_ordered(Bytes::from(vec![value;4096]))?;}
+            assert!(queue.protected_ordered(Bytes::from_static(b"protected overflow")).is_err());
+            let mut recorder=Recorder(Vec::new());
+            while !queue.is_empty(){std::future::poll_fn(|cx|queue.poll(cx,&mut recorder)).await?;}
+            assert_eq!(recorder.0.iter().map(|bytes|bytes[0]).collect::<Vec<_>>(),(1..=32).collect::<Vec<_>>());
+            assert_eq!((queue.bytes,queue.ordinary_frames,queue.protected_frames),(0,0,0));
+            Ok(())
+        })
+    }
 
     #[test]
     fn flushing_one_frame_preserves_the_next_deadline() -> io::Result<()> {

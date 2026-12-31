@@ -8,6 +8,8 @@ defmodule SubCore do
       Transport.DataAdapter,
       Exchange,
       Deadline,
+      RemoteLease,
+      CommandObservation,
       Contract.Status,
       Contract.Capabilities,
       Wire,

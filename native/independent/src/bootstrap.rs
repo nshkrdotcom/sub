@@ -1617,16 +1617,11 @@ pub fn command(args: &[String]) -> io::Result<()> {
                 };
                 resolve_locked(&namespace, sid, "local")?
             };
-            let (_, _, info) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_secs(2),
-                        local::handshake(&endpoint, &auth, "inspect", None, None),
-                    )
-                    .await?
-                })?;
+            let info=tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+                let (input,output,info,retirement)=local::handshake(&endpoint,&auth,"inspect",None,None,
+                    tokio::time::Instant::now()+Duration::from_secs(2)).await?;
+                drop(input);drop(output);retirement.finish().await?;Ok::<_,io::Error>(info)
+            })?;
             receipt(
                 &serde_json::json!({"anchor":anchor,"attachment_epoch":info["attachment_epoch"],"attach_id":info["attach_id"]}),
                 await_receipt,

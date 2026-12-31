@@ -13,6 +13,18 @@ defmodule Sub.Runtime.Run do
     end
   end
 
+  def run_remote(client, namespace, profile, args, opts) do
+    start = now()
+    with true <- SubCore.Parameters.valid_keys?(opts,
+           [:containment, :bootstrap, :input, :timeout, :max_input_bytes, :max_output_bytes]),
+         {:ok, spec, input, cap, timeout} <- Core.run_options(opts) do
+      coordinate({:remote, client, namespace, profile}, args, spec, input, cap, start + timeout, :capture) |> await()
+    else
+      {:error, _} = error -> error
+      _ -> {:error, Error.new(:invalid_spec, :validation)}
+    end
+  end
+
   def reduce(command, acc, fun, opts) do
     with {:ok, worker} <- start(command, opts, fun, acc), do: await(worker)
   end
@@ -162,7 +174,7 @@ defmodule Sub.Runtime.Run do
       ] ++ spec
 
     with true <- left > 0,
-         {:ok, h} <- Runtime.spawn_until(exe, args, opts, min(deadline, now() + 60_000)) do
+         {:ok, h} <- spawn_route(exe, args, opts, min(deadline, now() + 60_000)) do
       owner = self()
 
       readers =
@@ -186,6 +198,10 @@ defmodule Sub.Runtime.Run do
       error -> error
     end
   end
+
+  defp spawn_route({:remote, client, namespace, profile}, args, opts, deadline),
+    do: Runtime.spawn_remote_until(client, namespace, profile, args, opts, deadline)
+  defp spawn_route(exe, args, opts, deadline), do: Runtime.spawn_until(exe, args, opts, deadline)
 
   defp readers(owner, h, deadline, sink) do
     for ch <- [:stdout, :stderr], into: %{} do

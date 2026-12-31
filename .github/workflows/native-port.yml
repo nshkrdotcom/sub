@@ -1,5 +1,14 @@
 name: Sub product qualification
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Run full qualification on the four provisioned native hosts
+        type: boolean
+        required: true
+        default: false
 permissions:
   contents: read
 
@@ -40,10 +49,48 @@ jobs:
         working-directory: .
         run: Write-Output 'Hosted Windows uses unsigned source artifacts. Development-signed Windows qualification requires the operator provisioned scripts/dev.ps1 session; this job does not establish that gate.'
       - name: Run routine platform checks
-        if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
         working-directory: .
         run: mix qualify --routine
-      - name: Run full release qualification
-        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
-        working-directory: .
-        run: mix qualify
+
+  full:
+    if: github.event_name == 'workflow_dispatch' && inputs.full
+    name: ${{ matrix.native }} provisioned full qualification
+    strategy:
+      fail-fast: false
+      matrix:
+        native:
+          - sub-foundation-linux-x86_64
+          - sub-foundation-linux-aarch64
+          - sub-foundation-windows-x86_64
+          - sub-foundation-windows-aarch64
+    runs-on: [self-hosted, '${{ matrix.native }}']
+    timeout-minutes: 60
+    steps:
+      # The operator provisions the exact reviewed source, detached DIST-C05
+      # receipts, offline caches, toolchains and Windows signing policy. This
+      # job neither replaces an existing checkout nor invents package results.
+      - name: Run full Linux qualification from actual pinned inputs
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${SUB_QUALIFICATION_CHECKOUT:?actual reviewed Sub checkout required}"
+          : "${SUB_PACKAGE_ARTIFACTS:?actual detached artifact manifest required}"
+          : "${SUB_PACKAGE_RESULTS:?actual complete detached consumer results required}"
+          : "${CARGO_TARGET_DIR:?actual host build directory required}"
+          cd -- "$SUB_QUALIFICATION_CHECKOUT"
+          mix qualify --package-artifacts "$SUB_PACKAGE_ARTIFACTS" --package-results "$SUB_PACKAGE_RESULTS"
+      - name: Run full Windows qualification from actual pinned inputs
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('SUB_QUALIFICATION_CHECKOUT', 'SUB_PACKAGE_ARTIFACTS', 'SUB_PACKAGE_RESULTS', 'CARGO_TARGET_DIR')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ([string]::IsNullOrWhiteSpace($value) -or -not [IO.Path]::IsPathFullyQualified($value)) {
+              throw "Actual absolute host input required: $name"
+            }
+          }
+          Set-Location -LiteralPath $env:SUB_QUALIFICATION_CHECKOUT
+          mix qualify --package-artifacts $env:SUB_PACKAGE_ARTIFACTS --package-results $env:SUB_PACKAGE_RESULTS
+          if ($LASTEXITCODE -ne 0) { throw "Full qualification failed: $LASTEXITCODE" }

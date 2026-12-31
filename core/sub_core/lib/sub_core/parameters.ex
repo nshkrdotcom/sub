@@ -7,6 +7,31 @@ defmodule SubCore.Parameters do
   @common_options ~w(session_id cwd env env_mode launcher stdin stdout stderr containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output required_capabilities bootstrap)a
   def keys, do: @common_options
 
+  # A remote profile owns executable/cwd/environment. The caller's selected
+  # interaction and lifecycle options are preserved exactly and authorized by
+  # that host, with no implicit stdin/collector/retention downgrade.
+  def remote_direct(opts) do
+    allowed = ~w(session_id owner owner_death timeout trace deadline stdin stdout stderr containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output required_capabilities bootstrap)a
+    with true <- valid_keys?(opts, allowed),
+         {:ok, io} <- io_options(opts),
+         {:ok, bootstrap} <- bootstrap(opts[:bootstrap]),
+         {:ok, workload} <- workload_duration(Keyword.get(opts, :deadline_ms, :infinity)),
+         {:ok, idle} <- duration(Keyword.get(opts, :idle_timeout_ms, :infinity)),
+         {:ok, drain} <- duration(Keyword.get(opts, :drain_timeout_ms, 5000), 60_000),
+         {:ok, plan} <- cancel_plan(Keyword.get(opts, :cancel_plan, interrupt: 2000, terminate: 5000, kill: 0)),
+         {:ok, output} <- output(Keyword.get(opts, :output, %{}), io),
+         {:ok, required} <- required_capabilities(Keyword.get(opts, :required_capabilities, [])),
+         true <- is_nil(opts[:containment]) or opts[:containment] in [:root, :group, :strong] do
+      {:ok, Map.merge(io, %{bootstrap: bootstrap, containment: opts[:containment], deadline_ms: workload,
+        idle_timeout_ms: idle, drain_timeout_ms: drain, cancel_plan: plan,
+        required_capabilities: required, overflow: output.overflow,
+        output_bytes: output.bytes, retention_ms: output.retention_ms})}
+    else
+      {:error, %Error{}} = error -> error
+      _ -> {:error, Error.new(:invalid_spec, :validation)}
+    end
+  end
+
   # Each allowed key is consumed once. A repeated or unknown key remains.
   def valid_keys?(opts, allowed) do
     Keyword.keyword?(opts) and length(opts) <= length(allowed) and

@@ -13,6 +13,8 @@ mod placement;
 mod private_root;
 #[path = "support/workload.rs"]
 mod workload;
+#[path = "support/native_command.rs"]
+mod native_command;
 mod bootstrap;
 use std::{
     env,
@@ -23,6 +25,10 @@ use std::{
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [mode, receipt] if mode == "native-command-eof-held" && receipt == "--await-receipt" =>
+            return native_command::eof_held(),
+        [mode] if mode == "native-command-root-exit" => return native_command::root_exit(),
+        [mode] if mode == "native-command-pipe-held" => return native_command::pipe_held(),
         [mode, path] if mode == "bootstrap-read" || mode == "bootstrap-descendant" =>
             return bootstrap::consume(std::path::Path::new(path), mode == "bootstrap-descendant"),
         [mode, path] if mode == "bootstrap-close" =>
@@ -76,6 +82,36 @@ fn main() -> io::Result<()> {
             );
         }
         [mode] if mode == "run-wait" => workload::await_termination(90),
+        [mode] if mode == "watch-input" => {
+            // A fixed approved profile observes a PID supplied on the managed
+            // input channel. watch pins the original pidfd/process handle before
+            // emitting ready; this mode never signals a process.
+            let mut bytes = [0; 4];
+            io::stdin().read_exact(&mut bytes)?;
+            return watch(u32::from_be_bytes(bytes), false);
+        }
+        [mode] if mode == "foundation-echo" => {
+            let _guard = workload::watchdog(30);
+            let mut input = io::stdin().lock();
+            let mut output = io::stdout().lock();
+            output.write_all(b"ready\n")?;
+            output.flush()?;
+            loop {
+                let mut prefix = [0; 4];
+                if input.read(&mut prefix[..1])? == 0 {
+                    return Ok(());
+                }
+                input.read_exact(&mut prefix[1..])?;
+                let size = u32::from_be_bytes(prefix) as usize;
+                if size == 0 || size > 65_536 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let mut bytes = vec![0; size];
+                input.read_exact(&mut bytes)?;
+                output.write_all(&bytes)?;
+                output.flush()?;
+            }
+        }
         [mode] if mode == "run-eof" => {
             let mut byte = [0];
             if io::stdin().read(&mut byte)? != 0 {

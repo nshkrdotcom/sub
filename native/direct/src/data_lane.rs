@@ -122,7 +122,7 @@ impl DataLane {
         Progress::Lost
     }
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Progress>> {
-        if let Some(old) = &mut self.retiring && old.io.get_mut().poll_retired(cx).is_ready() {
+        if let Some(old) = &mut self.retiring && matches!(old.io.get_mut().poll_retired(cx), Poll::Ready(Ok(()))) {
             let old = self.retiring.take().unwrap();
             if !self.state.disposed(old.token) { return Poll::Ready(Err(invalid())); }
             drop(old); return Poll::Ready(Ok(Progress::Changed));
@@ -164,7 +164,7 @@ impl DataLane {
         }
         if let Some(candidate) = &mut self.candidate {
             if candidate.retiring {
-                if candidate.io.get_mut().poll_retired(cx).is_ready() { self.candidate = None; return Poll::Ready(Ok(Progress::Changed)); }
+                if matches!(candidate.io.get_mut().poll_retired(cx), Poll::Ready(Ok(()))) { self.candidate = None; return Poll::Ready(Ok(Progress::Changed)); }
                 return Poll::Pending;
             }
             if candidate.timer.as_mut().poll(cx).is_ready() {

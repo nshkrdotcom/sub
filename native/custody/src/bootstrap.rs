@@ -28,7 +28,7 @@ impl BootstrapReader {
 #[cfg(target_os = "linux")]
 type Parent = tokio::net::unix::pipe::Sender;
 #[cfg(windows)]
-type Parent = tokio::net::windows::named_pipe::NamedPipeServer;
+type Parent = crate::windows_pipe::Pipe;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure { Deadline, Closed, Io, Cancelled }
@@ -45,6 +45,8 @@ pub struct BootstrapWriter {
     original_end: Instant,
     timer: Option<Pin<Box<Sleep>>>,
     outcome: Delivery,
+    #[cfg(windows)]
+    retiring: Option<Delivery>,
 }
 pub struct PreparedBootstrap {
     pub child: BootstrapReader,
@@ -80,7 +82,8 @@ pub async fn prepare(payload: &[u8], original_end: Instant) -> io::Result<Prepar
     Ok(PreparedBootstrap {
         child,
         writer: BootstrapWriter { endpoint: Some(endpoint), record, payload_len: payload.len(), written: 0,
-            original_end, timer: None, outcome: Delivery::Pending },
+            original_end, timer: None, outcome: Delivery::Pending,
+            #[cfg(windows)] retiring: None },
     })
 }
 
@@ -99,14 +102,18 @@ impl BootstrapWriter {
         if self.outcome == Delivery::Pending { self.finish(Delivery::Failed(Failure::Cancelled)); }
     }
     fn finish(&mut self, outcome: Delivery) {
-        // Tokio owns pending overlapped operation storage. Its handle disposal
-        // cancels/drains that storage; a cancellation request itself is not a
-        // receipt that a workload or external effect ceased.
         #[cfg(windows)]
-        if outcome != Delivery::Complete && let Some(endpoint) = &self.endpoint {
-            use std::os::windows::io::AsRawHandle;
-            unsafe { windows_sys::Win32::System::IO::CancelIoEx(endpoint.as_raw_handle(), std::ptr::null()); }
-            let _ = endpoint.disconnect();
+        if self.retiring.is_some(){return;}
+        // Keep the same endpoint and private buffer until the actual Windows
+        // OVERLAPPED operation has completed, even after cancellation/expiry.
+        #[cfg(windows)]
+        if let Some(endpoint) = &mut self.endpoint {
+            endpoint.begin_retirement();
+            if !endpoint.receipt().retired {
+                self.retiring=Some(outcome);
+                self.timer=None;
+                return;
+            }
         }
         self.endpoint = None;
         self.timer = None;
@@ -116,11 +123,21 @@ impl BootstrapWriter {
         self.record.clear();
     }
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Delivery> {
+        #[cfg(windows)]
+        if let Some(outcome)=self.retiring {
+            return match self.endpoint.as_mut().expect("retained bootstrap endpoint").poll_retired(cx) {
+                Poll::Pending=>Poll::Pending,
+                Poll::Ready(Ok(receipt)) if receipt.retired=>{
+                    self.retiring=None;self.finish(outcome);Poll::Ready(self.outcome)
+                },
+                _=>Poll::Pending,
+            };
+        }
         if self.outcome != Delivery::Pending { return Poll::Ready(self.outcome); }
         let Some(timer) = &mut self.timer else { return Poll::Pending; };
         if timer.as_mut().poll(cx).is_ready() {
             self.finish(Delivery::Failed(Failure::Deadline));
-            return Poll::Ready(self.outcome);
+            return self.poll(cx);
         }
         if self.written == self.record.len() {
             // AsyncWrite admission alone is not the terminal flush receipt,
@@ -129,11 +146,11 @@ impl BootstrapWriter {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Ok(())) => {
                     self.finish(Delivery::Complete);
-                    Poll::Ready(Delivery::Complete)
+                    self.poll(cx)
                 },
                 Poll::Ready(Err(_)) => {
                     self.finish(Delivery::Failed(Failure::Io));
-                    Poll::Ready(self.outcome)
+                    self.poll(cx)
                 },
             };
         }
@@ -142,7 +159,7 @@ impl BootstrapWriter {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(0)) => {
                 self.finish(Delivery::Failed(Failure::Closed));
-                Poll::Ready(self.outcome)
+                self.poll(cx)
             }
             Poll::Ready(Ok(n)) => {
                 self.written += n;
@@ -154,7 +171,7 @@ impl BootstrapWriter {
             }
             Poll::Ready(Err(_)) => {
                 self.finish(Delivery::Failed(Failure::Io));
-                Poll::Ready(self.outcome)
+                self.poll(cx)
             }
         }
     }
@@ -198,7 +215,7 @@ mod tests {
             assert!(prepare(&vec![0; MAX_PAYLOAD + 1], end).await.is_err());
             let PreparedBootstrap { child, mut writer } = prepare(b"secret", end).await?;
             writer.cancel();
-            assert_eq!(writer.outcome(), Delivery::Failed(Failure::Cancelled));
+            assert_eq!(tokio::time::timeout_at(end,poll_fn(|cx|writer.poll(cx))).await?, Delivery::Failed(Failure::Cancelled));
             assert_eq!(writer.written(), 0);
             drop(child);
             let PreparedBootstrap { child, mut writer } = prepare(b"secret", end).await?;

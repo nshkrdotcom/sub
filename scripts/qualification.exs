@@ -34,7 +34,14 @@ defmodule SubBuild.Qualification do
     README.md
   )
 
-  def run(scope) when scope in [:routine, :full] do
+  def run(scope, options \\ []) when scope in [:routine, :full] do
+    if scope == :full do
+      for option <- [:package_artifacts,:package_results] do
+        value=Keyword.fetch!(options,option)
+        unless Path.type(value) == :absolute and File.regular?(value),
+          do: raise("complete recorded detached package inputs required: #{option}")
+      end
+    end
     System.put_env("SUB_DEPENDENCIES", "checkout")
     System.put_env("SUB_NATIVE_MODE", "source")
     native = Path.join(@root, "native")
@@ -63,7 +70,7 @@ defmodule SubBuild.Qualification do
     end
 
     if scope == :full do
-      full!(native, bin, fixture)
+      full!(native, bin, fixture, options)
     else
       run!("mix", ~w(deps.get --check-locked), @root, [{"MIX_ENV", "test"}])
       run!("mix", ~w(ci), @root, [{"MIX_ENV", "test"}])
@@ -74,7 +81,7 @@ defmodule SubBuild.Qualification do
     end
   end
 
-  defp full!(native, bin, fixture) do
+  defp full!(native, bin, fixture, options) do
     for args <- [
           ~w(build --locked --release -p sub-native --bin subd --example startup_fixture --example beam),
           ~w(build --locked --release -p sub-independent --bin subd_ind),
@@ -145,7 +152,7 @@ defmodule SubBuild.Qualification do
     run!("elixir", ["examples/beam.exs", bin.("examples/beam")], native)
     releases(fixture)
     sources(fixture)
-    packages!()
+    packages!(options)
 
     IO.puts(
       "Sub workspace qualification passed (apps/sub + core/*, no-Rust remote_only release, and detached sources)."
@@ -202,18 +209,16 @@ defmodule SubBuild.Qualification do
 
   # DIST-C05 has one cross-repository owner. A portable source tar and a
   # successful package-create command are distinct evidence, never this gate.
-  defp packages! do
+  defp packages!(options) do
     repositories = Path.dirname(@root)
     coordinator = Path.join([repositories, "snakepit", "integration", "contracts"])
-    inputs = System.get_env("SUB_PACKAGE_INPUTS") ||
-      Path.join(coordinator, "qualification/packages/inputs.json")
-    output = System.fetch_env!("SUB_PACKAGE_ROOT") |> Path.expand()
-    unless File.regular?(inputs), do: raise("missing reviewed package input: #{inputs}")
     env = [{"SUB_DEPENDENCIES", "packages"}]
-    run!("mix", ["snakepit.packages", "prepare", "--repositories", repositories,
-      "--inputs", Path.expand(inputs), "--output", output], coordinator, env)
-    run!("mix", ["snakepit.packages", "verify", "--artifacts", Path.join(output, "artifacts.json"),
-      "--graph", "all", "--output", Path.join(output, "results")], coordinator, env)
+    # Actual consumers run in the exported source-inaccessible worker. This
+    # checkout can only collect that exact completed result against current bytes;
+    # it cannot prepare and then claim detached verification on this same host.
+    run!("mix", ["snakepit.packages", "collect", "--repositories", repositories,
+      "--artifacts", Keyword.fetch!(options,:package_artifacts),
+      "--results", Keyword.fetch!(options,:package_results)], coordinator, env)
   end
 
   def releases(fixture \\ nil) do

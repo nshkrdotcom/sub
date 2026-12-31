@@ -1,6 +1,6 @@
 defmodule SubAgent do
   @moduledoc "Pinned agent route returned by SubRemote.client/1. Construct it through the product API. Keep credentials private."
-  use Boundary, type: :strict, deps: [SubCore, SubCore.Context], exports: [Exchange, TLS, DataLane, DataTransport]
+  use Boundary, type: :strict, deps: [SubCore, SubCore.Context], exports: [Exchange, TLS, DataLane, DataTransport, Direct]
   alias SubCore.Contract.Error
   @derive {Inspect, only: [:host]}
   defstruct [:host, :route]
