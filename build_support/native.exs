@@ -346,7 +346,7 @@ quote do
     [command | rest] = args
     rest = if Mix.env() == :test and command == "build", do: ["--quiet" | rest], else: rest
 
-    result = @command.run!(report.rustup,
+    result = @command.scope!(report.rustup,
       ["run", report.toolchain, "cargo", command] ++ offline ++ rest,
       cd: report.workspace, audit: Path.join(Mix.Project.build_path(), "sub-command-evidence"),
       timeout: 1_800_000, max_output: 8_388_608,

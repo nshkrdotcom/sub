@@ -131,14 +131,34 @@ impl CompletionBarrier {
 impl Drop for CompletionBarrier {fn drop(&mut self) {self.release();}}
 impl Pipe {
     #[cfg(any(test,feature="test-probes"))]
-    pub fn hold_read_completion(&mut self)->io::Result<CompletionBarrier> {
-        let state=self.inner.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-        if state.read.active.load(Ordering::Acquire) {return Err(io::ErrorKind::InvalidInput.into());}
-        let (entered,observed)=std::sync::mpsc::sync_channel(1);
-        let (release,released)=std::sync::mpsc::sync_channel(1);
-        let gate=std::sync::Arc::new(CompletionGate {entered,release:Mutex::new(released),failed:AtomicBool::new(false)});
-        *state.read.gate.lock().map_err(|_|io::ErrorKind::Other)?=Some(gate.clone());
-        Ok(CompletionBarrier {entered:observed,release,gate})
+    pub fn hold_read_completion(&mut self) -> io::Result<CompletionBarrier> {
+        self.hold_completion(0)
+    }
+    #[cfg(any(test,feature="test-probes"))]
+    pub fn hold_write_completion(&mut self) -> io::Result<CompletionBarrier> {
+        self.hold_completion(1)
+    }
+    #[cfg(any(test,feature="test-probes"))]
+    pub fn hold_connect_completion(&mut self) -> io::Result<CompletionBarrier> {
+        self.hold_completion(2)
+    }
+    #[cfg(any(test,feature="test-probes"))]
+    fn hold_completion(&mut self, kind: usize) -> io::Result<CompletionBarrier> {
+        let state = self.inner.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        let operation = match kind { 0 => &state.read, 1 => &state.write, 2 => &state.connect,
+            _ => return Err(io::ErrorKind::InvalidInput.into()) };
+        if operation.active.load(Ordering::Acquire) || state.retiring {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut slot = operation.gate.lock().map_err(|_| io::ErrorKind::Other)?;
+        if slot.is_some() { return Err(io::ErrorKind::AlreadyExists.into()); }
+        let (entered, observed) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let gate = std::sync::Arc::new(CompletionGate {
+            entered, release: Mutex::new(released), failed: AtomicBool::new(false),
+        });
+        *slot = Some(gate.clone());
+        Ok(CompletionBarrier { entered: observed, release, gate })
     }
     pub fn new(handle: File, server: bool, connected: bool) -> io::Result<Self> {
         if unsafe { GetFileType(handle.as_raw_handle()) } != FILE_TYPE_PIPE { return Err(io::ErrorKind::InvalidInput.into()); }
@@ -321,6 +341,77 @@ impl AsyncWrite for Pipe {
 mod tests {
     use super::*;
     use std::{future::poll_fn,sync::{Arc,mpsc::sync_channel},time::Duration};
+
+    #[test]
+    fn original_write_storage_survives_cancelled_future_until_callback_join() -> io::Result<()> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let (mut writer, reader) = Pipe::stdio_pair(false)?;
+            let barrier = writer.hold_write_completion()?;
+            let original_handle = writer.as_raw_handle();
+            let original_buffer = writer.inner.as_ref().unwrap().write.buffer.get();
+            let original_overlapped = writer.inner.as_ref().unwrap().write.overlapped.get();
+            let bytes = vec![0x5a; 16];
+            assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut writer).poll_write(cx, &bytes).is_pending())).await);
+            barrier.entered(Duration::from_secs(5))?;
+            // The kernel may have completed successfully before cancellation.
+            // Its original callback still owns the exact storage in either order.
+            assert_eq!(writer.evidence()[1], (1, 0, 0, 0, true));
+            let replacement = [0x31; 16];
+            assert!(matches!(poll_fn(|cx| Poll::Ready(Pin::new(&mut writer).poll_write(cx, &replacement))).await,
+                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::InvalidInput));
+            assert_eq!(writer.evidence()[1].0, 1);
+            writer.begin_retirement();
+            assert!(poll_fn(|cx| Poll::Ready(writer.poll_retired(cx).is_pending())).await);
+            assert_eq!(writer.as_raw_handle(), original_handle);
+            assert_eq!(writer.inner.as_ref().unwrap().write.buffer.get(), original_buffer);
+            assert_eq!(writer.inner.as_ref().unwrap().write.overlapped.get(), original_overlapped);
+            assert_eq!(writer.evidence()[1], (1, 0, 1, 0, true));
+            barrier.release();
+            tokio::time::timeout(Duration::from_secs(5), poll_fn(|cx| writer.poll_retired(cx))).await??;
+            assert_eq!(writer.evidence()[1], (1, 1, 1, 0, false));
+            assert!(!barrier.failed());
+            assert!(writer.inner.is_none());
+            drop(reader);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn cancelled_connect_retains_original_listener_while_an_independent_peer_progresses() -> io::Result<()> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let nonce: String = crate::random()?.iter().map(|byte| format!("{byte:02x}")).collect();
+            let name = format!(r"\\.\pipe\sub-v3-held-connect-{nonce}");
+            let mut server = Pipe::new(Pipe::server_file(&name, true, true, true, 1)?, true, false)?;
+            let barrier = server.hold_connect_completion()?;
+            let original_handle = server.as_raw_handle();
+            let original_overlapped = server.inner.as_ref().unwrap().connect.overlapped.get();
+            assert!(poll_fn(|cx| Poll::Ready(server.poll_connected(cx).is_pending())).await);
+            assert_eq!(server.evidence()[2], (1, 0, 0, 0, true));
+            server.begin_retirement();
+            barrier.entered(Duration::from_secs(5))?;
+            assert!(poll_fn(|cx| Poll::Ready(server.poll_retired(cx).is_pending())).await);
+            assert_eq!(server.as_raw_handle(), original_handle);
+            assert_eq!(server.inner.as_ref().unwrap().connect.overlapped.get(), original_overlapped);
+            assert_eq!(server.evidence()[2], (1, 0, 1, 0, true));
+
+            // An independently owned endpoint proves progress before releasing
+            // the held callback; a timeout is only a failure bound.
+            let sibling = format!(r"\\.\pipe\sub-v3-sibling-connect-{nonce}");
+            let mut listener = Pipe::new(Pipe::server_file(&sibling, true, true, true, 1)?, true, false)?;
+            let mut client = Pipe::new(Pipe::client_file(&sibling, true, true)?, false, true)?;
+            tokio::time::timeout(Duration::from_secs(5), listener.connected()).await??;
+            listener.retire().await?;
+            client.retire().await?;
+            assert_eq!(server.evidence()[2], (1, 0, 1, 0, true));
+
+            barrier.release();
+            tokio::time::timeout(Duration::from_secs(5), poll_fn(|cx| server.poll_retired(cx))).await??;
+            assert_eq!(server.evidence()[2], (1, 1, 1, 0, false));
+            assert!(!barrier.failed());
+            assert!(server.inner.is_none());
+            Ok(())
+        })
+    }
 
     #[test]
     fn original_read_handle_buffer_and_completion_survive_cancel_until_callback_join() -> io::Result<()> {

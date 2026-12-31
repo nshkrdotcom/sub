@@ -2,8 +2,6 @@
 defmodule SubBuild.Qualification do
   @moduledoc false
   @root Path.expand("..", __DIR__)
-  @capture Path.join(@root, "build_support/capture_command.py")
-  @external_resource @capture
 
   defmodule Command do
     @moduledoc false
@@ -35,6 +33,7 @@ defmodule SubBuild.Qualification do
     scripts/installation.ps1
     scripts/release-sign.ps1
     scripts/signature-fixtures.ps1
+    scripts/native-scope.ps1
     scripts/native_bundle.exs
     scripts/native_bundle_merge.exs
     scripts/package_witness.exs
@@ -590,25 +589,15 @@ defmodule SubBuild.Qualification do
   end
 
   defp run!(command, args, cwd, env \\ []) do
-    {exe, resolved_args} = resolve_command(command, args)
-    output = if command == "cargo" do
-      cargo_output!(exe, resolved_args, cwd, env)
-    else
-      Command.run!(exe, resolved_args, cd: cwd, env: env,
-        audit: Path.join(output_root!(), "commands"), timeout: 1_800_000, max_output: 8_388_608).output
-    end
+    output = cmd!(command, args, cwd, env)
     IO.binwrite(output)
     :ok
   end
 
   defp cmd!(command, args, cwd, env \\ []) do
     {exe, resolved_args} = resolve_command(command, args)
-    if command == "cargo" do
-      cargo_output!(exe, resolved_args, cwd, env)
-    else
-      Command.run!(exe, resolved_args, cd: cwd, env: env,
-        audit: Path.join(output_root!(), "commands"), timeout: 1_800_000, max_output: 8_388_608).output
-    end
+    Command.scope!(exe, resolved_args, cd: cwd, env: env,
+      audit: Path.join(output_root!(), "commands"), timeout: 1_800_000, max_output: 8_388_608).output
   end
 
   defp resolve_command(command, args) do
@@ -633,86 +622,6 @@ defmodule SubBuild.Qualification do
     end
   end
 
-  defp cargo_output!(executable, args, cwd, env) do
-    ending = System.monotonic_time(:millisecond) + 1_800_000
-    :ok = Command.Lane.ensure_admission!(ending)
-    audit = Path.join(output_root!(), "commands")
-    File.mkdir_p!(audit)
-    id = "cargo-" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
-    path = fn suffix -> Path.join(audit, id <> suffix) end
-    python = System.fetch_env!("SUB_QUALIFICATION_PYTHON")
-    unless Path.type(python) == :absolute, do: raise("select the actual Python 3.13 executable")
-    helper = bounded_regular!(@capture, 1_048_576)
-    input = %{schema: "snake.packages.command/1", executable: executable, args: args,
-      cwd: cwd, environment: Map.new(env), timeout_ms: 1_800_000, limit: 8_388_608,
-      stdout: path.(".stdout"), stderr: path.(".stderr"), receipt: path.(".result.json")}
-    encoded = JSON.encode!(input)
-    if byte_size(encoded) > 65_536, do: raise("Cargo machine command input exceeds bound")
-    File.write!(path.(".input.json"), encoded, [:exclusive, :sync])
-    retirement_key = {__MODULE__, :machine_child_retired}
-    Process.put(retirement_key, false)
-    try do
-      outer = Command.run!(python, ["-I", "-B", @capture, path.(".input.json")], cd: cwd,
-        audit: audit, timeout: 1_800_000, deadline: ending, max_output: 8_388_608,
-        retirement_check: fn owner ->
-          child = path.(".result.json") |> bounded_regular!(65_536) |> command_json!()
-          true = Enum.sort(Map.keys(child)) == ~w(acquisition_intent attempt channels descendant_cessation elapsed_ms executable_sha256 exit failure input_sha256 original_timeout_ms os_pid owner_pid root_exit_observed schema state)
-          true = child["schema"] == "snake.packages.command-result/1" and child["input_sha256"] == sha(encoded)
-          true = bounded_regular!(path.(".input.json"), 65_536) == encoded
-          true = child["owner_pid"] == owner.os_pid and child["root_exit_observed"] == true
-          true = is_integer(child["exit"]) and is_integer(child["os_pid"]) and child["os_pid"] > 0
-          true = child["acquisition_intent"] == path.(".result.json.acquisition-intent.json")
-          true = child["original_timeout_ms"] == 1_800_000 and bounded_regular!(@capture, 1_048_576) == helper
-          :ok
-        end)
-      result_bytes = bounded_regular!(path.(".result.json"), 65_536)
-      result = command_json!(result_bytes)
-      unless result["schema"] == "snake.packages.command-result/1" and
-        result["input_sha256"] == sha(encoded) and bounded_regular!(@capture, 1_048_576) == helper,
-        do: raise("Cargo command helper/input identity changed")
-      if result["root_exit_observed"] == true and is_integer(result["exit"]),
-        do: Process.put(retirement_key, true)
-      unless result["state"] == "exited" and result["exit"] == 0 and result["root_exit_observed"] == true,
-        do: raise("Cargo machine command failed; retain #{path.(".result.json")}")
-      channels = Map.new(~w(stdout stderr), fn channel ->
-        body = bounded_regular!(path.("." <> channel), 8_388_608)
-        pin = result["channels"][channel]
-        unless pin["path"] == path.("." <> channel) and pin["sha256"] == sha(body) and pin["bytes"] == byte_size(body),
-          do: raise("Cargo #{channel} commitment mismatch")
-        {channel, body}
-      end)
-      File.write!(path.(".join.json"), JSON.encode!(%{helper_sha256: sha(helper),
-        input_sha256: sha(encoded), result_sha256: sha(result_bytes), helper_command_id: outer.command_id,
-        helper_owner_down_observed: outer.owner_down_observed}), [:exclusive, :sync])
-      IO.binwrite(:stderr, channels["stderr"])
-      channels["stdout"]
-    catch
-      kind, reason ->
-        unless Process.get(retirement_key), do: Process.put({Command, :unresolved}, id)
-        :erlang.raise(kind, reason, __STACKTRACE__)
-    after
-      Process.delete(retirement_key)
-    end
-  end
-
-  defp command_json!(bytes) do
-    {value, _, rest} = :json.decode(bytes, nil, %{null: nil, object_start: fn _ -> %{} end,
-      object_push: fn key, value, acc -> false = Map.has_key?(acc, key); Map.put(acc, key, value) end,
-      object_finish: fn object, acc -> {object, acc} end})
-    true = String.trim(rest) == ""
-    value
-  end
-
-  defp bounded_regular!(path, limit) do
-    %File.Stat{type: :regular, size: size} = File.lstat!(path)
-    unless size <= limit, do: raise("qualification evidence exceeds bound")
-    File.open!(path, [:read, :binary], fn io ->
-      body = case IO.binread(io, limit + 1) do :eof -> ""; bytes -> bytes end
-      unless is_binary(body) and byte_size(body) == size, do: raise("qualification evidence changed during bounded read")
-      body
-    end)
-  end
-  defp sha(bytes), do: Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
   defp fresh_output!(label) do
     path = Path.join(output_root!(), label <> "-" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower))
     File.mkdir!(path)

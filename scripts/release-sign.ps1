@@ -10,9 +10,24 @@ param(
     [string]$StoreName = 'My',
     [string]$TimestampUrl,
     [switch]$VerifyOnly,
-    [string]$Receipt
+    [string]$Receipt,
+    [Parameter(Mandatory)][string]$NativePython,
+    [Parameter(Mandatory)][string]$NativePythonSha256,
+    [Parameter(Mandatory)][string]$NativeScopeSha256,
+    [Parameter(Mandatory)][string]$NativeScopeShellSha256,
+    [Parameter(Mandatory)][string]$NativeScopePowerShellSha256,
+    [Parameter(Mandatory)][string]$NativeEvidence
 )
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$subReleaseScopeScript = Join-Path $PSScriptRoot 'native-scope.ps1'
+if ($NativeScopePowerShellSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+    (Get-FileHash -LiteralPath $subReleaseScopeScript -Algorithm SHA256).Hash.ToLowerInvariant() -cne $NativeScopePowerShellSha256) {
+    throw 'Pinned PowerShell native owner source differs.'
+}
+. $subReleaseScopeScript
+$subReleaseScopeOwner = Join-Path (Split-Path -Parent $PSScriptRoot) 'build_support\native_scope.py'
+$subReleaseScopeShell = Join-Path (Split-Path -Parent $PSScriptRoot) 'build_support\native_scope_shell.py'
 
 function Assert-SubRegularPath([string]$Candidate, [bool]$AllowNewLeaf = $false) {
     # Inspect the supplied path before Resolve-Path can conceal an ancestor
@@ -61,8 +76,13 @@ function Invoke-SubSignTool([string[]]$Arguments) {
     if ((Get-FileHash -LiteralPath $SignTool -Algorithm SHA256).Hash -cne $subReleaseToolHash) {
         throw 'Pinned SignTool bytes changed before invocation.'
     }
-    & $SignTool @Arguments | Out-Host
-    $subToolExit = $LASTEXITCODE
+    $subToolRun = Invoke-SubNativeScope -Executable $SignTool -Arguments $Arguments -Cwd $PSScriptRoot `
+        -Python $NativePython -PythonSha256 $NativePythonSha256 -Owner $subReleaseScopeOwner `
+        -OwnerSha256 $NativeScopeSha256 -Shell $subReleaseScopeShell -ShellSha256 $NativeScopeShellSha256 `
+        -Evidence $NativeEvidence
+    if ($subToolRun.stdout) { Write-Host $subToolRun.stdout }
+    if ($subToolRun.stderr) { Write-Host $subToolRun.stderr }
+    $subToolExit = $subToolRun.exit_code
     [void](Assert-SubRegularPath $SignTool)
     if ((Get-FileHash -LiteralPath $SignTool -Algorithm SHA256).Hash -cne $subReleaseToolHash) {
         throw 'Pinned SignTool bytes changed during invocation.'
@@ -307,5 +327,8 @@ if ($Receipt) {
 [void](Assert-SubRegularPath $subReleaseScriptPath)
 if ((Get-FileHash -LiteralPath $subReleaseScriptPath -Algorithm SHA256).Hash -cne $subReleaseScriptHash) {
     throw 'Release verifier bytes changed during invocation.'
+}
+if ((Get-FileHash -LiteralPath $subReleaseScopeScript -Algorithm SHA256).Hash.ToLowerInvariant() -cne $NativeScopePowerShellSha256) {
+    throw 'PowerShell native owner source changed during signing.'
 }
 Write-Output $subReleaseJson

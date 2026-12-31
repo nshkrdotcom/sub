@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, io, path::Path};
 
 pub const DEFAULT_RETENTION_MS: u64 = 86_400_000;
+pub const MAX_RAW_SPEC_BYTES: usize = 245_504;
 const MAX_RETENTION_MS: u64 = 2_592_000_000;
 fn default_retention_ms() -> u64 {
     DEFAULT_RETENTION_MS
@@ -294,7 +295,7 @@ pub fn verified_start(frame: &Frame) -> io::Result<Start> {
     }
     let start = Start::parse(frame)?;
     let raw: Raw<'_> = serde_json::from_slice(frame.payload()).map_err(|_| invalid())?;
-    if raw.spec.get().len() > 245_504
+    if raw.spec.get().len() > MAX_RAW_SPEC_BYTES
         || digest(raw.spec.get().as_bytes()) != start.spec_digest.as_str()
     {
         return Err(invalid());

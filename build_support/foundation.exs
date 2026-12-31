@@ -1,6 +1,8 @@
 Code.require_file("foundation_source.exs", __DIR__)
 Code.require_file("foundation_beam_policy.exs", __DIR__)
 Code.require_file("../scripts/qualification.exs", __DIR__)
+Code.require_file("foundation_signature.exs", __DIR__)
+Code.require_file("operation.exs", __DIR__)
 
 defmodule SubBuild.Foundation do
   @moduledoc "Finite, actual Sub foundation assertion producers. Unsupported owners fail closed."
@@ -19,13 +21,17 @@ defmodule SubBuild.Foundation do
     {"snakebridge", "apps/snakebridge"}]
   @environment ~w(PATH CARGO_HOME HEX_HOME MIX_HOME RUSTUP_HOME INCLUDE LIB LIBPATH
     WindowsSdkDir WindowsSDKVersion VSINSTALLDIR VCToolsInstallDir SystemRoot TEMP TMP)
+  @bootstrap_source Path.join(__DIR__, "foundation_bootstrap.exs")
+  @external_resource @bootstrap_source
+  {bootstrap_body, _} = Code.eval_file(@bootstrap_source)
+  Code.eval_quoted(bootstrap_body, [], __ENV__)
 
   # Preparation hashes actual existing inputs. There are no example receipts,
   # guessed artifact paths, callbacks or executable commands in this schema.
   def prepare!(config_path, output) do
     config = Source.json!(Path.expand(config_path))
-    Source.exact!(config, ~w(schema target seed repositories tools environment packages))
-    true = config["schema"] == "sub.foundation.host-inputs/1"
+    Source.exact!(config, ~w(schema target seed repositories tools environment packages signing))
+    true = config["schema"] == "sub.foundation.host-inputs/2"
     repositories = Map.new(config["repositories"], fn {name, descriptor} ->
       Source.exact!(descriptor, ~w(root source_manifest))
       root = absolute!(descriptor["root"])
@@ -35,7 +41,10 @@ defmodule SubBuild.Foundation do
       {name, %{"root" => root, "source_manifest" => pin,
         "source_sha256" => manifest["target_source_sha256"]}}
     end)
-    host = config |> Map.put("schema", "sub.foundation.host/1") |> Map.put("repositories", repositories)
+    host = config |> Map.update!("signing", fn
+      nil -> nil
+      path -> Source.pin!(absolute!(path))
+    end) |> Map.put("schema", "sub.foundation.host/2") |> Map.put("repositories", repositories)
       |> Map.update!("tools", &Map.new(&1, fn {name, path} -> {name, Source.pin!(absolute!(path))} end))
       |> Map.update!("packages", &Map.new(&1, fn {name, path} -> {name, Source.pin!(absolute!(path))} end))
     validate_host!(host)
@@ -44,6 +53,13 @@ defmodule SubBuild.Foundation do
   end
 
   def run!(case_id, host_path, output) do
+    SubBuild.Operation.run!("foundation:" <> case_id,fn ->
+      true = Command.Lane.snapshot() == %{capacity: 32,outstanding: 0,fenced: false,obligations: []}
+      :ok
+    end,fn -> run_owned!(case_id,host_path,output) end)
+  end
+
+  defp run_owned!(case_id, host_path, output) do
     host = host_path |> Path.expand() |> Source.json!() |> validate_host!()
     output = absolute!(output)
     Enum.each(host["repositories"], fn {_, repository} -> outside!(output, repository["root"]) end)
@@ -62,9 +78,19 @@ defmodule SubBuild.Foundation do
       heads = heads!(context)
       native = native!(context)
       true = classify_native!(native) == host["target"]
-      observations = case case_id do
-        "Q-02" -> dependency_closure!(context)
-        _ -> raise ArgumentError, "ordinary source owner absent for #{case_id}; Q-02 is not a substitute native witness"
+      {observations, witnesses, barriers} = case case_id do
+        "Q-02" -> {dependency_closure!(context), ~w(Q02.closure Q02.neutral Q02.no_sub),
+          ["actual_detached_thirteen_graph_result_joined"]}
+        "Q-09" -> {bootstrap!(context), ~w(Q09.bootstrap Q09.inheritance Q09.malformed),
+          ["all_original_readers_ready_before_record_delivery", "four_native_creators_held_before_concurrent_launch",
+           "original_partial_write_or_callback_held_before_cancel", "all_original_Root_waits_and_writer_retirements",
+           "eight_closed_standard_handle_processes_observed_after_native_launch"]}
+        value when value in ["Q-05", "Q-32"] -> {composition!(context),
+          ~w(composition.invalid_placement composition.lean_managed_refusal composition.no_fallback),
+          ["original_root_watch_before_authority_loss", "actual_native_refusal_before_acquisition",
+           "cached_refusal_and_conflicting_operation_before_original_helper_exit",
+           "actual_restrictive_placement_before_private_owner_invocation"]}
+        _ -> raise ArgumentError, "ordinary source owner absent for #{case_id}; a different Q family is not a substitute witness"
       end
       true = verify_sources!(host) == before
       true = heads!(context) == heads
@@ -77,9 +103,9 @@ defmodule SubBuild.Foundation do
         |> Map.put("capture_directory", Path.join(evidence, "tool-capture"))
       report = %{"schema" => "snakebridge.foundation.assertions/1", "case_id" => case_id,
         "target" => host["target"], "state" => "executed_passed",
-        "witnesses" => ~w(Q02.closure Q02.neutral Q02.no_sub), "observations" => observations,
+        "witnesses" => witnesses, "observations" => observations,
         "cleanup" => "complete", "barriers" => ["all_tool_roots_exit_and_eof_then_actual_owner_DOWN",
-          "complete_source_reverified_after_execution", "actual_detached_thirteen_graph_result_joined"],
+          "complete_source_reverified_after_execution"] ++ barriers,
         "source_identity" => identities(host), "seed" => host["seed"]}
       write!(output, report)
     catch
@@ -97,8 +123,8 @@ defmodule SubBuild.Foundation do
   end
 
   def validate_host!(host) do
-    Source.exact!(host, ~w(schema target seed repositories tools environment packages))
-    true = host["schema"] == "sub.foundation.host/1" and host["target"] in @targets
+    Source.exact!(host, ~w(schema target seed repositories tools environment packages signing))
+    true = host["schema"] == "sub.foundation.host/2" and host["target"] in @targets
     true = is_integer(host["seed"]) and host["seed"] in 0..4_294_967_295
     Source.exact!(host["repositories"], @repositories)
     for {name, descriptor} <- host["repositories"] do
@@ -113,6 +139,7 @@ defmodule SubBuild.Foundation do
     required = ~w(mix elixir cargo rustc python git native_probe) ++ if(windows?(), do: ["cmd"], else: [])
     Source.exact!(host["tools"], required)
     Source.exact!(host["packages"], ~w(artifacts results))
+    if host["signing"], do: Source.verify_pin!(host["signing"])
     true = is_map(host["environment"]) and map_size(host["environment"]) <= 32
     for {key, value} <- host["environment"] do
       true = key in @environment and is_binary(value) and byte_size(value) in 1..32_768
@@ -231,6 +258,173 @@ defmodule SubBuild.Foundation do
       "detached_package_join" => package_check, "neutrality" => neutrality}
   end
 
+  defp bootstrap!(ctx) do
+    reader = bootstrap_artifact!(ctx, "reader", ["build", "--example", "bootstrap_reader"], "example")
+    owner = bootstrap_artifact!(ctx, "owner", ["test", "--no-run", "--lib"], "lib")
+    input = Path.join(ctx.evidence, "bootstrap-input.json")
+    output = Path.join(ctx.evidence, "bootstrap-result.json")
+    write!(input, %{"schema" => "sub.foundation.bootstrap-input/1", "target" => ctx.host["target"],
+      "source_identity" => identities(ctx.host), "seed" => ctx.host["seed"], "fixture" => reader["artifact"],
+      "work" => Path.join(ctx.evidence, "bootstrap-work"), "output" => output})
+    receipt = Command.run!(owner["artifact"]["path"],
+      ["--exact", "bootstrap::foundation::bootstrap_histories", "--ignored", "--nocapture"],
+      cd: ctx.evidence, env: [{"SUB_FOUNDATION_BOOTSTRAP_INPUT", input}], audit: ctx.commands,
+      timeout: 600_000, max_output: 1_048_576,
+      retirement_check: fn original ->
+        observed = Source.json!(output)
+        true = observed["schema"] == "sub.foundation.bootstrap-native/1" and observed["cleanup"] == "complete"
+        true = original.root_exit_observed and original.output_complete and observed["owner_pid"] == original.os_pid
+        :ok
+      end)
+    record = receipt |> Map.delete(:output) |> Map.new(fn {key, value} -> {to_string(key), value} end)
+      |> Map.put("selected_native_fixture", owner["artifact"])
+    Process.put({__MODULE__, :commands}, [record | Process.get({__MODULE__, :commands}, [])])
+    observed = Source.json!(output)
+    Source.exact!(observed, ~w(schema owner_pid target source_identity seed fixture cases closed_stdio oversize_refused_before_prepare concurrent_original_creators_joined cleanup))
+    true = observed["target"] == ctx.host["target"] and observed["source_identity"] == identities(ctx.host)
+    true = observed["seed"] == ctx.host["seed"] and observed["fixture"] == reader["artifact"]
+    true = observed["oversize_refused_before_prepare"] and observed["concurrent_original_creators_joined"] == 4
+    expected = ~w(valid-0 valid-1 valid-4096 concurrent-0 concurrent-1 concurrent-2 concurrent-3 oversize truncated trailing early-close close-midrecord cancel-before-write original-pending-operation original-deadline-held-reader)
+    true = Enum.sort(Enum.map(observed["cases"], & &1["label"])) == Enum.sort(expected)
+    true = Enum.map(observed["closed_stdio"], & &1["mask"]) == Enum.to_list(0..7)
+    originals = observed["cases"] ++ Enum.map(observed["closed_stdio"], & &1["original"])
+    for original <- originals do
+      true = is_integer(original["original_pid"]) and original["original_pid"] > 0
+      true = original["original_root_wait"] and original["original_writer_retired"] and original["original_scope_empty"]
+      true = original["mode"] == "close" or original["independent_descendant_locator_absent"]
+      true = original["inheritance"]["exact"] and original["inheritance"]["enumeration_resource_closed"]
+    end
+    [held] = Enum.filter(originals, &(&1["label"] == "original-pending-operation"))
+    true = held["pending_operation_held"] and held["delivery"] == "Failed(Cancelled)"
+    [mid_record] = Enum.filter(originals, &(&1["label"] == "close-midrecord"))
+    true = mid_record["closed_mid_record_prefix"] == 2
+    [expired] = Enum.filter(originals, &(&1["label"] == "original-deadline-held-reader"))
+    true = expired["pending_operation_held"] and expired["delivery"] == "Failed(Deadline)"
+    for artifact <- [reader, owner], do: Source.verify_pin!(artifact["artifact"])
+    joined = %{"native_bootstrap" => observed, "product_owners" => bootstrap_product_owners!(ctx, reader["artifact"]),
+      "public_installed_consumers" => bootstrap_public!(ctx, reader["artifact"]),
+      "remote_profile_grammar" => bootstrap_profile!(ctx, reader["artifact"]),
+      "reader" => reader, "owner" => owner, "input" => Source.pin!(input), "result" => Source.pin!(output)}
+    write!(Path.join(ctx.evidence, "bootstrap-owner-observation.json"),
+      Map.merge(joined, %{"schema" => "sub.foundation.bootstrap-owner-observation/1",
+        "qualification_pass" => true, "scope" => "actual_target_full_lean_public_profile_bootstrap_original_resource_histories"}))
+    joined
+  end
+
+  defp bootstrap_artifact!(ctx, label, prefix, kind) do
+    directory = Path.join(ctx.evidence, "bootstrap-" <> label)
+    args = prefix ++ ["--locked", "--offline", "--release", "--message-format=json-render-diagnostics",
+      "--target", ctx.host["target"], "--target-dir", directory, "-p", "sub-custody", "--no-default-features"]
+    Source.verify_pin!(ctx.host["tools"]["cargo"])
+    output = SubBuild.Qualification.evidence_command!("cargo", args, Path.join(@root, "native"))
+    Source.verify_pin!(ctx.host["tools"]["cargo"])
+    messages = Enum.map(String.split(output, "\n", trim: true), &JSON.decode!/1)
+    [built] = Enum.filter(messages, fn row -> row["reason"] == "compiler-artifact" and
+      kind in get_in(row, ["target", "kind"]) and is_binary(row["executable"]) and
+      (kind == "example" and get_in(row, ["target", "name"]) == "bootstrap_reader" or
+       kind == "lib" and get_in(row, ["profile", "test"]) == true) end)
+    path = absolute!(built["executable"])
+    relative = Path.relative_to(path, directory)
+    true = Path.type(relative) == :relative and not String.starts_with?(relative, "../")
+    signature = SubBuild.Foundation.Signature.sign!(path, ctx.host["signing"], ctx.host["target"],
+      @root, ctx.evidence, ctx.commands)
+    %{"artifact" => Source.pin!(path), "signature" => signature,
+      "compiler" => Map.take(built, ~w(package_id target profile features executable))}
+  end
+
+  defp composition!(ctx) do
+    # Each feature closure has a distinct directory. A later lean build cannot
+    # overwrite the full artifact, and only compiler-reported executable paths
+    # enter the fixed producer. Final Windows signatures precede all pins.
+    artifacts = Map.new([
+      {"full", "sub-native", "subd", ["managed"], "--bin"},
+      {"lean", "sub-native", "subd", [], "--bin"},
+      {"independent", "sub-independent", "subd_ind", ["managed"], "--bin"},
+      {"fixture", "sub-native", "startup_fixture", ["managed"], "--example"}
+    ], fn {label, package, name, features, kind} ->
+      directory = Path.join(ctx.evidence, "composition-" <> label)
+      args = ["build", "--locked", "--offline", "--release", "--message-format=json-render-diagnostics",
+        "--target", ctx.host["target"], "--target-dir", directory, "-p", package, kind, name, "--no-default-features"]
+      args = if features == [], do: args, else: args ++ ["--features", Enum.join(features, ",")]
+      Source.verify_pin!(ctx.host["tools"]["cargo"])
+      output = SubBuild.Qualification.evidence_command!("cargo", args, Path.join(@root, "native"))
+      Source.verify_pin!(ctx.host["tools"]["cargo"])
+      messages = Enum.map(String.split(output, "\n", trim: true), &JSON.decode!/1)
+      [built] = Enum.filter(messages, fn row -> row["reason"] == "compiler-artifact" and
+        get_in(row, ["target", "name"]) == name and is_binary(row["executable"]) end)
+      if kind == "--bin" do
+        for row <- messages, row["reason"] == "compiler-artifact" do
+          false = Enum.any?(row["features"], &(&1 in ~w(test-probes qualification)))
+        end
+      end
+      path = absolute!(built["executable"])
+      true = String.starts_with?(Path.relative_to(path, directory), "../") == false
+      signature = SubBuild.Foundation.Signature.sign!(path, ctx.host["signing"], ctx.host["target"],
+        @root, ctx.evidence, ctx.commands)
+      {label, %{"artifact" => Source.pin!(path), "compiler" => Map.take(built, ~w(package_id target features executable)),
+        "signature" => signature}}
+    end)
+    input = Path.join(ctx.evidence, "composition-input.json")
+    output = Path.join(ctx.evidence, "composition-result.json")
+    pins = Map.new(artifacts, fn {name, record} -> {name, record["artifact"]} end)
+    write!(input, %{"schema" => "sub.foundation.composition-input/1", "target" => ctx.host["target"],
+      "source_identity" => identities(ctx.host), "seed" => ctx.host["seed"], "artifacts" => pins,
+      "work" => Path.join(ctx.evidence, "composition-work")})
+    cwd = Path.join(@root, "apps/sub")
+    env = [{"MIX_ENV", "test"}, {"MIX_BUILD_PATH", Path.join(ctx.evidence, "composition-beam")}]
+    command!(ctx, "mix", ["deps.get", "--check-locked"], cwd, env)
+    command!(ctx, "mix", ["compile", "--warnings-as-errors"], cwd, env)
+    command!(ctx, "mix", ["run", "--no-start", "--no-compile", "--no-deps-check",
+      Path.join(@root, "build_support/foundation_composition.exs"), input, output], cwd, env,
+      registered_child: %{watcher: pins["fixture"]}, retirement_check: fn original ->
+        receipt = Source.json!(output)
+        Source.exact!(receipt, ~w(schema owner_pid target source_identity seed positive lean originals cleanup barriers))
+        true = receipt["schema"] == "sub.foundation.composition-native/1" and receipt["cleanup"] == "complete"
+        true = original.registered_child.valid and original.registered_child.registered_before_admission and
+          original.registered_child.original_wait_observed and original.registered_child.watcher_down_observed
+        true = receipt["owner_pid"] == original.registered_child.owner_pid and original.root_exit_observed and original.output_complete
+        true = receipt["target"] == ctx.host["target"] and receipt["source_identity"] == identities(ctx.host)
+        true = receipt["seed"] == ctx.host["seed"] and receipt["positive"]["original_root_exit"]
+        true = length(receipt["originals"]) in 6..32
+        for child <- receipt["originals"], do: true = child["eof"] and child["down"] and child["exit_status"] == 0
+        :ok
+      end)
+    observed = Source.json!(output)
+    Source.exact!(observed, ~w(schema owner_pid target source_identity seed positive lean originals cleanup barriers))
+    true = observed["schema"] == "sub.foundation.composition-native/1" and observed["cleanup"] == "complete"
+    true = observed["target"] == ctx.host["target"] and observed["source_identity"] == identities(ctx.host)
+    true = observed["seed"] == ctx.host["seed"] and length(observed["originals"]) in 6..32
+    true = observed["positive"]["original_root_exit"] and observed["lean"]["marker_absent_after_original_exit"]
+    for original <- observed["originals"] do
+      true = original["eof"] and original["down"] and original["exit_status"] == 0
+      true = original["os_pid"] > 0
+    end
+    # This independent fixture embeds actual native Job/session placement. It
+    # does not decode user-selected programs, commands or callback modules.
+    placement = native_command!(ctx, pins["fixture"], ["composition-placement", pins["independent"]["path"],
+      Path.join(ctx.evidence, "composition-placement")]) |> one_json!("sub.foundation.composition-placement/1")
+    Source.exact!(placement, ~w(schema controller_pid generation owner_exit refusal stderr stdout_bytes session_record_absent original_helper_exit_and_pipe_joins controller_exit original_controller_wait))
+    true = placement["controller_exit"] == 0 and placement["original_controller_wait"]
+    true = placement["owner_exit"] != 0 and placement["session_record_absent"]
+    true = placement["original_helper_exit_and_pipe_joins"] and placement["generation"]["artifact"] == pins["independent"]["sha256"]
+    expected = if windows?(), do: "residual_job", else: "not a detached session leader"
+    true = placement["refusal"] == expected and String.contains?(placement["stderr"], expected)
+    for {_, pin} <- pins, do: Source.verify_pin!(pin)
+    %{"products" => artifacts, "native_composition" => observed, "placement" => placement,
+      "input" => Source.pin!(input), "result" => Source.pin!(output)}
+  end
+
+  defp native_command!(ctx, pin, args) do
+    Source.verify_pin!(pin)
+    receipt = Command.run!(pin["path"], args, cd: ctx.evidence, audit: ctx.commands,
+      timeout: 60_000, max_output: 65_536)
+    Source.verify_pin!(pin)
+    record = receipt |> Map.delete(:output) |> Map.new(fn {key, value} -> {to_string(key), value} end)
+      |> Map.put("selected_native_fixture", pin)
+    Process.put({__MODULE__, :commands}, [record | Process.get({__MODULE__, :commands}, [])])
+    receipt.output
+  end
+
   defp agent_closures!(native) do
     metadata = SubBuild.Qualification.evidence_command!("cargo", ~w(metadata --locked --offline --format-version 1), native) |> JSON.decode!()
     names = Map.new(metadata["packages"], &{&1["id"], &1["name"]})
@@ -247,12 +441,19 @@ defmodule SubBuild.Foundation do
     end
   end
 
-  defp command!(ctx, tool, args, cwd, env \\ []) do
+  defp command!(ctx, tool, args, cwd, env \\ [], options \\ []) do
     pin = ctx.host["tools"][tool]
     Source.verify_pin!(pin)
     {executable, args} = launch(ctx, pin["path"], args)
-    receipt = Command.run!(executable, args, cd: cwd, env: env, audit: ctx.commands,
-      timeout: 1_800_000, max_output: 8_388_608)
+    command_options = Keyword.merge([cd: cwd, env: env, audit: ctx.commands,
+      timeout: 1_800_000, max_output: 8_388_608], options)
+    receipt = if Keyword.has_key?(options, :registered_child) do
+      # These fixed source-owned VMs require the interactive nonce and their
+      # original independent OS watcher before workload admission.
+      Command.run!(executable, args, command_options)
+    else
+      Command.scope!(executable, args, command_options)
+    end
     Source.verify_pin!(pin)
     record = receipt |> Map.delete(:output) |> Map.new(fn {key, value} -> {to_string(key), value} end)
       |> Map.put("selected_tool", pin)

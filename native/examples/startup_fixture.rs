@@ -27,8 +27,12 @@ fn main() -> io::Result<()> {
             return bootstrap::consume(std::path::Path::new(path), mode == "bootstrap-descendant"),
         [mode, path] if mode == "bootstrap-close" =>
             return bootstrap::early_close(std::path::Path::new(path)),
-        [mode, raw] if mode == "bootstrap-descendant-probe" =>
-            return bootstrap::descendant_probe(raw),
+        [mode, path] if mode == "bootstrap-absent" =>
+            return bootstrap::absent(std::path::Path::new(path)),
+        [mode, path, ready] if mode == "bootstrap-mid-close" =>
+            return bootstrap::close_midrecord(std::path::Path::new(path),std::path::Path::new(ready)),
+        [mode, report] if mode == "bootstrap-descendant-probe" =>
+            return bootstrap::descendant_probe(std::path::Path::new(report)),
         [mode, marker, token] if mode == "application" => return application::serve(marker, token),
         [mode, path, bytes, ms] if mode == "wait-marker" => {
             let timeout = ms.parse::<u64>().map_err(io::Error::other)?;
@@ -98,6 +102,11 @@ fn main() -> io::Result<()> {
             );
         }
         [mode] if mode == "noop" => return Ok(()),
+        [mode, path] if mode == "private-check" => {
+            private_root::check_test_object(std::path::Path::new(path))?;
+            return writeln!(io::stdout(), "{}", serde_json::json!({"schema":"sub.fixture.private-object/1",
+                "path":path,"private_owner_and_access":true,"plain_object":true}));
+        }
         [mode, left, right, flag] if mode == "same-object" && flag == "--await-receipt" => {
             let same = same_object(left, right)?;
             let mut out = io::stdout().lock();
@@ -168,6 +177,8 @@ fn main() -> io::Result<()> {
         match mode.as_str() {
             "placement" => return placement::run(helper, path),
             "placement-controller" => return placement::controller(helper, path),
+            "composition-placement" => return placement::composition_refusal(helper, path),
+            "composition-placement-controller" => return placement::composition_refusal_controller(helper, path),
             _ => (),
         }
     }
@@ -208,6 +219,12 @@ fn main() -> io::Result<()> {
     {
         let pid = pid.parse::<u32>().map_err(io::Error::other)?;
         return watch(pid, mode == "kill");
+    }
+    if let [mode, pid] = args.as_slice() && mode == "watch-retention" {
+        return watch_limit(pid.parse::<u32>().map_err(io::Error::other)?, false, 90_000);
+    }
+    if let [mode, pid] = args.as_slice() && mode == "watch-command" {
+        return watch_command(pid.parse::<u32>().map_err(io::Error::other)?);
     }
     if let [mode, fault] = args.as_slice()
         && mode == "transport"
@@ -560,6 +577,57 @@ fn orphan_burst(marker: &str) -> io::Result<()> {
 // a failure, and require a real OS wait result rather than a missing PID.
 #[cfg(target_os = "linux")]
 fn watch(pid: u32, kill: bool) -> io::Result<()> {
+    watch_limit(pid, kill, 8_000)
+}
+
+// A command's logical deadline cannot dispose its nested VM wait. The original
+// non-inheritable pidfd/process handle stays here until actual original exit.
+#[cfg(target_os = "linux")]
+fn watch_command(pid: u32) -> io::Result<()> {
+    use rustix::{event::{PollFd, PollFlags, Timespec, poll}, process::{Pid, PidfdFlags, pidfd_open}};
+    let pid = i32::try_from(pid).ok().and_then(Pid::from_raw).ok_or(io::ErrorKind::InvalidInput)?;
+    let original = pidfd_open(pid,PidfdFlags::empty())?;
+    let zero = Timespec { tv_sec: 0,tv_nsec: 0 };
+    if poll(&mut [PollFd::new(&original,PollFlags::IN)],Some(&zero))? != 0 {
+        return Err(io::Error::other("registered child already exited"));
+    }
+    witness_ready()?;
+    loop {
+        let mut rows = [PollFd::new(&original,PollFlags::IN)];
+        match poll(&mut rows,None) {
+            Ok(1) if rows[0].revents().contains(PollFlags::IN) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            _ => {
+                // Failed observation is not cessation. Retain the exact pidfd
+                // without printing unbounded diagnostics or admitting a retry.
+                std::thread::park_timeout(Duration::from_millis(25));
+            }
+        }
+    }
+    witness_exited()
+}
+
+#[cfg(windows)]
+fn watch_command(pid: u32) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle,FromRawHandle,OwnedHandle};
+    use windows_sys::Win32::{Foundation::{WAIT_OBJECT_0,WAIT_TIMEOUT},
+        System::Threading::{OpenProcess,PROCESS_SYNCHRONIZE,WaitForSingleObject}};
+    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE,0,pid) };
+    if raw.is_null() { return Err(io::Error::last_os_error()); }
+    let original = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if unsafe { WaitForSingleObject(original.as_raw_handle(),0) } != WAIT_TIMEOUT {
+        return Err(io::Error::other("registered child already exited or wait failed"));
+    }
+    witness_ready()?;
+    loop {
+        if unsafe { WaitForSingleObject(original.as_raw_handle(),u32::MAX) } == WAIT_OBJECT_0 { break; }
+        // Keep the original process handle after an observation error.
+        std::thread::park_timeout(Duration::from_millis(25));
+    }
+    witness_exited()
+}
+#[cfg(target_os = "linux")]
+fn watch_limit(pid: u32, kill: bool, limit_ms: u32) -> io::Result<()> {
     use rustix::{
         event::{PollFd, PollFlags, Timespec, poll},
         process::{Pid, PidfdFlags, pidfd_open},
@@ -574,8 +642,8 @@ fn watch(pid: u32, kill: bool) -> io::Result<()> {
         tv_nsec: 0,
     };
     let limit = Timespec {
-        tv_sec: 8,
-        tv_nsec: 0,
+        tv_sec: i64::from(limit_ms / 1000),
+        tv_nsec: i64::from(limit_ms % 1000) * 1_000_000,
     };
     if poll(&mut [PollFd::new(&fd, PollFlags::IN)], Some(&zero))? != 0 {
         return Err(io::Error::other("root already exited"));
@@ -597,6 +665,10 @@ fn watch(pid: u32, kill: bool) -> io::Result<()> {
 
 #[cfg(windows)]
 fn watch(pid: u32, kill: bool) -> io::Result<()> {
+    watch_limit(pid, kill, 8_000)
+}
+#[cfg(windows)]
+fn watch_limit(pid: u32, kill: bool, limit_ms: u32) -> io::Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{
         Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -631,7 +703,7 @@ fn watch(pid: u32, kill: bool) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
-    if unsafe { WaitForSingleObject(handle.as_raw_handle(), 8000) } != WAIT_OBJECT_0 {
+    if unsafe { WaitForSingleObject(handle.as_raw_handle(), limit_ms) } != WAIT_OBJECT_0 {
         return Err(io::Error::other("root exit was not observed"));
     }
     if kill {

@@ -8,7 +8,15 @@ defmodule SubAgent.DataLane do
 
   # The controller reserves/registers the actor before sending activate. Init
   # performs no socket, Port, bridge or native endpoint operation.
-  def start_link(options), do: GenServer.start_link(__MODULE__, options)
+  def start_link(%{owner: owner, grant: grant, binding: binding,
+      observer: {observer, custody_grant}} = options) when owner == self() do
+    with {:ok, left} <- remaining(binding.deadline),
+         :ok <- GenServer.call(observer, {:data_starting, owner, custody_grant, grant, binding.token}, left) do
+      GenServer.start_link(__MODULE__, options, timeout: max(1, binding.deadline - now()))
+    end
+  catch
+    :exit, _ -> {:error, Error.new(:guardian_lost, :data, :reconcile)}
+  end
   def activate(pid, grant), do: GenServer.cast(pid, {:activate, grant})
   def request(pid, grant, token, kind, payload, deadline, trace),
     do: send(pid, {:request, grant, token, kind, payload, deadline, trace})
@@ -18,9 +26,21 @@ defmodule SubAgent.DataLane do
   def init(%{owner: owner, grant: grant, binding: binding} = options) do
     Process.flag(:trap_exit, true)
     monitor = Process.monitor(owner)
-    {:ok, %{owner: owner, owner_monitor: monitor, grant: grant, binding: binding,
+    with :ok <- claim(options) do
+      {:ok, %{owner: owner, owner_monitor: monitor, grant: grant, binding: binding,
       options: options, phase: :dormant, conn: nil, pending: nil, timer: nil,
       observer: options[:observer], trace: options[:trace], bridge_exit: nil, bridge_eof: false, unresolved?: false}}
+    else
+      error -> {:stop, error}
+    end
+  end
+
+  defp claim(%{owner: owner, grant: grant, binding: binding, observer: {observer, custody_grant}}) do
+    with {:ok, left} <- remaining(binding.deadline) do
+      GenServer.call(observer, {:data_claim, owner, custody_grant, grant, self(), binding.token}, left)
+    end
+  catch
+    :exit, _ -> {:error, Error.new(:guardian_lost, :data, :reconcile)}
   end
 
   @impl true

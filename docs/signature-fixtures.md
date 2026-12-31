@@ -12,7 +12,7 @@ negative test.
 Run from the Sub source root, with absolute paths:
 
 ```powershell
-powershell.exe -NoProfile -NonInteractive -File scripts/signature-fixtures.ps1 -Inputs ABS_INPUTS_JSON -Output ABS_FRESH_OUTPUT
+powershell.exe -NoProfile -NonInteractive -File scripts/signature-fixtures.ps1 -Inputs ABS_INPUTS_JSON -Output ABS_FRESH_OUTPUT -NativePython ABS_BASE_PYTHON313 -NativePythonSha256 ACTUAL_PYTHON_SHA256 -NativeScopeSha256 ACTUAL_NATIVE_SCOPE_SHA256 -NativeScopeShellSha256 ACTUAL_NATIVE_SCOPE_SHELL_SHA256 -NativeScopePowerShellSha256 ACTUAL_NATIVE_SCOPE_POWERSHELL_SHA256
 ```
 
 The input object uses schema `sub.signature-fixtures/1` and these fields:
@@ -54,10 +54,20 @@ canonical verifier to establish the expected result. If the native result differ
 the cell fails and requires a recorded source or fixture correction; the runner
 does not reinterpret the case as supported or skip it.
 
-Each external command keeps one original 60-second deadline and bounded output
-capture. A timeout records unresolved process ownership and fails the gate. The
-operator must reconcile that exact command and fixture before rerunning; timeout
-does not establish cessation, and the runner does not retry a signing operation.
+Each external command keeps one original 60-second deadline and separately
+bounded stdout/stderr. The actual Python3.13 base executable and the three
+source-owned files `build_support/native_scope.py`,
+`build_support/native_scope_shell.py`, and `scripts/native-scope.ps1` must match
+their supplied actual hashes. A Windows venv redirector is refused. The fixed
+PowerShell owner retains its original Process, buffers and asynchronous read
+Tasks; the Python owner retains the original private Job and actual target wait.
+The same-process shell verifier joins exact target acquisition/wait, source,
+argv, stdout/stderr and original-scope receipts before emitting the bounded
+commitment that allows the PowerShell owner to dispose its Process. The runner
+rechecks its original end after receipt and output validation. A timeout writes
+an immutable failure and fails the gate; an unresolved original retains the VM
+and its evidence instead of permitting the next case. The operator must
+reconcile that exact command and fixture before rerunning.
 
 `results.json` uses schema `sub.signature-fixture-results/1`. Its `assertions`
 array contains actual `executed_passed` or `executed_failed` observations. All 18
@@ -87,3 +97,30 @@ release-script digest pins the producer's own canonical script under the source
 root. All three identities are checked before and after each signing or verification
 invocation. Existing failed signatures are retained for investigation; the producer
 does not erase them and call a new signature a successful correction.
+
+The bundle and Foundation producers derive the native owner arguments from
+their actual selected source and Python image. A standalone production signer
+supplies the same arguments explicitly, in addition to its existing approved
+publisher, timestamp, SignTool, artifact and receipt arguments:
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -File scripts/release-sign.ps1 -Path ABS_FINAL_PE -Target NATIVE_WINDOWS_TARGET -SignTool ABS_SIGNTOOL -Thumbprint APPROVED_PUBLISHER -PolicyId APPROVED_POLICY -StoreLocation CurrentUser -StoreName My -TimestampUrl APPROVED_HTTPS_TIMESTAMP -Receipt ABS_FRESH_RECEIPT -NativePython ABS_BASE_PYTHON313 -NativePythonSha256 ACTUAL_PYTHON_SHA256 -NativeScopeSha256 ACTUAL_NATIVE_SCOPE_SHA256 -NativeScopeShellSha256 ACTUAL_NATIVE_SCOPE_SHELL_SHA256 -NativeScopePowerShellSha256 ACTUAL_NATIVE_SCOPE_POWERSHELL_SHA256 -NativeEvidence ABS_EXISTING_RETAINED_DIRECTORY
+```
+
+`-VerifyOnly` uses the same native-owner arguments. The evidence directory is
+an existing approved local directory outside governed source; each invocation
+creates fresh command evidence beneath it. The in-process development signer
+`sign.ps1` uses platform certificate and file APIs; it creates no child tool.
+`dev.ps1` now requires a finite explicit `-Run { ... }` block and these same six
+native-owner arguments. It freezes that block in a retained source file and
+runs it in a separate, originally owned PowerShell process with the selected
+development environment. It does not start an unbounded interactive `-NoExit`
+shell. Captured parent PowerShell variables are not transferred; use explicit
+arguments or the selected inherited development environment. Certificate trust
+and production timestamp requirements are unchanged.
+
+The native-owner source and its Linux Python causal fixtures do not qualify
+these PowerShell paths. Actual native Windows x86_64/aarch64, approved signing
+credentials, trust and timestamp execution remain required; faults reopen the
+owning script and its callers. Coordination with other independently launched
+workflows remains a separate original-resource admission requirement.

@@ -341,6 +341,73 @@ fn text(path: &Path) -> io::Result<&str> {
         .ok_or_else(|| io::ErrorKind::InvalidInput.into())
 }
 
+// Canonical Q-05/Q-32 placement assertion. This finite mode exercises the
+// production private entrypoint on the actual native host. A separate gated
+// controller is put into our original restrictive Job before it can invoke
+// anything on Windows; Linux retains the original nondetached session.
+pub(super) fn composition_refusal(helper: &str, root: &str) -> io::Result<()> {
+    let root = Path::new(root);
+    super::private_root::create_test_root(root, true)?;
+    let ns = namespace(root);
+    super::private_root::create_test_root(&ns, true)?;
+    let mut cmd = command(std::env::current_exe()?);
+    cmd.args(["composition-placement-controller", helper, text(root)?])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::inherit());
+    #[cfg(windows)]
+    let mut original = win::spawn_controller(&mut cmd, "restrictive")?;
+    #[cfg(target_os = "linux")]
+    let mut original = Controller(cmd.spawn()?);
+    #[cfg(windows)]
+    let jobs = win::Jobs::assign(&original.0, "restrictive")?;
+    #[cfg(windows)]
+    jobs.expect_member(Some(original.0.id()), "before-composition-admission")?;
+    let original_pid = original.0.id();
+    original.0.stdin.take().expect("original composition gate").write_all(&[1])?;
+    let status = child::wait(&mut original.0, Duration::from_secs(20))?;
+    if !status.success() {
+        return Err(io::Error::other(format!("composition controller failed: {status}")));
+    }
+    #[cfg(windows)]
+    jobs.expect_member(None, "after-composition-original-exit")?;
+    let mut report: Value = serde_json::from_slice(&fs::read(root.join("composition.json"))?)
+        .map_err(io::Error::other)?;
+    assert_eq!(report["controller_pid"], original_pid);
+    assert!(!ns.join(SID).exists());
+    report["controller_exit"] = json!(status.code());
+    report["original_controller_wait"] = json!(true);
+    println!("{}", serde_json::to_string(&report).map_err(io::Error::other)?);
+    Ok(())
+}
+
+pub(super) fn composition_refusal_controller(helper: &str, root: &str) -> io::Result<()> {
+    let mut go = [0];
+    io::stdin().read_exact(&mut go)?;
+    assert_eq!(go, [1]);
+    let root = Path::new(root);
+    let ns_path = namespace(root);
+    let ns = text(&ns_path)?;
+    let generation = checked(invoke(helper, &["independent-generation", ns, NS])?)?;
+    let incarnation = generation["incarnation"].as_str().expect("native generation");
+    let operation = "11".repeat(16);
+    let digest = "22".repeat(32);
+    let original = invoke(helper, &["independent-owner", ns, NS, SID, incarnation,
+        &operation, &digest, "65536", CLAIM_MS, "local", "local", &digest, "local", "retain"])?;
+    let denied = String::from_utf8_lossy(&original.stderr);
+    assert!(!original.status.success(), "invalid placement reached an owner");
+    #[cfg(windows)]
+    let refusal = "residual_job";
+    #[cfg(target_os = "linux")]
+    let refusal = "not a detached session leader";
+    assert!(denied.contains(refusal), "wrong placement refusal: {denied}");
+    assert!(!ns_path.join(SID).exists(), "invalid placement created a session record");
+    let report = json!({"schema":"sub.foundation.composition-placement/1",
+        "controller_pid":std::process::id(), "generation":generation,
+        "owner_exit":original.status.code(), "refusal":refusal,
+        "stderr":denied, "stdout_bytes":original.stdout.len(),
+        "session_record_absent":true, "original_helper_exit_and_pipe_joins":true});
+    fs::write(root.join("composition.json"), serde_json::to_vec(&report).map_err(io::Error::other)?)
+}
+
 pub(super) fn controller(helper: &str, root: &str) -> io::Result<()> {
     let mut go = [0];
     io::stdin().read_exact(&mut go)?;

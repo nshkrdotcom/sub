@@ -458,6 +458,10 @@ pub async fn finish_owner(owner: &mut Session, reason: Termination) {
 #[path = "session/acquisition_tests.rs"]
 mod acquisition_tests;
 
+#[cfg(test)]
+#[path = "../../tests/bootstrap_product.rs"]
+mod bootstrap_foundation;
+
 #[cfg(all(test, feature = "managed", target_os = "linux"))]
 mod tests {
     use super::*;

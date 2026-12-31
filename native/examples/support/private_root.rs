@@ -2,6 +2,62 @@
 use std::{io, path::Path};
 
 #[cfg(target_os = "linux")]
+pub(super) fn check_test_object(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let metadata = std::fs::symlink_metadata(path)?;
+    if (!metadata.is_dir() && !metadata.is_file()) || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.permissions().mode() & 0o077 != 0 || (metadata.is_file() && metadata.nlink() != 1) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn check_test_object(path: &Path) -> io::Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{Foundation::LocalFree, Security::{*, Authorization::{GetSecurityInfo, SE_FILE_OBJECT}},
+        Storage::FileSystem::*};
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && info.nNumberOfLinks != 1) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut buffer = [0usize; 128];
+    let user = sub_custody::windows_create::token_user(&mut buffer)?;
+    let (mut owner, mut acl, mut descriptor) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    let status = unsafe { GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &mut owner, std::ptr::null_mut(),
+        &mut acl, std::ptr::null_mut(), &mut descriptor) };
+    if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
+    struct Descriptor(PSECURITY_DESCRIPTOR);
+    impl Drop for Descriptor { fn drop(&mut self) { unsafe { LocalFree(self.0); } } }
+    let _owned = Descriptor(descriptor);
+    unsafe {
+        if owner.is_null() || acl.is_null() || EqualSid(owner, user) == 0 || (*acl).AceCount == 0 || (*acl).AceCount > 16 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        for index in 0..u32::from((*acl).AceCount) {
+            let mut ace = std::ptr::null_mut();
+            if GetAce(acl, index, &mut ace) == 0 || ace.is_null() { return Err(io::Error::last_os_error()); }
+            let header = &*ace.cast::<ACE_HEADER>();
+            if header.AceType != 0 || usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let sid = (&raw const (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast_mut().cast();
+            if IsValidSid(sid) == 0 || (EqualSid(sid, user) == 0 && IsWellKnownSid(sid, WinLocalSystemSid) == 0) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn create_test_root(path: &Path, private: bool) -> io::Result<()> {
     use std::{
         fs::{self, DirBuilder},

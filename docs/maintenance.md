@@ -40,7 +40,10 @@ The [finite foundation procedure](foundation-qualification.md) owns Q-02's
 compiled native/BEAM closure and joins the recorded thirteen-graph detached
 package result. It does not replace the other native/causal foundation owners.
 
-Start the Windows run inside `scripts/dev.ps1`. Keep the configured signed Cargo target
+Start the Windows run with the finite `scripts/dev.ps1 -Run { ... }` entrypoint
+and its actual Python/owner-source pins described in
+[signature fixtures](signature-fixtures.md). Its frozen command runs from the
+original caller's validated filesystem directory. Keep the configured signed Cargo target
 directory. Finish any separate experiments using those binaries before
 rebuilding, since a running Windows process can hold its executable open.
 
@@ -48,11 +51,16 @@ Install rustfmt and Clippy for the toolchain pinned in `native/rust-toolchain`.
 The workflow reads that pin and the repository’s `.tool-versions`.
 Cargo metadata supplies package identities. Each helper builds separately
 so the check sees the features that actually ship. Cargo diagnostics are
-separately bounded and retained from its machine stdout. Other command output
-uses the bounded BEAM owner and its retained combined log. The isolated channel
-helper is also exercised directly with
+separately bounded and retained from its machine stdout. Compiler, generator,
+Mix and signing commands retain the original native scope through adopted
+descendant waits or actual Windows Job emptiness. Their strict nested receipts
+are checked inside the charged BEAM or PowerShell owner before release.
+The owning Python fixtures run with
+`python3.13 -B -m unittest discover -s build_support -p 'native_scope_*_test.py' -v`.
+The separately scoped direct-child capture fixture also runs with
 `python3.13 -I -B build_support/capture_command_test.py -v`; this does not run
-Cargo or qualify a native product.
+Cargo or qualify a native product. PowerShell/native signing and all native
+product targets still require their own actual execution.
 
 The workspace driver runs the regular Mix projects with additional test
 selectors and uses the compiled SubCore project for both native protocol

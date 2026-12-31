@@ -40,6 +40,7 @@ defmodule SubInd.Runtime.Ledger do
           cond do
             is_pid(data.actor) -> monitor(acc, grant, {:data, id}, data.actor)
             data.phase == :reserved -> data_phase(acc, grant, id, :disposed)
+            data.phase in [:starting, :unresolved_start] -> data_phase(acc, grant, id, :unresolved_start)
             true -> data_phase(acc, grant, id, :unresolved)
           end
         end)
@@ -71,7 +72,7 @@ defmodule SubInd.Runtime.Ledger do
          (s.records |> Enum.flat_map(fn {_, row} -> Map.values(row.data) end) |> Enum.count(& &1.bridge?)),
        control_bridge_phases: s.records |> Enum.flat_map(fn {_, row} -> Map.values(row.control) end) |> Enum.frequencies_by(& &1.phase),
        safe_action: if(Enum.any?(s.records, fn {_, row} ->
-         Enum.any?(row.data, fn {_, data} -> data.phase == :unresolved end) or
+         Enum.any?(row.data, fn {_, data} -> data.phase in [:starting, :unresolved_start, :unresolved] end) or
            Enum.any?(row.control, fn {_, bridge} -> bridge.phase == :unresolved end)
        end),
          do: :inspect_original_transport, else: :none),
@@ -179,12 +180,39 @@ defmodule SubInd.Runtime.Ledger do
     end
   end
 
-  def handle_call({:data_register, owner, grant, data_grant, data_actor}, {owner, _}, s) when is_pid(data_actor) do
+  # Persist the possibility of a spawned dormant owner before GenServer.start_link
+  # is entered. A parent/ledger restart cannot release an unobserved child.
+  def handle_call({:data_starting, owner, grant, data_grant, token}, {owner, _}, s) do
     with %{owner: ^owner, data: data} = row <- s.records[grant],
-         %{actor: nil, phase: :reserved} = entry <- data[data_grant] do
-      next = put(s, grant, %{row | data: Map.put(data, data_grant, %{entry | actor: data_actor})})
+         %{actor: nil, token: ^token, phase: :reserved} = entry <- data[data_grant] do
+      entry = entry |> Map.put(:phase, :starting) |> Map.put(:starter, owner)
+      {:reply, :ok, put(s, grant, %{row | data: Map.put(data, data_grant, entry)})}
+    else
+      _ -> invalid(s)
+    end
+  end
+
+  # The child claims the original reservation before init acknowledgement.
+  # The original starter may already be dead; claiming only records this
+  # dormant actor and never grants permission to create a physical endpoint.
+  def handle_call({:data_claim, starter, grant, data_grant, data_actor, token}, {data_actor, _}, s)
+      when is_pid(data_actor) do
+    with %{data: data} = row <- s.records[grant],
+         %{actor: nil, token: ^token, starter: ^starter, phase: phase} = entry <- data[data_grant],
+         true <- phase in [:starting, :unresolved_start] do
+      entry = %{entry | actor: data_actor, phase: :reserved}
+      next = put(s, grant, %{row | data: Map.put(data, data_grant, entry)})
       {:reply, :ok, monitor(next, grant, {:data, data_grant}, data_actor)}
     else
+      _ -> invalid(s)
+    end
+  end
+
+  def handle_call({:data_register, owner, grant, data_grant, data_actor}, {owner, _}, s)
+      when is_pid(data_actor) do
+    case s.records[grant] do
+      %{owner: ^owner, data: %{^data_grant => %{actor: ^data_actor, starter: ^owner, phase: :reserved}}} ->
+        {:reply, :ok, s}
       _ -> invalid(s)
     end
   end

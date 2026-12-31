@@ -45,7 +45,28 @@ pub struct BootstrapWriter {
     original_end: Instant,
     timer: Option<Pin<Box<Sleep>>>,
     outcome: Delivery,
+    #[cfg(any(test, feature = "test-probes"))]
+    delivery_gate: Option<std::sync::Arc<std::sync::Mutex<DeliveryGateState>>>,
 }
+#[cfg(any(test, feature = "test-probes"))]
+#[derive(Default)]
+struct DeliveryGateState { entered: bool, released: bool, waker: Option<std::task::Waker> }
+/// An explicit fixture barrier before the original writer's first OS write.
+/// Dropping the guard releases this writer; it never changes its outcome/end.
+#[cfg(any(test, feature = "test-probes"))]
+pub struct DeliveryGate(std::sync::Arc<std::sync::Mutex<DeliveryGateState>>);
+#[cfg(any(test, feature = "test-probes"))]
+impl DeliveryGate {
+    pub fn entered(&self) -> bool { self.0.lock().expect("delivery fixture gate").entered }
+    pub fn released(&self) -> bool { self.0.lock().expect("delivery fixture gate").released }
+    pub fn release(&self) {
+        let mut state = self.0.lock().expect("delivery fixture gate");
+        state.released = true;
+        if let Some(waker) = state.waker.take() { waker.wake(); }
+    }
+}
+#[cfg(any(test, feature = "test-probes"))]
+impl Drop for DeliveryGate { fn drop(&mut self) { self.release(); } }
 pub struct PreparedBootstrap {
     pub child: BootstrapReader,
     pub writer: BootstrapWriter,
@@ -80,11 +101,22 @@ pub async fn prepare(payload: &[u8], original_end: Instant) -> io::Result<Prepar
     Ok(PreparedBootstrap {
         child,
         writer: BootstrapWriter { endpoint: Some(endpoint), record, payload_len: payload.len(), written: 0,
-            original_end, timer: None, outcome: Delivery::Pending },
+            original_end, timer: None, outcome: Delivery::Pending,
+            #[cfg(any(test, feature = "test-probes"))]
+            delivery_gate: None },
     })
 }
 
 impl BootstrapWriter {
+    #[cfg(any(test, feature = "test-probes"))]
+    pub fn hold_delivery(&mut self) -> io::Result<DeliveryGate> {
+        if self.delivery_gate.is_some() || self.written != 0 || self.outcome != Delivery::Pending {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let state = std::sync::Arc::new(std::sync::Mutex::new(DeliveryGateState::default()));
+        self.delivery_gate = Some(state.clone());
+        Ok(DeliveryGate(state))
+    }
     /// Must follow immediate Root commit. Preparation never writes a prefix.
     pub fn acquired(&mut self, now: Instant) {
         if self.timer.is_none() && self.outcome == Delivery::Pending {
@@ -128,6 +160,12 @@ impl BootstrapWriter {
         if timer.as_mut().poll(cx).is_ready() {
             self.finish(Delivery::Failed(Failure::Deadline));
             return Poll::Ready(self.outcome);
+        }
+        #[cfg(any(test, feature = "test-probes"))]
+        if let Some(gate) = &self.delivery_gate {
+            let mut state = gate.lock().expect("delivery fixture gate");
+            state.entered = true;
+            if !state.released { state.waker = Some(cx.waker().clone()); return Poll::Pending; }
         }
         if self.written == self.record.len() {
             // AsyncWrite admission alone is not the terminal flush receipt,
@@ -188,6 +226,9 @@ mod tests {
                 });
                 writer.acquired(Instant::now());
                 assert_eq!(tokio::time::timeout_at(end, poll_fn(|cx| writer.poll(cx))).await?, Delivery::Complete);
+                // Windows keeps the original pipe after logical delivery until
+                // its completion/callback join closes the parent's endpoint.
+                tokio::time::timeout_at(end, poll_fn(|cx| writer.poll_retired(cx))).await??;
                 let mut expected = (payload.len() as u32).to_be_bytes().to_vec();
                 expected.extend_from_slice(&payload);
                 assert_eq!(reader.join().map_err(|_| io::Error::other("reader panic"))??, expected);
@@ -207,6 +248,7 @@ mod tests {
             writer.cancel();
             assert_eq!(writer.outcome(), Delivery::Failed(Failure::Cancelled));
             assert_eq!(writer.written(), 0);
+            tokio::time::timeout_at(end, poll_fn(|cx| writer.poll_retired(cx))).await??;
             drop(child);
             let PreparedBootstrap { child, mut writer } = prepare(b"secret", end).await?;
             writer.acquired(end);
@@ -215,6 +257,7 @@ mod tests {
             writer.timer.as_mut().unwrap().as_mut().reset(Instant::now());
             assert_eq!(poll_fn(|cx| writer.poll(cx)).await, Delivery::Failed(Failure::Deadline));
             assert_eq!(writer.written(), 0);
+            tokio::time::timeout_at(end, poll_fn(|cx| writer.poll_retired(cx))).await??;
             drop(child);
             Ok(())
         })
@@ -233,6 +276,7 @@ mod tests {
             let terminal = writer.outcome();
             assert_eq!(poll_fn(|cx| writer.poll(cx)).await, terminal);
             assert_eq!(writer.written(), written);
+            tokio::time::timeout_at(end, poll_fn(|cx| writer.poll_retired(cx))).await??;
             Ok(())
         })
     }
@@ -299,3 +343,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod foundation;

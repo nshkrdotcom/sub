@@ -1,6 +1,11 @@
 defmodule SubInd.LedgerRestartTest do
   use ExUnit.Case, async: true
   @tag :slow
+  test "parent death before data init acknowledgement retains the original starting charge" do
+    assert :ok = SubTest.Peer.run(SubInd.TestLedger, :data_start_retirement, [])
+  end
+
+  @tag :slow
   test "transport receipts retain live actors through restart and release after actual DOWN" do
     for kind <- [:data, :control] do
       assert :ok = SubTest.Peer.run(SubInd.TestLedger, :transport_retirement, [kind])

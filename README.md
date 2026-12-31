@@ -12,11 +12,13 @@
 
 This checkout contains an incomplete foundation revision. Its `0.2.0` package
 versions reserve the coordinated source boundary; they do not identify a usable
-or qualified release. The BEAM remote transport and the native agent currently
-implement different protocol generations. Remote Direct's new public lifecycle,
-the native agent's separate control/data service, remaining Windows completion
-ownership, and the corresponding causal qualification fixtures still require
-implementation. Do not deploy or publish this source as a completed release.
+or qualified release. Agent2 has physically separate control/data services and
+the Remote Direct public lifecycle is implemented in source. Remaining work
+includes complete acquisition, protected-progress, takeover, loss/uncertainty,
+saturation and native-target causal owners and their cross-repository joins.
+The Q09 bootstrap/inheritance owners and Q05/Q32 composition-refusal owners are
+authored; their native and BEAM execution has not been qualified. Do not deploy
+or publish this source as a completed release.
 
 The product guides below include inherited baseline behavior and require final
 reconciliation with the completed implementation. See
@@ -68,9 +70,12 @@ Or set `SUB_NATIVE_MODE=none` in the build environment.
 
 ## Commands
 
-Qualification requires the actual Python 3.13 and Rust toolchain executable
-paths in `SUB_QUALIFICATION_PYTHON` and `SUB_QUALIFICATION_CARGO`. It records
-bounded command output and retains fresh build/evidence directories; see the
+Native source builds, signing and qualification require the actual Python 3.13
+image selected by `SUB_QUALIFICATION_PYTHON`; qualification also selects the
+actual Cargo executable with `SUB_QUALIFICATION_CARGO`. Build commands retain
+their original Linux subreaper or Windows Job scope through actual retirement,
+with separately bounded stdout/stderr and pinned nested receipts. They retain
+fresh build/evidence directories; see the
 [qualification procedure](docs/maintenance.md#qualification) for the artifact
 worker inputs and original-resource cleanup requirements.
 

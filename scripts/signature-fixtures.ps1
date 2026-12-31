@@ -4,9 +4,23 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Inputs,
-    [Parameter(Mandatory)][string]$Output
+    [Parameter(Mandatory)][string]$Output,
+    [Parameter(Mandatory)][string]$NativePython,
+    [Parameter(Mandatory)][string]$NativePythonSha256,
+    [Parameter(Mandatory)][string]$NativeScopeSha256,
+    [Parameter(Mandatory)][string]$NativeScopeShellSha256,
+    [Parameter(Mandatory)][string]$NativeScopePowerShellSha256
 )
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$subFixtureScopeScript = Join-Path $PSScriptRoot 'native-scope.ps1'
+if ($NativeScopePowerShellSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+    (Get-FileHash -LiteralPath $subFixtureScopeScript -Algorithm SHA256).Hash.ToLowerInvariant() -cne $NativeScopePowerShellSha256) {
+    throw 'Pinned PowerShell native owner source differs.'
+}
+. $subFixtureScopeScript
+$subFixtureScopeOwner = Join-Path (Split-Path -Parent $PSScriptRoot) 'build_support\native_scope.py'
+$subFixtureScopeShell = Join-Path (Split-Path -Parent $PSScriptRoot) 'build_support\native_scope_shell.py'
 $subFixtureInputItem = Get-Item -LiteralPath $Inputs -Force -ErrorAction Stop
 if ($subFixtureInputItem.PSIsContainer -or $subFixtureInputItem.Length -gt 65536 -or
     ($subFixtureInputItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid fixture input file.' }
@@ -36,35 +50,8 @@ if ($subFixtureInput.timestamp_url -notmatch '^https://') { throw 'An actual tru
 if ($subFixtureInput.store_location -cnotin @('CurrentUser','LocalMachine') -or
     $subFixtureInput.store_name -cnotmatch '^[A-Za-z0-9_-]{1,64}$') { throw 'Invalid fixture signing store.' }
 
-Add-Type -TypeDefinition @'
-using System;
-using System.IO;
-using System.Text;
-using System.Threading.Tasks;
-public static class SubSignatureCapture {
-    public static async Task<string> Read(StreamReader reader) {
-        var chars = new char[4096];
-        var output = new StringBuilder();
-        bool overflow = false;
-        int count;
-        while ((count = await reader.ReadAsync(chars, 0, chars.Length)) > 0) {
-            if (output.Length + count <= 1048576) output.Append(chars, 0, count);
-            else overflow = true;
-        }
-        if (overflow) throw new IOException("Fixture command diagnostic bound exceeded.");
-        return output.ToString();
-    }
-}
-'@
-
-function Quote-SubFixtureArgument([string]$Value) {
-    if ($Value.Contains([char]0)) { throw 'NUL in command argument.' }
-    return '"' + [regex]::Replace([regex]::Replace($Value, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'
-}
-
 $subFixtureCommands = [Collections.Generic.List[object]]::new()
 $subFixtureUnresolved = [Collections.Generic.List[object]]::new()
-$subFixturePendingOwners = [Collections.Generic.List[object]]::new()
 function Invoke-SubFixtureCommand([string]$Tool, [string[]]$Arguments) {
     $subFixturePin = $subFixturePins[$Tool]
     foreach ($subFixturePinnedTool in $subFixturePins.Keys) {
@@ -73,39 +60,19 @@ function Invoke-SubFixtureCommand([string]$Tool, [string[]]$Arguments) {
             throw "Fixture tool changed before invocation: $subFixturePinnedTool."
         }
     }
-    $subFixtureStart = [Diagnostics.ProcessStartInfo]::new()
-    $subFixtureStart.FileName = $subFixturePin.path
-    $subFixtureStart.Arguments = (@($Arguments | ForEach-Object { Quote-SubFixtureArgument $_ }) -join ' ')
-    $subFixtureStart.UseShellExecute = $false
-    $subFixtureStart.RedirectStandardOutput = $true
-    $subFixtureStart.RedirectStandardError = $true
-    $subFixtureStart.CreateNoWindow = $true
-    $subFixtureProcess = [Diagnostics.Process]::new()
-    $subFixtureProcess.StartInfo = $subFixtureStart
-    if (-not $subFixtureProcess.Start()) { throw 'Fixture command failed to start.' }
-    $subFixtureStdout = [SubSignatureCapture]::Read($subFixtureProcess.StandardOutput)
-    $subFixtureStderr = [SubSignatureCapture]::Read($subFixtureProcess.StandardError)
-    if (-not $subFixtureProcess.WaitForExit(60000)) {
-        $subFixtureUnresolved.Add([ordered]@{pid=$subFixtureProcess.Id; process_start_utc_ticks=$subFixtureProcess.StartTime.ToUniversalTime().Ticks;
-            tool=$Tool; executable=$subFixturePin.path; executable_sha256=$subFixturePin.sha256; argv=$Arguments;
-            state='unresolved'; reason='original_deadline'})
-        $subFixturePendingOwners.Add([pscustomobject]@{process=$subFixtureProcess; stdout=$subFixtureStdout; stderr=$subFixtureStderr})
-        # Preserve the real process and its diagnostics owner. Timeout is not
-        # proof of cessation and no retry may sign this artifact.
-        throw 'Fixture command remains unresolved after its original deadline.'
-    }
-    $subFixtureCode = $subFixtureProcess.ExitCode
-    $subFixtureOut = $subFixtureStdout.GetAwaiter().GetResult()
-    $subFixtureErr = $subFixtureStderr.GetAwaiter().GetResult()
-    $subFixtureProcess.Dispose()
+    $subFixtureRun = Invoke-SubNativeScope -Executable $subFixturePin.path -Arguments $Arguments -Cwd $PSScriptRoot `
+        -Python $NativePython -PythonSha256 $NativePythonSha256 -Owner $subFixtureScopeOwner `
+        -OwnerSha256 $NativeScopeSha256 -Shell $subFixtureScopeShell -ShellSha256 $NativeScopeShellSha256 `
+        -Evidence $Output -TimeoutMs 60000
     foreach ($subFixturePinnedTool in $subFixturePins.Keys) {
         $subFixtureCheck = $subFixturePins[$subFixturePinnedTool]
         if ((Get-FileHash -LiteralPath $subFixtureCheck.path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $subFixtureCheck.sha256) {
             throw "Fixture tool changed during invocation: $subFixturePinnedTool."
         }
     }
-    $subFixtureCommands.Add([ordered]@{tool=$Tool; argv=$Arguments; exit_code=$subFixtureCode; stdout=$subFixtureOut; stderr=$subFixtureErr})
-    return [pscustomobject]@{ exit_code=$subFixtureCode; stdout=$subFixtureOut; stderr=$subFixtureErr }
+    $subFixtureCommands.Add([ordered]@{tool=$Tool; argv=$Arguments; exit_code=$subFixtureRun.exit_code;
+        stdout=$subFixtureRun.stdout; stderr=$subFixtureRun.stderr; original_scope_receipt=$subFixtureRun.receipt})
+    return $subFixtureRun
 }
 
 function Set-SubFixtureSignature([string]$File, [string]$Publisher, [bool]$Append, [bool]$Timestamp) {
@@ -152,7 +119,10 @@ function Invoke-SubFixtureVerification([string]$File, [string]$Target, [bool]$Ve
     $subFixtureArgs = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
         $subFixturePins.release_script.path,'-Path',$File,'-Target',$Target,'-SignTool',$subFixturePins.signtool.path,
         '-Thumbprint',$subFixtureInput.publisher_a,'-PolicyId','fixture-release','-StoreLocation',$subFixtureInput.store_location,
-        '-StoreName',$subFixtureInput.store_name,'-TimestampUrl',$subFixtureInput.timestamp_url)
+        '-StoreName',$subFixtureInput.store_name,'-TimestampUrl',$subFixtureInput.timestamp_url,
+        '-NativePython',$NativePython,'-NativePythonSha256',$NativePythonSha256,
+        '-NativeScopeSha256',$NativeScopeSha256,'-NativeScopeShellSha256',$NativeScopeShellSha256,
+        '-NativeScopePowerShellSha256',$NativeScopePowerShellSha256,'-NativeEvidence',$Output)
     if ($VerifyOnly) { $subFixtureArgs += '-VerifyOnly' }
     return Invoke-SubFixtureCommand -Tool 'powershell' -Arguments $subFixtureArgs
 }
@@ -234,3 +204,5 @@ try {
 }
 if ($subFixtureUnresolved.Count -ne 0 -or @($subFixtureAssertions | Where-Object { $_.state -cne 'executed_passed' }).Count -ne 0 -or
     $subFixtureAssertions.Count -ne 18) { throw 'Native signature fixture gate failed.' }
+
+if ((Get-FileHash -LiteralPath $subFixtureScopeScript -Algorithm SHA256).Hash.ToLowerInvariant() -cne $NativeScopePowerShellSha256) { throw 'PowerShell native owner source changed during fixtures.' }

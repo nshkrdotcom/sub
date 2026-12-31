@@ -1,6 +1,16 @@
 defmodule Sub.LedgerRestartTest do
   use ExUnit.Case, async: true
   @tag :slow
+  test "actual local and remote data children retain their init charge after parent death" do
+    assert :ok = SubTest.Peer.run(Sub.TestLedger, :data_actual_init_retirement, [])
+  end
+
+  @tag :slow
+  test "parent death before data init acknowledgement retains the original starting charge" do
+    assert :ok = SubTest.Peer.run(Sub.TestLedger, :data_start_retirement, [])
+  end
+
+  @tag :slow
   test "data physical receipt retains its live actor charge across ledger restart" do
     assert :ok = SubTest.Peer.run(Sub.TestLedger, :data_retirement, [])
   end

@@ -13,7 +13,11 @@ defmodule Sub.TestLedger do
       host: "local", mode: :local_direct, scope: :root}
     assert :ok = Ledger.reserve(self(), grant, identity, 2)
     assert :ok = Ledger.data_reserve(self(), grant, data, token)
+    assert :ok = GenServer.call(Ledger, {:data_starting, self(), grant, data, token})
+    starter = self()
     actor = spawn(fn -> receipt_actor() end)
+    assert :ok = receipt_call(actor, fn -> GenServer.call(Ledger,
+      {:data_claim, starter, grant, data, self(), token}) end)
     assert :ok = Ledger.data_register(self(), grant, data, actor)
     assert :ok = receipt_call(actor, fn ->
       GenServer.call(Ledger, {:data_activate, grant, data, self(), token})
@@ -32,6 +36,97 @@ defmodule Sub.TestLedger do
       if :sys.get_state(Ledger).records[grant].data == %{}, do: {:ok, :retired}, else: false
     end, now() + 5_000)
     assert :ok = Ledger.release_unstarted(self(), grant)
+    :ok
+  end
+
+  # The worker is held before its init claim, after the original caller has
+  # committed possible spawn. Parent DOWN and ledger restart cannot erase it.
+  def data_start_retirement do
+    grant = make_ref()
+    data = make_ref()
+    token = :crypto.strong_rand_bytes(16)
+    identity = %{namespace: <<11::128>>, id: <<12::128>>, incarnation: <<13::128>>,
+      host: "local", mode: :local_direct, scope: :root}
+    starter = spawn(fn -> receipt_actor() end)
+    assert :ok = receipt_call(starter, fn -> Ledger.reserve(self(), grant, identity, 2) end)
+    assert :ok = receipt_call(starter, fn -> Ledger.data_reserve(self(), grant, data, token) end)
+    assert :ok = receipt_call(starter, fn -> GenServer.call(Ledger,
+      {:data_starting, self(), grant, data, token}) end)
+    actor = spawn(fn -> receipt_actor() end)
+    parent_down = Process.monitor(starter)
+    send(starter, :finish)
+    assert_receive {:DOWN, ^parent_down, :process, ^starter, :normal}, 5_000
+    SubTest.Signals.await(Process.whereis(Ledger), fn ->
+      state = :sys.get_state(Ledger)
+      if not Map.has_key?(state.monitors, grant), do: {:ok, :parent_down}, else: false
+    end, now() + 5_000)
+    assert %{actor: nil, starter: ^starter, phase: :starting} = :sys.get_state(Ledger).records[grant].data[data]
+    restart(Process.whereis(Ledger))
+    assert %{actor: nil, starter: ^starter, phase: :unresolved_start} = :sys.get_state(Ledger).records[grant].data[data]
+    assert Process.alive?(actor)
+    assert :ok = receipt_call(actor, fn -> GenServer.call(Ledger,
+      {:data_claim, starter, grant, data, self(), token}) end)
+    assert {:error, %Error{}} = receipt_call(actor, fn -> GenServer.call(Ledger,
+      {:data_activate, grant, data, self(), token}) end)
+    assert :ok = receipt_call(actor, fn -> GenServer.call(Ledger,
+      {:data_observation, grant, data, self(), token, :disposed}) end)
+    assert %{actor: ^actor, phase: :disposed} = :sys.get_state(Ledger).records[grant].data[data]
+    monitor = Process.monitor(actor)
+    send(actor, :finish)
+    assert_receive {:DOWN, ^monitor, :process, ^actor, :normal}, 5_000
+    SubTest.Signals.await(Process.whereis(Ledger), fn ->
+      if not Map.has_key?(:sys.get_state(Ledger).records, grant), do: {:ok, :retired}, else: false
+    end, now() + 5_000)
+    :ok
+  end
+
+  # Unlike data_start_retirement's supplied actor, this cut runs each actual
+  # production DataLane.init/1. The ledger persistence barrier holds the child
+  # before its claim acknowledgement, then its original parent really dies.
+  def data_actual_init_retirement do
+    for module <- [SubCore.Host.DataLane, SubAgent.DataLane] do
+      grant = make_ref()
+      data = make_ref()
+      token = :crypto.strong_rand_bytes(16)
+      observer = self()
+      identity = %{namespace: <<21::128>>, id: <<22::128>>, incarnation: <<23::128>>,
+        host: "local", mode: :local_direct, scope: :root}
+      :persistent_term.put({Ledger, :cut}, fn rows ->
+        case get_in(rows, [grant, :data, data]) do
+          %{actor: actor, phase: :reserved} when is_pid(actor) ->
+            send(observer, {:actual_data_claim_persisted, self(), actor})
+            receive do :continue -> :ok after 10_000 -> raise "data claim barrier not released" end
+          _ -> :ok
+        end
+      end)
+      parent = spawn(fn ->
+        :ok = Ledger.reserve(self(), grant, identity, 2)
+        :ok = Ledger.data_reserve(self(), grant, data, token)
+        module.start_link(%{owner: self(), grant: data,
+          binding: %{token: token, deadline: now() + 10_000}, observer: {Ledger, grant}})
+      end)
+      try do
+        assert_receive {:actual_data_claim_persisted, ledger, actor}, 5_000
+        true = :erlang.suspend_process(actor)
+        ended = Process.monitor(actor)
+        parent_down = Process.monitor(parent)
+        Process.exit(parent, :kill)
+        assert_receive {:DOWN, ^parent_down, :process, ^parent, :killed}, 5_000
+        :persistent_term.erase({Ledger, :cut})
+        restart(ledger)
+        assert Process.alive?(actor)
+        assert %{actor: ^actor, phase: :disposed} = :sys.get_state(Ledger).records[grant].data[data]
+        {:links, links} = Process.info(actor, :links)
+        refute Enum.any?(links, &is_port/1)
+        true = :erlang.resume_process(actor)
+        assert_receive {:DOWN, ^ended, :process, ^actor, _}, 5_000
+        SubTest.Signals.await(Process.whereis(Ledger), fn ->
+          if not Map.has_key?(:sys.get_state(Ledger).records, grant), do: {:ok, :retired}, else: false
+        end, now() + 5_000)
+      after
+        :persistent_term.erase({Ledger, :cut})
+      end
+    end
     :ok
   end
 

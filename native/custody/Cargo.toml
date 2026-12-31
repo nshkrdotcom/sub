@@ -21,3 +21,12 @@ libc = "=0.2.191"
 [features]
 direct-watch = []
 test-probes = []
+
+[dev-dependencies]
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[[example]]
+name = "bootstrap_reader"
+path = "../examples/bootstrap_reader.rs"

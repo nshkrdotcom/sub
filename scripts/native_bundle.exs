@@ -1,3 +1,5 @@
+Code.require_file("../build_support/operation.exs", __DIR__)
+
 defmodule SubBuild.NativeBundle do
   @moduledoc false
   alias SubCore.Host.NativeManifest
@@ -13,7 +15,8 @@ defmodule SubBuild.NativeBundle do
 
   def run(argv) do
     {opts, [], []} = OptionParser.parse(argv,
-      strict: [target: :string, output: :string, signing: :string, rustup: :string])
+      strict: [target: [:string, :keep], output: [:string, :keep], signing: [:string, :keep], rustup: [:string, :keep]])
+    true = length(opts) == length(Enum.uniq_by(opts, &elem(&1, 0)))
     target = Keyword.fetch!(opts, :target)
     output = Keyword.fetch!(opts, :output)
     unless target in NativeManifest.targets() and Path.type(output) == :absolute,
@@ -142,10 +145,12 @@ defmodule SubBuild.NativeBundle do
   defp signing_args(path, config, target, root), do:
     ["-NoProfile", "-NonInteractive", "-File", Path.join(root, "scripts/release-sign.ps1"),
      "-Path", path, "-Target", target, "-SignTool", config["signtool"],
-     "-Thumbprint", config["publisher_thumbprint"], "-PolicyId", config["policy_id"]]
+     "-Thumbprint", config["publisher_thumbprint"], "-PolicyId", config["policy_id"]] ++
+      Mix.Tasks.Compile.SubNative.Command.NativeScope.signing_arguments!(root,
+        Path.join(Mix.Project.build_path(), "sub-command-evidence"))
 
   defp run!(tool, args, cwd, audit) do
-    result = Mix.Tasks.Compile.SubNative.Command.run!(tool, args,
+    result = Mix.Tasks.Compile.SubNative.Command.scope!(tool, args,
       cd: cwd, audit: Path.join(Path.dirname(audit), "commands"),
       timeout: 1_800_000, max_output: 8_388_608, env: [{"RUSTUP_AUTO_INSTALL", "0"}])
     File.write!(audit, JSON.encode!(Map.delete(result, :output)) <> "\n", [:append, :sync])
@@ -155,4 +160,7 @@ defmodule SubBuild.NativeBundle do
   defp digest(bytes), do: Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
 end
 
-SubBuild.NativeBundle.run(System.argv())
+SubBuild.Operation.run!("native-bundle",fn ->
+  true = Mix.Tasks.Compile.SubNative.Command.Lane.snapshot() == %{capacity: 32,outstanding: 0,fenced: false,obligations: []}
+  :ok
+end,fn -> SubBuild.NativeBundle.run(System.argv()) end)

@@ -121,6 +121,7 @@ fn endpoint_refusal_requires_exact_native_anchor() {
 }
 
 pub(crate) fn check_spec(p: &Profile, v: &Value) -> io::Result<()> {
+    if serde_json::to_vec(v)?.len() > sub_wire::spec::MAX_RAW_SPEC_BYTES { return Err(denied()); }
     keys(
         v,
         "bootstrap executable args cwd env containment stdin stdout stderr deadline_ms idle_timeout_ms drain_timeout_ms required_capabilities overflow output_bytes retention_ms cancel_plan detach_policy lease_ms",

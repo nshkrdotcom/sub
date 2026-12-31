@@ -201,7 +201,7 @@ quote do
   end
 
   def command(exe, args, timeout) do
-    result = @command.run(exe, args, cd: File.cwd!(),
+    result = @command.scope!(exe, args, cd: File.cwd!(),
       audit: Path.join(Mix.Project.build_path(), "sub-command-evidence"),
       timeout: timeout, max_output: @max_output, env: [{"RUSTUP_AUTO_INSTALL", "0"}])
     if result.state == "exited" and result.exit_status == 0 and result.output_complete and

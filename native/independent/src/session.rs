@@ -455,6 +455,10 @@ pub async fn finish_owner(owner: &mut Session, reason: Termination) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/bootstrap_product.rs"]
+mod bootstrap_foundation;
+
+#[cfg(test)]
 mod composition_tests {
     use super::*;
     use std::time::Duration;

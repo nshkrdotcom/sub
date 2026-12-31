@@ -54,3 +54,4 @@ path="../examples/beam.rs"
 
 [dev-dependencies]
 sub-guardian = { path = "../guardian", features = ["test-probes"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }

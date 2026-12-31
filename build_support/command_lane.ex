@@ -52,6 +52,18 @@ defmodule Sub.BuildCommandLane do
     :ok
   end
 
+  def acquired_child(lease, child) do
+    true = is_map(child) and byte_size(:erlang.term_to_binary(child)) <= 2048
+    %{token: token,original: original,os_pid: pid,native_retired: retired,worker_down: down} =
+      :persistent_term.get({@namespace,:slot,lease.slot})
+    true = token == lease.token and not Map.has_key?(original,:registered_child)
+    original = Map.put(original,:registered_child,child)
+    # Commit both exact native identities before the nested VM is admitted.
+    retain(lease,original,pid,retired,down)
+    send(lease.owner,{:acquired_child,lease.token,self(),child})
+    :ok
+  end
+
   def completed(lease, retired, evidence) when is_boolean(retired) do
     true = is_map(evidence) and byte_size(:erlang.term_to_binary(evidence)) <= 131_072
     if not retired, do: fence(lease, "native_retirement_unresolved")
@@ -148,6 +160,15 @@ defmodule Sub.BuildCommandLane do
       _ -> {:noreply, state}
     end
   end
+  def handle_info({:acquired_child,token,worker,child},state) do
+    case state.jobs[token] do
+      %{worker: ^worker}=job ->
+        job = %{job|original: Map.put(job.original,:registered_child,child)}
+        retain(job.lease,job.original,job.os_pid,job.retired,job.down)
+        {:noreply,put_in(state.jobs[token],job)}
+      _ -> {:noreply,state}
+    end
+  end
   def handle_info({:completed, token, worker, retired, evidence}, state) do
     case state.jobs[token] do
       %{worker: ^worker, completed: false} = job ->
@@ -217,8 +238,16 @@ defmodule Sub.BuildCommandLane do
     case state.jobs[token] do
       %{retired: true, down: true, down_reason: :normal} = job when job.waiter != nil or job.caller_down ->
         Process.demonitor(job.caller_monitor, [:flush])
+        # The operational record can acquire a registered child after the
+        # reservation. Remove only the original matching reservation tuple;
+        # matching it against the enriched record would leave its slot live.
+        case :ets.lookup(state.table, job.lease.slot) do
+          [{slot, ^token, caller, _original, ending} = reservation]
+              when slot == job.lease.slot and caller == job.lease.caller and ending == job.lease.ending ->
+            :ets.delete_object(state.table, reservation)
+          _ -> raise ArgumentError, "original command reservation changed before retirement"
+        end
         :persistent_term.erase({@namespace, :slot, job.lease.slot})
-        :ets.delete_object(state.table, {job.lease.slot, token, job.lease.caller, job.original, job.lease.ending})
         if job.waiter, do: GenServer.reply(job.waiter, :ok)
         %{state | jobs: Map.delete(state.jobs, token)}
       %{completed: true, retired: false, waiter: waiter} = job when waiter != nil ->
@@ -231,9 +260,16 @@ defmodule Sub.BuildCommandLane do
     end
   end
 
-  defp retain(lease, original, os_pid, retired, down), do:
+  defp retain(lease, original, os_pid, retired, down) do
+    # A queued earlier root acquisition cannot erase a synchronously committed
+    # nested-child identity while the generation processes that message.
+    original = case :persistent_term.get({@namespace,:slot,lease.slot},nil) do
+      %{token: token,original: previous} when token == lease.token -> Map.merge(original,previous)
+      _ -> original
+    end
     :persistent_term.put({@namespace, :slot, lease.slot}, %{token: lease.token, original: original,
       os_pid: os_pid, native_retired: retired, worker_down: down})
+  end
 
   defp validate_live_callers!(table) do
     for {_, _, caller, _, _} <- :ets.tab2list(table), not Process.alive?(caller),

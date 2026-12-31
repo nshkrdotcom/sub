@@ -18,7 +18,7 @@ defmodule Sub.MixProject do
         licenses: ["MIT"],
         executables: bundle_executables(),
         files:
-          ~w(lib assets guides mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE build_support native scripts/sign.ps1 scripts/dev.ps1 scripts/installation.ps1 scripts/release-sign.ps1 scripts/native_bundle.exs scripts/native_bundle_merge.exs scripts/rustc-sign-wrapper.rs scripts/release.exs scripts/package_witness.exs) ++ bundle_files(),
+          ~w(lib assets guides mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE build_support native scripts/sign.ps1 scripts/dev.ps1 scripts/installation.ps1 scripts/release-sign.ps1 scripts/native-scope.ps1 scripts/native_bundle.exs scripts/native_bundle_merge.exs scripts/rustc-sign-wrapper.rs scripts/release.exs scripts/package_witness.exs) ++ bundle_files(),
         links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"}
       ],
       boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],

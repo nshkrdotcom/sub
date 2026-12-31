@@ -69,28 +69,52 @@ defmodule SubTest.Peer do
       File.mkdir!(app)
       File.cp_r!(Path.join(source, "ebin"), Path.join(app, "ebin"))
       priv = Path.join(app, "priv")
-      File.mkdir_p!(Path.join(priv, "native"))
       source_priv = if installation == :private, do: Path.join(source, "priv"), else: installation
+      copy_plain!(source_priv, priv)
       manifests = Path.wildcard(Path.join(source_priv, "installed-*.json")) |> Enum.sort()
       if manifests == [], do: raise("no installed-*.json manifests found in #{source_priv}")
-
+      store = Path.join(root, "original-native-store-copy")
+      File.mkdir!(store)
       versions =
         for manifest_path <- manifests do
-          manifest = JSON.decode!(File.read!(manifest_path))
-          name = manifest["name"]
-          File.cp!(Path.join([source_priv, "native", name]), Path.join([priv, "native", name]))
-          File.cp!(manifest_path, Path.join(priv, Path.basename(manifest_path)))
-          manifest["package_version"]
+          receipt = JSON.decode!(File.read!(manifest_path))
+          "sub.native-installed/2" = receipt["schema"]
+          version = receipt["family_version"]
+          {:ok, selected} = SubCore.Host.Artifact.verify(source_priv, version, receipt["product"])
+          true = selected.sha256 == receipt["sha256"]
+          destination = Path.join([store, version, receipt["target"], selected.sha256, selected.entry["name"]])
+          File.mkdir_p!(Path.dirname(destination))
+          copy_plain!(selected.path, destination)
+          copied = %{receipt | "store_kind" => "absolute", "store_root" => store}
+          File.write!(Path.join(priv, Path.basename(manifest_path)), JSON.encode!(copied))
+          {:ok, verified} = SubCore.Host.Artifact.verify(priv, version, receipt["product"])
+          true = verified.path == destination and verified.sha256 == selected.sha256
+          version
         end
+      [version] = Enum.uniq(versions)
 
       if installation != :private do
         appfile = Path.join(app, "ebin/#{@app}.app")
         {:ok, [{:application, @app, attrs}]} = :file.consult(String.to_charlist(appfile))
-        attrs = Keyword.put(attrs, :vsn, String.to_charlist(hd(versions)))
+        attrs = Keyword.put(attrs, :vsn, String.to_charlist(version))
         File.write!(appfile, :io_lib.format(~c"~p.~n", [{:application, @app, attrs}]))
       end
 
       app
+    end
+
+    # The fixture can mutate its private selected bytes/receipts without ever
+    # changing the original operational store used by other live sessions.
+    defp copy_plain!(source, destination) do
+      case File.lstat!(source) do
+        %File.Stat{type: :directory} ->
+          File.mkdir_p!(destination)
+          for name <- File.ls!(source), do: copy_plain!(Path.join(source,name),Path.join(destination,name))
+        %File.Stat{type: :regular,mode: mode} ->
+          File.cp!(source,destination)
+          File.chmod!(destination,Bitwise.band(mode,0o777))
+        _ -> raise "private installed fixture refuses linked/nonregular source"
+      end
     end
   else
     defp private_installation(_, _), do: raise("controller has no local installation")

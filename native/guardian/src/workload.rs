@@ -428,6 +428,11 @@ impl CustodyOwner {
         // Direct supplies its pinned VM check after potentially slow resource
         // preparation. There is no fixed bound inside synchronous OS create.
         before_launch()?;
+        // The original VM/lease check can itself wait. A successful late check
+        // is not a new budget and cannot authorize entering the create permit.
+        if Instant::now() >= prepare_end.expect("original acquisition end") {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let permit = self.policy.enter_launch().ok_or_else(invalid)?;
         match launch.launch() {
             Ok(custody) => {

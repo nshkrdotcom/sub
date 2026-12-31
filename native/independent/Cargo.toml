@@ -34,6 +34,7 @@ rustix = { version = "1.1", features = ["process", "fs", "event", "net"] }
 
 [dev-dependencies]
 sub-guardian = { path = "../guardian", features = ["test-probes"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [[example]]
 name="startup_fixture_ind"

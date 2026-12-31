@@ -3,7 +3,8 @@ defmodule SubBuild.NativeBundleMerge do
   alias SubCore.Host.NativeManifest
 
   def run(argv) do
-    {opts, [], []} = OptionParser.parse(argv, strict: [inputs: :string, output: :string, scope: :string])
+    {opts, [], []} = OptionParser.parse(argv, strict: [inputs: [:string, :keep], output: [:string, :keep], scope: [:string, :keep]])
+    true = Enum.sort(Keyword.keys(opts)) == [:inputs, :output, :scope]
     scope = Keyword.fetch!(opts, :scope)
     true = scope in ["helpers", "agents"]
     output = Keyword.fetch!(opts, :output)

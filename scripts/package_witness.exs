@@ -5,7 +5,8 @@ defmodule Sub.PackageWitness do
   @timeout 15_000
 
   def main(args) do
-    {opts, [], []} = OptionParser.parse(args, strict: [mode: :string, inputs: :string])
+    {opts, [], []} = OptionParser.parse(args, strict: [mode: [:string, :keep], inputs: [:string, :keep]])
+    true = Enum.sort(Keyword.keys(opts)) == [:inputs, :mode]
     mode = Keyword.fetch!(opts, :mode)
     true = mode in ["local", "remote-only"]
     input_path = Keyword.fetch!(opts, :inputs)

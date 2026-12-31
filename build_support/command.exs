@@ -1,5 +1,14 @@
 lane_path = Path.join(__DIR__, "command_lane.ex")
 {:defmodule, _, [_, [do: lane_body]]} = Code.string_to_quoted!(File.read!(lane_path))
+child_path = Path.join(__DIR__, "command_child_owner.exs")
+{child_body, _} = Code.eval_file(child_path)
+scope_paths = Enum.map(~w(native_scope_files.ex native_scope_image.ex native_scope_ownership.ex native_scope.ex),
+  &Path.join(__DIR__, &1))
+[files_body, image_body, ownership_body, scope_body] = Enum.map(scope_paths, fn path ->
+  {:defmodule, _, [_, [do: body]]} = Code.string_to_quoted!(File.read!(path))
+  body
+end)
+scope_helper = Path.join(__DIR__, "native_scope.py")
 
 quote do
   @external_resource unquote(lane_path)
@@ -8,6 +17,27 @@ quote do
   end
   @moduledoc false
   alias __MODULE__.Lane, as: CommandLane
+  @external_resource unquote(child_path)
+  unquote(child_body)
+  for path <- unquote(scope_paths), do: @external_resource path
+  defmodule NativeScope do
+    @helper unquote(scope_helper)
+    @external_resource @helper
+    defmodule Files do
+      unquote(files_body)
+    end
+    defmodule PythonImage do
+      unquote(image_body)
+    end
+    defmodule Ownership do
+      unquote(ownership_body)
+    end
+    unquote(scope_body)
+  end
+  alias __MODULE__.NativeScope, as: OriginalNativeScope
+
+  def scope!(executable, args, opts \\ []),
+    do: OriginalNativeScope.run!(__MODULE__, executable, args, opts)
 
   # One finite command owner per build step. The caller's original end also
   # covers Port.open; a late OS acquisition is cleanup-only. Closing a Port is
@@ -35,6 +65,7 @@ quote do
                  (is_nil(value) or (byte_size(value) <= 32_768 and not String.contains?(value, <<0>>)))
              _ -> false
            end), do: raise(ArgumentError, "invalid child environment")
+    {registered_child,env} = child_prepare(Keyword.get(opts,:registered_child),env)
     File.mkdir_p!(audit)
     id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
     deadline = min(started + timeout, Keyword.get(opts, :deadline, started + timeout))
@@ -45,13 +76,17 @@ quote do
       original_deadline_ms: deadline, started_ms: started, output_limit: limit,
       root_exit_observed: false, descendant_cessation: "not_asserted"}
     write!(audit, id <> ".intent.json", Map.put(base, :state, "acquisition_pending"))
-    lease = CommandLane.reserve!(:command, %{command_id: id, audit: audit, executable: executable}, deadline)
+    lease = CommandLane.reserve!(:command, %{command_id: id, audit: audit, executable: executable,
+      maximum_owned_processes: if(is_nil(registered_child),do: 1,else: 3)}, deadline)
     parent = self()
     ref = make_ref()
     {owner, monitor} = spawn_monitor(fn ->
       Process.flag(:trap_exit, true)
       :ok = CommandLane.register!(lease)
       Process.put({__MODULE__, :lease}, lease)
+      Process.put({__MODULE__, :registered_child},
+        if(is_nil(registered_child),do: nil,else: %{registered_child|ending: deadline}))
+      Process.put({__MODULE__, :child_audit}, {audit,id})
       caller = Process.monitor(parent)
       result = acquire(executable, args, cwd, env, deadline, limit, parent, ref,
         caller, Keyword.get(opts, :observer), base, audit)
@@ -59,7 +94,8 @@ quote do
         do: result, else: Map.put(result, :state, "executable_changed")
       check = Keyword.get(opts, :retirement_check, fn _ -> :ok end)
       true = is_function(check, 1)
-      native_retired = result.root_exit_observed and result.output_complete and check.(result) == :ok
+      native_retired = result.root_exit_observed and result.output_complete and
+        (is_nil(registered_child) or result.registered_child.valid) and check.(result) == :ok
       result = Map.put(result, :native_retirement_verified, native_retired)
       output = result.output
       File.write!(Path.join(audit, id <> ".output"), output, [:binary, :exclusive, :sync])
@@ -117,43 +153,112 @@ quote do
     CommandLane.acquired(Process.get({__MODULE__, :lease}), os_pid)
     send(parent, {ref, :acquired, os_pid})
     if is_pid(observer), do: send(observer, {:sub_build_command, ref, :acquired, self(), os_pid})
-    try do
+    result = try do
       write!(audit, base.command_id <> ".acquired.json",
         Map.merge(base, %{state: "acquired", os_pid: os_pid, root_exit_observed: false}))
-      collect(port, deadline, limit, caller, ref, observer, os_pid, [], 0, nil, false)
-    after
-      close(port)
+      collect(port, deadline, limit, parent, caller, ref, observer, os_pid, [], 0, nil, false)
+    catch
+      kind, reason ->
+        # Even receipt I/O failure cannot drop the original process wait.
+        {chunks, code, eof} = Process.get({__MODULE__, :original_receipt, port}, {[], nil, false})
+        failed(port, parent, ref, observer, os_pid, chunks, code, eof,
+          "owner_observation_failed:" <> inspect({kind, reason}, limit: 4, printable_limit: 256))
     end
+    true = result.root_exit_observed and result.output_complete
+    if is_pid(observer), do: send(observer,{:sub_build_command,ref,:root_retired,self(),os_pid})
+    close(port)
+    Process.delete({__MODULE__, :original_receipt, port})
+    child_retire(result,deadline,parent,ref,observer)
   end
 
-  defp collect(_port, deadline, _limit, _caller, _ref, _observer, pid, chunks, _size, code, true)
+  defp collect(_port, deadline, _limit, _parent, _caller, _ref, _observer, pid, chunks, _size, code, true)
        when is_integer(code), do: outcome(
          if(System.monotonic_time(:millisecond) < deadline, do: "exited", else: "deadline"), pid, chunks, code, true)
-  defp collect(port, deadline, limit, caller, ref, observer, pid, chunks, size, code, eof) do
-    if System.monotonic_time(:millisecond) >= deadline do
-      outcome("deadline", pid, chunks, code, eof)
+  defp collect(port, deadline, limit, parent, caller, ref, observer, pid, chunks, size, code, eof) do
+    Process.put({__MODULE__, :original_receipt, port}, {chunks, code, eof})
+    if System.monotonic_time(:millisecond) >= deadline or child_failed?() do
+      failed(port, parent, ref, observer, pid, chunks, code, eof, "deadline")
     else
       receive do
         {^port, {:data, bytes}} ->
+          child_note(port,{:outer_data,bytes})
           if size + byte_size(bytes) <= limit do
             if size == 0 and is_pid(observer), do: send(observer, {:sub_build_command, ref, :first_output})
-            collect(port, deadline, limit, caller, ref, observer, pid, [bytes | chunks],
+            collect(port, deadline, limit, parent, caller, ref, observer, pid, [bytes | chunks],
               size + byte_size(bytes), code, eof)
           else
-            outcome("output_limit", pid, chunks, code, eof)
+            failed(port, parent, ref, observer, pid, chunks, code, eof, "output_limit")
           end
         {^port, :eof} ->
-          collect(port, deadline, limit, caller, ref, observer, pid, chunks, size, code, true)
+          collect(port, deadline, limit, parent, caller, ref, observer, pid, chunks, size, code, true)
         {^port, {:exit_status, status}} ->
-          collect(port, deadline, limit, caller, ref, observer, pid, chunks, size, status, eof)
+          collect(port, deadline, limit, parent, caller, ref, observer, pid, chunks, size, status, eof)
         {:EXIT, ^port, :normal} ->
-          collect(port, deadline, limit, caller, ref, observer, pid, chunks, size, code, eof)
-        {:EXIT, ^port, _} -> outcome("port_failed", pid, chunks, code, eof)
-        {:DOWN, ^caller, :process, _, _} -> outcome("caller_down", pid, chunks, code, eof)
-        {^ref, :cancel} -> outcome("deadline", pid, chunks, code, eof)
+          collect(port, deadline, limit, parent, caller, ref, observer, pid, chunks, size, code, eof)
+        {:EXIT, ^port, _} -> failed(port, parent, ref, observer, pid, chunks, code, eof, "port_failed")
+        {:DOWN, ^caller, :process, _, _} -> failed(port, parent, ref, observer, pid, chunks, code, eof, "caller_down")
+        {^ref, :cancel} -> failed(port, parent, ref, observer, pid, chunks, code, eof, "deadline")
+        {other, {:data, _}} = event when is_port(other) ->
+          child_note(port,event)
+          collect(port,deadline,limit,parent,caller,ref,observer,pid,chunks,size,code,eof)
+        {other, :eof} = event when is_port(other) ->
+          child_note(port,event)
+          collect(port,deadline,limit,parent,caller,ref,observer,pid,chunks,size,code,eof)
+        {other, {:exit_status, _}} = event when is_port(other) ->
+          child_note(port,event)
+          collect(port,deadline,limit,parent,caller,ref,observer,pid,chunks,size,code,eof)
+        {:EXIT, other, _} = event when is_port(other) ->
+          child_note(port,event)
+          collect(port,deadline,limit,parent,caller,ref,observer,pid,chunks,size,code,eof)
+        {:DOWN, _, :port, _, _} = event ->
+          child_note(port,event)
+          collect(port,deadline,limit,parent,caller,ref,observer,pid,chunks,size,code,eof)
       after
-        max(deadline - System.monotonic_time(:millisecond), 0) -> outcome("deadline", pid, chunks, code, eof)
+        max(deadline - System.monotonic_time(:millisecond), 0) -> failed(port, parent, ref, observer, pid, chunks, code, eof, "deadline")
       end
+    end
+  end
+
+  defp failed(port, parent, ref, observer, pid, chunks, code, eof, state) do
+    child_close_admission()
+    send(parent, {ref, :logical_failure, state, pid})
+    CommandLane.fence(Process.get({__MODULE__, :lease}), state)
+    if is_pid(observer), do: send(observer, {:sub_build_command, ref, :retiring, self(), pid})
+    retain_original(port, ref, pid, chunks, code, eof, state, 0)
+  end
+
+  defp retain_original(_port, _ref, pid, chunks, code, true, state, discarded)
+       when is_integer(code), do: Map.put(outcome(state, pid, chunks, code, true), :discarded_bytes, discarded)
+  defp retain_original(port, ref, pid, chunks, code, eof, state, discarded) do
+    Process.put({__MODULE__, :original_receipt, port}, {chunks, code, eof})
+    # Logical failure is not a process wait. Discard further bytes while the
+    # original linked Port retains the wait identity. No replacement branch.
+    receive do
+      {^port, {:data, bytes}} ->
+        child_note(port,{:outer_data,bytes})
+        retain_original(port, ref, pid, chunks, code, eof, state,
+          min(18_446_744_073_709_551_615, discarded + byte_size(bytes)))
+      {^port, :eof} -> retain_original(port, ref, pid, chunks, code, true, state, discarded)
+      {^port, {:exit_status, status}} when is_integer(status) ->
+        retain_original(port, ref, pid, chunks, status, eof, state, discarded)
+      {:EXIT, ^port, _} -> retain_original(port, ref, pid, chunks, code, eof, state, discarded)
+      {^ref, :cancel} -> retain_original(port, ref, pid, chunks, code, eof, state, discarded)
+      {:DOWN, _, :process, _, _} -> retain_original(port, ref, pid, chunks, code, eof, state, discarded)
+      {other, {:data, _}} = event when is_port(other) ->
+        child_note(port,event)
+        retain_original(port,ref,pid,chunks,code,eof,state,discarded)
+      {other, :eof} = event when is_port(other) ->
+        child_note(port,event)
+        retain_original(port,ref,pid,chunks,code,eof,state,discarded)
+      {other, {:exit_status, _}} = event when is_port(other) ->
+        child_note(port,event)
+        retain_original(port,ref,pid,chunks,code,eof,state,discarded)
+      {:EXIT, other, _} = event when is_port(other) ->
+        child_note(port,event)
+        retain_original(port,ref,pid,chunks,code,eof,state,discarded)
+      {:DOWN, _, :port, _, _} = event ->
+        child_note(port,event)
+        retain_original(port,ref,pid,chunks,code,eof,state,discarded)
     end
   end
 
@@ -174,6 +279,7 @@ quote do
   defp await_observation(owner, monitor, ref, deadline, base, audit, pid, result) do
     receive do
       {^ref, :acquired, observed} -> await(owner, monitor, ref, deadline, base, audit, observed, result)
+      {^ref, :logical_failure, state, observed} -> logical(base, audit, observed, state, false)
       {^ref, :result, completed} -> await(owner, monitor, ref, deadline, base, audit, pid, completed)
       {:DOWN, ^monitor, :process, ^owner, :normal} when is_map(result) ->
         unless result.root_exit_observed, do: Process.put({__MODULE__, :unresolved}, base.command_id)
