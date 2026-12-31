@@ -1,8 +1,8 @@
 defmodule SubRemote.Agent do
   @moduledoc false
-  # Route policy and TLS effects live in sub_agent; the public Direct actor and
-  # collector remain the same implementation used by local Direct custody.
-  defdelegate spawn_async(client, namespace, profile, args, opts), to: Sub.Runtime, as: :spawn_remote_async
-  defdelegate spawn_remote_until(client, namespace, profile, args, opts, deadline), to: Sub.Runtime
-  defdelegate run_remote(client, namespace, profile, args, opts), to: Sub.Runtime
+
+  # The facade and historical internal entrypoint share exactly one Session
+  # admission and one collector. No native owner or lease lives in this module.
+  def run(client, namespace, profile, args, opts \\ []),
+    do: Sub.Runtime.run_remote(client, namespace, profile, args, opts)
 end

@@ -7,4 +7,5 @@
 - Remote-only consumers disable native builds via `config :sub, native: :none` or `SUB_NATIVE_MODE=none`.
 - The five public/support packages use exact 0.2.0 pins. Development sibling paths require explicit `SUB_DEPENDENCIES=checkout`; package consumers use `packages` or no override.
 - All ExUnit suites must stay `async: true` with strict `:boundary` checks and zero sleeps/polling.
-- Routine gate: `mix ci` and `mix qualify --routine`. Full gate: `mix qualify`. On Windows, run inside `scripts/dev.ps1`.
+- Routine gate: `mix ci` and `mix qualify --routine`. Full gate: `mix qualify --package-artifacts ABS_ARTIFACTS --package-results ABS_RESULTS`, using the actual thirteen-graph result from the source-inaccessible artifact worker. On Windows, run inside `scripts/dev.ps1`.
+- Qualification selects actual executable files through `SUB_QUALIFICATION_PYTHON` and `SUB_QUALIFICATION_CARGO`, and retains command receipts plus fresh consumer build roots under `SUB_QUALIFICATION_OUTPUT` (or a printed fresh temporary root). Do not remove retained failed-command trees or old consumer builds as cleanup evidence.

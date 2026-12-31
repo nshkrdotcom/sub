@@ -346,15 +346,12 @@ quote do
     [command | rest] = args
     rest = if Mix.env() == :test and command == "build", do: ["--quiet" | rest], else: rest
 
-    {_, code} =
-      System.cmd(report.rustup, ["run", report.toolchain, "cargo", command] ++ offline ++ rest,
-        cd: report.workspace,
-        into: IO.stream(:stdio, :line),
-        stderr_to_stdout: true,
-        env: [{"RUSTUP_AUTO_INSTALL", "0"}, {"SUB_TEST_PEER_VERSION", label}]
-      )
-
-    if code != 0, do: Mix.raise("Cargo #{command} failed with exit status #{code}")
+    result = @command.run!(report.rustup,
+      ["run", report.toolchain, "cargo", command] ++ offline ++ rest,
+      cd: report.workspace, audit: Path.join(Mix.Project.build_path(), "sub-command-evidence"),
+      timeout: 1_800_000, max_output: 8_388_608,
+      env: [{"RUSTUP_AUTO_INSTALL", "0"}, {"SUB_TEST_PEER_VERSION", label}])
+    IO.binwrite(result.output)
   end
 
   def verify!(path, %{"size" => size, "sha256" => hash}) do

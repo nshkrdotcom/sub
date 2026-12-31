@@ -54,6 +54,35 @@ impl DataLane {
             listener: Listener::bind(&hex(&subject.incarnation), runtime_root)?, state: Binding::default(),
             active: None, retiring: None, candidate: None, offer_timer: None })
     }
+    pub fn begin_retirement(&mut self) {
+        self.offer_timer=None;
+        self.listener.begin_retirement();
+        for lane in [&mut self.active,&mut self.retiring] {
+            if let Some(lane)=lane {lane.io.get_mut().begin_retirement();}
+        }
+        if let Some(candidate)=&mut self.candidate {candidate.retiring=true;candidate.io.get_mut().begin_retirement();}
+    }
+    pub fn poll_retired(&mut self,cx:&mut Context<'_>)->Poll<io::Result<()>> {
+        let mut pending=false;
+        for lane in [&mut self.active,&mut self.retiring] {
+            if let Some(original)=lane {
+                match original.io.get_mut().poll_retired(cx) {
+                    Poll::Ready(Ok(()))=>*lane=None,
+                    Poll::Ready(Err(error))=>return Poll::Ready(Err(error)),
+                    Poll::Pending=>pending=true,
+                }
+            }
+        }
+        if let Some(candidate)=&mut self.candidate {
+            match candidate.io.get_mut().poll_retired(cx) {
+                Poll::Ready(Ok(()))=>self.candidate=None,
+                Poll::Ready(Err(error))=>return Poll::Ready(Err(error)),
+                Poll::Pending=>pending=true,
+            }
+        }
+        match self.listener.poll_retired(cx) {Poll::Ready(Ok(()))=>{},Poll::Ready(Err(error))=>return Poll::Ready(Err(error)),Poll::Pending=>pending=true}
+        if pending {Poll::Pending} else {Poll::Ready(Ok(()))}
+    }
     pub fn resource_counts(&self) -> (usize, usize, usize) {
         (usize::from(self.active.is_some()), usize::from(self.retiring.is_some()), usize::from(self.candidate.is_some()))
     }

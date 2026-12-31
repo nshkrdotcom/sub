@@ -20,6 +20,15 @@ defmodule Sub.ClientTest do
     end
   end
 
+  test "absolute collector end is preserved and cannot be combined with a new relative budget" do
+    original = -123_456
+    opts = [deadline: original, max_input_bytes: 0, max_output_bytes: 8]
+    assert {:ok, _, _, _, {:deadline, ^original}} = Core.run_options(opts)
+    assert {:ok, _, _, _, {:deadline, ^original}} = Core.reduce_options(deadline: original)
+    assert {:error, %Error{stage: :validation}} = Core.run_options(opts ++ [timeout: 10])
+    assert {:error, %Error{stage: :validation}} = Core.reduce_options(deadline: original, timeout: 10)
+  end
+
   defp facts(now),
     do: %{
       now: now,

@@ -201,40 +201,14 @@ quote do
   end
 
   def command(exe, args, timeout) do
-    port =
-      Port.open({:spawn_executable, String.to_charlist(exe)}, [
-        :binary,
-        :exit_status,
-        :use_stdio,
-        :hide,
-        args: args,
-        env: [{~c"RUSTUP_AUTO_INSTALL", ~c"0"}]
-      ])
-
-    try do
-      collect(port, <<>>, System.monotonic_time(:millisecond) + timeout, Path.basename(exe))
-    after
-      if Port.info(port), do: Port.close(port)
-    end
+    result = @command.run(exe, args, cd: File.cwd!(),
+      audit: Path.join(Mix.Project.build_path(), "sub-command-evidence"),
+      timeout: timeout, max_output: @max_output, env: [{"RUSTUP_AUTO_INSTALL", "0"}])
+    if result.state == "exited" and result.exit_status == 0 and result.output_complete and
+         result.root_exit_observed and result.owner_down_observed,
+      do: {:ok, String.replace(result.output, "\r\n", "\n")},
+      else: {:error, "#{Path.basename(exe)} #{result.state}; retained command #{result.command_id}"}
   rescue
     _ -> {:error, "could not execute #{Path.basename(exe)}"}
-  end
-
-  defp collect(port, acc, deadline, exe) do
-    receive do
-      {^port, {:data, bytes}} when byte_size(acc) + byte_size(bytes) <= @max_output ->
-        collect(port, acc <> bytes, deadline, exe)
-
-      {^port, {:exit_status, 0}} ->
-        {:ok, String.replace(acc, "\r\n", "\n")}
-
-      {^port, {:exit_status, code}} ->
-        {:error, "#{exe} exited #{code}: #{String.slice(acc, 0, 4000)}"}
-
-      {^port, _} ->
-        {:error, "#{exe} produced an invalid or excessive response"}
-    after
-      max(deadline - System.monotonic_time(:millisecond), 0) -> {:error, "#{exe} timed out"}
-    end
   end
 end

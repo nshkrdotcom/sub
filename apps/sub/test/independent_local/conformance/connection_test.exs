@@ -132,31 +132,36 @@ defmodule SubInd.ConnectionTest do
     assert_receive {:io_completed, _, ^token, {:ok, %{}, _}, :connected}, 1000
   end
 
-  test "one stop is independent but a later reply cannot replace the front", c do
+  test "ordinary, stop and progress correlate independently without replacing another receipt", c do
     ordinary = make_ref()
     stop = make_ref()
-    send(c.owner, {:run, ordinary, {:request, 1, :ping, %{}}, now() + 5000, nil})
+    progress = make_ref()
+    send(c.owner, {:run, ordinary, {:request, 1, :interrupt, %{}}, now() + 5000, nil})
     assert_receive {:io_submitted, _, ^ordinary}, 1000
     first = recv(c.peer)
     send(c.owner, {:run, stop, {:request, 1, :cancel, %{scope: :containment}}, now() + 5000, nil})
     assert_receive {:io_submitted, _, ^stop}, 1000
     second = recv(c.peer)
     assert second.request == first.request + 1
-    # No ordinary command or second stop can grow the owner's bounded FIFO.
-    third = make_ref()
-    send(c.owner, {:run, third, {:request, 1, :kill, %{}}, now() + 5000, nil})
-    assert_receive {:io_completed, _, ^third, {:error, %Error{code: :busy}}, :connected}, 1000
-    assert length(:sys.get_state(c.owner).pending) == 2
+    send(c.owner, {:run, progress, {:request, 1, :ping, %{}}, now() + 5000, nil})
+    assert_receive {:io_submitted, _, ^progress}, 1000
+    third = recv(c.peer)
+    assert third.request == second.request + 1
+    # Each class keeps its original request, even while another class settles.
+    excess = make_ref()
+    send(c.owner, {:run, excess, {:request, 1, :kill, %{}}, now() + 5000, nil})
+    assert_receive {:io_completed, _, ^excess, {:error, %Error{code: :busy}}, :connected}, 1000
+    assert length(:sys.get_state(c.owner).pending) == 3
     reply(c.peer, second, :reply, %{status: :ok, result: %{}})
-
-    for token <- [ordinary, stop] do
-      assert_receive {:io_completed, _, ^token,
-                      {:error, %Error{code: :protocol_mismatch, retry: :reconcile}},
-                      :disconnected},
-                     1000
-    end
-
-    assert :sys.get_state(c.owner).conn == nil
+    assert_receive {:io_completed, _, ^stop, {:ok, %{}, _}, :connected}, 1000
+    assert List.keymember?(:sys.get_state(c.owner).pending, ordinary, 0)
+    reply(c.peer, third, :pong, %{})
+    assert_receive {:io_completed, _, ^progress, {:ok, %{}, _}, :connected}, 1000
+    assert [{^ordinary, :interrupt, _, _}] = :sys.get_state(c.owner).pending
+    reply(c.peer, first, :reply, %{status: :ok, result: %{}})
+    assert_receive {:io_completed, _, ^ordinary, {:ok, %{}, _}, :connected}, 1000
+    assert :sys.get_state(c.owner).pending == []
+    refute is_nil(:sys.get_state(c.owner).conn)
   end
 
   test "duplicate event credit closes the real socket without granting another window", c do

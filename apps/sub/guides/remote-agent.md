@@ -1,7 +1,8 @@
 # Remote execution with the native agent
 
 Use an agent when the subprocess runs on a different host. The execution
-host runs `sub-agent` with separately pinned `subd` and/or `subd_ind` helpers. It needs no Erlang runtime. Keep the
+host runs `sub-agent`, a separately configured `subd` for Direct custody, and
+`subd_ind` for Independent custody. It needs no Erlang runtime. Keep the
 agent's namespace separate from namespaces available to local clients.
 
 Deploy the controller and agent from the same revision. For Independent prepare and
@@ -20,11 +21,10 @@ the exact bytes of each approved profile and restrict the executable,
 arguments and containment. The agent runs trusted programs with its service
 identity. It does not provide a sandbox.
 
-Use separate physical mutual TLS 1.3 listeners with ALPN `sub-agent-control/2`
-and `sub-agent-data/2`. The server certificate must cover the independent
-`server_name` identity. Configure numeric control/data routes and authorize the
-client certificate fingerprint on the host. Neither role accepts the other
-role or any agent1/SP2 message.
+Use physically separate TLS 1.3 control and data listeners with ALPN
+`sub-agent-control/2` and `sub-agent-data/2`. Pin numeric network addresses
+separately from `server_name`, the independently verified certificate identity.
+Authorize the exact client certificate fingerprint on the host.
 Keep private keys and native IPC credentials on their respective hosts.
 
 If the execution host runs Windows, follow the
@@ -108,51 +108,75 @@ on the application's behalf.
 
 ## Direct custody
 
-Grant `direct` separately from Independent rights. Each profile has a closed
-`direct` policy: helper `variant`, `lease_ms`, allowed stdin/stdout/stderr and
-overflow lists, output and retention ceilings, workload/idle permissions and
-exact cancel plans. The host's `direct_helpers` table pins each configured
-standalone `subd` executable by absolute path and SHA-256. Profile pins cover
-all these decisions. The agent never launches an inline copy of itself as a
-custody engine.
+Grant `direct` separately from Independent rights. Configure `direct_guardian`
+as the immutable, verified standalone `subd` path and SHA-256. The agent does
+not run a private copy of itself and does not contain the workload engine.
+A Direct-only host can keep `namespaces` empty while granting explicit
+namespace IDs in each client's access policy. A mixed host also checks the
+original installation principal and retirement state.
+
+An approved profile must include an explicit `direct` policy. Omission grants
+no Direct launch. Its `lease_ms` is 1,000–60,000; permitted `stdout`, `stderr`
+and `overflow` selections, maximum output/retention bounds, exact cancellation
+plans and `allow_unbounded_workload` constrain the public request. `stdin`
+remains the profile's exact pipe/closed selection. Set `allow_bootstrap: true`
+only on profiles approved to receive the bounded inherited bootstrap. The
+caller cannot replace the profile's executable, cwd, environment or argv.
+A new profile is a new pin and never rewrites an old workload's authority.
 
 ```elixir
-{:ok, direct} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
-{:ok, ticket} = SubRemote.spawn_async(direct, namespace_id, "worker", args,
-  timeout: 5000, stdin: :closed, stdout: :discard, stderr: :capture,
-  deadline_ms: 60_000, cancel_plan: [kill: 0],
-  output: %{bytes: 65_536, overflow: :block, retention_ms: 30_000})
+{:ok, client} = SubRemote.client(route: {:agent, host}, routes: %{host => route})
+{:ok, ticket} = SubRemote.spawn_async(client, namespace_id, "worker", args,
+  deadline: original_absolute_end,
+  stdin: :pipe, stdout: :capture, stderr: :capture,
+  containment: :group,
+  output: %{bytes: 262_144, overflow: :block, retention_ms: 60_000})
 {:ok, handle} = SubRemote.await(ticket, 5000)
-{:ok, status} = Sub.status(handle)
-{:ok, final} = SubRemote.wait(handle, timeout: 60_000)
-:ok = SubRemote.forget(handle)
+{:ok, binding} = SubRemote.bind(handle)
+{:ok, write_ticket} = SubRemote.submit(binding,
+  {:write, "request", [op_id: operation_id, expected_offset: 0]},
+  deadline: original_write_end)
+{:ok, receipt} = SubRemote.await(write_ticket, 5000)
 ```
 
-`spawn/5` waits for the same admitted operation. `run/5` uses the common bounded
-Direct collector and requires `timeout`, `max_input_bytes` and
-`max_output_bytes`, as local `Sub.run/3` does. It uses managed stdin/stdout/stderr
-and the profile must authorize those selections. The returned Remote Direct
-handle works with the complete `Sub` API and the corresponding `SubRemote`
-facades, including asynchronous bind/submit/await, write reconciliation,
-cursors/ACKs, monitors, wait, monotone stop and forget. Custody-only
-closed/discard/discard and hybrid diagnostic/application arrangements use the
-same acquisition and handle; they do not allocate managed resources they did
-not select. Executable, cwd and environment remain profile-owned.
+`spawn/5`, `spawn_async/5` and `run/5` share the ordinary Direct Session,
+handle and collectors. All existing `Sub` operations accept the returned
+Remote Direct handle; `SubRemote` exports the same delegating handle facade.
+Status, observation, input, output, monitors, bind/submit/await, interruption,
+cancellation, kill, root/final waits and forget retain their original contracts.
+The handle contains host/mode identity and no credential or private route.
+`lookup/3` only locates the original actor in the current VM. Control loss
+never reconnects or recreates a Remote Direct workload.
 
-The standalone native owner issues unpredictable CHALLENGE records. Only the
-original controller replies on protected control PING/PONG. A successful first
-proof is required before any OS create. Later challenges use the original
-native lease end; duplicate proof does not extend it, and a late OS create is
-committed to its original owner and cleaned up under that expired authority.
-The default lease is five seconds; profiles may choose 1–60 seconds. Data
-traffic cannot renew authority. Lease expiry, parent loss and control loss
-initiate native cleanup; the original reader may still consume cleanup-only
-evidence. A timeout is not evidence that the process or its scope ceased.
+For collected output, choose explicit limits through the common collector:
 
-The control and managed data paths have independent capacities. Managed DATA
-association uses the same leaf fingerprint, authorized principal/profile,
-namespace/session/incarnation, control epoch and one-use generation binding.
-Retiring and unresolved data resources remain charged; late EOF from an old
-lane cannot unbind its successor. Local lookup is restricted to the original
-controller actor. Remote Direct has no takeover, durable reservation catalog
-or automatic retry that creates a second workload.
+```elixir
+{:ok, result} = SubRemote.run(client, namespace_id, "worker", args,
+  deadline: original_absolute_end, max_input_bytes: 4096,
+  input: input_bytes, max_output_bytes: 1_048_576)
+```
+
+Use either an original absolute `deadline` or a relative `timeout` (at most
+60,000 ms), and provide both byte limits. The collector selects managed pipe
+input and bounded captured stdout/stderr; the profile must authorize them.
+Custody-only uses `spawn` with closed stdin, discarded outputs and zero output
+bytes. Hybrid layouts use the same spawn API with only the selected diagnostic
+captures. A separate application channel receives no Sub authority implicitly.
+
+The standalone native owner creates the first unpredictable challenge and
+requires its actual client's PING before creating the Root. Each challenge,
+PONG and conditional UNBIND has protected control capacity. The selected
+cadence is the smaller of 1,000 ms and one third of the lease. A fresh matching
+response accepted before the original end extends authority once. A duplicate
+returns remaining time from that same end; it cannot extend authority. Data
+traffic and agent-side liveness cannot synthesize proof. Agent death, control
+EOF or original lease expiry trigger the original native stop/wait owner.
+A Root returned late from the indivisible OS create remains owned and is
+stopped. Scope cleanup and actual data/pipe retirement are separate receipts.
+
+The data channel uses its own mTLS socket and exact one-use association to the
+control attachment epoch, data generation, original IDs and certificate
+fingerprint. Closing an old data generation cannot unbind its successor.
+Managed data pressure cannot spend protected control capacity. These source
+contracts require the native target and two-host qualification receipts;
+constructing a client or passing a pure lease test does not establish them.

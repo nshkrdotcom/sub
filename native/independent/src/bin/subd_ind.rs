@@ -22,6 +22,13 @@ fn main() -> io::Result<()> {
             args.len() == 2,
         ),
         #[cfg(windows)]
+        ["bridge-stop",pid,identity,"--await-receipt"] => {
+            let pid=pid.parse().map_err(|_|invalid())?;
+            tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(
+                sub_custody::windows::stop_bridge_process(pid,identity))?;
+            line("bridge-stopped",true)
+        },
+        #[cfg(windows)]
         ["data-bridge", endpoint, remaining] => tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(
             sub_custody::local_channel::data_bridge(endpoint, remaining.parse().map_err(|_| invalid())?)),
         [

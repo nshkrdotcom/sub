@@ -4,15 +4,15 @@ defmodule CombinedConsumer.RuntimeTest do
 
   test "a superseded timer cannot consume its successor in either session" do
     input = :deadline
-    first = SubCore.Session.interpret({:schedule, input, 60_000}, %{timers: %{}})
-    state = SubCore.Session.interpret({:schedule, input, 60_000}, first)
-    stale = {:timeout, first.timers[input], {:client_timer, input}}
-
-    for session <- [Sub.Runtime.Session, SubInd.Runtime.Session] do
+    for {effects, session} <- [{Sub.Runtime.SessionEffects, Sub.Runtime.Session},
+                               {SubInd.Runtime.SessionEffects, SubInd.Runtime.Session}] do
+      first = effects.interpret({:schedule, input, 60_000}, %{timers: %{}})
+      state = effects.interpret({:schedule, input, 60_000}, first)
+      stale = {:timeout, first.timers[input], {:client_timer, input}}
       assert {:noreply, ^state} = session.handle_info(stale, state)
+      assert is_integer(Process.cancel_timer(state.timers[input]))
     end
 
-    assert is_integer(Process.cancel_timer(state.timers[input]))
   end
 
   test "unresolved Direct custody preserves exact debt and unrelated capacity" do

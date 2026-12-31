@@ -1,4 +1,6 @@
 //! Selected endpoints and bounded byte progress, independent of custody and wire.
+pub mod endpoint;
+use endpoint::{ReadOwner,WriteOwner};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::{
@@ -44,6 +46,7 @@ pub enum Resources {
     Managed(Pipes),
     Failed(Pipes),
 }
+#[cfg(target_os = "linux")]
 pub async fn prepare(config: Config) -> io::Result<Prepared> {
     if config.stderr == Output::Merge && !config.stdout {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -123,7 +126,7 @@ impl Resources {
     }
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Progress>> {
         match self {
-            Self::Managed(p) => p.poll(cx),
+            Self::Managed(p) | Self::Failed(p) => p.poll(cx),
             _ => Poll::Pending,
         }
     }
@@ -163,66 +166,29 @@ fn retention_error(e: retention::Error) -> io::Error {
 }
 const CHANNELS: [Channel; 2] = [Channel::Stdout, Channel::Stderr];
 
-#[cfg(target_os = "linux")]
-type Reader = tokio::net::unix::pipe::Receiver;
-#[cfg(target_os = "linux")]
-type Writer = tokio::net::unix::pipe::Sender;
-#[cfg(windows)]
-type Reader = tokio::net::windows::named_pipe::NamedPipeServer;
-#[cfg(windows)]
-type Writer = Reader;
-
-// The Windows child gets a synchronous handle, while the owner uses an
-// overlapped endpoint. Same-process peer verification precedes acquisition.
-#[cfg(windows)]
-async fn pair(read: bool) -> io::Result<(Reader, File)> {
-    use std::{fs::OpenOptions, os::windows::io::AsRawHandle};
-    let mut random = [0u8; 32];
-    getrandom::getrandom(&mut random).map_err(|_| io::Error::other("OS entropy unavailable"))?;
-    let nonce = u128::from_le_bytes(random[..16].try_into().expect("16-byte nonce"));
-    let name = format!(r"\\.\pipe\sub-direct-{nonce:032x}");
-    let server = tokio::net::windows::named_pipe::ServerOptions::new()
-        .first_pipe_instance(true)
-        .max_instances(1)
-        .access_inbound(read)
-        .access_outbound(!read)
-        .reject_remote_clients(true)
-        .create(&name)?;
-    let child = OpenOptions::new().read(!read).write(read).open(name)?;
-    server.connect().await?;
-    let mut peer = 0;
-    // SAFETY: server remains live and the output PID is writable.
-    if unsafe {
-        windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
-            server.as_raw_handle(),
-            &mut peer,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if peer != std::process::id() {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok((server, child))
-}
-#[cfg(windows)]
-async fn input_pair() -> io::Result<(Writer, File)> {
-    pair(false).await
-}
-#[cfg(windows)]
-async fn output_pair() -> io::Result<(Reader, File)> {
-    pair(true).await
+pub type Reader = Box<dyn ReadOwner>;
+pub type Writer = Box<dyn WriteOwner>;
+pub struct PreparedEndpoints {
+    pub writer: Option<Writer>, pub readers: [Option<Reader>;2], pub child: [File;3],
 }
 #[cfg(target_os = "linux")]
 async fn input_pair() -> io::Result<(Writer, File)> {
     let (w, r) = tokio::net::unix::pipe::pipe()?;
-    Ok((w, r.into_blocking_fd()?.into()))
+    Ok((Box::new(endpoint::Endpoint::new(w, |_|{}, |_,_|Poll::Ready(Ok(())))), r.into_blocking_fd()?.into()))
 }
 #[cfg(target_os = "linux")]
 async fn output_pair() -> io::Result<(Reader, File)> {
     let (w, r) = tokio::net::unix::pipe::pipe()?;
-    Ok((r, w.into_blocking_fd()?.into()))
+    Ok((Box::new(endpoint::Endpoint::new(r, |_|{}, |_,_|Poll::Ready(Ok(())))), w.into_blocking_fd()?.into()))
+}
+pub fn prepare_from(config:Config, endpoints:PreparedEndpoints)->io::Result<Prepared> {
+    let PreparedEndpoints {writer,readers,child}=endpoints;
+    if config.input!=writer.is_some() || config.stdout!=readers[0].is_some()
+        || (config.stderr==Output::Capture)!=readers[1].is_some()
+        || (!config.input && !config.stdout && config.stderr==Output::Discard)
+        || (config.stderr==Output::Merge && !config.stdout) {return Err(io::ErrorKind::InvalidInput.into());}
+    let pipes=Pipes::from_endpoints(config,writer,readers)?;
+    Ok(Prepared {resources:Resources::Managed(pipes),child})
 }
 
 pub enum Progress {
@@ -234,6 +200,8 @@ pub enum Progress {
 pub struct Pipes {
     writer: Option<Writer>,
     readers: [Option<Reader>; 2],
+    retiring_readers: [bool;2],
+    retiring_writer: bool,
     retention: Retention,
     scratch: Vec<u8>,
     write: Option<Bytes>,
@@ -251,14 +219,9 @@ impl Pipes {
             retained_bytes: self.retained(),
             streams: [Channel::Stdout, Channel::Stderr].map(|channel| self.summary(channel).ok()) }
     }
+    #[cfg(target_os = "linux")]
     async fn prepare(layout: Config) -> io::Result<(Self, [File; 3])> {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        let capture = Capture::Pipes {
-            stdout: layout.stdout,
-            stderr: layout.stderr == Output::Capture,
-        };
-        let retention = Retention::new(capture, layout.output_bytes, layout.overflow)
-            .map_err(retention_error)?;
         let (writer, input) = if layout.input {
             let (w, f) = input_pair().await?;
             (Some(w), f)
@@ -279,31 +242,19 @@ impl Pipes {
             Output::Merge => (None, output.try_clone()?),
             Output::Discard => (None, File::options().write(true).open(null)?),
         };
-        Ok((
-            Self {
-                writer,
-                readers: [stdout, stderr],
-                retention,
-                scratch: vec![
-                    0;
-                    if layout.stdout || layout.stderr == Output::Capture {
-                        retention::CHUNK
-                    } else {
-                        0
-                    }
-                ],
-                write: None,
-                input: Input::default(),
-                turn: 0,
-                drain_duration: layout.drain_timeout,
-                drain: None,
-            },
-            [input, output, error],
-        ))
+        Ok((Self::from_endpoints(layout,writer,[stdout,stderr])?,[input,output,error]))
+    }
+    fn from_endpoints(layout:Config,writer:Option<Writer>,readers:[Option<Reader>;2])->io::Result<Self> {
+        let capture=Capture::Pipes {stdout:layout.stdout,stderr:layout.stderr==Output::Capture};
+        let retention=Retention::new(capture,layout.output_bytes,layout.overflow).map_err(retention_error)?;
+        Ok(Self {writer,readers,retiring_readers:[false;2],retiring_writer:false,retention,
+            scratch:vec![0;if layout.stdout || layout.stderr==Output::Capture {retention::CHUNK} else {0}],
+            write:None,input:Input::default(),turn:0,drain_duration:layout.drain_timeout,drain:None})
     }
     pub fn stop_input(&mut self) {
-        self.writer = None;
-        self.write = None;
+        if let Some(writer)=&mut self.writer { writer.retire(); self.retiring_writer=true; }
+        // The OS-owned buffer and endpoint remain present through the exact
+        // completion callback. Unknown physical progress is not a retirement.
         self.input.stop(cfg!(windows));
     }
     pub fn prepare_cancel(&mut self) {
@@ -321,18 +272,30 @@ impl Pipes {
         }
     }
     fn end(&mut self, index: usize, reason: End) -> io::Result<()> {
-        self.readers[index] = None;
+        if let Some(reader)=&mut self.readers[index] {reader.retire();self.retiring_readers[index]=true;}
         self.retention
             .finish(CHANNELS[index], reason)
             .map_err(retention_error)?;
-        if self.readers.iter().all(Option::is_none) {
-            self.drain = None;
-        }
+        if self.readers.iter().enumerate().all(|(i,r)|r.is_none() || self.retiring_readers[i]) {self.drain=None;}
         Ok(())
     }
     // Poll at most one completed native action per turn. Rotate between
     // input and the two outputs; full block credit parks only the readers.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Progress>> {
+        if self.retiring_writer && let Some(writer)=&mut self.writer {
+            if let Poll::Ready(result)=writer.poll_retired(cx) {
+                result?;self.writer=None;self.write=None;self.retiring_writer=false;
+                return Poll::Ready(Ok(Progress::Changed));
+            }
+        }
+        for i in 0..2 {
+            if self.retiring_readers[i] && let Some(reader)=&mut self.readers[i] {
+                if let Poll::Ready(result)=reader.poll_retired(cx) {
+                    result?;self.readers[i]=None;self.retiring_readers[i]=false;
+                    return Poll::Ready(Ok(Progress::Changed));
+                }
+            }
+        }
         if self
             .drain
             .as_mut()
@@ -355,6 +318,7 @@ impl Pipes {
         for delta in 0..3 {
             let slot = (self.turn + delta) % 3;
             if slot == 2 {
+                if self.retiring_writer {continue;}
                 let (Some(w), Some(data)) = (&mut self.writer, &self.write) else {
                     continue;
                 };
@@ -366,9 +330,7 @@ impl Pipes {
                             == Completion::Written
                         {
                             self.write = None;
-                            if self.input.closing() {
-                                self.writer = None;
-                            }
+                            if self.input.closing() {self.stop_input();}
                         }
                         Progress::Activity
                     }
@@ -380,6 +342,7 @@ impl Pipes {
                 self.turn = 0;
                 return Poll::Ready(Ok(progress));
             }
+            if self.retiring_readers[slot] {continue;}
             let allowance = self.retention.read_allowance();
             if allowance == 0 {
                 continue;
@@ -457,7 +420,7 @@ impl Pipes {
             offset,
             data.len(),
             Sha256::digest(&data).into(),
-            self.writer.is_some(),
+            self.writer.is_some() && !self.retiring_writer,
         )?;
         if fresh {
             self.write = Some(data);
@@ -466,9 +429,7 @@ impl Pipes {
     }
     pub fn close(&mut self) {
         self.input.close();
-        if self.write.is_none() {
-            self.writer = None;
-        }
+        if self.write.is_none() {self.stop_input();}
     }
     pub fn prepare_delivery(
         &mut self,
@@ -523,5 +484,5 @@ pub struct PreparedDelivery<'a> {
     pub bytes: &'a [u8],
 }
 
-#[cfg(test)]
+#[cfg(all(test,target_os = "linux"))]
 mod tests;

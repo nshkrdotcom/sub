@@ -190,7 +190,7 @@ defmodule SubInd.Local.Independent do
          {:ok, path, dir} <-
            bound_artifact(anchor, if(claim.mode != "connect", do: :recover, else: :current)),
          [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"],
-         {:ok, conn, key} <- open(path, anchor, [dir, ns, sid, inc], deadline, controller) do
+         {:ok, conn, key} <- open(path, anchor, [dir, ns, sid, inc], deadline, controller, claim) do
       # Key and proof exist only in this handshake stack, not in the connection
       # returned to the connection owner state, registry or telemetry.
       result = authenticate(conn, anchor, key, claim, deadline)
@@ -318,11 +318,11 @@ defmodule SubInd.Local.Independent do
     end
   end
 
-  defp open(path, anchor, ids, deadline, controller) do
+  defp open(path, anchor, ids, deadline, controller, claim) do
     if match?({:win32, _}, :os.type()) do
       with {:ok, _} <- remaining(deadline),
            {:ok, conn} <-
-             SubInd.Local.Transport.Port.open(path, ["independent-bridge" | ids], controller) do
+             SubInd.Local.Transport.Port.open(path, ["independent-bridge" | ids], controller, deadline, claim.control_bridge) do
         bridge_receipt(conn, deadline, anchor, ids)
       end
     else
@@ -410,7 +410,7 @@ defmodule SubInd.Local.Independent do
   end
 
   defp send_auth(conn, kind, req, payload, deadline, claim) do
-    ctx = SubCore.Context.new(claim[:trace])
+    ctx = SubCore.Context.new(claim[:trace], :crypto.strong_rand_bytes(40))
 
     with {:ok, frame} <- Wire.encode(kind, req, 0, payload, ctx, conn.subject),
          :ok <- Transport.send_frame(conn, frame, deadline),

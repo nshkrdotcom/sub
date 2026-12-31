@@ -1,6 +1,11 @@
 defmodule Sub.LedgerRestartTest do
   use ExUnit.Case, async: true
   @tag :slow
+  test "data physical receipt retains its live actor charge across ledger restart" do
+    assert :ok = SubTest.Peer.run(Sub.TestLedger, :data_retirement, [])
+  end
+
+  @tag :slow
   @tag :tmp_dir
   test "persist/reply cuts preserve exact obligations and a live native actor", %{tmp_dir: dir} do
     assert :ok = SubTest.Peer.run(Sub.TestLedger, :live, [Sub.TestFixture.path(), dir])

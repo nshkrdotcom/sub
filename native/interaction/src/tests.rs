@@ -41,6 +41,7 @@ fn selected_endpoints_and_disabled_resources_are_distinct() -> io::Result<()> {
                 assert!(!draining);
                 resources.withdraw()?;
                 assert!(matches!(resources, Resources::Failed(_)));
+                while !resources.drained() {std::future::poll_fn(|cx|resources.poll(cx)).await?;}
                 assert_eq!(resources.resource_counts().0, 0);
                 assert_eq!(resources.resource_counts().1, 0);
                 assert_eq!(resources.output_complete(), readers == 0);

@@ -1,9 +1,13 @@
 Code.require_file("qualification.exs", __DIR__)
 
 case System.argv() do
-  ["all" | args] ->
-    {options,[],[]} = OptionParser.parse(args,strict: [routine: :boolean,package_artifacts: :string,package_results: :string])
-    SubBuild.Qualification.run(if(Keyword.get(options,:routine,false),do: :routine,else: :full),options)
+  ["all" | args] when args != ["--routine"] ->
+    {opts, [], []} = OptionParser.parse(args, strict: [package_artifacts: :string, package_results: :string])
+    for key <- [:package_artifacts, :package_results], do: Keyword.fetch!(opts, key)
+    SubBuild.Qualification.run(:full, opts)
+
+  ["all", "--routine"] ->
+    SubBuild.Qualification.run(:routine)
 
   ["sources"] ->
     SubBuild.Qualification.sources()
@@ -17,6 +21,9 @@ case System.argv() do
   ["remote", consumer] ->
     SubBuild.Qualification.remote(consumer)
 
+  ["packages", "prepare", inputs, output, capsule] ->
+    SubBuild.Qualification.packages_prepare(inputs, output, capsule)
+
   _ ->
-    raise "usage: elixir scripts/qualify.exs all --routine | all --package-artifacts ABS_CAPSULE/artifacts.json --package-results ABS_RESULTS/results.json | sources|releases|assemble DESTINATION|remote CONSUMER"
+    raise "usage: elixir scripts/qualify.exs all --routine|all --package-artifacts ABS_ARTIFACTS --package-results ABS_RESULTS|packages prepare ABS_INPUTS ABS_OUTPUT ABS_CAPSULE|sources|releases|assemble DESTINATION|remote CONSUMER"
 end

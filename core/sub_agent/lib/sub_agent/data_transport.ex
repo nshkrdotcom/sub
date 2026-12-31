@@ -51,7 +51,11 @@ defmodule SubAgent.DataTransport do
   def normalize(_, _), do: :ignore
   @impl true
   def retire(%{port: socket}) do
-    TLS.close_socket(socket)
-    :disposed
+    case TLS.close_socket(socket) do
+      :ok -> :disposed
+      # A finite close timeout is a logical outcome, not physical retirement.
+      # The original data owner remains charged if OTP cannot confirm close.
+      _ -> :pending
+    end
   end
 end

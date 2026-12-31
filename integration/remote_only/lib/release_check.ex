@@ -37,7 +37,7 @@ defmodule RemoteConsumer.ReleaseCheck do
 
     {:ok, rc} = SubRemote.client(route: {:agent, "h"}, routes: %{"h" => route})
     {:ok, ric} = SubIndRemote.client(route: {:agent, "h"}, routes: %{"h" => route})
-    {:error, %{code: :invalid_spec}} = SubRemote.run(rc, <<1::128>>, "missing", [], timeout: 5000, max_input_bytes: 0, max_output_bytes: 1)
+    {:error, %{code: :invalid_spec}} = SubRemote.run(rc, <<1::128>>, "missing", [])
     true = ric.provider == SubIndRemote
 
     IO.puts("REMOTE_ONLY_RELEASE_OK")

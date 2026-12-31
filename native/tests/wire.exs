@@ -57,7 +57,7 @@ defmodule NativeWireTest do
           encode(:output, 7, 1, <<1, 0::64, :binary.copy(<<0>>, 65_536)::binary>>),
           encode(:event, 0, 1, %{event_seq: 2}),
           encode(:gap, 7, 1, %{}),
-          encode(:ping, 4, 1, String.duplicate("z", 245_758))
+          encode(:snapshot_reply, 4, 1, String.duplicate("z", 262_014))
         ]
 
     responses = exchange(exe, packets)
@@ -111,6 +111,7 @@ defmodule NativeWireTest do
       <<2, 48, 0::176, "{}">>,
       raw_json(~s({"x":1,"x":2})),
       raw_json("1.0"),
+      raw_json(JSON.encode!(String.duplicate("z", 3967))),
       raw_json(String.duplicate("[", 17) <> "0" <> String.duplicate("]", 17)),
       <<2, 32, 1::16, 1::64, 1::64, 0::32, :binary.copy(<<1>>, 48)::binary, 1, 0::64, 0::32>>,
       <<2, 33, 1::16, 0::64, 1::64, 0::32, :binary.copy(<<1>>, 48)::binary, 1,
@@ -172,7 +173,7 @@ defmodule NativeWireTest do
 
     try do
       line = read_line(port, <<>>)
-      true = String.starts_with?(line, "subd ") and String.ends_with?(line, " protocol 2.0\n")
+      true = String.starts_with?(line, "subd ") and String.ends_with?(line, " protocol 3.0\n")
 
       # The successful and invalid receipts below establish exit status from
       # the actual receipt, not from a short observation interval.
@@ -204,14 +205,19 @@ defmodule NativeWireTest do
   end
 
   defp raw_json(payload),
-    do: <<2, 48, 1::16, 1::64, 9::64, 0::32, :binary.copy(<<1>>, 48)::binary, payload::binary>>
+    do: <<3, 48, 0, 0, 1::64, 9::64, 0::64, :binary.copy(<<1>>, 16)::binary,
+      :binary.copy(<<2>>, 16)::binary, :binary.copy(<<3>>, 16)::binary, 0::32,
+      :binary.copy(<<1>>, 48)::binary, payload::binary>>
 
   defp encode(k, r, e, p) do
-    role = if k in [:write, :close_stdin, :credit, :output, :ack, :gap, :stream_end], do: :data, else: :control
-    subject = Frame.subject(%{namespace: :binary.copy(<<1>>, 16), id: :binary.copy(<<2>>, 16),
-      incarnation: :binary.copy(<<3>>, 16)}, role, if(role == :data, do: 1, else: 0))
-    {:ok, packet} = Frame.encode(k, r, e, p, :binary.copy(<<1>>, 48), subject)
+    {:ok, packet} = Frame.encode(k, r, e, p, :binary.copy(<<1>>, 48), subject(k))
     packet
+  end
+
+  defp subject(kind) do
+    data = kind in [:write, :close_stdin, :credit, :output, :ack, :gap, :stream_end]
+    %{role: if(data, do: :data, else: :control), generation: if(data, do: 1, else: 0),
+      namespace: :binary.copy(<<1>>, 16), id: :binary.copy(<<2>>, 16), incarnation: :binary.copy(<<3>>, 16)}
   end
 
   defp exchange(exe, packets) do

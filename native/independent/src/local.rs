@@ -187,38 +187,13 @@ impl Authority {
 #[cfg(target_os = "linux")]
 type Peer = tokio::net::UnixStream;
 #[cfg(windows)]
-type PipeServer=sub_custody::windows_pipe::Pipe;
+mod windows;
 #[cfg(windows)]
-type Retiring=std::sync::Arc<std::sync::Mutex<Vec<PipeServer>>>;
+use windows::Peer;
 #[cfg(windows)]
-struct Peer{pipe:Option<PipeServer>,retiring:Retiring}
-#[cfg(windows)]
-impl Drop for Peer{
-    fn drop(&mut self){if let Some(mut pipe)=self.pipe.take(){pipe.begin_retirement();
-        let mut pending=self.retiring.lock().expect("original control disposal owner");
-        // Three total instances: waiting, current/candidate, and old. Kernel
-        // instance admission and this queue retain the same physical debt.
-        assert!(pending.len()<2);pending.push(pipe);
-    }}
-}
-#[cfg(windows)]
-impl tokio::io::AsyncRead for Peer{
-    fn poll_read(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>,buf:&mut tokio::io::ReadBuf<'_>)->std::task::Poll<io::Result<()>>{
-        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(self.pipe.as_mut().unwrap()),cx,buf)
-    }
-}
-#[cfg(windows)]
-impl tokio::io::AsyncWrite for Peer{
-    fn poll_write(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>,buf:&[u8])->std::task::Poll<io::Result<usize>>{
-        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(self.pipe.as_mut().unwrap()),cx,buf)
-    }
-    fn poll_flush(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<io::Result<()>>{
-        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(self.pipe.as_mut().unwrap()),cx)
-    }
-    fn poll_shutdown(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<io::Result<()>>{
-        tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(self.pipe.as_mut().unwrap()),cx)
-    }
-}
+pub(crate) use windows::Listener;
+#[cfg(all(test,windows))]
+use windows::pipe;
 
 #[cfg(target_os = "linux")]
 pub(crate) struct Listener {
@@ -259,59 +234,11 @@ impl Drop for Listener {
     }
 }
 
-#[cfg(windows)]
-pub(crate) struct Listener{name:String,dir:std::path::PathBuf,next:PipeServer,retiring:Retiring}
-#[cfg(windows)]
-impl Listener{
-    pub(crate) fn bind(endpoint:&str,dir:&Path)->io::Result<Self>{
-        Ok(Self{name:endpoint.into(),dir:dir.into(),next:pipe(endpoint,dir,true)?,retiring:Default::default()})
-    }
-    async fn dispose_old(&mut self)->io::Result<()>{
-        std::future::poll_fn(|cx|{
-            use std::task::Poll;
-            let mut pending=self.retiring.lock().map_err(|_|invalid())?;let mut index=0;
-            while index<pending.len(){
-                match pending[index].poll_retired(cx){
-                    Poll::Ready(Ok(receipt)) if receipt.retired=>{pending.remove(index);},
-                    Poll::Ready(Err(error))=>return Poll::Ready(Err(error)),
-                    _=>index+=1,
-                }
-            }
-            if pending.is_empty(){Poll::Ready(Ok(()))}else{Poll::Pending}
-        }).await
-    }
-    async fn accept(&mut self)->io::Result<Peer>{
-        loop{
-            self.dispose_old().await?;
-            let connected=self.next.connect().await;
-            let connected=match connected{Ok(())=>true,Err(error) if matches!(error.raw_os_error(),Some(109|232|233))=>false,
-                Err(error)=>return Err(error)};
-            self.dispose_old().await?;
-            // Keep this connected candidate and the original listener while
-            // the kernel still charges an old instance. Retrying creation
-            // does not retire that old instance or admit another candidate.
-            let mut retry=Duration::from_millis(5);
-            let next=loop{
-                match pipe(&self.name,&self.dir,false){
-                    Ok(next)=>break next,
-                    Err(error) if error.raw_os_error()==Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32)=>{
-                        tokio::time::sleep(retry).await;
-                        retry=(retry*2).min(Duration::from_millis(50));
-                        self.dispose_old().await?;
-                    }
-                    Err(error)=>return Err(error),
-                }
-            };
-            let old=std::mem::replace(&mut self.next,next);
-            let peer=Peer{pipe:Some(old),retiring:self.retiring.clone()};
-            if connected{return Ok(peer);}drop(peer);tokio::task::yield_now().await;
-        }
-    }
-}
-#[cfg(windows)]
-fn pipe(name:&str,dir:&Path,first:bool)->io::Result<PipeServer>{
-    crate::bootstrap::check_rendezvous_dir(dir)?;
-    PipeServer::server(name,first,true,true,3)
+
+#[cfg(target_os="linux")]
+impl Listener {
+    pub(crate) fn begin_retirement(&mut self) {}
+    pub(crate) async fn retire(&mut self)->io::Result<()> {Ok(())}
 }
 
 impl Listener {
@@ -350,61 +277,68 @@ impl Listener {
 }
 
 #[cfg(windows)]
-pub(crate) async fn bridge(endpoint:&str,report:Vec<u8>)->io::Result<()>{
-    use futures_util::future::{Either,select};use std::pin::pin;
-    let mut peer=sub_custody::windows_pipe::Pipe::open(endpoint,true,true)?;
-    let (mut input,mut output)=sub_custody::local_channel::inherited()?;
-    let result=async{
+pub(crate) async fn bridge(endpoint: &str, report: Vec<u8>) -> io::Result<()> {
+    use futures_util::future::{Either,select};
+    use std::pin::pin;
+    use sub_custody::windows_io::Pipe;
+    let (mut input,mut output)=sub_guardian::inherited()?;
+    let pid=std::process::id();
+    let report=serde_json::to_vec(&json!({"schema":"sub.bridge-owner/1","pid":pid,
+        "identity":sub_custody::windows::vm_identity(pid)?,"body":serde_json::from_slice::<Value>(&report)?}))?;
+    sub_wire::writer(&mut output).send(Bytes::from(report)).await?;
+    let mut peer=Pipe::new(Pipe::client_file(endpoint,true,true)?,false,true)?;
+    let result=async {
         let (mut from_peer,mut to_peer)=tokio::io::split(&mut peer);
-        sub_wire::writer(&mut output).send(Bytes::from(report)).await?;
-        match select(pin!(tokio::io::copy(&mut input,&mut to_peer)),pin!(tokio::io::copy(&mut from_peer,&mut output))).await{
-            Either::Left((result,_))|Either::Right((result,_))=>result.map(|_|())
+        match select(pin!(tokio::io::copy(&mut input,&mut to_peer)),
+            pin!(tokio::io::copy(&mut from_peer,&mut output))).await {
+            Either::Left((result,_))|Either::Right((result,_))=>result.map(|_|()),
         }
     }.await;
-    peer.retire().await?;input.retire().await?;output.retire().await?;result
+    // Dropping copy futures requests no physical discharge. The exact native
+    // bridge process remains live until all three original callbacks drain.
+    for original in [&mut peer,&mut input,&mut output] {original.begin_retirement();}
+    std::future::poll_fn(|cx| {
+        let mut pending=false;
+        for original in [&mut peer,&mut input,&mut output] {
+            match original.poll_retired(cx) {
+                std::task::Poll::Ready(Ok(()))=>{},
+                _=>pending=true,
+            }
+        }
+        if pending {std::task::Poll::Pending} else {std::task::Poll::Ready(())}
+    }).await;
+    result
 }
 
-pub struct CarrierRetirement(
-    #[cfg(windows)] Option<sub_custody::windows_pipe::Retirement>
-);
-impl CarrierRetirement {
-    pub async fn finish(mut self)->io::Result<()> {
-        #[cfg(windows)]
-        if let Some(owner)=self.0.take(){owner.finish().await?;}
-        #[cfg(target_os="linux")]
-        let _=&mut self;
-        Ok(())
-    }
+// Local command processes have a separately waited process owner. Agent callers
+// use handshake_owned with the original route/progress guard across retirement.
+pub async fn handshake(endpoint:&str,auth:&Authority,mode:&str,expected_epoch:Option<String>,attach_id:Option<String>)
+    ->io::Result<(impl Stream<Item=io::Result<Bytes>>+Unpin+use<>,impl Sink<Bytes,Error=io::Error>+Unpin+use<>,Value)> {
+    handshake_owned(endpoint,auth,mode,expected_epoch,attach_id,()).await
 }
 
 // The management client uses the same authenticated takeover and scoped CANCEL
 // as a replacement controller. It never learns a PID from an untrusted caller.
-pub async fn handshake(
+pub async fn handshake_owned<G:Send+'static>(
     endpoint: &str,
     auth: &Authority,
     mode: &str,
     expected_epoch: Option<String>,
     attach_id: Option<String>,
-    deadline: tokio::time::Instant,
+    guard:G,
 ) -> io::Result<(
-    impl Stream<Item = io::Result<Bytes>> + Unpin + use<>,
-    impl Sink<Bytes, Error = io::Error> + Unpin + use<>,
+    impl Stream<Item = io::Result<Bytes>> + Unpin + use<G>,
+    impl Sink<Bytes, Error = io::Error> + Unpin + use<G>,
     serde_json::Value,
-    CarrierRetirement,
 )> {
     use sub_guardian::control::packet;
     #[cfg(windows)]
-    let peer = sub_custody::windows_pipe::Pipe::open(endpoint,true,true)?;
+    let peer = windows::client(endpoint,guard).await?;
     #[cfg(target_os = "linux")]
-    let peer = tokio::time::timeout_at(deadline,tokio::net::UnixStream::connect(endpoint)).await??;
-    #[cfg(windows)]
-    let retirement=CarrierRetirement(Some(peer.retirement()));
-    #[cfg(target_os="linux")]
-    let retirement=CarrierRetirement();
+    let peer = {let _guard=guard;tokio::net::UnixStream::connect(endpoint).await?};
     let (read, write) = tokio::io::split(peer);
     let mut input = sub_wire::packets(read);
     let mut out = sub_wire::writer(write);
-    let result=tokio::time::timeout_at(deadline,async {
     let [namespace_id, session_id, incarnation] = auth.anchor.ids.clone();
     let hello = LocalHello {
         namespace_id,
@@ -466,7 +400,7 @@ pub async fn handshake(
         ) {
             return Err(invalid());
         }
-        return Ok(serde_json::from_str(raw)?);
+        return Ok((input, out, serde_json::from_str(raw)?));
     }
     let epoch = attached.epoch;
     let expected = hello
@@ -485,12 +419,7 @@ pub async fn handshake(
     {
         return Err(invalid());
     }
-    Ok(value.clone())
-    }).await.map_err(|_|io::Error::from(io::ErrorKind::TimedOut)).and_then(|result|result);
-    match result {
-        Ok(value)=>Ok((input,out,value,retirement)),
-        Err(error)=>{drop(input);drop(out);retirement.finish().await?;Err(error)}
-    }
+    Ok((input, out, value.clone()))
 }
 // An unstarted cancellation has no root exit to produce a final event.
 // A prepared owner also has no PID, but must still be cancelled first.
@@ -504,21 +433,19 @@ fn ready_for_settlement(state: &Value) -> bool {
 pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()> {
     use sub_guardian::control::packet;
     let subject = Subject::control([&auth.anchor.ids[0], &auth.anchor.ids[1], &auth.anchor.ids[2]])?;
-    let (input,out,observed,retirement)=handshake(endpoint,&auth,"inspect",None,None,tokio::time::Instant::now()+Duration::from_secs(2)).await?;
-    drop(input);drop(out);retirement.finish().await?;
+    let (_, _, observed) = handshake(endpoint, &auth, "inspect", None, None).await?;
     let epoch = observed["attachment_epoch"].as_str().map(str::to_owned);
     let mode = if epoch.is_some() {
         "takeover"
     } else {
         "connect"
     };
-    let (mut input, mut out, attached, _retirement) = handshake(
+    let (mut input, mut out, attached) = handshake(
         endpoint,
         &auth,
         mode,
         epoch,
         Some(hex(random()?)[..32].into()),
-        tokio::time::Instant::now()+Duration::from_secs(2),
     )
     .await?;
     let epoch = attached["attachment_epoch"]
@@ -985,6 +912,8 @@ pub(crate) mod tests {
                 drop(next);
                 drop(other_client);
                 drop(other_peer);
+                timeout(AUTH_LIMIT,other.retire()).await??;
+                timeout(AUTH_LIMIT,listener.retire()).await??;
                 drop(other);
                 Ok(())
             })

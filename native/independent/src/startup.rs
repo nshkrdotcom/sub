@@ -520,8 +520,10 @@ pub(crate) async fn prepared(mut reservation: Reservation) -> io::Result<()> {
     let result = independent(&mut owner, &mut listener, &authority).await;
     // Drop rendezvous before releasing lifetime exclusion. Unknown custody
     // or failed metadata publication remains charged in the reservation.
-    drop(listener);
+    listener.begin_retirement();
     finish_owner(&mut owner, Termination::SpawnError).await;
+    listener.retire().await?;
+    drop(listener);
     match (result, owner.publication().await) {
         (Err(primary), Err(cleanup)) => {
             return Err(io::Error::new(

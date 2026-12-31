@@ -23,7 +23,7 @@ defmodule SubInd.Transport do
   def rearm(%{transport: adapter} = conn), do: adapter.rearm(conn)
 
   def enqueue(conn, kind, payload, deadline, trace) do
-    context = SubCore.Context.new(trace)
+    context = SubCore.Context.new(trace, :crypto.strong_rand_bytes(40))
 
     with {:ok, frame, sent} <- Wire.propose(conn, kind, payload, context),
          :ok <- send_frame(conn, frame, deadline) do
@@ -49,7 +49,7 @@ defmodule SubInd.Transport do
 
   def send_frame(%{transport: adapter} = conn, frame, deadline) do
     # The port path obeys the same pre-send absolute deadline as TLS/TCP.
-    with {:ok, left} <- remaining(deadline), do: adapter.send_frame(conn, frame, left)
+    with {:ok, left} <- remaining(deadline), do: adapter.send_frame(Map.put(conn, :send_deadline, deadline), frame, left)
   end
 
   # Handshake receives only this endpoint and its controller. Other queued

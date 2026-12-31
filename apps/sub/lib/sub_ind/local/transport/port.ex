@@ -1,31 +1,23 @@
 defmodule SubInd.Local.Transport.Port do
   @moduledoc false
   @behaviour SubCore.Transport.Adapter
-  alias SubCore.Host.NativeCommand
+  alias SubCore.Host.ControlBridge
 
-  def open(path, arguments, controller) do
-    with {:ok, conn} <- NativeCommand.open_port(path, arguments, controller),
+  def open(path, arguments, controller, deadline, ownership) do
+    with {:ok, conn} <- ControlBridge.open(path, arguments, controller, deadline, ownership),
          do: adopt(conn, controller)
   end
 
   @impl true
-  def adopt(%{port: port} = conn, controller) do
-    # NativeCommand opens a linked Port in this process. Never transfer its
-    # lifetime to the Session; Connection owns it through handshake and close.
-    if Port.info(port, :connected) == {:connected, self()} do
-      {:ok, conn |> Map.put(:transport, __MODULE__) |> Map.put(:controller, controller)}
-    else
-      close(conn)
-      {:error, :not_owner}
-    end
+  def adopt(%{port: port, bridge_owner: owner, bridge_ref: ticket} = conn, controller)
+      when is_port(port) and is_pid(owner) and is_reference(ticket) do
+    {:ok, conn |> Map.put(:transport, __MODULE__) |> Map.put(:controller, controller)}
   end
+  def adopt(_, _), do: {:error, :not_owner}
 
   @impl true
-  def send_frame(%{port: port}, frame, _) do
-    if Port.command(port, frame, [:nosuspend]), do: :ok, else: {:error, :busy}
-  rescue
-    ArgumentError -> {:error, :closed}
-  end
+  def send_frame(%{send_deadline: deadline} = conn, frame, _),
+    do: ControlBridge.send_frame(conn, frame, deadline)
 
   @impl true
   def normalize(%{port: port}, {port, {:data, bytes}}), do: {:data, bytes}
@@ -38,10 +30,5 @@ defmodule SubInd.Local.Transport.Port do
   def rearm(_), do: :ok
 
   @impl true
-  def close(%{port: port}) do
-    Port.close(port)
-    :ok
-  rescue
-    ArgumentError -> :ok
-  end
+  def close(conn), do: ControlBridge.retire(conn)
 end

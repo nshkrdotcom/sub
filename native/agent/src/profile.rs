@@ -13,23 +13,17 @@ pub(crate) struct Profile {
     pub(super) stdin: ProfileStdin,
     #[serde(default)]
     pub(super) allow_bootstrap: bool,
-    #[serde(default)]
+    /// Explicit authorization, independent of helper capability. An omitted
+    /// Direct policy grants no Direct launch; Independent profiles stay valid.
     pub(super) direct: Option<DirectPolicy>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DirectPolicy {
-    pub variant:String,
     pub lease_ms:u64,
-    pub stdin:Vec<String>,
-    pub stdout:Vec<String>,
-    pub stderr:Vec<String>,
-    pub overflow:Vec<String>,
-    pub max_output_bytes:u64,
-    pub max_retention_ms:u64,
-    pub allow_unlimited_workload:bool,
-    pub allow_idle_timeout:bool,
-    pub cancel_plans:Vec<Vec<(String,u64)>>,
+    stdout:Vec<String>, stderr:Vec<String>, overflow:Vec<String>,
+    max_output_bytes:u64, max_retention_ms:u64,
+    cancel_plans:Vec<Value>, allow_unbounded_workload:bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,6 +47,8 @@ impl Agent {
         if !access.profiles.iter().any(|s| s == name) || v["profile_sha256"] != entry.sha256 {
             return Err(denied());
         }
+        #[cfg(all(test,feature="independent"))]
+        gates::enter(&entry.path)?;
         let bytes = verified_profile(&entry.path, &entry.sha256)?;
         let p: Profile = serde_json::from_value(parse_control(&bytes, LIMIT, 32)?)?;
         verified(&PathBuf::from(&p.executable), &p.executable_sha256)?;
@@ -66,40 +62,70 @@ impl Agent {
         let this = self.clone();
         let access = access.clone();
         let value = value.clone();
-        let slot=self.ordinary.clone().try_acquire_owned().map_err(|_|io::ErrorKind::WouldBlock)?;
-        let bytes=self.bytes.clone().try_acquire_many_owned(CHARGE).map_err(|_|io::ErrorKind::WouldBlock)?;
-        tokio::task::spawn_blocking(move || {let _held=(slot,bytes);this.profile(&access, &value)})
+        tokio::task::spawn_blocking(move || this.profile(&access, &value))
             .await
             .map_err(io::Error::other)?
     }
 }
+#[cfg(feature = "direct")]
 impl Profile {
-    pub(crate) fn direct_spec(&self,args:&Value,options:&Value)->io::Result<Value> {
-        keys(options,"bootstrap containment stdin stdout stderr deadline_ms idle_timeout_ms drain_timeout_ms required_capabilities overflow output_bytes retention_ms cancel_plan")?;
-        let mut spec=options.clone();
-        spec["executable"]=self.executable.clone().into();spec["cwd"]=self.cwd.clone().into();
-        spec["env"]=json!(self.env);spec["args"]=args.clone();
-        if spec["containment"].is_null(){spec["containment"]=self.containment.clone().into();}
-        self.check_direct(&spec)?;Ok(spec)
-    }
-    pub(crate) fn check_direct(&self,value:&Value)->io::Result<()> {
-        keys(value,"bootstrap executable args cwd env containment stdin stdout stderr deadline_ms idle_timeout_ms drain_timeout_ms required_capabilities overflow output_bytes retention_ms cancel_plan")?;
-        let spec:spec::Spec=serde_json::from_value(value.clone())?;spec.validate()?;
+    pub(crate) fn direct_spec(&self, args: &Value, options:&Value) -> io::Result<Value> {
+        keys(options,"stdin stdout stderr containment bootstrap deadline_ms idle_timeout_ms drain_timeout_ms required_capabilities overflow output_bytes retention_ms cancel_plan")?;
         let policy=self.direct.as_ref().ok_or_else(denied)?;
-        let plan:Vec<(String,u64)>=serde_json::from_value(value["cancel_plan"].clone())?;
-        if !matches!(policy.variant.as_str(),"full"|"lean") || !(1000..=60_000).contains(&policy.lease_ms)
-            || policy.stdin.len()>2 || policy.stdout.len()>2 || policy.stderr.len()>3 || policy.overflow.len()>3
-            || policy.cancel_plans.len()>8 || policy.max_output_bytes>64*1024*1024 || policy.max_retention_ms>2_592_000_000
-            || value["executable"]!=self.executable || value["cwd"]!=self.cwd || value["env"]!=json!(self.env)
-            || !self.allowed_argv.contains(&spec.args) || spec.args.len()>256 || spec.args.iter().any(|arg|arg.len()>65_536)
-            || value["containment"]!=self.containment || !sub_custody::scopes().contains(&self.containment.as_str())
-            || !policy.stdin.iter().any(|v|value["stdin"]==*v) || !policy.stdout.iter().any(|v|value["stdout"]==*v)
-            || !policy.stderr.iter().any(|v|value["stderr"]==*v) || !policy.overflow.iter().any(|v|value["overflow"]==*v)
-            || spec.output_bytes>policy.max_output_bytes || spec.retention_ms>policy.max_retention_ms
-            || (spec.bootstrap.is_some()&&!self.allow_bootstrap) || (spec.deadline_ms.is_none()&&!policy.allow_unlimited_workload)
-            || (!value["idle_timeout_ms"].is_null()&&!policy.allow_idle_timeout) || !policy.cancel_plans.contains(&plan)
-            || (policy.variant=="lean" && (value["stdin"]!="closed"||value["stdout"]!="discard"||value["stderr"]!="discard")) {
+        let argv: Vec<String> = serde_json::from_value(args.clone())?;
+        if !self.allowed_argv.contains(&argv)
+            || argv.len() > 256
+            || argv.iter().any(|s| s.len() > 65536)
+            || !(1000..=60_000).contains(&policy.lease_ms)
+            || options["stdin"]!=self.stdin.as_str()
+            || !policy.stdout.iter().any(|s|options["stdout"]==*s)
+            || !policy.stderr.iter().any(|s|options["stderr"]==*s)
+            || !policy.overflow.iter().any(|s|options["overflow"]==*s)
+            || options["output_bytes"].as_u64().is_none_or(|n|n>policy.max_output_bytes)
+            || options["retention_ms"].as_u64().is_none_or(|n|n>policy.max_retention_ms)
+            || (!options["containment"].is_null() && options["containment"]!=self.containment)
+            || (!options["bootstrap"].is_null() && !self.allow_bootstrap)
+            || (options["deadline_ms"].is_null() && !policy.allow_unbounded_workload)
+            || !policy.cancel_plans.contains(&options["cancel_plan"])
+            || !sub_custody::scopes().contains(&self.containment.as_str())
+        {
             return Err(denied());
+        }
+        let mut spec=options.clone();
+        spec["executable"]=json!(self.executable); spec["args"]=json!(argv);
+        let mut environment=self.env.clone();
+        environment.sort_by(|left,right|left.0.cmp(&right.0));
+        if environment.windows(2).any(|pair|pair[0].0==pair[1].0) { return Err(denied()); }
+        spec["cwd"]=json!(self.cwd); spec["env"]=json!(environment);
+        spec["containment"]=json!(self.containment);
+        serde_json::from_value::<spec::Spec>(spec.clone())?.validate()?;
+        Ok(spec)
+    }
+}
+
+
+#[cfg(all(test,feature="independent"))]
+pub(crate) mod gates {
+    use super::*;
+    use std::sync::{Mutex,OnceLock,mpsc};
+    struct Gate {entered:Mutex<Option<tokio::sync::oneshot::Sender<()>>>,released:Mutex<mpsc::Receiver<()>>}
+    static GATES:OnceLock<Mutex<BTreeMap<PathBuf,Arc<Gate>>>>=OnceLock::new();
+    pub struct Guard {path:PathBuf,release:mpsc::SyncSender<()>}
+    impl Guard {pub fn release(&self) {let _=self.release.try_send(());}}
+    impl Drop for Guard {fn drop(&mut self) {
+        self.release();if let Ok(mut gates)=GATES.get_or_init(Default::default).lock() {gates.remove(&self.path);}
+    }}
+    pub fn install(path:PathBuf)->(Guard,tokio::sync::oneshot::Receiver<()>) {
+        let (entered,receipt)=tokio::sync::oneshot::channel();let (release,released)=mpsc::sync_channel(1);
+        let gate=Arc::new(Gate {entered:Mutex::new(Some(entered)),released:Mutex::new(released)});
+        assert!(GATES.get_or_init(Default::default).lock().unwrap().insert(path.clone(),gate).is_none());
+        (Guard {path,release},receipt)
+    }
+    pub(super) fn enter(path:&PathBuf)->io::Result<()> {
+        let gate=GATES.get_or_init(Default::default).lock().map_err(|_|invalid())?.get(path).cloned();
+        if let Some(gate)=gate {
+            if let Some(entered)=gate.entered.lock().map_err(|_|invalid())?.take() {let _=entered.send(());}
+            gate.released.lock().map_err(|_|invalid())?.recv_timeout(Duration::from_secs(10)).map_err(io::Error::other)?;
         }
         Ok(())
     }

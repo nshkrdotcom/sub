@@ -54,7 +54,7 @@ defmodule Sub.Runtime.Ledger do
   defp restore_monitor({grant, row}, s) do
     s = Enum.reduce(row.data, s, fn {data_grant, data}, acc ->
       cond do
-        is_pid(data.actor) and Process.alive?(data.actor) -> monitor_data(acc, grant, data_grant, data.actor)
+        is_pid(data.actor) -> monitor_data(acc, grant, data_grant, data.actor)
         data.phase == :reserved -> data_phase(acc, grant, data_grant, :disposed)
         true -> data_phase(acc, grant, data_grant, :unresolved)
       end
@@ -168,7 +168,8 @@ defmodule Sub.Runtime.Ledger do
       %{actor: ^actor, data: data} = row when map_size(data) < 2 ->
         if Map.has_key?(data, data_grant), do: invalid(s), else:
           {:reply, :ok, put(s, grant, %{row | data: Map.put(data, data_grant,
-            %{actor: nil, token: token, phase: :reserved, bridge?: row.identity.mode == :local_direct and match?({:win32, _}, :os.type())})})}
+            %{actor: nil, token: token, phase: :reserved, down?: false,
+              bridge?: row.identity.mode == :local_direct and match?({:win32, _}, :os.type())})})}
       _ -> {:reply, {:error, Error.new(:quota_exceeded, :data, :safe, %{effect: :not_applied})}, s}
     end
   end
@@ -230,11 +231,7 @@ defmodule Sub.Runtime.Ledger do
   def handle_info({{:DATA_DOWN, grant, data_grant}, ref, :process, actor, _}, s) do
     case s.data_monitors[{grant, data_grant}] do
       {^ref, ^actor} ->
-        phase = case get_in(s.records, [grant, :data, data_grant, :phase]) do
-          :reserved -> :disposed
-          _ -> :unresolved
-        end
-        {:noreply, data_phase(%{s | data_monitors: Map.delete(s.data_monitors, {grant, data_grant})}, grant, data_grant, phase)}
+        {:noreply, data_phase(%{s | data_monitors: Map.delete(s.data_monitors, {grant, data_grant})}, grant, data_grant, :down)}
       _ -> {:noreply, s}
     end
   end
@@ -348,14 +345,21 @@ defmodule Sub.Runtime.Ledger do
   defp data_phase(s, grant, data_grant, phase) do
     case s.records[grant] do
       %{data: %{^data_grant => entry} = data} = row ->
-        if phase == :disposed do
+        dispose = (phase == :disposed and (is_nil(entry.actor) or Map.get(entry, :down?, false))) or
+          (phase == :down and entry.phase in [:reserved, :disposed])
+        if dispose do
           {monitor, keep} = Map.pop(s.data_monitors, {grant, data_grant})
           if monitor, do: Process.demonitor(elem(monitor, 0), [:flush])
           next = put(%{s | data_monitors: keep}, grant, %{row | data: Map.delete(data, data_grant)})
           if row.phase in [:reserved, :inactive] and not Process.alive?(row.actor) and map_size(next.records[grant].data) == 0,
             do: retire(next, grant), else: next
         else
-          put(s, grant, %{row | data: Map.put(data, data_grant, %{entry | phase: phase})})
+          entry = cond do
+            phase == :down -> entry |> Map.put(:phase, :unresolved) |> Map.put(:down?, true)
+            entry.phase == :disposed -> entry
+            true -> %{entry | phase: phase}
+          end
+          put(s, grant, %{row | data: Map.put(data, data_grant, entry)})
         end
       _ -> s
     end

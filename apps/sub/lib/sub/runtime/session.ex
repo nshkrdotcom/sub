@@ -4,10 +4,13 @@ defmodule Sub.Runtime.Session do
   alias Sub.{Core, Transport}
   alias Sub.Runtime.{Ledger, Namespace}
   alias SubCore.Contract.Error
-  alias SubCore.{Slots, Wire, RemoteLease}
+  alias SubCore.Wire
+  alias Sub.Runtime.Slots
   alias SubCore.Wire.Correlation
   alias SubCore.Wire.DataBinding
-  defdelegate submit(pid, table, op, timeout), to: SubCore.Slots
+  alias SubCore.Wire.DirectLease
+  alias SubCore.Host.DataLane
+  defdelegate submit(pid, table, op, timeout), to: Sub.Runtime.Slots
   @registry Sub.Runtime.Registry
 
   def start_link(config), do: GenServer.start_link(__MODULE__, config)
@@ -55,12 +58,12 @@ defmodule Sub.Runtime.Session do
          endpoint: config[:endpoint],
          launch_trace: config[:trace],
          artifact: config[:artifact],
-         data_module: if(handle.mode == :remote_direct, do: SubAgent.DataLane, else: SubCore.Host.DataLane),
-         remote_lease: if(handle.mode == :remote_direct,
-           do: RemoteLease.new(config.artifact.remote.lease_ms, config.start_deadline), else: nil),
-         remote_cleanup: false,
          conn: nil,
          pending: [],
+         remote_lease: DirectLease.new(),
+         lease_timer: nil,
+         lease_ms: if(handle.mode == :remote_direct, do: config.artifact.plan.lease_ms, else: nil),
+         data_module: if(handle.mode == :remote_direct, do: SubAgent.DataLane, else: DataLane),
          data: nil,
          data_pending: nil,
          data_retiring: %{},
@@ -78,8 +81,7 @@ defmodule Sub.Runtime.Session do
          owner_ref: nil,
          subscribers: %{},
          timers: %{},
-         stop?: false,
-         foundation_probe: nil
+         stop?: false
        }}
     else
       {:error, %Error{} = error} ->
@@ -119,21 +121,8 @@ defmodule Sub.Runtime.Session do
   end
 
   defp admit_command(s, {caller, _} = from, slot, op, deadline) do
-    {s, id} = SubCore.Session.admit(s, from, slot, op, deadline)
+    {s, id} = Sub.Runtime.SessionEffects.admit(s, from, slot, op, deadline)
     transition(s, {:command, id, caller, op, deadline})
-  end
-
-  if Application.compile_env(:sub, :foundation_probes, false) do
-    @impl true
-    def handle_call({:foundation_probe, observer}, {observer, _}, %{foundation_probe: nil, remote_lease: lease} = s)
-        when is_pid(observer) and not is_nil(lease) do
-      grant = make_ref()
-      {:reply, {:ok, grant}, %{s | foundation_probe: %{observer: observer, grant: grant, sequence: nil, phase: :challenge}}}
-    end
-    def handle_call({:foundation_probe_ack, grant}, {observer, _},
-          %{foundation_probe: %{observer: observer, grant: grant, phase: :done}} = s),
-      do: {:reply, :ok, %{s | foundation_probe: nil}}
-    def handle_call(_, _, s), do: {:reply, {:error, :probe_busy_or_not_remote}, s}
   end
 
   @impl true
@@ -172,23 +161,36 @@ defmodule Sub.Runtime.Session do
   def handle_info({port, {:data, packet}}, %{conn: %{port: port}} = s),
     do: receive_packet(s, packet)
 
-  def handle_info({:ssl, socket, packet}, %{conn: %{adapter: :tls, port: socket}} = s),
-    do: receive_packet(s, packet) |> rearm_control()
-  def handle_info({:ssl_closed, socket}, %{conn: %{adapter: :tls, port: socket}} = s), do: lost(s, :guardian_lost)
-  def handle_info({:ssl_error, socket, _}, %{conn: %{adapter: :tls, port: socket}} = s), do: lost(s, :guardian_lost)
-  def handle_info({:lease_challenge_expired, sequence}, %{remote_lease: %{pending: %{sequence: sequence}}} = s),
-    do: {:noreply, %{s | remote_cleanup: true}}
-  def handle_info({:lease_challenge_expired, _}, s), do: {:noreply, s}
-  def handle_info(:remote_proof_failed, s), do: {:noreply, %{s | remote_cleanup: true}}
+  def handle_info({:ssl, socket, packet}, %{conn: %{adapter: :tls, port: socket}} = s) do
+    case Transport.rearm(s.conn) do
+      :ok -> receive_packet(s, packet)
+      _ -> lost(s, :guardian_lost)
+    end
+  end
+  def handle_info({:ssl_closed, socket}, %{conn: %{adapter: :tls, port: socket}} = s),
+    do: lost(s, :guardian_lost)
+  def handle_info({:ssl_error, socket, _}, %{conn: %{adapter: :tls, port: socket}} = s),
+    do: lost(s, :guardian_lost)
 
   def handle_info({port, _}, %{conn: %{port: port}} = s), do: lost(s, :guardian_lost)
   def handle_info({:EXIT, port, _}, %{conn: %{port: port}} = s), do: lost(s, :guardian_lost)
 
   def handle_info({:wire_expired, t}, s) do
-    if List.keymember?(s.pending, t, 0) do
-      if match?({:remote_proof, _}, t), do: {:noreply, %{s | remote_cleanup: true}}, else: lost(s, :timeout)
-    else
-      {:noreply, s}
+    if List.keymember?(s.pending, t, 0), do: lost(s, :timeout), else: {:noreply, s}
+  end
+
+  def handle_info({:remote_proof_expired, sequence}, s) do
+    case s.remote_lease.pending do
+      %{sequence: ^sequence, deadline: deadline} ->
+        if deadline <= System.monotonic_time(:millisecond), do: lost(s, :timeout), else: {:noreply, s}
+      _ -> {:noreply, s}
+    end
+  end
+  def handle_info(:remote_proof_failed, s), do: lost(s, :guardian_lost)
+  def handle_info({:remote_proof_retry, sequence}, s) do
+    case s.remote_lease.pending do
+      %{sequence: ^sequence, submitted?: false} -> {:noreply, protected_progress(s)}
+      _ -> {:noreply, s}
     end
   end
 
@@ -203,14 +205,19 @@ defmodule Sub.Runtime.Session do
   def handle_info({:data_lost, grant, token, actor, error}, %{data: %{grant: grant, binding: %{token: token}, actor: actor} = data} = s) do
     s = fail_data_pending(s, error, :connected)
     next = %{s | data: nil, data_retiring: Map.put(s.data_retiring, grant, data), data_retirement: retirement(data.binding)}
-    {:noreply, retire_data_control(next)}
+    {:noreply, protected_progress(next)}
   end
   def handle_info({:data_disposed, grant, token, actor}, s) do
     data = if s.data && s.data.grant == grant, do: s.data, else: s.data_retiring[grant]
     if data && data.grant == grant && data.actor == actor && data.binding.token == token do
-      Process.demonitor(data.monitor, [:flush])
-      {:noreply, %{s | data: if(s.data && s.data.grant == grant, do: nil, else: s.data),
-        data_retiring: Map.delete(s.data_retiring, grant), data_watchers: Map.delete(s.data_watchers, data.monitor)}}
+      if Map.get(data, :down?, false) do
+        {:noreply, forget_data(s, data)}
+      else
+        data = Map.put(data, :disposed?, true)
+        {:noreply, %{s | data: if(s.data && s.data.grant == grant, do: nil, else: s.data),
+          data_retiring: Map.put(s.data_retiring, grant, data),
+          data_watchers: Map.put(s.data_watchers, data.monitor, data)}}
+      end
     else
       {:noreply, s}
     end
@@ -239,13 +246,17 @@ defmodule Sub.Runtime.Session do
 
   def handle_info({:DOWN, ref, :process, pid, _}, s) do
     if data = s.data_watchers[ref] do
-      if s.data && s.data.grant == data.grant do
+      data = Map.put(data, :down?, true)
+      cond do
+      Map.get(data, :disposed?, false) -> {:noreply, forget_data(s, data)}
+      s.data && s.data.grant == data.grant ->
         s = fail_data_pending(s, Error.new(:outcome_unknown, :data, :reconcile, %{effect: :possible}), :connected)
         next = %{s | data: nil, data_retiring: Map.put(s.data_retiring, data.grant, data),
           data_watchers: Map.delete(s.data_watchers, ref), data_retirement: retirement(data.binding)}
-        {:noreply, retire_data_control(next)}
-      else
-        {:noreply, %{s | data_watchers: Map.delete(s.data_watchers, ref)}}
+        {:noreply, protected_progress(next)}
+      true ->
+        {:noreply, %{s | data_watchers: Map.delete(s.data_watchers, ref),
+          data_retiring: Map.put(s.data_retiring, data.grant, data)}}
       end
     else
     case Map.pop(s.watchers, ref) do
@@ -268,20 +279,14 @@ defmodule Sub.Runtime.Session do
 
   defp receive_packet(%{conn: conn} = s, packet) do
     case Wire.decode(packet) do
-      {:ok, %{kind: :challenge}} when s.remote_cleanup ->
-        # Stop proving after the original end. Keep the original control
-        # reader for sufficient native cleanup evidence already in flight.
-        {:noreply, s}
-      {:ok, %{kind: :challenge} = frame} when not is_nil(s.remote_lease) ->
-        case RemoteLease.challenge(s.remote_lease, frame, conn, System.monotonic_time(:millisecond)) do
+      {:ok, %{kind: :challenge} = frame} when not is_nil(s.lease_ms) ->
+        case DirectLease.challenge(s.remote_lease, conn, frame, System.monotonic_time(:millisecond), s.lease_ms) do
           {:ok, lease} ->
-            Process.send_after(self(), {:lease_challenge_expired, lease.pending.sequence},
-              max(0, lease.pending.deadline - System.monotonic_time(:millisecond)))
-            {:noreply, protect_progress(probe(%{s | remote_lease: lease}, :native_challenge, frame, lease.pending.sequence))}
-          {:duplicate, lease} -> {:noreply, %{s | remote_lease: lease}}
-          {:expired, lease} -> {:noreply, %{s | remote_lease: lease, remote_cleanup: true}}
+            observe_lease(s, :challenge, frame, lease)
+            {:noreply, protected_progress(lease_timer(%{s | remote_lease: lease}))}
           :error -> lost(s, :protocol_mismatch)
         end
+
       {:ok, %{kind: :event} = f} ->
         case Transport.event(conn, f) do
           {:ok, value, c} -> transition(%{s | conn: c}, {:event, s.generation, c.epoch, value})
@@ -304,26 +309,24 @@ defmodule Sub.Runtime.Session do
 
   defp complete(s, f, conn, token, kind, sent, timer, rest) do
     case Wire.response(sent, kind, f) do
-      {:ok, value, _, _} when kind == :ping ->
-        {:remote_proof, sequence} = token
-        case RemoteLease.receipt(s.remote_lease, sequence, value, System.monotonic_time(:millisecond)) do
-          {:ok, lease} ->
-            Process.cancel_timer(timer)
-            {:noreply, protect_progress(probe(%{s | pending: rest, remote_lease: lease}, :native_pong, f, sequence))}
-          {:expired, lease} ->
-            Process.cancel_timer(timer)
-            {:noreply, retire_data_control(%{s | pending: rest, remote_lease: lease, remote_cleanup: true})}
-          :error -> lost(s, :protocol_mismatch)
-        end
       {:progress, offer, _} when kind == :start ->
         case start_data(s, offer, s.start_deadline) do
           {:ok, next} -> {:noreply, next}
           {:error, _} -> lost(s, :protocol_mismatch)
         end
 
+      {:ok, value, _, _} when kind == :ping ->
+        case DirectLease.pong(s.remote_lease, value, s.lease_ms) do
+          {:ok, lease} ->
+            Process.cancel_timer(timer)
+            observe_lease(s, :pong, f, lease)
+            {:noreply, protected_progress(lease_timer(%{s | pending: rest, remote_lease: lease}))}
+          :error -> lost(s, :protocol_mismatch)
+        end
+
       {:ok, _value, _, _} when kind == :unbind_data ->
         Process.cancel_timer(timer)
-        {:noreply, protect_progress(%{s | pending: rest})}
+        {:noreply, protected_progress(%{s | pending: rest})}
       {:ok, value, _, _} when kind == :hello ->
         Process.cancel_timer(timer)
         transition(
@@ -334,24 +337,28 @@ defmodule Sub.Runtime.Session do
       {:ok, value, frames, _} ->
         Process.cancel_timer(timer)
         transition(
-          protect_progress(%{s | pending: rest}),
+          protected_progress(%{s | pending: rest}),
           {:completed, token, {:ok, value, frames}, :connected}
         )
-
-      {:error, %Error{code: :stale_attachment}, _} when kind == :ping ->
-        Process.cancel_timer(timer)
-        {:noreply, retire_data_control(%{s | pending: rest, remote_cleanup: true})}
 
       {:error, %Error{code: code}, _}
       when code in [:protocol_mismatch, :guardian_lost, :stale_attachment] ->
         lost(s, code)
+
+      {:error, %Error{code: :busy, retry: :safe, detail: %{"effect" => "not_applied"}}, _} when kind == :ping ->
+        Process.cancel_timer(timer)
+        # Only the explicit correlated pre-effect refusal permits another echo
+        # of this same native challenge. Its original response end is retained.
+        proof = s.remote_lease.pending
+        Process.send_after(self(), {:remote_proof_retry, proof.sequence}, 5)
+        {:noreply, %{s | pending: rest, remote_lease: DirectLease.refused(s.remote_lease)}}
 
       {:error, _e, _} when kind in [:unbind_data, :ping] ->
         lost(s, :protocol_mismatch)
 
       {:error, e, _} ->
         Process.cancel_timer(timer)
-        transition(protect_progress(%{s | pending: rest}), {:completed, token, {:error, e}, :connected})
+        transition(protected_progress(%{s | pending: rest}), {:completed, token, {:error, e}, :connected})
     end
   end
 
@@ -399,22 +406,18 @@ defmodule Sub.Runtime.Session do
 
   defp close(s) do
     s = fail_data_pending(s, Error.new(:guardian_lost, :data, :reconcile, %{effect: :possible}), :disconnected)
-    if s.data, do: s.data_module.retire(s.data.actor, s.data.grant)
-    for {_, data} <- s.data_retiring, do: s.data_module.retire(data.actor, data.grant)
+    if s.data, do: s.data.module.retire(s.data.actor, s.data.grant)
+    for {_, data} <- s.data_retiring, do: data.module.retire(data.actor, data.grant)
     Transport.close(s.conn)
-    %{s | conn: nil, pending: [], generation: nil}
+    if s.lease_timer, do: Process.cancel_timer(s.lease_timer)
+    %{s | conn: nil, pending: [], generation: nil, lease_timer: nil}
   end
 
-  defp dispatch(%{remote_cleanup: true} = s, token, kind, _payload, _deadline)
-       when kind in [:start, :write, :close_stdin, :bind_data] do
-    send(self(), {:failed, token, Error.new(:stale_attachment, :lease, :never, %{effect: :not_applied}), :connected})
-    s
-  end
   defp dispatch(s, token, kind, payload, deadline) do
     if data_request?(s, kind, payload) do
       case s.data do
         %{ready?: true} = data when is_nil(s.data_pending) ->
-          s.data_module.request(data.actor, data.grant, token, kind, payload, deadline, call_trace(s, token))
+          data.module.request(data.actor, data.grant, token, kind, payload, deadline, call_trace(s, token))
           %{s | client: SubCore.Calls.submitted(s.client, token), data_pending: {data.grant, data.binding.token, token}}
         _ ->
           send(self(), {:failed, token, Error.new(:stale_attachment, :data, :safe, %{effect: :not_applied}), :connected})
@@ -478,22 +481,27 @@ defmodule Sub.Runtime.Session do
     data && data.binding.token == token
   end
 
+  defp forget_data(s, data) do
+    %{s | data: if(s.data && s.data.grant == data.grant, do: nil, else: s.data),
+      data_retiring: Map.delete(s.data_retiring, data.grant),
+      data_watchers: Map.delete(s.data_watchers, data.monitor)}
+  end
+
   defp start_data(%{data: nil} = s, offer, deadline) do
     with {:ok, binding} <- DataBinding.offer(s.client.handle, s.conn.epoch, offer, System.monotonic_time(:millisecond), deadline),
          data_grant = make_ref(),
          :ok <- Ledger.data_reserve(self(), s.grant, data_grant, binding.token) do
-      transport = case s.artifact do
-        %{remote: plan} -> %{client: plan.client}
-        %{binding: artifact} -> %{artifact: artifact}
-      end
-      options = Map.merge(transport, %{owner: self(), grant: data_grant, binding: binding,
-        observer: {Ledger, s.grant}, trace: s.launch_trace})
+      options = %{owner: self(), grant: data_grant, binding: binding,
+        observer: {Ledger, s.grant}, trace: s.launch_trace}
+      options = if s.client.handle.mode == :remote_direct,
+        do: Map.put(options, :client, s.artifact.remote),
+        else: Map.put(options, :artifact, s.artifact.binding)
       case s.data_module.start_link(options) do
         {:ok, actor} ->
           case Ledger.data_register(self(), s.grant, data_grant, actor) do
             :ok ->
               monitor = Process.monitor(actor)
-              data = %{actor: actor, monitor: monitor, grant: data_grant, binding: binding, ready?: false}
+              data = %{module: s.data_module, actor: actor, monitor: monitor, grant: data_grant, binding: binding, ready?: false}
               s.data_module.activate(actor, data_grant)
               {:ok, %{s | data: data, data_watchers: Map.put(s.data_watchers, monitor, data)}}
             error ->
@@ -512,19 +520,32 @@ defmodule Sub.Runtime.Session do
   defp start_data(_, _, _), do: {:error, :existing_data_owner}
 
   defp retirement(binding), do: %{binding: binding, deadline: System.monotonic_time(:millisecond) + 5000}
-  defp protect_progress(%{conn: nil} = s), do: s
-  defp protect_progress(%{remote_cleanup: true} = s), do: retire_data_control(s)
-  defp protect_progress(s) do
-    case if(s.remote_lease, do: RemoteLease.proof(s.remote_lease), else: :none) do
-      {:ok, sequence, payload, deadline} ->
+
+  defp lease_timer(s) do
+    if s.lease_timer, do: Process.cancel_timer(s.lease_timer)
+    timer = case s.remote_lease.pending do
+      %{sequence: sequence, deadline: deadline} ->
+        Process.send_after(self(), {:remote_proof_expired, sequence}, max(0, deadline - System.monotonic_time(:millisecond)))
+      nil -> nil
+    end
+    %{s | lease_timer: timer}
+  end
+
+  defp protected_progress(%{conn: nil} = s), do: s
+  defp protected_progress(s) do
+    case DirectLease.due(s.remote_lease) do
+      {:ok, proof} ->
         if Correlation.available?(s.pending, :ping) do
-          case Transport.enqueue(s.conn, :ping, payload, deadline, nil) do
+          payload = %{challenge_seq: proof.sequence, nonce: proof.nonce}
+          case Transport.enqueue(s.conn, :ping, payload, proof.deadline, s.launch_trace) do
             {:ok, sent} ->
-              token = {:remote_proof, sequence}
-              timer = Process.send_after(self(), {:wire_expired, token}, max(0, deadline - System.monotonic_time(:millisecond)))
-              %{s | conn: sent, remote_lease: RemoteLease.sent(s.remote_lease),
+              token = {:remote_proof, proof.sequence}
+              timer = Process.send_after(self(), {:wire_expired, token}, max(0, proof.deadline - System.monotonic_time(:millisecond)))
+              %{s | conn: sent, remote_lease: DirectLease.submitted(s.remote_lease),
                 pending: s.pending ++ [{token, :ping, sent, timer}]}
-            _ -> send(self(), :remote_proof_failed); s
+            {:error, _} ->
+              send(self(), :remote_proof_failed)
+              s
           end
         else
           s
@@ -533,31 +554,24 @@ defmodule Sub.Runtime.Session do
     end
   end
 
-  defp rearm_control({:noreply, %{conn: %{adapter: :tls, port: socket}} = s}) do
-    if :ssl.setopts(socket, active: :once) == :ok, do: {:noreply, s}, else: lost(s, :guardian_lost)
-  end
-  defp rearm_control(result), do: result
-
-  if Application.compile_env(:sub, :foundation_probes, false) do
-    defp probe(%{foundation_probe: %{phase: :challenge} = p} = s, :native_challenge, frame, sequence) do
-      emit_probe(s, p, :native_challenge, frame, sequence)
-      %{s | foundation_probe: %{p | phase: :pong, sequence: sequence}}
-    end
-    defp probe(%{foundation_probe: %{phase: :pong, sequence: sequence} = p} = s, :native_pong, frame, sequence) do
-      emit_probe(s, p, :native_pong, frame, sequence)
-      %{s | foundation_probe: %{p | phase: :done}}
-    end
-    defp probe(s, _, _, _), do: s
-    defp emit_probe(s, probe, stage, frame, sequence) do
-      # Exactly two messages per admitted grant, then explicit acknowledgement.
-      # No callback or application data fact can manufacture this observation.
-      send(probe.observer, {:sub_foundation_native, probe.grant, %{stage: stage,
-        handle: s.client.handle, epoch: frame.epoch, request: frame.request,
-        subject: frame.subject, context: frame.context, challenge_seq: sequence,
-        payload: Map.drop(frame.payload, ["nonce"]), observed_at: System.monotonic_time(:millisecond)}})
+  if Application.compile_env(:sub, :native_lease_observer, false) do
+    # A test build can observe actual received native packets. This hook never
+    # synthesizes a challenge, PONG, workload, deadline or lease decision.
+    defp observe_lease(s, phase, frame, lease) do
+      handle = s.client.handle
+      observer = :persistent_term.get({__MODULE__, :native_lease_observer, handle.namespace, handle.id}, nil)
+      if is_pid(observer) do
+        identity = Map.take(handle, [:host, :mode, :namespace, :id, :incarnation])
+        receipt = %{source: :native_control, attachment_epoch: frame.epoch,
+          request: frame.request, challenge_seq: frame.payload["challenge_seq"],
+          observed_at: System.monotonic_time(:millisecond),
+          response_end: if(lease.pending, do: lease.pending.deadline, else: nil),
+          lease_remaining_ms: frame.payload["lease_remaining_ms"]}
+        send(observer, {:sub_native_lease, identity, phase, receipt})
+      end
     end
   else
-    defp probe(s, _, _, _), do: s
+    defp observe_lease(_, _, _, _), do: :ok
   end
 
   defp retire_data_control(%{data_retirement: nil} = s), do: s
@@ -712,7 +726,7 @@ defmodule Sub.Runtime.Session do
     %{s | stop?: true}
   end
 
-  defp interpret(effect, s), do: SubCore.Session.interpret(effect, s)
+  defp interpret(effect, s), do: Sub.Runtime.SessionEffects.interpret(effect, s)
 
   defp operation_id({:command, _, _, {:write, _, opts}, _}), do: opts[:op_id]
 
@@ -734,8 +748,8 @@ defmodule Sub.Runtime.Session do
 
   @impl true
   def terminate(_, s) do
-    if s.data, do: s.data_module.retire(s.data.actor, s.data.grant)
-    for {_, data} <- s.data_retiring, do: s.data_module.retire(data.actor, data.grant)
+    if s.data, do: s.data.module.retire(s.data.actor, s.data.grant)
+    for {_, data} <- s.data_retiring, do: data.module.retire(data.actor, data.grant)
     Transport.close(s.conn)
   end
 end

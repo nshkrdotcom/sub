@@ -12,12 +12,33 @@ Run these commands from the workspace root on each supported host.
 | Command | Coverage | GitHub Actions |
 | --- | --- | --- |
 | `mix qualify --routine` | Production feature checks, rustfmt, Clippy, default Rust tests and `mix ci` | Branch pushes and pull requests |
-| `mix qualify --package-artifacts ABS_ARTIFACTS --package-results ABS_RESULTS` | Routine checks plus slow, network and measurement cases, custody, wire, startup, release, detached source checks and collection of an actual isolated package run | Provisioned full qualification |
+| `mix qualify --package-artifacts ABS_ARTIFACTS --package-results ABS_RESULTS` | Routine checks plus slow, network and measurement cases, custody, wire, startup, release, detached source and recorded artifact-worker source-identity checks | Tag pushes and manual runs |
 
 Run the full workflow on the candidate revision before tagging a release.
-CI caches Cargo dependencies and Hex package downloads. An empty cache is
-supported. Full qualification resolves locked dependencies before the offline
-source checks. Detached checks use fresh consumer builds.
+Qualification requires real regenerated locks and prepared offline Cargo/Hex
+dependency caches. Populate those inputs through the approved preparation
+procedure before starting the gate. Detached checks use fresh consumer builds.
+
+Before qualification, select `SUB_QUALIFICATION_PYTHON` as the absolute path
+to the actual Python 3.13 executable and `SUB_QUALIFICATION_CARGO` as the actual
+Cargo binary in the approved Rust toolchain. The Cargo machine-channel owner
+rejects symlink/reparse executable routes. `SUB_QUALIFICATION_OUTPUT`, when set,
+must be a fresh absolute directory outside the governed source trees. Otherwise
+the driver creates and prints a fresh directory under the host temporary root.
+`RUSTC` may select the actual approved Rust executable. The driver observes its
+Rust1.98.0 host triple, fixes `CARGO_BUILD_TARGET` to that same native triple,
+and uses the matching `CARGO_TARGET_DIR/<triple>/release` route. It always builds
+the startup fixture and checks Cargo's actual compiler-artifact executable
+path, so an old executable in `CARGO_TARGET_DIR/release` cannot satisfy the run.
+The driver retains command intent/acquisition/output/exit/owner receipts, source
+projections and fresh release build directories on both success and failure.
+It never removes a previous consumer `_build` directory. A failed or timed-out
+command keeps its original ownership evidence; do not delete its files until
+the required actual cessation or enforced exclusion has been recorded.
+
+The [finite foundation procedure](foundation-qualification.md) owns Q-02's
+compiled native/BEAM closure and joins the recorded thirteen-graph detached
+package result. It does not replace the other native/causal foundation owners.
 
 Start the Windows run inside `scripts/dev.ps1`. Keep the configured signed Cargo target
 directory. Finish any separate experiments using those binaries before
@@ -26,8 +47,12 @@ rebuilding, since a running Windows process can hold its executable open.
 Install rustfmt and Clippy for the toolchain pinned in `native/rust-toolchain`.
 The workflow reads that pin and the repository’s `.tool-versions`.
 Cargo metadata supplies package identities. Each helper builds separately
-so the check sees the features that actually ship. Cargo and Git diagnostics
-remain visible on stderr, separate from their machine-readable output.
+so the check sees the features that actually ship. Cargo diagnostics are
+separately bounded and retained from its machine stdout. Other command output
+uses the bounded BEAM owner and its retained combined log. The isolated channel
+helper is also exercised directly with
+`python3.13 -I -B build_support/capture_command_test.py -v`; this does not run
+Cargo or qualify a native product.
 
 The workspace driver runs the regular Mix projects with additional test
 selectors and uses the compiled SubCore project for both native protocol
@@ -42,7 +67,8 @@ A live host skips the restricted Job case. Selecting slow tests preserves
 these prerequisites.
 
 Ordinary `mix test` excludes slow recovery, measurements and network tests.
-Use `mix qualify` for the complete local run, including the ignored Rust
+Use `mix qualify --package-artifacts ABS_ARTIFACTS --package-results ABS_RESULTS`
+for the complete local run, including the ignored Rust
 Independent deadline and catalog tests. In `integration/combined`, use
 `mix test --include slow` for the multi-VM recovery cases or
 `mix test --include network` for the application channel.
@@ -73,9 +99,8 @@ separately from those partial results.
 
 This workspace has one public application (`apps/sub`) and four supporting core Mix
 projects (`core/sub_core`, `core/sub_host`, `core/sub_agent`, `core/sub_ind_core`).
-Local Direct and Independent source maps cover x86_64 and aarch64 Linux GNU
-and Windows MSVC. Each target still requires its own native execution evidence.
-Remote-only controllers set `config :sub, native: :none` (or
+Local Direct and Independent modes support native source builds on x86-64 Linux GNU
+and Windows MSVC. Remote-only controllers set `config :sub, native: :none` (or
 `SUB_NATIVE_MODE=none`) to start OTP TLS without Cargo or local helpers. The remote
 execution host separately installs verified `sub-agent` and `subd_ind`.
 
@@ -377,9 +402,9 @@ cargo build --locked --release -p sub-agent --bin sub-agent
 ```
 
 Use the installed development signing environment on Windows. Verify the
-resulting executable hashes and signatures before staging. The last two
-binaries from the Cargo target's release directory suffice on an agent host.
-Use the .exe suffix on Windows. Keep subd local to the original VM. The
+resulting executable hashes and signatures before staging. Install the independently pinned `subd` for Remote Direct and `subd_ind`
+for Independent custody alongside the agent. Use the .exe suffix on Windows.
+The Remote Direct helper belongs to its original authenticated controller lease. The
 product compilers stage their own selected helper only. The service runs as
 `sub-agent /secure/host.json` or `sub-agent.exe C:\secure\host.json`.
 Use a dedicated service identity with exclusive access to its namespace,
@@ -392,11 +417,9 @@ Example JSON templates use lowercase hex SHA-256 placeholders and absolute paths
 Install an immutable profile, pin its exact file bytes, and replace the client
 map key with SHA-256 of the allowed DER leaf certificate. Issue the server
 certificate for the configured DNS host ID. Provide PEM chains, private key
-and trusted client CA locally. Require mutually verified TLS 1.3 with ALPN
-`sub-agent-control/2` on the control listener and `sub-agent-data/2` on the
-separate data listener. Both numeric routes must be reachable and use the same
-pinned server identity. Agent1 and SP2 are refused. Never send a private native
-IPC credential to a client.
+and trusted client CA locally. Require mutually verified TLS 1.3 on physically separate listeners with
+ALPN `sub-agent-control/2` and `sub-agent-data/2`. Numeric routes and the
+client's independent `server_name` certificate identity are distinct inputs. Never send a private IPC credential to a client.
 
 ```json
 {"executable":"/opt/worker","executable_sha256":"EXECUTABLE_HASH","cwd":"/srv/work",
@@ -406,9 +429,8 @@ IPC credential to a client.
 ```json
 {"control_listen":"192.0.2.10:9443","data_listen":"192.0.2.10:9444",
  "data_endpoint":"tls://192.0.2.10:9444","host_id":"exec.example.org",
+ "direct_guardian":{"path":"/opt/subd","sha256":"DIRECT_GUARDIAN_HASH"},
  "ca":"/secure/clients.pem","cert":"/secure/server.pem","key":"/secure/server.key",
- "direct_helpers":{"full":{"path":"/opt/subd","sha256":"DIRECT_HELPER_HASH"},
-   "lean":{"path":"/opt/subd-lean","sha256":"LEAN_HELPER_HASH"}},
  "profiles":{"worker":{"path":"/secure/worker.json","sha256":"PROFILE_HASH"}},
  "clients":{"LEAF_HASH":{"principal":"operator","rights":["observe","launch","attach","takeover","control","reclaim","maintain"],
    "profiles":["worker"],"namespaces":["1234567890abcdef1234567890abcdef"]}},
@@ -428,41 +450,28 @@ silently drops closed input is rejected. Prepare and START revalidate the same
 bytes and authority. A detach does not close a pipe; a recovering controller
 may still need it.
 
-Remote Direct profiles additionally have a closed `direct` policy containing
-`variant`, `lease_ms`, allowed `stdin`, `stdout`, `stderr` and `overflow` lists,
-`max_output_bytes`, `max_retention_ms`, `allow_unlimited_workload`,
-`allow_idle_timeout` and exact `cancel_plans`. An example policy is:
+Grant only required rights. Attach needs observe and control, with launch
+for a first claim or takeover for recovery. Direct requires its separate
+`direct` right and an explicit pinned profile `direct` policy. Its selected
+lease, permitted output/overflow modes, output/retention bounds, exact cancel
+plans and bounded/unbounded-workload permission must authorize the request.
+Profile argv, cwd and environment remain host-owned. Direct environment pairs
+are canonically ordered after validating the exact pinned profile; duplicate
+keys refuse. This does not rewrite an Independent anchor or its original bytes.
 
-```json
-{"variant":"full","lease_ms":5000,"stdin":["pipe","closed"],
- "stdout":["capture","discard"],"stderr":["capture","discard","merge"],
- "overflow":["block","drop_oldest","terminate"],"max_output_bytes":1048576,
- "max_retention_ms":5000,"allow_unlimited_workload":false,
- "allow_idle_timeout":false,"cancel_plans":[[["kill",0]]]}
-```
-
-This object is the value of the profile's `direct` field. `allow_bootstrap`
-separately authorizes the optional opaque bootstrap. A lean profile admits only
-closed stdin and discarded stdout/stderr. Deploy the independently verified
-standalone `subd` selected by that profile; the agent does not contain the Direct
-engine. The client route has exactly `address`, `port`, `data_address`,
-`data_port`, `server_name`, `certfile`, `keyfile`, `cacertfile` and `profiles`.
-
-Grant only required rights. Direct admission requires `direct`. Independent
-attach needs observe and control, with launch
-for a first claim or takeover for recovery. Use retired bindings for recovery
-and maintenance completion. The agent generation charges at most 64 native
-routes and 16 per authenticated principal, including live, retiring and unresolved
-routes. Control and data each have a 64-connection ceiling and 16 ordinary
-handshakes; control additionally reserves eight progress handshakes. TLS setup
-uses one original five-second end. Buffer accounts are separate: 24 MiB ordinary
-control, 32 MiB data and 8 MiB progress, at one conservative MiB per connection.
-The byte ceiling can bind before the connection count. Filesystem/profile work
-has 24 ordinary and eight reserved progress slots. Actual disposal releases a
-charge; timeout, cancellation and a logical UNBIND acknowledgement do not.
-These ceilings are independent of native namespace limits. On restart inspect
-the original Independent guardian; Direct cannot reattach or relaunch to hide
-the original result's uncertainty.
+The process-generation limits are 64 control and 64 data connections, 16
+ordinary control handshakes plus 8 reserved progress handshakes, and 16 data
+handshakes. Filesystem/control work has 24 ordinary and 8 protected slots.
+Connection admission charges 1 MiB against separate 24 MiB ordinary-control,
+8 MiB protected-control and 32 MiB data budgets. Each route charges one of 64
+shared slots and one of 16 slots for its authenticated principal. Current,
+retiring and unresolved owners remain charged together. Paired data retirement
+retains the original route/principal charge after control EOF. An unresolved
+Direct route does not release merely because the helper exited. It requires
+original scope cessation plus the exact helper wait and data disposal.
+A restart drops streams; inspect the original Independent guardian before any
+new claim. Original unresolved process-generation obligations remain an
+operator inventory responsibility across installations.
 
 
 ### Terminal observations and transport budgets
@@ -489,29 +498,29 @@ same operation ID and reason. A replay describes its original observation.
 Check current capacity independently. Once a generation is retired, preserve
 unresolved intents when original evidence is unavailable.
 
-Agent management envelopes admit budgets of 1–60,000 ms. A relay is a separate
-long-lived connection. Ordinary and stop descriptors have independent send
-ends. Three exact correlation classes cover ordinary work, stop and protected
-progress. Stop/PONG may complete before pending START, but neither substitutes
-for its acquisition evidence. Every class keeps its own original end. During START
-authorization one stop may queue under its own end; failed or expired
-authorization never forwards an unauthorized START or skips its request ID.
-Async management jobs retain admission through actual child exit or bounded
-filesystem work completion, including after a caller stops waiting.
+Agent2 management envelopes admit budgets of 1–60,000 ms. A relay is a
+separate long-lived control connection with three exact correlation classes:
+ordinary, stop, and protected progress. Native request order is preserved;
+replies in another class may overtake an unobserved ordinary receipt without
+settling it or extending its original end. START's DATA_OFFER is progress,
+not completion. The one-use data pair binds the exact original certificate,
+principal, profile, IDs, attachment epoch, generation and binding ID.
+Conditional old EOF cannot revoke a successor. Logical UNBIND acknowledges
+revocation while the original physical owner continues disposal separately.
+Async management jobs and acquisition retain finite admission through their
+actual completion, including after caller timeout. Failed authentication and
+profile authorization cannot forward START.
 
 ## Remote Direct qualification
 
-The authored `integration/combined/test/foundation_remote_test.exs` histories
-exercise the common Remote Direct lifecycle and Run collector, then withhold
-the original controller's proof while a second remote process observes its
-original native OS wait handle. The source-owned Q-07 producer selects those
-histories through `scripts/foundation.exs`; its actual pinned host input and
-profile requirements are documented in `scripts/foundation/README.md`.
-The additional remote Independent agent-restart history remains required, so
-the two Direct histories alone cannot satisfy Q-07. These new histories have
-not yet executed on the required native hosts. See
-[Direct custody](../apps/sub/guides/remote-agent.md#direct-custody) for rights and
-the standalone-helper configuration.
+The full `mix qualify` startup gate runs the signed agent guardian against a
+real fixture. It checks protected first proof and duplicate nonextension, confirms a renewal,
+then observes exact root death on gateway
+EOF and silent lease expiry. This intentionally slow test is excluded from
+ordinary tests and routine CI. The [two-host witness](../integration/combined/README.md)
+additionally exercises profile rejection, mTLS, Direct completion and dormant
+Independent state before testing durable takeover. See [Direct custody](../apps/sub/guides/remote-agent.md#direct-custody)
+for rights and the Direct-only configuration.
 
 ## Single-custody agents
 
@@ -527,30 +536,3 @@ Direct-only requires an empty namespaces map and explicit namespace grants on th
 ## Migration to one public application
 
 Use `SubInd.Local.client()` from `apps/sub` and configure local installations under `:sub` (`:independent_namespaces`). The shared controller runs in `core/sub_ind_core`. Retain original immutable installation paths and digests for existing workloads. Use `SubIndRemote.client` for Independent and `SubRemote.client` for Direct with the same authenticated route options, setting `config :sub, native: :none` on remote-only controllers. Both Independent providers use the same `SubInd` workflow. No custody mode is inferred from credentials.
-
-## Detached package result for full qualification
-
-The full source gate consumes an actual completed DIST-C05 artifact-worker run:
-
-```sh
-mix qualify --package-artifacts ABS_CAPSULE/artifacts.json --package-results ABS_RESULTS/results.json
-```
-
-Prepare and export packages with the single `snakepit.packages` coordinator, run
-all thirteen graphs in its source-inaccessible worker, then return the unchanged
-capsule and results. The full Sub gate delegates read-only collection to that
-coordinator and checks those results against the current complete sources. It
-does not prepare and verify on one worker. `mix qualify --routine` remains the
-local source/compiled regression subset and does not require that package report.
-
-The hosted GitHub job runs routine checks for pushes, pull requests and manual
-dispatch. A manual dispatch with `full: true` also selects the four self-hosted
-runner labels `sub-foundation-linux-x86_64`, `sub-foundation-linux-aarch64`,
-`sub-foundation-windows-x86_64` and `sub-foundation-windows-aarch64`. Each must
-already provide the exact reviewed checkout and absolute environment paths
-`SUB_QUALIFICATION_CHECKOUT`, `SUB_PACKAGE_ARTIFACTS`, `SUB_PACKAGE_RESULTS` and
-`CARGO_TARGET_DIR`, along with approved tools, offline caches and the applicable
-signing policy. The job runs the source-owned full command against those actual
-inputs. It does not install a replacement or manufacture detached results.
-The full source command remains one component of the complete Foundation
-matrix and experiments; a successful workflow alone does not close that matrix.

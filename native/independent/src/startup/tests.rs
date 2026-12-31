@@ -1061,8 +1061,10 @@ fn independent_authenticated_adverse_peers() -> io::Result<()> {
                 client,
             )
             .await;
-            drop(listener);
+            listener.begin_retirement();
             finish_owner(&mut owner, Termination::SpawnError).await;
+            listener.retire().await?;
+            drop(listener);
             if let Err(error) = &served {
                 eprintln!("adverse peer wave {wave}: owner error: {error:?}");
             }
@@ -1241,7 +1243,7 @@ fn independent_final_expiry_preserves_unsettled_debt() -> io::Result<()> {
             let f = independent_fixture(&value, 30_000)?;
             let mut reservation = f.reserve_and_claim()?;
             eprintln!("settlement expiry wave {wave}: binding private listener");
-            let (listener, _) = reservation.listen()?;
+            let (mut listener, _) = reservation.listen()?;
             let mut owner = Owner::independent(reservation)?;
             let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
             assert!(owner.register(intent).await?);
@@ -1268,8 +1270,10 @@ fn independent_final_expiry_preserves_unsettled_debt() -> io::Result<()> {
             assert_eq!(owner.expires, Some(expiry));
             assert_eq!(owner.final_result, frozen);
             assert!(owner.settlement.is_some());
-            drop(listener);
+            listener.begin_retirement();
             finish_owner(&mut owner, Termination::SpawnError).await;
+            listener.retire().await?;
+            drop(listener);
             owner.publication().await?;
             assert!(!owner.reservation.as_ref().unwrap().retire_credentials()?);
             drop(owner);
@@ -1549,6 +1553,7 @@ fn operator_interrupted_after_live_stop_preserves_intent_and_retention() -> io::
         assert_eq!(owner.policy.reason(), Some(Termination::Cancelled));
         assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
         assert!(owner.expires.is_some_and(|at| at > before_stop));
+        listener.retire().await?;
         drop(listener);
         drop(owner);
         f.assert_vacant_record()

@@ -57,6 +57,29 @@ unsafe extern "system" fn exited(
     unsafe { &*ctx.cast::<Notify>() }.notify_one();
 }
 
+/// A process-only wait prepared before creating a standalone product helper.
+/// It owns no workload Job and grants no workload custody. Registration after
+/// creation is infallible and the returned exact Child is committed first.
+pub struct PreparedWait { watch: Watch }
+pub struct ChildWait { watch: Watch, process: Child }
+impl PreparedWait {
+    pub fn new() -> io::Result<Self> { Ok(Self { watch: Watch::new()? }) }
+    pub fn own(self, process: Child) -> ChildWait {
+        let child = ChildWait { watch: self.watch, process };
+        // SAFETY: both the preallocated callback context and exact returned
+        // process handle are now owned by child through disarm/drain/wait.
+        unsafe { SetThreadpoolWait(child.watch.wait, child.process.as_handle().as_raw_handle(), null()) }
+        child
+    }
+}
+impl ChildWait {
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = self.process.try_wait()? { return Ok(status); }
+        self.watch.ready.notified().await;
+        self.process.wait()
+    }
+}
+
 pub struct Root {
     // Field order drains callbacks before the process handle can close.
     watch: Watch,
@@ -262,3 +285,25 @@ mod watch {
 }
 #[cfg(feature = "direct-watch")]
 pub use watch::*;
+
+/// Stop and wait the exact auxiliary bridge process selected by its original
+/// creation identity. This does not discover, signal, or release a Root scope.
+pub async fn stop_bridge_process(pid:u32,expected:&str)->io::Result<()> {
+    let handle=unsafe {
+        let raw=OpenProcess(PROCESS_SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION|
+            windows_sys::Win32::System::Threading::PROCESS_TERMINATE,0,pid);
+        if raw.is_null() {return Err(io::Error::last_os_error());}
+        OwnedHandle::from_raw_handle(raw)
+    };
+    if identity(&handle)?!=expected {return Err(io::ErrorKind::PermissionDenied.into());}
+    let watch=Watch::new()?;
+    unsafe {SetThreadpoolWait(watch.wait,handle.as_raw_handle(),null());}
+    if !vm_dead(&handle)? {
+        // The original handle, not a later PID lookup, selects this auxiliary.
+        if unsafe {windows_sys::Win32::System::Threading::TerminateProcess(handle.as_raw_handle(),1)}==0
+            && !vm_dead(&handle)? {return Err(io::Error::last_os_error());}
+    }
+    if !vm_dead(&handle)? {watch.ready.notified().await;}
+    if !vm_dead(&handle)? {return Err(io::ErrorKind::Other.into());}
+    Ok(())
+}

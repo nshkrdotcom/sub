@@ -2,11 +2,11 @@ defmodule SubInd.Runtime.Session do
   @moduledoc false
   use GenServer, restart: :temporary
   alias SubCore.Contract.Error
-  alias SubCore.Slots
+  alias SubInd.Runtime.Slots
   alias SubInd.Contract.Handle
   alias SubInd.Core
   alias SubInd.Runtime.{Connection, Ledger, Namespace}
-  defdelegate submit(pid, table, op, timeout), to: SubCore.Slots
+  defdelegate submit(pid, table, op, timeout), to: SubInd.Runtime.Slots
   @registry SubInd.Runtime.Registry
   @independent_idle_ms 2000
 
@@ -132,7 +132,7 @@ defmodule SubInd.Runtime.Session do
   end
 
   defp admit_command(s, {caller, _} = from, slot, op, deadline) do
-    {s, id} = SubCore.Session.admit(s, from, slot, op, deadline)
+    {s, id} = SubInd.Runtime.SessionEffects.admit(s, from, slot, op, deadline)
 
     case op do
       {:claim, mode, claim} ->
@@ -253,7 +253,7 @@ defmodule SubInd.Runtime.Session do
     error = {:error, Error.new(:guardian_lost, :request, :reconcile)}
 
     Enum.reduce(Map.keys(s.calls), s, fn id, acc ->
-      SubCore.Session.interpret({:finish, id, error}, acc)
+      SubInd.Runtime.SessionEffects.interpret({:finish, id, error}, acc)
     end)
   end
 
@@ -295,7 +295,7 @@ defmodule SubInd.Runtime.Session do
     %{s | stop?: true}
   end
 
-  defp interpret(effect, s), do: SubCore.Session.interpret(effect, s)
+  defp interpret(effect, s), do: SubInd.Runtime.SessionEffects.interpret(effect, s)
 
   defp operation_id({:command, _, _, {:write, _, opts}, _}), do: opts[:op_id]
   defp operation_id(_), do: nil

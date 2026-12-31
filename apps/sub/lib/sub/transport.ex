@@ -16,7 +16,8 @@ defmodule Sub.Transport do
 
   defdelegate direct(controller, deadline), to: Artifacts
 
-  def open(%{remote: plan}, h, deadline), do: SubAgent.Direct.open(plan, h, deadline, nil)
+  def open(%{remote: _} = artifact, handle, deadline),
+    do: SubAgent.Direct.open(artifact, handle, deadline)
 
   def open(%{binding: %{path: path} = binding, vm_identity: identity}, h, deadline) do
     hello = %{
@@ -46,10 +47,7 @@ defmodule Sub.Transport do
 
   def close(nil), do: :ok
 
-  def close(%{adapter: :tls, port: socket}) do
-    SubAgent.TLS.close_socket(socket)
-    :ok
-  end
+  def close(%{adapter: :tls, port: socket}), do: SubAgent.TLS.close_socket(socket)
 
   def close(%{port: port}) do
     Port.close(port)
@@ -61,7 +59,7 @@ defmodule Sub.Transport do
   defdelegate event(conn, frame), to: Wire
 
   def enqueue(conn, kind, payload, deadline, trace) do
-    context = SubCore.Context.new(trace)
+    context = SubCore.Context.new(trace, :crypto.strong_rand_bytes(40))
 
     with {:ok, frame, sent} <- Wire.propose(conn, kind, payload, context),
          :ok <- send_frame(conn, frame, deadline) do
@@ -85,13 +83,16 @@ defmodule Sub.Transport do
     end
   end
 
+  def rearm(%{adapter: :tls, port: socket}), do: :ssl.setopts(socket, active: :once)
+  def rearm(_), do: :ok
+
   defp send_frame(%{adapter: :tls, port: socket}, frame, deadline) do
     left = deadline - System.monotonic_time(:millisecond)
-    if left <= 0 do
-      {:error, :timeout}
-    else
-      with :ok <- SubAgent.TLS.timeout(socket, left), do: SubAgent.TLS.send_bytes(socket, frame)
-    end
+    with true <- left > 0,
+         :ok <- SubAgent.TLS.timeout(socket, left),
+         :ok <- SubAgent.TLS.send_bytes(socket, frame),
+         do: :ok,
+         else: (_ -> {:error, :guardian_lost})
   end
 
   defp send_frame(%{port: port}, frame, deadline) do

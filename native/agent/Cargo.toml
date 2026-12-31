@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [features]
 default = ["direct", "independent"]
-direct = []
+direct = ["sub-custody/direct-watch"]
 independent = ["dep:sub-independent"]
 
 [dependencies]
@@ -29,9 +29,9 @@ base64 = "0.22"
 futures-util = {version="0.3",default-features=false,features=["sink"]}
 bytes="1"
 
-[target.'cfg(windows)'.dependencies]
-windows-spawn = "=0.1.0"
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_IO"] }
-
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["test-util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-spawn = "=0.1.0"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_IO", "Win32_Security"] }

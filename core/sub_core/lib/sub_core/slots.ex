@@ -1,57 +1,19 @@
 defmodule SubCore.Slots do
   @moduledoc false
-  use Boundary, top_level?: true, type: :strict, deps: [SubCore], exports: []
   alias SubCore.Contract.Error
   @ordinary_slots 1..60
   @progress_slots 61..63
   @stop_slot 64
-  # The alias accepts one wake for the lifetime of the cell. Replacement
-  # after sender death preserves it, including an already delivered wake.
-  def new do
-    table = :ets.new(:sub_admission, [:set, :public, write_concurrency: true])
-    for slot <- 1..@stop_slot, do: release(table, slot)
-    table
-  end
-
-  def release(table, slot), do: :ets.insert(table, {slot, {:erlang.alias([:reply]), nil}, nil})
-
-  def submit(pid, table, op, timeout) do
-    at =
-      case timeout do
-        {:deadline, at} -> at
-        ms -> now() + ms
-      end
-
-    target = :erlang.alias()
-
-    try do
-      with {:ok, ticket} <- offer(pid, table, op, at, target, nil),
-           do: await(ticket, max(0, at - now()))
-    after
-      :erlang.unalias(target)
-    end
-  end
-
-  def deadline(opts, default \\ 5000) do
+  def all_slots, do: 1..@stop_slot
+  def deadline(opts, sampled_at, default \\ 5000) do
     with true <- Keyword.keyword?(opts),
          true <- length(opts) == length(Keyword.keys(opts) |> Enum.uniq()),
          false <- Keyword.has_key?(opts, :timeout) and Keyword.has_key?(opts, :deadline),
          ms when is_integer(ms) and ms in 1..86_400_000 <- Keyword.get(opts, :timeout, default),
-         at when is_integer(at) <- Keyword.get(opts, :deadline, now() + ms),
-         true <- at <= now() + 86_400_000 do
-      if at > now(), do: {:ok, at}, else: {:error, Error.new(:timeout, :request, :safe)}
+         at when is_integer(at) <- Keyword.get(opts, :deadline, sampled_at + ms),
+         true <- at <= sampled_at + 86_400_000 do
+      if at > sampled_at, do: {:ok, at}, else: {:error, Error.new(:timeout, :request, :safe)}
     else
-      _ -> invalid()
-    end
-  end
-
-  def async({pid, table}, op, opts) do
-    with {:ok, at} <- deadline(opts),
-         [] <- Keyword.keys(opts) -- [:deadline, :timeout, :trace],
-         {:ok, ctx} <- trace(opts[:trace]) do
-      offer(pid, table, op, at, self(), ctx)
-    else
-      {:error, _} = e -> e
       _ -> invalid()
     end
   end
@@ -65,61 +27,20 @@ defmodule SubCore.Slots do
   end
 
   def trace(_), do: invalid()
-  defp invalid, do: {:error, Error.new(:invalid_spec, :validation)}
-  defp now, do: System.monotonic_time(:millisecond)
+  def mutation({:bound, {_, id}, {:independent_start, _}}), do: id
+  def mutation({:bound, _, op}), do: mutation(op)
+  def mutation({:write, _, opts}), do: opts[:op_id]
+  def mutation(_), do: nil
 
-  defp offer(pid, table, op, at, target, ctx) do
-    true = is_pid(pid) and node(pid) == node() and :ets.info(table, :owner) == pid
-    token = make_ref()
-    ticket = {:sub_ticket, self(), pid, {token, mutation(op)}, at}
-    from = {self(), {:async, ticket, target, ctx}}
-
-    if Enum.any?(slots_for(op), &post(table, &1, {from, op, at})) do
-      {:ok, ticket}
-    else
-      {:error, Error.new(:busy, :request, :safe)}
-    end
-  rescue
-    _ in [ArgumentError, MatchError] -> {:error, Error.new(:stale_attachment, :request, :safe)}
-  end
-
-  defp mutation({:bound, {_, id}, {:independent_start, _}}), do: id
-  defp mutation({:bound, _, op}), do: mutation(op)
-  defp mutation({:write, _, opts}), do: opts[:op_id]
-  defp mutation(_), do: nil
-
-  defp loss({_, op}, code),
+  def loss({_, op}, code),
     do: {:error, %{Error.new(code, :request, :reconcile) | operation_id: op}}
 
-  defp loss(_, code), do: {:error, Error.new(code, :request, :reconcile)}
+  def loss(_, code), do: {:error, Error.new(code, :request, :reconcile)}
 
-  defp local_wait(key) do
+  def local_wait(key) do
     {:error, error} = loss(key, :timeout)
     {:error, %{error | stage: :await, detail: %{scope: :local_wait}}}
   end
-
-  def await({:sub_ticket, caller, pid, key, at} = ticket, ms)
-      when caller == self() and is_pid(pid) and is_integer(at) and is_integer(ms) and ms >= 0 do
-    ref = Process.monitor(pid)
-
-    try do
-      receive do
-        {:sub_reply, ^ticket, result} -> result
-        {:DOWN, ^ref, :process, _, _} -> loss(key, :guardian_lost)
-      after
-        min(ms, max(0, at - now())) -> local_wait(key)
-      end
-    after
-      Process.demonitor(ref, [:flush])
-    end
-  end
-
-  def await(_, _), do: invalid()
-
-  def reply({_, {:async, ticket, target, _ctx}}, result),
-    do: send(target, {:sub_reply, ticket, result})
-
-  def reply(from, result), do: GenServer.reply(from, result)
 
   def normalize(:close_stdin), do: {:close_stdin, []}
   def normalize(k) when k in [:interrupt, :cancel, :kill], do: {:control, k, []}
@@ -141,58 +62,14 @@ defmodule SubCore.Slots do
 
   def normalize(_), do: :invalid
 
-  defp post(table, slot, envelope) do
-    case :ets.lookup_element(table, slot, 2, nil) do
-      {wake, owner} = prior ->
-        row = {slot, {wake, self()}, envelope}
-
-        if (is_nil(owner) or not Process.alive?(owner)) and
-             :ets.select_replace(table, [{{slot, prior, :_}, [], [{:const, row}]}]) == 1 do
-          send(wake, {:admitted, slot, wake})
-          true
-        else
-          false
-        end
-
-      nil ->
-        false
-    end
-  end
-
-  def consume(s, slot, wake, admit) do
-    table = s.admission
-
-    with {^wake, owner} when is_pid(owner) <- :ets.lookup_element(table, slot, 2, nil),
-         [{^slot, {^wake, caller}, {from, op, at}}] <- :ets.take(table, slot) do
-      result =
-        if at > now() and Process.alive?(caller) do
-          admit.(s, from, slot, op, at)
-        else
-          release(table, slot)
-          {:reply, {:error, Error.new(:timeout, :request, :safe)}, s}
-        end
-
-      case result do
-        {:reply, value, next} ->
-          reply(from, value)
-          {:noreply, next}
-
-        response ->
-          response
-      end
-    else
-      _ -> {:noreply, s}
-    end
-  end
-
   # Keep one stop-only slot even if both ordinary and progress calls fill up.
   # Progress calls can also use ordinary capacity, but never the stop slot.
-  defp slots_for({:bound, _, op}), do: slots_for(op)
+  def slots_for({:bound, _, op}), do: slots_for(op)
 
-  defp slots_for({:control, kind, _}) when kind in [:kill, :cancel],
+  def slots_for({:control, kind, _}) when kind in [:kill, :cancel],
     do: [@stop_slot | Enum.to_list(1..63)]
 
-  defp slots_for(op) do
+  def slots_for(op) do
     if progress?(op),
       do: Enum.to_list(@progress_slots) ++ Enum.to_list(@ordinary_slots),
       else: @ordinary_slots
@@ -207,4 +84,5 @@ defmodule SubCore.Slots do
   defp progress?(:disconnect_independent), do: true
   defp progress?(:forget), do: true
   defp progress?(_), do: false
+  defp invalid, do: {:error, Error.new(:invalid_spec, :validation)}
 end

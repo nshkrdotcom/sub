@@ -77,7 +77,7 @@ defmodule SubAgent.DataLane do
 
   defp submit(s, token, kind, payload, deadline, trace) do
     with {:ok, left} <- remaining(deadline),
-         {:ok, bytes, sent} <- Wire.propose(s.conn, kind, payload, Context.new(trace)),
+         {:ok, bytes, sent} <- Wire.propose(s.conn, kind, payload, Context.new(trace, :crypto.strong_rand_bytes(40))),
          :ok <- DataTransport.send_frame(s.conn, bytes, left),
          :ok <- DataTransport.rearm(s.conn) do
       timer = :erlang.start_timer(max(0, deadline - now()), self(), :data_timeout)

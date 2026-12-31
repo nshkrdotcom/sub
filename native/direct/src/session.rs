@@ -20,6 +20,9 @@ use crate::data_lane::{DataLane, Progress as DataProgress};
 #[cfg(feature = "managed")]
 use sub_wire::interaction::Request;
 
+#[cfg(all(windows,feature = "managed"))]
+mod platform;
+
 pub struct Prepared {
     pub child: [File; 3],
     #[cfg(feature = "managed")]
@@ -37,7 +40,7 @@ pub async fn prepare_interaction(spec: &Spec) -> io::Result<Prepared> {
     { Err(io::ErrorKind::Unsupported.into()) }
     #[cfg(feature = "managed")]
     {
-        let prepared = sub_interaction::prepare(sub_interaction::Config {
+        let config = sub_interaction::Config {
             input: spec.stdin == spec::Stdin::Pipe, stdout: spec.stdout == spec::Stdout::Capture,
             stderr: match spec.stderr { spec::Route::Capture => sub_interaction::Output::Capture,
                 spec::Route::Merge => sub_interaction::Output::Merge, spec::Route::Discard => sub_interaction::Output::Discard },
@@ -46,7 +49,11 @@ pub async fn prepare_interaction(spec: &Spec) -> io::Result<Prepared> {
                 "drop_oldest" => sub_core::retention::Overflow::DropOldest,
                 "terminate" => sub_core::retention::Overflow::Terminate, _ => return Err(invalid()) },
             drain_timeout: std::time::Duration::from_millis(spec.drain_timeout_ms),
-        }).await?;
+        };
+        #[cfg(target_os = "linux")]
+        let prepared=sub_interaction::prepare(config).await?;
+        #[cfg(windows)]
+        let prepared=platform::prepare(config)?;
         Ok(Prepared { child: prepared.child, engine: Some(prepared.resources) })
     }
 }
@@ -235,6 +242,10 @@ where I: Stream<Item=io::Result<Bytes>> + Unpin, O: Sink<Bytes, Error=io::Error>
                 && let Poll::Ready(outcome) = writer.poll(cx) {
                     return Poll::Ready(ProductProgress::Bootstrap(outcome));
                 }
+            if let Some(writer) = bootstrap.as_mut() && writer.retiring()
+                && writer.poll_retired(cx).is_ready() {
+                    return Poll::Ready(ProductProgress::Bootstrap(writer.outcome()));
+                }
             #[cfg(feature = "managed")]
             if let Some(data) = data.as_mut() && let Poll::Ready(progress) = data.poll(cx) {
                 return Poll::Ready(ProductProgress::Data(progress));
@@ -415,7 +426,32 @@ pub async fn finish_owner(owner: &mut Session, reason: Termination) {
     owner.stop(reason);
     #[cfg(feature = "managed")]
     if let Some(engine) = &mut owner.engine { let _ = engine.withdraw(); owner.custody.interaction_facts = engine.facts(); }
+    #[cfg(feature = "managed")]
+    if let Some(data)=&mut owner.data {data.begin_retirement();}
     custody::finish_owner(&mut owner.custody, reason).await;
+    // Scope cleanup and transport disposal are separate receipts. Exact
+    // original buffers/handles remain owned if cancellation never completes;
+    // returning from cleanup cannot manufacture a reusable transport slot.
+    std::future::poll_fn(|cx| {
+        let mut pending=false;
+        if let Some(bootstrap)=&mut owner.bootstrap && bootstrap.retiring() {
+            if !matches!(bootstrap.poll_retired(cx),Poll::Ready(Ok(()))) {pending=true;}
+        }
+        #[cfg(feature = "managed")]
+        if let Some(data)=&mut owner.data {
+            if !matches!(data.poll_retired(cx),Poll::Ready(Ok(()))) {pending=true;}
+        }
+        #[cfg(feature = "managed")]
+        if let Some(engine)=&mut owner.engine && !engine.drained() {
+            if matches!(engine.poll(cx),Poll::Ready(Ok(_))) {cx.waker().wake_by_ref();}
+            pending |= !engine.drained();
+        }
+        if pending {Poll::Pending} else {Poll::Ready(())}
+    }).await;
+    owner.bootstrap=None;
+    #[cfg(feature = "managed")]
+    { owner.data=None;owner.engine=None; }
+    let _=owner.synchronize();
 }
 
 #[cfg(all(test, feature = "managed"))]

@@ -12,13 +12,11 @@
 
 This checkout contains an incomplete foundation revision. Its `0.2.0` package
 versions reserve the coordinated source boundary; they do not identify a usable
-or qualified release. The agent2 service now has separate authenticated control
-and data listeners, and Remote Direct uses the common public lifecycle and Run
-collector. These changes are authored source and have not been compiled or
-qualified on the required BEAM and native hosts. Complete native startup and
-remote restart histories, protected progress and retirement assertions, and the
-cross-stack experiment owners still require implementation. Do not deploy or
-publish this source as a completed release.
+or qualified release. The BEAM remote transport and the native agent currently
+implement different protocol generations. Remote Direct's new public lifecycle,
+the native agent's separate control/data service, remaining Windows completion
+ownership, and the corresponding causal qualification fixtures still require
+implementation. Do not deploy or publish this source as a completed release.
 
 The product guides below include inherited baseline behavior and require final
 reconciliation with the completed implementation. See
@@ -66,22 +64,22 @@ Or set `SUB_NATIVE_MODE=none` in the build environment.
 - [Windows networking](apps/sub/guides/windows-networking.md)
 - [Foundation boundaries](docs/foundation.md)
 - [Operator & maintenance guide](docs/maintenance.md)
+- [Finite foundation qualification](docs/foundation-qualification.md)
 
 ## Commands
+
+Qualification requires the actual Python 3.13 and Rust toolchain executable
+paths in `SUB_QUALIFICATION_PYTHON` and `SUB_QUALIFICATION_CARGO`. It records
+bounded command output and retains fresh build/evidence directories; see the
+[qualification procedure](docs/maintenance.md#qualification) for the artifact
+worker inputs and original-resource cleanup requirements.
 
 ```sh
 mix setup
 mix ci
 mix qualify --routine
-mix qualify --package-artifacts "$PACKAGE_ARTIFACTS" --package-results "$PACKAGE_RESULTS"
+mix qualify --package-artifacts ABS_ARTIFACTS --package-results ABS_RESULTS
 ```
-
-The full command requires absolute paths to the verified DIST-C05 artifact
-manifest and the complete results of its 13 consumer graphs on a source
-inaccessible worker. Collection checks those existing results and their source
-pins; it does not rerun the consumers. The hosted workflow runs routine checks.
-Its separately selected full job needs four provisioned native runners and
-actual per-host inputs, as described in the maintenance guide.
 
 ## License
 

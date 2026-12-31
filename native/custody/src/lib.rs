@@ -6,10 +6,12 @@ pub mod linux;
 pub mod windows;
 #[cfg(windows)]
 pub mod windows_create;
+#[cfg(windows)]
+pub mod windows_io;
 pub mod bootstrap;
 pub mod local_channel;
-#[cfg(windows)]
-pub mod windows_pipe;
+#[cfg(target_os = "linux")]
+pub fn effective_uid() -> u32 { unsafe { libc::geteuid() } }
 #[cfg(target_os = "linux")]
 pub use linux::{Root, vm_identity};
 #[cfg(windows)]

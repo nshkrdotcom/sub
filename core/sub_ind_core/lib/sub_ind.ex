@@ -13,12 +13,10 @@ defmodule SubInd do
     type: :strict,
     deps: [
       SubCore,
-      SubCore.Context,
-      SubCore.Session,
-      SubCore.Slots,
-      SubCore.Tickets
+      SubCore.Context
     ],
     exports: [
+      Channel,
       Client,
       Provider,
       Core.Validate,
@@ -58,7 +56,7 @@ defmodule SubInd do
   def submit(ref, cmd, opts), do: Runtime.submit(ref, cmd, opts)
   @spec await(ticket(), non_neg_integer()) :: term()
   @doc "Wait for a ticket within its original budget."
-  defdelegate await(ticket, timeout_ms), to: SubCore.Slots
+  defdelegate await(ticket, timeout_ms), to: SubInd.Runtime
 
   @type handle :: Handle.t()
   @type error :: Error.t()
@@ -178,7 +176,7 @@ defmodule SubInd do
   """
   @spec stream(handle(), channel(), keyword()) :: Enumerable.t()
   def stream(handle, channel, opts \\ []) do
-    SubCore.Session.stream(
+    SubInd.Runtime.stream(
       Core.options(:stream, opts),
       &read(handle, channel, &1, &2),
       &ack(handle, channel, &1)

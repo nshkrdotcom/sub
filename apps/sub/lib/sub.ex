@@ -18,12 +18,10 @@ defmodule Sub do
     deps: [
       SubCore,
       SubCore.Host,
-      SubCore.Context,
-      SubCore.Session,
-      SubCore.Slots,
-      SubCore.Tickets
+      SubCore.Context
     ],
     exports: [
+      Channel,
       Contract.Handle,
       Contract.SpawnSpec
     ]
@@ -61,7 +59,7 @@ defmodule Sub do
   defdelegate submit(ref, command, opts), to: Runtime
   @spec await(ticket(), non_neg_integer()) :: term()
   @doc "Wait for a ticket within its original budget."
-  defdelegate await(ticket, timeout_ms), to: SubCore.Slots
+  defdelegate await(ticket, timeout_ms), to: Sub.Runtime
 
   @type handle :: Handle.t()
   @type error :: Error.t()
@@ -218,7 +216,7 @@ defmodule Sub do
   """
   @spec stream(handle(), channel(), keyword()) :: Enumerable.t()
   def stream(handle, channel, opts \\ []) do
-    SubCore.Session.stream(
+    Sub.Runtime.stream(
       Core.options(:stream, opts),
       &read(handle, channel, &1, &2),
       &ack(handle, channel, &1)

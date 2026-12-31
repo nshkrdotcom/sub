@@ -3,6 +3,67 @@ defmodule SubInd.TestLedger do
   alias SubCore.Contract.Error
   alias SubInd.Runtime.{Connection, Ledger}
 
+  # Supplied-evidence ledger tests, not native platform assertions. The held
+  # actor supplies the independently observed worker-liveness boundary.
+  def transport_retirement(kind) when kind in [:data, :control] do
+    grant = make_ref()
+    transport = make_ref()
+    token = :crypto.strong_rand_bytes(16)
+    identity = %{namespace: <<1::128>>, id: <<2::128>>, incarnation: <<3::128>>,
+      host: "local", mode: :local_independent, provider: :local}
+    owner = spawn(fn -> receipt_actor() end)
+    actor = spawn(fn -> receipt_actor() end)
+    assert :ok = Ledger.reserve(self(), grant)
+    assert :ok = Ledger.register(self(), grant, owner)
+    assert :ok = Ledger.activate(self(), grant, owner)
+
+    if kind == :data do
+      assert :ok = receipt_call(owner, fn -> Ledger.data_reserve(self(), grant, transport, token, false) end)
+      assert :ok = receipt_call(owner, fn -> Ledger.data_register(self(), grant, transport, actor) end)
+      assert :ok = receipt_call(actor, fn -> GenServer.call(Ledger,
+        {:data_activate, grant, transport, self(), token}) end)
+      assert :ok = receipt_call(actor, fn -> GenServer.call(Ledger,
+        {:data_observation, grant, transport, self(), token, :disposed}) end)
+      assert %{actor: ^actor, phase: :disposed} = :sys.get_state(Ledger).records[grant].data[transport]
+    else
+      assert :ok = receipt_call(owner, fn -> Ledger.control_reserve(self(), grant, transport, identity) end)
+      assert :ok = receipt_call(actor, fn -> GenServer.call(Ledger,
+        {:control_bridge_register, grant, transport, self(), identity}) end)
+      assert :ok = receipt_call(actor, fn ->
+        send(Ledger, {:control_bridge_retired, grant, transport, self(), %{creation: :refused}})
+        receive do {:control_bridge_receipt_ack, ^transport} -> :ok
+        after 5_000 -> flunk("original bridge receipt was not acknowledged") end
+      end)
+      assert %{actor: ^actor, phase: :native_retired} = :sys.get_state(Ledger).records[grant].control[transport]
+    end
+
+    assert Process.alive?(actor)
+    before = :sys.get_state(Ledger).records[grant]
+    restart(Process.whereis(Ledger))
+    assert :sys.get_state(Ledger).records[grant] == before
+    monitor = Process.monitor(actor)
+    send(actor, :finish)
+    assert_receive {:DOWN, ^monitor, :process, ^actor, :normal}, 5_000
+    SubTest.Signals.await(Process.whereis(Ledger), fn ->
+      row = :sys.get_state(Ledger).records[grant]
+      if Map.fetch!(row, kind) == %{}, do: {:ok, :retired}, else: false
+    end, System.monotonic_time(:millisecond) + 5_000)
+    send(owner, :finish)
+    :ok
+  end
+
+  defp receipt_actor do
+    receive do
+      {:receipt_call, from, ref, fun} -> send(from, {ref, fun.()}); receipt_actor()
+      :finish -> :ok
+    end
+  end
+  defp receipt_call(actor, fun) do
+    ref = make_ref()
+    send(actor, {:receipt_call, self(), ref, fun})
+    receive do {^ref, result} -> result after 5_000 -> flunk("receipt actor did not answer") end
+  end
+
   def dormant do
     observer = self()
 

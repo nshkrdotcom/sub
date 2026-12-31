@@ -7,30 +7,63 @@ defmodule SubCore.Parameters do
   @common_options ~w(session_id cwd env env_mode launcher stdin stdout stderr containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output required_capabilities bootstrap)a
   def keys, do: @common_options
 
-  # A remote profile owns executable/cwd/environment. The caller's selected
-  # interaction and lifecycle options are preserved exactly and authorized by
-  # that host, with no implicit stdin/collector/retention downgrade.
-  def remote_direct(opts) do
-    allowed = ~w(session_id owner owner_death timeout trace deadline stdin stdout stderr containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output required_capabilities bootstrap)a
-    with true <- valid_keys?(opts, allowed),
+  @remote_options ~w(session_id stdin stdout stderr containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output required_capabilities bootstrap owner owner_death timeout trace)a
+  @native_keys ~w(executable args cwd env containment stdin stdout stderr deadline_ms idle_timeout_ms drain_timeout_ms cancel_plan output_bytes retention_ms overflow required_capabilities bootstrap)
+  @doc false
+  def remote_options(opts) do
+    with true <- valid_keys?(opts, @remote_options),
          {:ok, io} <- io_options(opts),
          {:ok, bootstrap} <- bootstrap(opts[:bootstrap]),
-         {:ok, workload} <- workload_duration(Keyword.get(opts, :deadline_ms, :infinity)),
+         {:ok, deadline} <- workload_duration(Keyword.get(opts, :deadline_ms, :infinity)),
          {:ok, idle} <- duration(Keyword.get(opts, :idle_timeout_ms, :infinity)),
          {:ok, drain} <- duration(Keyword.get(opts, :drain_timeout_ms, 5000), 60_000),
          {:ok, plan} <- cancel_plan(Keyword.get(opts, :cancel_plan, interrupt: 2000, terminate: 5000, kill: 0)),
          {:ok, output} <- output(Keyword.get(opts, :output, %{}), io),
          {:ok, required} <- required_capabilities(Keyword.get(opts, :required_capabilities, [])),
-         true <- is_nil(opts[:containment]) or opts[:containment] in [:root, :group, :strong] do
-      {:ok, Map.merge(io, %{bootstrap: bootstrap, containment: opts[:containment], deadline_ms: workload,
-        idle_timeout_ms: idle, drain_timeout_ms: drain, cancel_plan: plan,
-        required_capabilities: required, overflow: output.overflow,
-        output_bytes: output.bytes, retention_ms: output.retention_ms})}
+         true <- opts[:containment] in [nil, :root, :group, :strong],
+         true <- is_nil(opts[:session_id]) or (match?(<<_::128>>, opts[:session_id]) and opts[:session_id] != <<0::128>>) do
+      {:ok, Map.merge(io, %{containment: opts[:containment], bootstrap: bootstrap,
+        deadline_ms: deadline, idle_timeout_ms: idle, drain_timeout_ms: drain,
+        cancel_plan: plan, output_bytes: output.bytes, retention_ms: output.retention_ms,
+        overflow: output.overflow, required_capabilities: required})}
     else
       {:error, %Error{}} = error -> error
       _ -> {:error, Error.new(:invalid_spec, :validation)}
     end
   end
+
+  @doc false
+  def remote_native(value, args, opts) when is_map(value) do
+    with true <- Enum.sort(Map.keys(value)) == Enum.sort(@native_keys),
+         {:ok, requested} <- remote_options(opts),
+         {:ok, encoded} <- Codec.encode(requested),
+         {:ok, requested} <- Codec.decode(encoded),
+         true <- Enum.all?(requested, fn {key, selected} ->
+           (key == "containment" and is_nil(selected)) or value[key] == selected
+         end),
+         true <- value["args"] == args,
+         env when is_list(env) <- value["env"],
+         true <- Enum.all?(env, &match?([key, item] when is_binary(key) and is_binary(item), &1)),
+         true <- length(env) == map_size(Map.new(env, fn [key, item] -> {key, item} end)),
+         scope when scope in [:root, :group, :strong] <- scope_atom(value["containment"]),
+         native_opts = Keyword.take(opts, @common_options) |> Keyword.put(:containment, scope)
+           |> Keyword.put(:cwd, value["cwd"]) |> Keyword.put(:env_mode, :replace)
+           |> Keyword.put(:env, Map.new(env, fn [key, item] -> {key, item} end)),
+         {:ok, native, digest, raw} <- native(value["executable"], args, native_opts,
+           %{cwd: value["cwd"], env: %{}, windows: scope == :strong}),
+         {:ok, ^value} <- Codec.decode(raw) do
+      {:ok, native, digest}
+    else
+      _ -> {:error, Error.new(:protocol_mismatch, :agent, :never)}
+    end
+  rescue
+    _ -> {:error, Error.new(:protocol_mismatch, :agent, :never)}
+  end
+  def remote_native(_, _, _), do: {:error, Error.new(:protocol_mismatch, :agent, :never)}
+  defp scope_atom("root"), do: :root
+  defp scope_atom("group"), do: :group
+  defp scope_atom("strong"), do: :strong
+  defp scope_atom(_), do: nil
 
   # Each allowed key is consumed once. A repeated or unknown key remains.
   def valid_keys?(opts, allowed) do

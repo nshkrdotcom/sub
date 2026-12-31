@@ -9,6 +9,8 @@ defmodule SubInd.Runtime.Ledger do
   def register(actor, grant, owner), do: call({:register, actor, grant, owner})
   def activate(actor, grant, owner), do: call({:activate, actor, grant, owner})
   def activated?(actor, grant, owner), do: call({:activated?, actor, grant, owner})
+  def control_reserve(owner, grant, bridge, identity), do: call({:control_reserve, owner, grant, bridge, identity})
+  def control_release_unopened(owner, grant, bridge), do: call({:control_release_unopened, owner, grant, bridge})
   def data_reserve(owner, grant, data_grant, token, bridge?), do: call({:data_reserve, owner, grant, data_grant, token, bridge?})
   def data_register(owner, grant, data_grant, data_actor), do: call({:data_register, owner, grant, data_grant, data_actor})
   def data_release_unopened(owner, grant, data_grant), do: call({:data_release_unopened, owner, grant, data_grant})
@@ -21,14 +23,22 @@ defmodule SubInd.Runtime.Ledger do
 
   @impl true
   def init(_) do
-    records = :persistent_term.get(@records, %{}) |> Map.new(fn {grant, row} -> {grant, Map.put_new(row, :data, %{})} end)
+    records = :persistent_term.get(@records, %{}) |> Map.new(fn {grant, row} -> {grant, row |> Map.put_new(:data, %{}) |> Map.put_new(:control, %{})} end)
     state = %{records: records, monitors: %{}}
 
     state =
       Enum.reduce(records, state, fn {grant, row}, s ->
+        s = Enum.reduce(row.control, s, fn {id, control}, acc ->
+          cond do
+            is_pid(control.actor) and Process.alive?(control.actor) -> monitor(acc, grant, {:control, id}, control.actor)
+            control.phase == :reserved -> control_phase(acc, grant, id, :unopened)
+            control.phase == :native_retired and is_pid(control.actor) -> monitor(acc, grant, {:control, id}, control.actor)
+            true -> control_phase(acc, grant, id, :unresolved)
+          end
+        end)
         s = Enum.reduce(row.data, s, fn {id, data}, acc ->
           cond do
-            is_pid(data.actor) and Process.alive?(data.actor) -> monitor(acc, grant, {:data, id}, data.actor)
+            is_pid(data.actor) -> monitor(acc, grant, {:data, id}, data.actor)
             data.phase == :reserved -> data_phase(acc, grant, id, :disposed)
             true -> data_phase(acc, grant, id, :unresolved)
           end
@@ -57,8 +67,13 @@ defmodule SubInd.Runtime.Ledger do
        phases: Enum.frequencies_by(Map.values(s.records), & &1.phase),
        data_lanes: Enum.sum_by(s.records, fn {_, row} -> map_size(row.data) end),
        data_phases: s.records |> Enum.flat_map(fn {_, row} -> Map.values(row.data) end) |> Enum.frequencies_by(& &1.phase),
-       bridge_processes: s.records |> Enum.flat_map(fn {_, row} -> Map.values(row.data) end) |> Enum.count(& &1.bridge?),
-       safe_action: if(Enum.any?(s.records, fn {_, row} -> Enum.any?(row.data, fn {_, data} -> data.phase == :unresolved end) end),
+       bridge_processes: Enum.sum_by(s.records, fn {_, row} -> map_size(row.control) end) +
+         (s.records |> Enum.flat_map(fn {_, row} -> Map.values(row.data) end) |> Enum.count(& &1.bridge?)),
+       control_bridge_phases: s.records |> Enum.flat_map(fn {_, row} -> Map.values(row.control) end) |> Enum.frequencies_by(& &1.phase),
+       safe_action: if(Enum.any?(s.records, fn {_, row} ->
+         Enum.any?(row.data, fn {_, data} -> data.phase == :unresolved end) or
+           Enum.any?(row.control, fn {_, bridge} -> bridge.phase == :unresolved end)
+       end),
          do: :inspect_original_transport, else: :none),
        oldest_unresolved_ms: nil
      }, s}
@@ -72,7 +87,7 @@ defmodule SubInd.Runtime.Ledger do
 
       map_size(s.records) < Core.capacity() and not Map.has_key?(s.records, grant) and
           not Enum.any?(s.records, fn {_, r} -> r.actor == actor end) ->
-        row = %{actor: actor, owner: nil, phase: :reserved, data: %{}}
+        row = %{actor: actor, owner: nil, phase: :reserved, data: %{}, control: %{}}
         {:reply, :ok, put(s, grant, row) |> monitor(grant, :actor, actor)}
 
       true ->
@@ -119,13 +134,47 @@ defmodule SubInd.Runtime.Ledger do
     {:reply, valid, s}
   end
 
+  def handle_call({:control_reserve, owner, grant, bridge, identity}, {owner, _}, s)
+      when is_reference(bridge) and is_map(identity) do
+    case s.records[grant] do
+      %{owner: ^owner, phase: :active, control: control} = row when map_size(control) < 2 ->
+        if Map.has_key?(control, bridge) do
+          invalid(s)
+        else
+          entry = %{actor: nil, phase: :reserved, identity: identity, native: nil, receipt: nil, down?: false}
+          {:reply, :ok, put(s, grant, %{row | control: Map.put(control, bridge, entry)})}
+        end
+      _ -> invalid(s)
+    end
+  end
+  def handle_call({:control_release_unopened, owner, grant, bridge}, {owner, _}, s) do
+    case s.records[grant] do
+      %{owner: ^owner, control: %{^bridge => %{phase: :reserved, actor: nil}}} ->
+        {:reply, :ok, control_phase(s, grant, bridge, :unopened)}
+      _ -> {:reply, :ok, s}
+    end
+  end
+  def handle_call({:control_bridge_register, grant, bridge, actor, identity}, {actor, _}, s) do
+    case s.records[grant] do
+      %{actor: original, owner: owner, phase: :active,
+        control: %{^bridge => %{phase: :reserved, actor: nil, identity: ^identity} = entry} = control} = row ->
+        if is_pid(original) and is_pid(owner) and Process.alive?(original) and Process.alive?(owner) do
+          next = put(s, grant, %{row | control: Map.put(control, bridge, %{entry | actor: actor, phase: :opening})})
+          {:reply, :ok, monitor(next, grant, {:control, bridge}, actor)}
+        else
+          invalid(s)
+        end
+      _ -> invalid(s)
+    end
+  end
+
   def handle_call({:data_reserve, owner, grant, data_grant, token, bridge?}, {owner, _}, s)
       when is_reference(data_grant) and is_boolean(bridge?) do
     case s.records[grant] do
       %{owner: ^owner, phase: :active, data: data} = row when map_size(data) < 2 ->
         if Map.has_key?(data, data_grant), do: invalid(s), else:
           {:reply, :ok, put(s, grant, %{row | data: Map.put(data, data_grant,
-            %{actor: nil, token: token, phase: :reserved, bridge?: bridge?})})}
+            %{actor: nil, token: token, phase: :reserved, bridge?: bridge?, down?: false})})}
       _ -> {:reply, {:error, Error.new(:quota_exceeded, :data, :safe, %{effect: :not_applied})}, s}
     end
   end
@@ -173,11 +222,57 @@ defmodule SubInd.Runtime.Ledger do
   def handle_call(_, _, s), do: invalid(s)
 
   @impl true
+  def handle_info({:control_bridge_acquired, grant, bridge, actor, %{pid: pid, port: port} = native}, s) do
+    next = control_update(s, grant, bridge, actor, fn entry ->
+      case entry.native do
+        nil ->
+          phase = if entry.phase == :opening, do: :live, else: entry.phase
+          %{entry | native: native, phase: phase}
+        %{pid: ^pid, port: ^port} -> entry
+        _ -> entry
+      end
+    end)
+    {:noreply, next}
+  end
+  def handle_info({:control_bridge_identity, grant, bridge, actor, native}, s) do
+    {:noreply, control_update(s, grant, bridge, actor, fn entry ->
+      if entry.native && entry.native.pid == native.pid and
+           Map.get(entry.native, :identity, native.identity) == native.identity,
+        do: %{entry | native: Map.merge(entry.native, native)}, else: entry
+    end)}
+  end
+  def handle_info({:control_bridge_retiring, grant, bridge, actor}, s) do
+    {:noreply, control_update(s, grant, bridge, actor, fn entry ->
+      if entry.phase in [:native_retired, :unresolved], do: entry, else: %{entry | phase: :retiring}
+    end)}
+  end
+  def handle_info({:control_bridge_retired, grant, bridge, actor, receipt}, s) do
+    entry = get_in(s.records, [grant, :control, bridge])
+    valid = case {entry, receipt} do
+      {%{actor: ^actor, native: nil}, %{creation: :refused}} -> true
+      {%{actor: ^actor, native: %{pid: pid, port: port} = native},
+        %{pid: pid, port: port, identity: identity, eof: true, exit_status: code}}
+          when is_integer(code) -> Map.get(native, :identity, identity) == identity
+      {nil, _} -> true
+      _ -> false
+    end
+    if valid do
+      next = control_update(s, grant, bridge, actor, &%{&1 | phase: :native_retired, receipt: receipt})
+      next = if entry && Map.get(entry, :down?, false),
+        do: control_phase(next, grant, bridge, :down), else: next
+      send(actor, {:control_bridge_receipt_ack, bridge})
+      {:noreply, next}
+    else
+      {:noreply, s}
+    end
+  end
+
   def handle_info({:DOWN, ref, :process, pid, _}, s) do
     case Map.pop(s.monitors, ref) do
+      {{grant, {:control, id}, ^pid}, monitors} ->
+        {:noreply, control_phase(%{s | monitors: monitors}, grant, id, :down)}
       {{grant, {:data, id}, ^pid}, monitors} ->
-        phase = if get_in(s.records, [grant, :data, id, :phase]) == :reserved, do: :disposed, else: :unresolved
-        {:noreply, data_phase(%{s | monitors: monitors}, grant, id, phase)}
+        {:noreply, data_phase(%{s | monitors: monitors}, grant, id, :down)}
       {{grant, kind, ^pid}, monitors} -> {:noreply, ended(%{s | monitors: monitors}, grant, kind)}
       _ -> {:noreply, s}
     end
@@ -193,26 +288,62 @@ defmodule SubInd.Runtime.Ledger do
       row ->
         unopened = for {id, %{phase: :reserved}} <- row.data, do: id
         s = if kind == :owner, do: Enum.reduce(unopened, s, &data_phase(&2, grant, &1, :disposed)), else: s
-        row = Map.put(s.records[grant], kind, nil)
-
-        if is_nil(row.actor) and is_nil(row.owner) and map_size(row.data) == 0,
-          do: persist(%{s | records: Map.delete(s.records, grant)}),
-          else: put(s, grant, row)
+        unopened_control = for {id, %{phase: :reserved, actor: nil}} <- row.control, do: id
+        s = if kind == :owner, do: Enum.reduce(unopened_control, s, &control_phase(&2, grant, &1, :unopened)), else: s
+        case s.records[grant] do
+          nil -> s
+          row ->
+            row = Map.put(row, kind, nil)
+            if is_nil(row.actor) and is_nil(row.owner) and map_size(row.data) == 0 and map_size(row.control) == 0,
+              do: persist(%{s | records: Map.delete(s.records, grant)}),
+              else: put(s, grant, row)
+        end
     end
   end
 
   defp data_phase(s, grant, id, phase) do
     case s.records[grant] do
       %{data: %{^id => entry} = data} = row ->
-        if phase == :disposed do
+        dispose = (phase == :disposed and (is_nil(entry.actor) or Map.get(entry, :down?, false))) or
+          (phase == :down and entry.phase in [:reserved, :disposed])
+        if dispose do
           {drop, keep} = Enum.split_with(s.monitors, fn {_, identity} -> match?({^grant, {:data, ^id}, _}, identity) end)
           for {ref, _} <- drop, do: Process.demonitor(ref, [:flush])
           row = %{row | data: Map.delete(data, id)}
           next = %{s | monitors: Map.new(keep)}
-          if is_nil(row.actor) and is_nil(row.owner) and map_size(row.data) == 0,
+          if is_nil(row.actor) and is_nil(row.owner) and map_size(row.data) == 0 and map_size(row.control) == 0,
             do: persist(%{next | records: Map.delete(next.records, grant)}), else: put(next, grant, row)
         else
-          put(s, grant, %{row | data: Map.put(data, id, %{entry | phase: phase})})
+          entry = cond do
+            phase == :down -> entry |> Map.put(:phase, :unresolved) |> Map.put(:down?, true)
+            entry.phase == :disposed -> entry
+            true -> %{entry | phase: phase}
+          end
+          put(s, grant, %{row | data: Map.put(data, id, entry)})
+        end
+      _ -> s
+    end
+  end
+
+  defp control_update(s, grant, bridge, actor, fun) do
+    case s.records[grant] do
+      %{control: %{^bridge => %{actor: ^actor} = entry} = control} = row ->
+        put(s, grant, %{row | control: Map.put(control, bridge, fun.(entry))})
+      _ -> s
+    end
+  end
+  defp control_phase(s, grant, bridge, phase) do
+    case s.records[grant] do
+      %{control: %{^bridge => entry} = control} = row ->
+        dispose = (phase == :unopened and entry.actor == nil and entry.phase == :reserved) or
+          (phase == :down and entry.phase == :native_retired)
+        if dispose do
+          next = %{row | control: Map.delete(control, bridge)}
+          if is_nil(next.actor) and is_nil(next.owner) and map_size(next.data) == 0 and map_size(next.control) == 0,
+            do: persist(%{s | records: Map.delete(s.records, grant)}), else: put(s, grant, next)
+        else
+          entry = entry |> Map.put(:phase, :unresolved) |> Map.put(:down?, phase == :down or Map.get(entry, :down?, false))
+          put(s, grant, %{row | control: Map.put(control, bridge, entry)})
         end
       _ -> s
     end

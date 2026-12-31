@@ -8,20 +8,18 @@ defmodule Sub.Runtime.Run do
   def run(exe, args, opts) do
     start = now()
 
-    with {:ok, spec, input, cap, timeout} <- Core.run_options(opts) do
-      coordinate(exe, args, spec, input, cap, start + timeout, :capture) |> await()
+    with {:ok, spec, input, cap, timeout} <- Core.run_options(opts),
+         {:ok, at} <- original_end(timeout, start, 60_000) do
+      coordinate(exe, args, spec, input, cap, at, :capture) |> await()
     end
   end
 
   def run_remote(client, namespace, profile, args, opts) do
     start = now()
-    with true <- SubCore.Parameters.valid_keys?(opts,
-           [:containment, :bootstrap, :input, :timeout, :max_input_bytes, :max_output_bytes]),
-         {:ok, spec, input, cap, timeout} <- Core.run_options(opts) do
-      coordinate({:remote, client, namespace, profile}, args, spec, input, cap, start + timeout, :capture) |> await()
-    else
-      {:error, _} = error -> error
-      _ -> {:error, Error.new(:invalid_spec, :validation)}
+    with {:ok, spec, input, cap, timeout} <- Core.run_options(opts),
+         {:ok, at} <- original_end(timeout, start, 60_000) do
+      coordinate({:remote, client, namespace, profile}, args, spec, input, cap,
+        at, :capture) |> await()
     end
   end
 
@@ -33,10 +31,11 @@ defmodule Sub.Runtime.Run do
     start = now()
 
     with {:ok, spec, input, cap, timeout} <- Core.reduce_options(opts),
+         {:ok, at} <- original_end(timeout, start, 86_400_000),
          true <- is_function(fun, 2) and not is_nil(Enumerable.impl_for(input)),
          true <- String.valid?(exe) and not String.contains?(exe, <<0>>),
          path when is_binary(path) <- resolve(exe) do
-      {:ok, coordinate(path, args, spec, input, cap, start + timeout, {fun, acc})}
+      {:ok, coordinate(path, args, spec, input, cap, at, {fun, acc})}
     else
       {:error, _} = error -> error
       nil -> {:error, Error.new(:not_found, :spawn)}
@@ -45,6 +44,16 @@ defmodule Sub.Runtime.Run do
   end
 
   defp start(_, _, _, _), do: {:error, Error.new(:invalid_spec, :validation)}
+
+  defp original_end({:deadline, at}, entered, maximum) do
+    cond do
+      at <= entered -> {:error, Error.new(:timeout, :run, :safe)}
+      at > entered + maximum -> {:error, Error.new(:invalid_spec, :validation)}
+      true -> {:ok, at}
+    end
+  end
+
+  defp original_end(timeout, entered, _), do: {:ok, entered + timeout}
 
   defp resolve(exe) do
     if String.contains?(exe, ["/", "\\", ":"]), do: exe, else: System.find_executable(exe)
@@ -174,7 +183,7 @@ defmodule Sub.Runtime.Run do
       ] ++ spec
 
     with true <- left > 0,
-         {:ok, h} <- spawn_route(exe, args, opts, min(deadline, now() + 60_000)) do
+         {:ok, h} <- acquire(exe, args, opts, min(deadline, now() + 60_000)) do
       owner = self()
 
       readers =
@@ -199,9 +208,9 @@ defmodule Sub.Runtime.Run do
     end
   end
 
-  defp spawn_route({:remote, client, namespace, profile}, args, opts, deadline),
-    do: Runtime.spawn_remote_until(client, namespace, profile, args, opts, deadline)
-  defp spawn_route(exe, args, opts, deadline), do: Runtime.spawn_until(exe, args, opts, deadline)
+  defp acquire({:remote, client, namespace, profile}, args, opts, deadline),
+    do: Runtime.remote_spawn_until(client, namespace, profile, args, opts, deadline)
+  defp acquire(exe, args, opts, deadline), do: Runtime.spawn_until(exe, args, opts, deadline)
 
   defp readers(owner, h, deadline, sink) do
     for ch <- [:stdout, :stderr], into: %{} do

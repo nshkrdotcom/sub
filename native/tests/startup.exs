@@ -11,10 +11,86 @@ defmodule NativeStartupTest do
   @op String.duplicate("04", 16)
   @other_op String.duplicate("05", 16)
   @cancel %{scope: "containment"}
-  # Remote Direct authority is exercised by the standalone native remote
-  # tests and Q-07's two-host original-proof-loss fixture. The former inline
-  # agent collector is intentionally not an accepted executable path.
+  # Full qualification only. Pin the actual root before cutting the gateway
+  # pipe or withholding renewal. No assertion depends on elapsed wall time.
+  defp direct_authority(_agent, helper, fixture, dir) do
+    # Exercise the configured standalone product entrypoint directly. Full
+    # agent mTLS facade cells remain separate owning integration assertions.
+    agent_pid = System.pid()
+    agent_identity = line(helper, ["vm-identity", agent_pid])
+    for loss <- [:eof, :expiry] do
+      marker = Path.join(dir, "direct-#{loss}")
+      p = open(helper, ["remote-owner", "fixture", @namespace, @session, @incarnation,
+        agent_pid, agent_identity, "1000", "10000"], [:exit_status, {:packet, 4}] ++
+          if(@windows, do: [:overlapped_io], else: []))
+      try do
+        remote_send(p, :hello, 1, 0, %{host_id: "fixture", namespace_id: @namespace,
+          session_id: @session, incarnation: @incarnation, agent_identity: agent_identity, minor: 0})
+        %{kind: :attached, request: 1, epoch: 1} = remote_expect(p, :attached, 1)
+        %{kind: :challenge, request: 0, payload: first} = remote_expect(p, :challenge, 0)
+        selected = %{spec(fixture, dir, marker) | required_capabilities: []}
+        remote_send(p, :start, 2, 1, start(selected))
+        remote_send(p, :snapshot, 3, 1, %{})
+        %{kind: :snapshot_reply, request: 3, payload: %{"pid" => nil, "startup_operation" => @op}} = remote_expect(p, :snapshot_reply, 3)
+        false = File.exists?(marker)
+        remote_send(p, :ping, 4, 1, Map.take(first, ["challenge_seq", "nonce"]))
+        %{kind: :pong, request: 4, payload: %{"challenge_seq" => 1, "lease_remaining_ms" => left}} = remote_expect(p, :pong, 4)
+        true = left in 1..1000
+        %{kind: :reply, request: 2, payload: %{"status" => "ok", "result" => %{"pid" => pid}}} = remote_expect(p, :reply, 2)
+        expect_marker!(fixture, marker, pid)
+        original = line(helper, ["vm-identity", Integer.to_string(pid)])
+        watcher = open(fixture, ["watch", Integer.to_string(pid)], [:exit_status, {:line, 64}])
+        try do
+          {:data, {:eol, "ready"}} = event(watcher)
+          ^original = line(helper, ["vm-identity", Integer.to_string(pid)])
+          # A duplicate uses the first receipt's original end. It cannot mint a
+          # second lease; the next fresh native challenge still owns expiry.
+          remote_send(p, :ping, 5, 1, Map.take(first, ["challenge_seq", "nonce"]))
+          %{kind: :pong, request: 5, payload: %{"challenge_seq" => 1, "lease_remaining_ms" => duplicate_left}} = remote_expect(p, :pong, 5)
+          true = duplicate_left <= left
+          %{kind: :challenge, request: 0, payload: next} = remote_expect(p, :challenge, 0)
+          2 = next["challenge_seq"]
+          true = next["nonce"] != first["nonce"]
+          remote_send(p, :ping, 6, 1, Map.take(next, ["challenge_seq", "nonce"]))
+          %{kind: :pong, request: 6, payload: %{"challenge_seq" => 2}} = remote_expect(p, :pong, 6)
+          %{kind: :challenge, request: 0, payload: %{"challenge_seq" => 3}} = remote_expect(p, :challenge, 0)
+          if loss == :eof, do: close(p)
+          {:data, {:eol, "exited"}} = event(watcher)
+          true = Port.command(watcher, <<1>>)
+          {:exit_status, 0} = event(watcher)
+          if loss == :expiry, do: ended(p)
+          gone(helper, pid, original)
+        after
+          close(watcher)
+        end
+      after
+        close(p)
+      end
+    end
+    IO.puts("REMOTE DIRECT first proof, duplicate nonextension, renewal, EOF and original expiry stopped pinned roots")
+  end
+
+  defp remote_send(p, kind, request, epoch, payload) do
+    {:ok, bytes} = Frame.encode(kind, request, epoch, payload, :binary.copy(<<1>>, 48), subject(:control, 0))
+    true = Port.command(p, bytes)
+  end
+  defp remote_expect(p, kind, request) do
+    buffered = Process.get({:remote_frames, p}, [])
+    case Enum.split_while(buffered, &(&1.kind != kind or &1.request != request)) do
+      {before, [found | rest]} -> Process.put({:remote_frames, p}, before ++ rest); found
+      {_, []} ->
+        {:data, bytes} = event(p)
+        {:ok, value} = Frame.decode(bytes)
+        if value.kind != :event do
+          true = length(buffered) < 4
+          Process.put({:remote_frames, p}, buffered ++ [value])
+        end
+        remote_expect(p, kind, request)
+    end
+  end
+
   def run(helper, fixture, independent, agent) do
+    Process.put(:native_fixture_helper, helper)
     dir =
       Path.join(
         System.tmp_dir!(),
@@ -44,7 +120,7 @@ defmodule NativeStartupTest do
       watched_prepared(helper, fixture)
       watched_exit(helper, fixture, dir)
       controller_loss(helper, fixture, dir, owner, identity)
-      true = String.contains?(line(agent, ["version"]), "agent 2.0 protocol 3.0")
+      direct_authority(agent, helper, fixture, dir)
       natural_exit(helper, fixture, dir, owner, identity)
       duplex(helper, fixture, dir, owner, identity)
       block_resume(helper, fixture, dir, owner, identity)
@@ -394,8 +470,9 @@ defmodule NativeStartupTest do
       %{"input_offset" => "0", "accepted_bytes" => ^n} = ok(p, 5)
       send_frame(p, :write, 6, 1, <<op::binary, 0::64, 9>>)
       error(p, 6, "invalid_spec")
-      send_frame(p, :close_stdin, 7, 1, %{op_id: Base.encode16(op, case: :lower)})
-      error(p, 7, "invalid_spec")
+      {:error, :invalid_frame} = Frame.encode(:close_stdin, 2, 1,
+        %{op_id: Base.encode16(op, case: :lower)}, :binary.copy(<<1>>, 48), subject(:data, 1))
+      %{"stdin_close_requested" => false} = snapshot(p, 7)
       send_frame(p, :close_stdin, 8, 1, %{})
       %{"stdin_close_requested" => true} = ok(p, 8)
 
@@ -615,6 +692,12 @@ defmodule NativeStartupTest do
     end)
 
     IO.puts("STREAMING output quota forces workload and records discarded tail")
+  end
+
+  defp snapshot(p, request) do
+    send_frame(p, :snapshot, request, 1, %{})
+    %{kind: :snapshot_reply, request: ^request, payload: value} = frame_for(p, request)
+    value
   end
 
   defp snapshots_until(p, req, predicate, deadline \\ nil) do
@@ -968,30 +1051,104 @@ defmodule NativeStartupTest do
     end
   end
 
-  defp send_frame(p, k, r, e, v) do
-    subject = Frame.subject(%{namespace: Base.decode16!(@namespace, case: :lower),
-      id: Base.decode16!(@session, case: :lower), incarnation: Base.decode16!(@incarnation, case: :lower)})
-    {:ok, bytes} = Frame.encode(k, r, e, v, :binary.copy(<<1>>, 48), subject)
-    true = Port.command(p, bytes)
+  defp subject(role, generation) do
+    %{role: role, generation: generation, namespace: Base.decode16!(@namespace, case: :lower),
+      id: Base.decode16!(@session, case: :lower), incarnation: Base.decode16!(@incarnation, case: :lower)}
+  end
+
+  defp send_frame(p, kind, logical, epoch, payload) do
+    role = if kind in [:write, :close_stdin, :credit, :ack] or
+        (kind == :op_status and payload[:op_id] != @op), do: :data, else: :control
+    previous = Process.get({:fixture_request, p, role}, if(role == :data, do: 1, else: 0))
+    request = previous + 1
+    Process.put({:fixture_request, p, role}, request)
+    binding = if role == :data, do: Process.get({:fixture_data, p})
+    selected = if binding, do: binding.subject, else: subject(:control, 0)
+    {:ok, bytes} = Frame.encode(kind, request, epoch, payload, :binary.copy(<<1>>, 48), selected)
+    pending = Process.get({:fixture_pending, p}, [])
+    true = length(pending) < 3
+    Process.put({:fixture_pending, p}, pending ++ [{role, request, logical}])
+    if role == :data, do: data_send(binding, bytes), else: true = Port.command(p, bytes)
   end
 
   defp frame(p) do
-    {:data, bytes} = event(p)
-    {:ok, f} = Frame.decode(bytes)
+    [{_, _, logical} | _] = Process.get({:fixture_pending, p}, [])
+    frame_for(p, logical)
+  end
 
-    case f do
-      %{kind: :event, epoch: 1, payload: %{"event_seq" => seq}} ->
-        nil = Process.put({:event, p}, seq)
-        frame(p)
-
-      _ ->
-        f
+  defp frame_for(p, logical) do
+    buffered = Process.get({:fixture_replies, p}, %{})
+    case Map.pop(buffered, logical) do
+      {nil, _} ->
+        pending = Process.get({:fixture_pending, p}, [])
+        {role, _, ^logical} = Enum.find(pending, &(elem(&1, 2) == logical))
+        bytes = if role == :data do
+          data_recv(Process.get({:fixture_data, p}))
+        else
+          {:data, packet} = event(p)
+          packet
+        end
+        {:ok, received} = Frame.decode(bytes)
+        cond do
+          received.kind == :event ->
+            nil = Process.put({:event, p}, received.payload["event_seq"])
+          received.kind == :data_offer ->
+            associate_data(p, received.payload)
+          true ->
+            {^role, request, original} = Enum.find(pending, &(elem(&1, 0) == role and elem(&1, 1) == received.request))
+            selected = if role == :data, do: Process.get({:fixture_data, p}).subject, else: subject(:control, 0)
+            true = received.context == :binary.copy(<<1>>, 48) and received.subject == selected
+            Process.put({:fixture_pending, p}, List.delete(pending, {role, request, original}))
+            Process.put({:fixture_replies, p}, Map.put(buffered, original, %{received | request: original}))
+        end
+        frame_for(p, logical)
+      {found, rest} -> Process.put({:fixture_replies, p}, rest); found
     end
+  end
+
+  defp associate_data(p, offer) do
+    nil = Process.get({:fixture_data, p})
+    now = System.monotonic_time(:millisecond)
+    handle = %{host: "local", mode: :local_direct, namespace: Base.decode16!(@namespace, case: :lower),
+      id: Base.decode16!(@session, case: :lower), incarnation: Base.decode16!(@incarnation, case: :lower)}
+    {:ok, binding} = SubCore.Wire.DataBinding.offer(handle, 1, offer, now, now + 10_000)
+    connection = if @windows do
+      {:port, open(Process.get(:native_fixture_helper), ["data-bridge", offer["endpoint"],
+        Integer.to_string(max(1, binding.deadline - System.monotonic_time(:millisecond)))],
+        [:exit_status, {:packet, 4}, :overlapped_io])}
+    else
+      {:ok, socket} = :gen_tcp.connect({:local, String.to_charlist(offer["endpoint"])}, 0,
+        [{:inet_backend, :inet}, :binary, packet: 4, packet_size: 4096, active: false,
+          send_timeout: 10_000, send_timeout_close: true], max(1, binding.deadline - now))
+      {:socket, socket}
+    end
+    binding = Map.put(binding, :connection, connection)
+    {:ok, hello} = Frame.encode(:hello, 1, 1, SubCore.Wire.DataBinding.hello(binding),
+      :binary.copy(<<1>>, 48), binding.subject)
+    data_send(binding, hello)
+    {:ok, %{kind: :attached, request: 1, epoch: 1, payload: ready, subject: selected, context: context}} =
+      Frame.decode(data_recv(binding))
+    true = selected == binding.subject and context == :binary.copy(<<1>>, 48)
+    true = SubCore.Wire.DataBinding.ready?(binding, ready)
+    if elem(connection, 0) == :socket,
+      do: :ok = :inet.setopts(elem(connection, 1), packet_size: Frame.packet_limit(:data))
+    Process.put({:fixture_data, p}, binding)
+  end
+
+  defp data_send(%{connection: {:port, port}}, bytes), do: true = Port.command(port, bytes)
+  defp data_send(%{connection: {:socket, socket}}, bytes), do: :ok = :gen_tcp.send(socket, bytes)
+  defp data_recv(%{connection: {:port, port}}) do
+    {:data, bytes} = event(port)
+    bytes
+  end
+  defp data_recv(%{connection: {:socket, socket}}) do
+    {:ok, bytes} = :gen_tcp.recv(socket, 0, 12_000)
+    bytes
   end
 
   defp ok(p, req) do
     %{kind: :reply, request: ^req, epoch: 1, payload: %{"status" => "ok", "result" => value}} =
-      frame(p)
+      frame_for(p, req)
 
     value
   end
@@ -1002,7 +1159,7 @@ defmodule NativeStartupTest do
       request: ^req,
       epoch: 1,
       payload: %{"status" => "error", "error" => %{"code" => ^code}}
-    } = frame(p)
+    } = frame_for(p, req)
   end
 
   defp ended(p) do
@@ -1037,7 +1194,13 @@ defmodule NativeStartupTest do
       ])
 
   defp close(p) do
-    Process.delete({:event, p})
+    case Process.delete({:fixture_data, p}) do
+      %{connection: {:port, data}} -> close(data)
+      %{connection: {:socket, socket}} -> :gen_tcp.close(socket)
+      nil -> :ok
+    end
+    for key <- [:event, :fixture_pending, :fixture_replies, :remote_frames], do: Process.delete({key, p})
+    for role <- [:control, :data], do: Process.delete({:fixture_request, p, role})
     if Port.info(p), do: Port.close(p)
   rescue
     ArgumentError -> :ok

@@ -1,6 +1,13 @@
 defmodule SubInd.LedgerRestartTest do
   use ExUnit.Case, async: true
   @tag :slow
+  test "transport receipts retain live actors through restart and release after actual DOWN" do
+    for kind <- [:data, :control] do
+      assert :ok = SubTest.Peer.run(SubInd.TestLedger, :transport_retirement, [kind])
+    end
+  end
+
+  @tag :slow
   test "production ledger and dormant Connection cover activation crash cuts" do
     assert :ok = SubTest.Peer.run(SubInd.TestLedger, :dormant, [])
 

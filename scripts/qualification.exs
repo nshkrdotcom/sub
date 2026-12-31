@@ -2,6 +2,16 @@
 defmodule SubBuild.Qualification do
   @moduledoc false
   @root Path.expand("..", __DIR__)
+  @capture Path.join(@root, "build_support/capture_command.py")
+  @external_resource @capture
+
+  defmodule Command do
+    @moduledoc false
+    @source Path.expand("../build_support/command.exs", __DIR__)
+    @external_resource @source
+    {body, _binding} = Code.eval_file(@source)
+    Code.eval_quoted(body, [], __ENV__)
+  end
   @workspace_projects ~w(
     core/sub_core
     core/sub_host
@@ -34,21 +44,15 @@ defmodule SubBuild.Qualification do
     README.md
   )
 
-  def run(scope, options \\ []) when scope in [:routine, :full] do
-    if scope == :full do
-      for option <- [:package_artifacts,:package_results] do
-        value=Keyword.fetch!(options,option)
-        unless Path.type(value) == :absolute and File.regular?(value),
-          do: raise("complete recorded detached package inputs required: #{option}")
-      end
-    end
+  def run(scope, opts \\ []) when scope in [:routine, :full] do
     System.put_env("SUB_DEPENDENCIES", "checkout")
     System.put_env("SUB_NATIVE_MODE", "source")
     native = Path.join(@root, "native")
     target = System.fetch_env!("CARGO_TARGET_DIR") |> Path.expand()
     System.put_env("CARGO_TARGET_DIR", target)
     System.put_env("RUSTUP_AUTO_INSTALL", "0")
-    bin = fn name -> Path.join([target, "release", name <> suffix()]) end
+    triple = qualification_target!(native)
+    bin = fn name -> Path.join([target, triple, "release", name <> suffix()]) end
     fixture = bin.("examples/startup_fixture")
     verify_products!(native)
 
@@ -70,7 +74,7 @@ defmodule SubBuild.Qualification do
     end
 
     if scope == :full do
-      full!(native, bin, fixture, options)
+      full!(native, bin, fixture, opts)
     else
       run!("mix", ~w(deps.get --check-locked), @root, [{"MIX_ENV", "test"}])
       run!("mix", ~w(ci), @root, [{"MIX_ENV", "test"}])
@@ -81,7 +85,7 @@ defmodule SubBuild.Qualification do
     end
   end
 
-  defp full!(native, bin, fixture, options) do
+  defp full!(native, bin, fixture, opts) do
     for args <- [
           ~w(build --locked --release -p sub-native --bin subd --example startup_fixture --example beam),
           ~w(build --locked --release -p sub-independent --bin subd_ind),
@@ -152,7 +156,7 @@ defmodule SubBuild.Qualification do
     run!("elixir", ["examples/beam.exs", bin.("examples/beam")], native)
     releases(fixture)
     sources(fixture)
-    packages!(options)
+    packages!(Keyword.fetch!(opts, :package_artifacts), Keyword.fetch!(opts, :package_results))
 
     IO.puts(
       "Sub workspace qualification passed (apps/sub + core/*, no-Rust remote_only release, and detached sources)."
@@ -204,21 +208,38 @@ defmodule SubBuild.Qualification do
       end
 
       IO.puts("#{product} #{variant} production compiler-artifact closure passed")
+      %{product: product, variant: to_string(variant), binary: binary,
+        compiled: Enum.map(artifacts, fn {name, features} -> %{package: name, features: Enum.sort(features)} end),
+        forbidden: forbidden, custody_features: custody, interaction_present: managed}
     end
   end
 
+  @doc false
+  def evidence_command!(command, args, cwd, env \\ []), do: cmd!(command, args, cwd, env)
+
   # DIST-C05 has one cross-repository owner. A portable source tar and a
   # successful package-create command are distinct evidence, never this gate.
-  defp packages!(options) do
+  def packages_prepare(inputs, output, capsule) do
     repositories = Path.dirname(@root)
     coordinator = Path.join([repositories, "snakepit", "integration", "contracts"])
+    unless File.regular?(inputs), do: raise("missing reviewed package input: #{inputs}")
+    unless Enum.all?([inputs, output, capsule], &(Path.type(&1) == :absolute)),
+      do: raise("package input, preparation and capsule paths must be absolute")
     env = [{"SUB_DEPENDENCIES", "packages"}]
-    # Actual consumers run in the exported source-inaccessible worker. This
-    # checkout can only collect that exact completed result against current bytes;
-    # it cannot prepare and then claim detached verification on this same host.
-    run!("mix", ["snakepit.packages", "collect", "--repositories", repositories,
-      "--artifacts", Keyword.fetch!(options,:package_artifacts),
-      "--results", Keyword.fetch!(options,:package_results)], coordinator, env)
+    run!("mix", ["snakepit.packages", "prepare", "--repositories", repositories,
+      "--inputs", Path.expand(inputs), "--output", output], coordinator, env)
+    run!("mix", ["snakepit.packages", "export", "--artifacts", Path.join(output, "artifacts.json"),
+      "--output", capsule], coordinator, env)
+    IO.puts("Package capsule exported. Run its coordinator on a source-inaccessible artifact worker; preparation is not qualification.")
+  end
+
+  defp packages!(artifacts, results) do
+    repositories = Path.dirname(@root)
+    coordinator = Path.join([repositories, "snakepit", "integration", "contracts"])
+    unless Enum.all?([artifacts, results], &(Path.type(&1) == :absolute and File.regular?(&1))),
+      do: raise("full qualification requires actual artifact-worker artifacts.json and results.json")
+    run!("mix", ["snakepit.packages", "check-result", "--artifacts", artifacts,
+      "--results", results, "--repositories", repositories], coordinator, [{"SUB_DEPENDENCIES", "packages"}])
   end
 
   def releases(fixture \\ nil) do
@@ -269,7 +290,7 @@ defmodule SubBuild.Qualification do
   end
 
   defp verify_local_release!(dir, fixture) do
-    remove_build!(dir)
+    build = fresh_output!("local-release-build")
 
     extra_env =
       if windows?() and System.get_env("SUB_DEV_SIGNING") == "required" and
@@ -279,14 +300,14 @@ defmodule SubBuild.Qualification do
         []
       end
 
-    env = [{"MIX_ENV", "prod"}, {"HEX_OFFLINE", "1"} | extra_env]
+    env = [{"MIX_ENV", "prod"}, {"HEX_OFFLINE", "1"}, {"MIX_BUILD_PATH", build} | extra_env]
     run!("mix", ~w(deps.get --check-locked), dir, env)
     run!("mix", ~w(release --overwrite), dir, env)
 
     rel_bin =
       Path.join([
-        dir,
-        "_build/prod/rel/local_consumer/bin/local_consumer" <>
+        build,
+        "rel/local_consumer/bin/local_consumer" <>
           if(windows?(), do: ".bat", else: "")
       ])
 
@@ -303,7 +324,10 @@ defmodule SubBuild.Qualification do
       eval =
         "LocalConsumer.ReleaseCheck.run(#{inspect(ns_dir)}, #{inspect(audit_dir)}, #{inspect(placement)})"
 
-      out = cmd!(rel_bin, ["eval", eval], dir, release_environment())
+      eval_path = Path.join(build, "release-check.exs")
+      File.write!(eval_path, eval <> "\n", [:exclusive, :sync])
+      out = cmd!(rel_bin, ["eval", "Code.eval_file(System.get_env(~s(SUB_QUAL_SCRIPT)))"], dir,
+        [{"SUB_QUAL_SCRIPT", eval_path} | release_environment()])
       unless out =~ "LOCAL_CONSUMER_RELEASE_OK", do: raise("local release check failed: #{out}")
 
       if placement == :supported do
@@ -329,7 +353,7 @@ defmodule SubBuild.Qualification do
       {"PATH", strip_rust_from_path()} | env
     ])
 
-    priv = Path.join(dir, "_build/prod/lib/sub/priv")
+    priv = Path.join(build, "lib/sub/priv")
 
     for name <- ~w(native manifests test-fixtures installed-subd.json installed-subd_ind.json),
         File.exists?(Path.join(priv, name)),
@@ -374,16 +398,16 @@ defmodule SubBuild.Qualification do
   end
 
   defp verify_remote_only_release!(dir) do
-    remove_build!(dir)
+    build = fresh_output!("remote-release-build")
     no_rust_path = strip_rust_from_path()
-    env = [{"MIX_ENV", "prod"}, {"HEX_OFFLINE", "1"}, {"PATH", no_rust_path}]
+    env = [{"MIX_ENV", "prod"}, {"HEX_OFFLINE", "1"}, {"PATH", no_rust_path}, {"MIX_BUILD_PATH", build}]
     run!("mix", ~w(deps.get --check-locked), dir, env)
     run!("mix", ~w(release --overwrite), dir, env)
 
     rel_bin =
       Path.join([
-        dir,
-        "_build/prod/rel/remote_consumer/bin/remote_consumer" <>
+        build,
+        "rel/remote_consumer/bin/remote_consumer" <>
           if(windows?(), do: ".bat", else: "")
       ])
 
@@ -412,13 +436,29 @@ defmodule SubBuild.Qualification do
   defp qualification_fixture! do
     native = Path.join(@root, "native")
     target = System.fetch_env!("CARGO_TARGET_DIR") |> Path.expand()
-    path = Path.join([target, "release/examples/startup_fixture" <> suffix()])
+    System.put_env("CARGO_TARGET_DIR", target)
+    triple = qualification_target!(native)
+    expected = Path.join([target, triple, "release/examples/startup_fixture" <> suffix()])
+    # Always ask the selected Cargo to establish this source's current artifact;
+    # an old executable in a default or alternate-target directory is not input.
+    output = cmd!("cargo", ~w(build --locked --offline --release --message-format=json-render-diagnostics -p sub-native --example startup_fixture), native)
+    [actual] = for line <- String.split(output, "\n", trim: true),
+      %{"reason" => "compiler-artifact", "target" => %{"name" => "startup_fixture", "kind" => kinds}, "executable" => path} <- [JSON.decode!(line)],
+      "example" in kinds and is_binary(path), do: Path.expand(path)
+    unless actual == expected and File.regular?(actual), do: raise("startup fixture compiler-artifact route differs from selected native target")
+    actual
+  end
 
-    unless File.regular?(path) do
-      run!("cargo", ~w(build --locked --release -p sub-native --example startup_fixture), native)
-    end
-
-    path
+  defp qualification_target!(native) do
+    version = cmd!("rustc", ["--version", "--verbose"], native)
+    unless Regex.match?(~r/\Arustc 1\.98\.0(?:\s|\z)/, version), do: raise("qualification requires actual Rust1.98.0")
+    [_, host] = Regex.run(~r/^host: ([^\s]+)$/m, version)
+    unless host in ~w(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-pc-windows-msvc),
+      do: raise("unsupported qualification native target")
+    selected = System.get_env("CARGO_BUILD_TARGET", host)
+    unless selected == host, do: raise("qualification cannot substitute a cross target for its actual Rust host")
+    System.put_env("CARGO_BUILD_TARGET", selected)
+    selected
   end
 
   defp verify_development!(path) do
@@ -541,54 +581,157 @@ defmodule SubBuild.Qualification do
   defp existing(root, paths), do: Enum.filter(paths, &File.exists?(Path.join(root, &1)))
   defp windows?, do: match?({:win32, _}, :os.type())
   defp suffix, do: if(windows?(), do: ".exe", else: "")
-  defp remove_build!(root), do: File.rm_rf!(Path.join(root, "_build"))
   defp release_environment, do: [{"RELEASE_DISTRIBUTION", "none"}]
 
   defp scratch(fun) do
-    base =
-      Path.join(
-        System.tmp_dir!(),
-        "sub-qual-" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
-      )
-
-    File.mkdir_p!(base)
-
-    try do
-      fun.(base)
-    after
-      File.rm_rf!(base)
-    end
+    # Keep both successful and failed observations. A logical tool failure is
+    # not authority to remove a tree that may still own native work or debt.
+    fun.(fresh_output!("source-consumer"))
   end
 
   defp run!(command, args, cwd, env \\ []) do
     {exe, resolved_args} = resolve_command(command, args)
-
-    {_, code} =
-      System.cmd(exe, resolved_args,
-        cd: cwd,
-        env: env,
-        into: IO.stream(:stdio, :line),
-        stderr_to_stdout: true
-      )
-
-    if code != 0, do: raise("#{command} #{Enum.join(args, " ")} failed with status #{code}")
+    output = if command == "cargo" do
+      cargo_output!(exe, resolved_args, cwd, env)
+    else
+      Command.run!(exe, resolved_args, cd: cwd, env: env,
+        audit: Path.join(output_root!(), "commands"), timeout: 1_800_000, max_output: 8_388_608).output
+    end
+    IO.binwrite(output)
+    :ok
   end
 
   defp cmd!(command, args, cwd, env \\ []) do
     {exe, resolved_args} = resolve_command(command, args)
-    {out, code} = System.cmd(exe, resolved_args, cd: cwd, env: env)
-
-    if code != 0,
-      do: raise("#{command} #{Enum.join(args, " ")} failed with status #{code}:\n#{out}")
-
-    out
+    if command == "cargo" do
+      cargo_output!(exe, resolved_args, cwd, env)
+    else
+      Command.run!(exe, resolved_args, cd: cwd, env: env,
+        audit: Path.join(output_root!(), "commands"), timeout: 1_800_000, max_output: 8_388_608).output
+    end
   end
 
   defp resolve_command(command, args) do
-    if windows?() and command in ["mix", "elixir"] do
-      {System.find_executable(command <> ".bat") || command <> ".bat", args}
+    command = case command do
+      "cargo" -> System.get_env("SUB_QUALIFICATION_CARGO") || command
+      "rustc" -> System.get_env("RUSTC") || command
+      name -> name
+    end
+    executable = System.find_executable(command) ||
+      (if windows?(), do: System.find_executable(command <> ".bat")) ||
+      raise("required qualification tool unavailable: #{command}")
+    if windows?() and String.downcase(Path.extname(executable)) in [".bat", ".cmd"] do
+      for argument <- [executable | args] do
+        if String.contains?(argument, ["\"", "%", "!", "^", "&", "|", "<", ">", "\r", "\n"]),
+          do: raise("Windows command arguments require metacharacter-free paths and file inputs")
+      end
+      script = "\"" <> Enum.map_join([executable | args], " ", &("\"" <> &1 <> "\"")) <> "\""
+      if byte_size(script) > 8191, do: raise("Windows command-script input exceeds its bound")
+      {System.find_executable("cmd.exe") || raise("Windows command processor unavailable"), ["/D", "/S", "/C", script]}
     else
-      {command, args}
+      {executable, args}
+    end
+  end
+
+  defp cargo_output!(executable, args, cwd, env) do
+    ending = System.monotonic_time(:millisecond) + 1_800_000
+    :ok = Command.Lane.ensure_admission!(ending)
+    audit = Path.join(output_root!(), "commands")
+    File.mkdir_p!(audit)
+    id = "cargo-" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    path = fn suffix -> Path.join(audit, id <> suffix) end
+    python = System.fetch_env!("SUB_QUALIFICATION_PYTHON")
+    unless Path.type(python) == :absolute, do: raise("select the actual Python 3.13 executable")
+    helper = bounded_regular!(@capture, 1_048_576)
+    input = %{schema: "snake.packages.command/1", executable: executable, args: args,
+      cwd: cwd, environment: Map.new(env), timeout_ms: 1_800_000, limit: 8_388_608,
+      stdout: path.(".stdout"), stderr: path.(".stderr"), receipt: path.(".result.json")}
+    encoded = JSON.encode!(input)
+    if byte_size(encoded) > 65_536, do: raise("Cargo machine command input exceeds bound")
+    File.write!(path.(".input.json"), encoded, [:exclusive, :sync])
+    retirement_key = {__MODULE__, :machine_child_retired}
+    Process.put(retirement_key, false)
+    try do
+      outer = Command.run!(python, ["-I", "-B", @capture, path.(".input.json")], cd: cwd,
+        audit: audit, timeout: 1_800_000, deadline: ending, max_output: 8_388_608,
+        retirement_check: fn owner ->
+          child = path.(".result.json") |> bounded_regular!(65_536) |> command_json!()
+          true = Enum.sort(Map.keys(child)) == ~w(acquisition_intent attempt channels descendant_cessation elapsed_ms executable_sha256 exit failure input_sha256 original_timeout_ms os_pid owner_pid root_exit_observed schema state)
+          true = child["schema"] == "snake.packages.command-result/1" and child["input_sha256"] == sha(encoded)
+          true = bounded_regular!(path.(".input.json"), 65_536) == encoded
+          true = child["owner_pid"] == owner.os_pid and child["root_exit_observed"] == true
+          true = is_integer(child["exit"]) and is_integer(child["os_pid"]) and child["os_pid"] > 0
+          true = child["acquisition_intent"] == path.(".result.json.acquisition-intent.json")
+          true = child["original_timeout_ms"] == 1_800_000 and bounded_regular!(@capture, 1_048_576) == helper
+          :ok
+        end)
+      result_bytes = bounded_regular!(path.(".result.json"), 65_536)
+      result = command_json!(result_bytes)
+      unless result["schema"] == "snake.packages.command-result/1" and
+        result["input_sha256"] == sha(encoded) and bounded_regular!(@capture, 1_048_576) == helper,
+        do: raise("Cargo command helper/input identity changed")
+      if result["root_exit_observed"] == true and is_integer(result["exit"]),
+        do: Process.put(retirement_key, true)
+      unless result["state"] == "exited" and result["exit"] == 0 and result["root_exit_observed"] == true,
+        do: raise("Cargo machine command failed; retain #{path.(".result.json")}")
+      channels = Map.new(~w(stdout stderr), fn channel ->
+        body = bounded_regular!(path.("." <> channel), 8_388_608)
+        pin = result["channels"][channel]
+        unless pin["path"] == path.("." <> channel) and pin["sha256"] == sha(body) and pin["bytes"] == byte_size(body),
+          do: raise("Cargo #{channel} commitment mismatch")
+        {channel, body}
+      end)
+      File.write!(path.(".join.json"), JSON.encode!(%{helper_sha256: sha(helper),
+        input_sha256: sha(encoded), result_sha256: sha(result_bytes), helper_command_id: outer.command_id,
+        helper_owner_down_observed: outer.owner_down_observed}), [:exclusive, :sync])
+      IO.binwrite(:stderr, channels["stderr"])
+      channels["stdout"]
+    catch
+      kind, reason ->
+        unless Process.get(retirement_key), do: Process.put({Command, :unresolved}, id)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    after
+      Process.delete(retirement_key)
+    end
+  end
+
+  defp command_json!(bytes) do
+    {value, _, rest} = :json.decode(bytes, nil, %{null: nil, object_start: fn _ -> %{} end,
+      object_push: fn key, value, acc -> false = Map.has_key?(acc, key); Map.put(acc, key, value) end,
+      object_finish: fn object, acc -> {object, acc} end})
+    true = String.trim(rest) == ""
+    value
+  end
+
+  defp bounded_regular!(path, limit) do
+    %File.Stat{type: :regular, size: size} = File.lstat!(path)
+    unless size <= limit, do: raise("qualification evidence exceeds bound")
+    File.open!(path, [:read, :binary], fn io ->
+      body = case IO.binread(io, limit + 1) do :eof -> ""; bytes -> bytes end
+      unless is_binary(body) and byte_size(body) == size, do: raise("qualification evidence changed during bounded read")
+      body
+    end)
+  end
+  defp sha(bytes), do: Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+  defp fresh_output!(label) do
+    path = Path.join(output_root!(), label <> "-" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower))
+    File.mkdir!(path)
+    path
+  end
+  defp output_root! do
+    case Process.get({__MODULE__, :output}) do
+      nil ->
+        path = System.get_env("SUB_QUALIFICATION_OUTPUT") ||
+          Path.join(System.tmp_dir!(), "sub-qual-" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower))
+        unless Path.type(path) == :absolute, do: raise("qualification output must be a fresh absolute directory")
+        if path == @root or String.starts_with?(Path.expand(path), @root <> "/"),
+          do: raise("qualification evidence must be outside governed source")
+        File.mkdir_p!(Path.dirname(path))
+        File.mkdir!(path)
+        Process.put({__MODULE__, :output}, path)
+        IO.puts("Retaining Sub qualification evidence at #{path}")
+        path
+      path -> path
     end
   end
 end

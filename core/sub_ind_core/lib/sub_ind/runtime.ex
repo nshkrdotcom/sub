@@ -3,9 +3,6 @@ defmodule SubInd.Runtime do
   use Boundary,
     type: :strict,
     deps: [
-      SubCore.Tickets,
-      SubCore.Session,
-      SubCore.Slots,
       SubCore,
       SubInd,
       SubInd.Contract,
@@ -13,6 +10,9 @@ defmodule SubInd.Runtime do
       SubInd.Transport
     ],
     exports: []
+
+  defdelegate await(ticket, timeout_ms), to: SubInd.Runtime.Slots
+  defdelegate stream(options, read, ack), to: SubInd.Runtime.SessionEffects
 
   alias SubCore.Contract.Error
   alias SubInd.Contract.{Handle, RecoveryAnchor}
@@ -90,9 +90,9 @@ defmodule SubInd.Runtime do
 
   def bootstrap(client, cmd, opts, mode) do
     with {:ok, _} <- Route.validate(client),
-         {:ok, at} <- SubCore.Slots.deadline(opts),
+         {:ok, at} <- SubInd.Runtime.Slots.deadline(opts),
          :ok <- if(at - System.monotonic_time(:millisecond) > 60_000, do: invalid(), else: :ok),
-         {:ok, _} <- SubCore.Slots.trace(opts[:trace]),
+         {:ok, _} <- SubInd.Runtime.Slots.trace(opts[:trace]),
          :ok <- validate_command(client, cmd, opts),
          :ok <- route_matches(client, cmd),
          :ok <- ensure_started() do
@@ -372,11 +372,11 @@ defmodule SubInd.Runtime do
         :disconnect -> :disconnect_independent
         :reconcile_start -> :reconcile_start
         {:renew, _} = op -> op
-        op -> SubCore.Slots.normalize(op)
+        op -> SubInd.Runtime.Slots.normalize(op)
       end
 
     with {:ok, op} <- Core.operation(command),
-         do: SubCore.Slots.async({pid, table}, {:bound, binding, op}, opts)
+         do: SubInd.Runtime.Slots.async({pid, table}, {:bound, binding, op}, opts)
   end
 
   def submit(_, _, _), do: {:error, Error.new(:invalid_spec, :request)}
@@ -426,7 +426,7 @@ defmodule SubInd.Runtime do
   # Only a request budget is meaningful here. Ownership is adopted from
   # the connection caller; none of these operations accepts spawn options.
   defp independent_timeout([deadline: _] = opts) do
-    with {:ok, at} <- SubCore.Slots.deadline(opts),
+    with {:ok, at} <- SubInd.Runtime.Slots.deadline(opts),
          :ok <- if(at - System.monotonic_time(:millisecond) > 60_000, do: invalid(), else: :ok),
          do: {:ok, {:deadline, at}}
   end

@@ -145,15 +145,11 @@ defmodule SubBuild.NativeBundle do
      "-Thumbprint", config["publisher_thumbprint"], "-PolicyId", config["policy_id"]]
 
   defp run!(tool, args, cwd, audit) do
-    started = System.monotonic_time(:millisecond)
-    {output, code} = System.cmd(tool, args, cd: cwd, stderr_to_stdout: true,
-      env: [{"RUSTUP_AUTO_INSTALL", "0"}])
-    row = %{executable: tool, argv: args, cwd: cwd, exit: code,
-      elapsed_ms: System.monotonic_time(:millisecond) - started,
-      output_sha256: digest(output), output: String.slice(output, 0, 65_536)}
-    File.write!(audit, JSON.encode!(row) <> "\n", [:append, :sync])
-    unless code == 0, do: raise("native product command failed; inspect #{audit}")
-    output
+    result = Mix.Tasks.Compile.SubNative.Command.run!(tool, args,
+      cd: cwd, audit: Path.join(Path.dirname(audit), "commands"),
+      timeout: 1_800_000, max_output: 8_388_608, env: [{"RUSTUP_AUTO_INSTALL", "0"}])
+    File.write!(audit, JSON.encode!(Map.delete(result, :output)) <> "\n", [:append, :sync])
+    result.output
   end
 
   defp digest(bytes), do: Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)

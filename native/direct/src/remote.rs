@@ -209,9 +209,7 @@ where I: Stream<Item=io::Result<Bytes>> + Unpin, O: Sink<Bytes,Error=io::Error> 
 /// Agent death races the complete serving future. Root remains outside that
 /// future and is reconciled by the same native cleanup owner after any cut.
 pub async fn owner(ids:[String;3], host:String, agent_pid:u32, agent_identity:&str,
-    lease_ms:u64, startup_end_tick:u64) -> io::Result<()> {
-    let startup_ms=startup_end_tick.checked_sub(sub_custody::local_channel::monotonic_millis()?)
-        .filter(|remaining|*remaining>0).ok_or(io::ErrorKind::TimedOut)?;
+    lease_ms:u64, startup_ms:u64) -> io::Result<()> {
     if agent_pid == std::process::id() || !(1000..=60_000).contains(&lease_ms)
         || !(1..=60_000).contains(&startup_ms) { return Err(invalid()); }
     let origin = Instant::now();
@@ -219,20 +217,13 @@ pub async fn owner(ids:[String;3], host:String, agent_pid:u32, agent_identity:&s
     let mut owner = Session::new(ids,capabilities)?;
     owner.set_host(host)?;
     owner.advertise_remote_lease(lease_ms)?;
-    let (input,mut output) = sub_guardian::open_remote()?;
+    let (input,output) = sub_guardian::open()?;
     let (result,reason) = match select(pin!(agent.wait()), pin!(serve(&mut owner,&agent,agent_identity,
-        input,&mut output,lease_ms,startup_ms,origin))).await {
+        input,output,lease_ms,startup_ms,origin))).await {
         Either::Left((result,_)) => (result,Termination::OwnerDown),
         Either::Right((result,_)) => (result,Termination::Cancelled),
     };
     finish_owner(&mut owner,reason).await;
-    // The agent retains its native reader after withdrawing the client pipe.
-    // This final original-scope observation permits disposal accounting; a
-    // child exit without this evidence never forgives an acquired route.
-    let snapshot=owner.snapshot();
-    let receipt=sub_guardian::control::packet(EVENT,0,owner.epoch.max(1),owner.subject(),
-        json!({"event_seq":snapshot["event_seq"],"snapshot":snapshot,"data":null}))?;
-    let _=timeout_at(Instant::now()+Duration::from_secs(5),output.send(receipt)).await;
     result
 }
 

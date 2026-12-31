@@ -18,7 +18,6 @@ defmodule SubRemoteTest do
 
     {:ok, client} = SubRemote.client(route: {:agent, "host"}, routes: %{"host" => route})
     refute inspect(client) =~ "secret"
-    assert {:error, %{code: :invalid_spec}} = SubRemote.run(client, <<1::128>>, "unlisted", [], timeout: 5000, max_input_bytes: 0, max_output_bytes: 1)
-    assert {:error, %{code: :invalid_spec}} = SubRemote.spawn_async(client, <<1::128>>, "unlisted", [], timeout: 5000)
+    assert {:error, %{code: :invalid_spec}} = SubRemote.run(client, <<1::128>>, "unlisted", [])
   end
 end

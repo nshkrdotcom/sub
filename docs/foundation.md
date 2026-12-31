@@ -4,7 +4,9 @@
 
 This is an unreleased and incomplete foundation source revision. The five Hex
 packages and eight private Rust crates use the coordinated `0.2.0` version, but
-no qualified release or compatible remote service is delivered by this tree.
+no qualified release is delivered by this tree. Agent2 and the complete Remote
+Direct facade are now implemented in source; their native/BEAM integration has
+not compiled or executed in this environment.
 Rust, Elixir, native Windows, mTLS and installed-package execution have not been
 performed for the replacement. The source-level vector producer has run under
 Python 3.13; its output alone does not qualify either implementation.
@@ -14,18 +16,18 @@ session can be assigned:
 
 | Responsibility | Current source and required completion |
 | --- | --- |
-| Remote native service | `native/agent/src/main.rs` still owns the old single agent-v1 listener, while `core/sub_agent` selects separate agent-v2 control/data roles. Implement the bounded dual listeners, exact one-use pair table, relay admission and physical retirement before they can communicate. |
-| Remote Direct owner | `native/direct/src/remote.rs` contains the standalone product shell and protected native lease. The agent still invokes its old inline collector. Replace that caller with the pinned standalone helper, including Windows asynchronous inherited control pipes and actual child-wait ownership. |
-| Remote Direct API | `SubRemote.spawn_async/5` and the complete shared Direct lifecycle are absent. Implement them through the original control actor and common result collector; do not treat the inherited capture-only `run` as parity. |
-| Physical cancellation | Finish the Windows overlapped-operation storage audit and the control-bridge/native-command disposal owners. A timeout, `Port.close`, or cancellation request is not a physical completion receipt. |
-| Qualification and consumers | Migrate remaining SP2/agent-v1 fixtures, route examples and legacy expectations; implement actual native/foreign causal assertion producers and the full configuration matrix. No missing capability may pass through an unsupported result or a legacy suite exit code. |
+| Remote native service | Agent2 has physically separate mTLS control/data listeners, class-specific capacities, an exact one-use pair table, and a three-correlation relay. Actual adversarial mTLS, saturated data/handshake and late-old-EOF assertion producers remain incomplete. |
+| Remote Direct owner | The agent invokes configured, verified standalone `subd remote-owner` with inherited asynchronous Windows control pipes or owned Linux pipes. The original helper process, route charge and exact wait survive late acquisition. Full native first-proof, 1/5/60-second lease, late-create and loss receipt families remain incomplete. |
+| Remote Direct API | `SubRemote.spawn_async/5`, common Direct handles/facades and the common run/reduce collector are wired to the same Session. Real managed/custody-only/hybrid service consumers and all configuration matrix cells remain unqualified; missing causal producers still require source work. |
+| Physical cancellation | Windows pending I/O retains original handles/buffers through actual completion and callback retirement. Independent control bridges have a finite Host owner and exact PID/creation-identity stop/wait; data disposal receipts also wait for actual actor DOWN. Full platform failure-cut producers and native-to-BEAM joined receipts remain incomplete. A timeout, `Port.close`, or cancellation request alone releases no charge. |
+| Qualification and consumers | Known accepted SP2/agent1/inline-collector paths and route examples have been migrated. The canonical Foundation runner currently produces Q-02 only. Q-03–Q-09, Q-25 and composition-refusal assertions, complete native/foreign failure histories, and the full configuration matrix still require real producers. No missing capability may pass through an unsupported result or a legacy suite exit code. |
 | Release | Complete the source above, compile and correct every target branch, create real locks/artifacts/signatures, and verify extracted package consumers. The existing producers and signing fixtures have not executed here. |
 
 The source has been reviewed and corrected in several bounded passes, but those
 passes do not establish source closure. The remaining sections describe current
-implemented boundaries and retained operational contracts; the public guides
-and older fixture documentation still need the final consumer reconciliation
-listed above. No runtime module depends on an external engineering report.
+implemented boundaries and retained operational contracts. Newly authored
+Rust/Elixir code remains uncompiled here. No runtime module depends on an
+external engineering report.
 
 Each workload has one native guardian. The Rust policy core decides from
 explicit inputs; the guardian supplies time and orchestrates effects. Custody
@@ -47,8 +49,8 @@ and verifies both `subd` (`priv/installed-subd.json`) and `subd_ind`
 `config :sub, native: :none` or `SUB_NATIVE_MODE=none` so no Rust toolchain or local
 helpers are required. Independent sessions start on demand.
 The new standalone Remote Direct shell uses the same guardian workload engine
-and a protected native controller lease. Its actual agent caller and BEAM public
-lifecycle remain incomplete. Lease expiry is bounded authority loss; it does
+and a protected native controller lease. Its agent caller and BEAM public
+lifecycle use the same native owner and Direct Session. Lease expiry is bounded authority loss; it does
 not claim instantaneous revocation across a partition or observed OS cessation.
 
 The native workspace contains eight private crates: `sub-core`, `sub-custody`,
@@ -163,8 +165,8 @@ windows-spawn 0.1.0, rustix 1.1.6, libc 0.2.191 or windows-sys 0.61.2.
 | --- | --- | --- |
 | custody/src/linux.rs group_signal, Root, VmWatch | Borrow live pidfds. Prepare argv and environment before fork. Check parent and set death signal before literal execve. For groups, the child queues its pidfd over a private close-on-exec datagram socket before exec. A failed nonblocking send refuses execution. The parent already owns the raw child when it receives the descriptor. A failed runtime registration returns the pin to custody. AsyncFd owns a stable descriptor. Bound each adopted-child reap turn to 64 observations. Nonconsuming waitid peeks exclude the original root; only Child observes its status. A 25 ms wake maintains progress while the root lives. | Custody, launch refusal, group cancellation and VM death |
 | custody/src/windows.rs Watch, exited, Root, vm_handle, identity, vm_dead and VmWatch | Boxed notification outlives callback. Disarm and drain the wait before closing its process. Query identity and Job population with live handles. The pinned launcher assigns the private Job at creation and commits infallibly after successful creation. | Custody, placement and cancelled waits |
-| custody/src/local_channel.rs inherited and interaction/src/lib.rs pair | Check pipe type, duplicate necessary ends and transfer each owned handle once. Abandoned overlapped input can have unobserved progress. | Wire, duplex and stalled write |
-| independent/src/local.rs random, polling, pipe and peek | OS fills a bounded buffer. Borrow buffers and descriptors only during calls. Reject failed reads and stale peers. | Authenticated takeover and peer retirement |
+| custody/src/windows_io.rs and custody/src/local_channel.rs | Exact OVERLAPPED storage, callback state and buffers outlive cancellation requests. Disposal waits for actual completion and callback retirement before closing the original handle. Product-specific platform assembly owns selected stdio endpoints. | Wire, duplex, stalled write and held actual cancellation callback |
+| independent/src/local/windows.rs and local.rs | Retain current, retiring and unresolved control peers together. Private client acquisition retains the original caller's charge; listener retirement drains each original callback before capacity returns. | Authenticated takeover, old-peer callback hold and actual peer retirement |
 | independent/src/bootstrap/linux.rs spawn and bootstrap_reader | Set a new session and close-on-exec boundary in the child. Take bootstrap stdin ownership once. | Claim proof and worker death |
 | custody/src/windows_create.rs and independent/src/bootstrap/windows.rs | SID and ACL buffers live through creation. Free descriptors once. Check local file, directory, reparse and Job properties, wait on owned witnesses and transfer bootstrap handle once. | Private namespace checks, contested claims and placement refusal |
 

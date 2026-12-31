@@ -53,12 +53,14 @@ defmodule SubAgent do
       when port in 1..65_535 and data_port in 1..65_535 and is_map(profiles) and map_size(route) == 9 do
     Enum.all?(profiles, &profile?/1) and
       Enum.all?([address, data_address, server_name, crt, key, ca], &text?/1) and
+      Enum.all?([address, data_address], &numeric_address?/1) and
       byte_size(address) <= 255 and byte_size(data_address) <= 255 and byte_size(server_name) <= 255 and
       {address, port} != {data_address, data_port} and
       Enum.all?([crt, key, ca], &(Path.type(&1) == :absolute))
   end
 
   def route?(_), do: false
+  defp numeric_address?(address), do: match?({:ok, _}, :inet.parse_strict_address(String.to_charlist(address)))
 
   @doc false
   def data_endpoint(%{data_address: address, data_port: port}) do

@@ -156,6 +156,7 @@ impl Agent {
         method: &str,
         b: &Value,
         deadline: Instant,
+        retirement:Arc<tokio::sync::OwnedSemaphorePermit>,
     ) -> io::Result<Dispatch> {
         let ns = id(&b["namespace_id"])?;
         let installation = self.host.namespaces.get(ns).ok_or_else(denied)?;
@@ -239,7 +240,7 @@ impl Agent {
         let mut result = match method {
             "capabilities" => {
                 let inventory = manage(&["admission"]).await?;
-                json!({"generation":inventory["generation"],"agent_instance_id":self.id,"sp_major":3,"containment_available":startup::capabilities()["containment_available"],"recoverable":true,"max_frame_bytes":sub_wire::MAX_PACKET,"native_artifacts":[guardian.sha256],"limits":{"resident":32,"records":256,"retained_bytes":2147483648u64,"relay_slots":64},"agent_resources":self.resource_snapshot(access)?})
+                json!({"generation":inventory["generation"],"agent_instance_id":self.id,"sp_major":3,"containment_available":startup::capabilities()["containment_available"],"recoverable":true,"max_frame_bytes":sub_wire::MAX_PACKET,"native_artifacts":[guardian.sha256],"limits":{"resident":32,"records":256,"retained_bytes":2147483648u64,"relay_slots":64}})
             }
             "plan" => {
                 id(&b["session_id"])?;
@@ -405,8 +406,9 @@ impl Agent {
                     return Err(denied());
                 }
                 if method == "inspect" {
-                    let (input,output,proof,retirement)=handshake(&endpoint,&auth,"inspect",None,None,deadline).await?;
-                    drop(input);drop(output);retirement.finish().await?;
+                    let (_, _, proof) =
+                        timeout_at(deadline, handshake_owned(&endpoint, &auth, "inspect", None, None, retirement.clone()))
+                            .await??;
                     json!({"generation":report["generation"],"session_id":sid,"anchor":a,"lease_ms":facts["lease_ms"],"record":row,"attachment_epoch":proof["attachment_epoch"],"attach_id":proof["attach_id"]})
                 } else {
                     id(&b["attach_id"])?;

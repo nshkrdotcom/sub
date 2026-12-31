@@ -37,7 +37,7 @@ and native fixtures are prepared. A launcher must retain stdin and stdout for
 the causal handshakes below:
 
 ```sh
-MIX_ENV=test mix run test_fixtures/agent.exs CREDENTIAL_DIR AGENT_ADDRESS AGENT_PORT NAMESPACE_HEX WORKER_PROFILE_SHA256 root EXECUTION_HOST_MARKER
+MIX_ENV=test mix run test_fixtures/agent.exs CREDENTIAL_DIR AGENT_ADDRESS AGENT_PORT DATA_ADDRESS DATA_PORT SERVER_NAME NAMESPACE_HEX WORKER_PROFILE_SHA256 root EXECUTION_HOST_MARKER
 ```
 
 Use `strong` in place of `root` for a Windows execution host. The approved
@@ -61,7 +61,7 @@ sets `"stdin":"closed"`; the latter omits stdin or sets `"pipe"`. Both must
 authorize the separate `direct` right and permit `run-eof` as well as the fixture arguments `application MARKER TOKEN`. Run:
 
 ```sh
-MIX_ENV=test mix run test_fixtures/agent.exs closed CREDENTIAL_DIR AGENT_ADDRESS AGENT_PORT NAMESPACE_HEX CLOSED_PROFILE_SHA256 PIPE_PROFILE_SHA256 root EXECUTION_HOST_MARKER APPLICATION_TOKEN
+MIX_ENV=test mix run test_fixtures/agent.exs closed CREDENTIAL_DIR AGENT_ADDRESS AGENT_PORT DATA_ADDRESS DATA_PORT SERVER_NAME NAMESPACE_HEX CLOSED_PROFILE_SHA256 PIPE_PROFILE_SHA256 root EXECUTION_HOST_MARKER APPLICATION_TOKEN
 ```
 
 The closed witness first proves the pipe profile refuses the request and that
@@ -81,3 +81,11 @@ application disconnect, final diagnostics and confirmed cleanup. Run both
 host directions where required. A local TLS or forwarded application result
 does not by itself establish direct cross-host reachability. Preserve original
 records and logs on failure; never rerun an uncertain START with new identity.
+
+The agent fixture uses the two physically separate agent2 TLS roles. Pass
+numeric control/data addresses and the independent certificate identity. Its
+closed Direct profile must grant the selected closed/discarded layout through
+an explicit `direct` policy and use a configured verified standalone `subd`.
+The fixture invokes the common spawn/wait/forget facade; it has no hidden
+64 KiB legacy collector. The package Run witness instead requires an approved
+pipe/capture profile and explicit collector bounds.

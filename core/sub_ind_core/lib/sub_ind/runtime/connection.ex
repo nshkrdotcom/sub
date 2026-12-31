@@ -36,7 +36,7 @@ defmodule SubInd.Runtime.Connection do
     case {Process.alive?(s.owner) and Process.alive?(claim.endpoint), Deadline.watchdog(at, now())} do
       {true, {:ok, progress}} ->
         s = %{disconnect(s, :guardian_lost) | claim: claim}
-        connected(s, token, generation, Route.connect(s.config.anchor, claim, at, progress, s.owner))
+        connected(s, token, generation, open_control(s, claim, at, progress))
       _ ->
         complete(s, token, {:error, local_timeout()}, :disconnected)
         {:noreply, s}
@@ -93,9 +93,14 @@ defmodule SubInd.Runtime.Connection do
   def handle_info({:data_disposed, grant, token, actor}, s) do
     data = if s.data && s.data.grant == grant, do: s.data, else: s.data_retiring[grant]
     if data && data.actor == actor && data.binding.token == token do
-      Process.demonitor(data.monitor, [:flush])
-      {:noreply, %{s | data: if(s.data && s.data.grant == grant, do: nil, else: s.data),
-        data_retiring: Map.delete(s.data_retiring, grant), data_watchers: Map.delete(s.data_watchers, data.monitor)}}
+      if Map.get(data, :down?, false) do
+        {:noreply, forget_data(s, data)}
+      else
+        data = Map.put(data, :disposed?, true)
+        {:noreply, %{s | data: if(s.data && s.data.grant == grant, do: nil, else: s.data),
+          data_retiring: Map.put(s.data_retiring, grant, data),
+          data_watchers: Map.put(s.data_watchers, data.monitor, data)}}
+      end
     else
       {:noreply, s}
     end
@@ -115,14 +120,17 @@ defmodule SubInd.Runtime.Connection do
       {nil, _} -> {:noreply, s}
       {data, watchers} ->
         next = %{s | data_watchers: watchers}
-        if s.data && s.data.grant == data.grant do
+        data = Map.put(data, :down?, true)
+        cond do
+        Map.get(data, :disposed?, false) -> {:noreply, forget_data(next, data)}
+        s.data && s.data.grant == data.grant ->
           error = Error.new(:outcome_unknown, :data, :reconcile, %{effect: :possible})
           next = fail_data_request(next, error) |> finish_data_waiter({:error, error})
           next = %{next | data: nil, data_retiring: Map.put(next.data_retiring, data.grant, data),
             data_retirement: retirement(data.binding)}
           {:noreply, retire_data_control(next)}
-        else
-          {:noreply, next}
+        true ->
+          {:noreply, %{next | data_retiring: Map.put(next.data_retiring, data.grant, data)}}
         end
     end
   end
@@ -276,6 +284,11 @@ defmodule SubInd.Runtime.Connection do
         {:error, case error do {:error, reason} -> reason; _ -> :data_actor_start end, s}
     end
   end
+  defp forget_data(s, data) do
+    %{s | data: if(s.data && s.data.grant == data.grant, do: nil, else: s.data),
+      data_retiring: Map.delete(s.data_retiring, data.grant),
+      data_watchers: Map.delete(s.data_watchers, data.monitor)}
+  end
   defp retire_current(%{data: nil} = s), do: s
   defp retire_current(s) do
     Route.close_data(s.data)
@@ -322,6 +335,21 @@ defmodule SubInd.Runtime.Connection do
     do: Transport.before_receive(sent, kind, now() + (Process.read_timer(timer) || 0))
   defp before_reply(_), do: :ok
   defp complete(s, token, result, link), do: send(s.owner, {:io_completed, self(), token, result, link})
+
+  defp open_control(s, claim, at, progress) do
+    if s.config.anchor.handle.mode == :local_independent and match?({:win32, _}, :os.type()) do
+      bridge = make_ref()
+      identity = Map.take(s.config.anchor.handle, [:provider, :mode, :host, :namespace, :id, :incarnation])
+      with :ok <- Ledger.control_reserve(self(), s.grant, bridge, identity) do
+        ownership = %{ledger: Ledger, row: s.grant, grant: bridge, identity: identity}
+        result = Route.connect(s.config.anchor, Map.put(claim, :control_bridge, ownership), at, progress, s.owner)
+        if match?({:error, _}, result), do: Ledger.control_release_unopened(self(), s.grant, bridge)
+        result
+      end
+    else
+      Route.connect(s.config.anchor, claim, at, progress, s.owner)
+    end
+  end
 
   defp disconnect(s, code) do
     if s.conn do

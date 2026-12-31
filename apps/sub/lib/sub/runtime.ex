@@ -4,17 +4,17 @@ defmodule Sub.Runtime do
   use Boundary,
     type: :strict,
     deps: [
-      SubCore.Tickets,
-      SubCore.Session,
-      SubCore.Slots,
       SubCore,
       SubCore.Host,
-      SubAgent,
       Sub.Contract,
       Sub.Core,
-      Sub.Transport
+      Sub.Transport,
+      SubAgent
     ],
     exports: []
+
+  defdelegate await(ticket, timeout_ms), to: Sub.Runtime.Slots
+  defdelegate stream(options, read, ack), to: Sub.Runtime.SessionEffects
 
   alias Sub.Contract.Handle
   alias Sub.{Core, Transport}
@@ -82,8 +82,8 @@ defmodule Sub.Runtime do
   end
 
   def spawn_async(exe, args, opts) do
-    with {:ok, at} <- SubCore.Slots.deadline(opts),
-         {:ok, _} <- SubCore.Slots.trace(opts[:trace]) do
+    with {:ok, at} <- Sub.Runtime.Slots.deadline(opts),
+         {:ok, _} <- Sub.Runtime.Slots.trace(opts[:trace]) do
       Namespace.async(at, fn ticket, caller ->
         prepare_start(ticket, exe, args, Keyword.drop(opts, [:deadline]), at, caller)
       end)
@@ -92,35 +92,49 @@ defmodule Sub.Runtime do
 
   def spawn(exe, args, opts), do: spawn_until(exe, args, opts, nil)
 
-  if Application.compile_env(:sub, :foundation_probes, false) do
-    def foundation_probe(%Handle{mode: :remote_direct} = handle, observer) when observer == self() do
-      case Registry.lookup(@registry, Sub.Contract.Handle.key(handle)) do
-        [{pid, {^handle, _}}] ->
-          with {:ok, grant} <- GenServer.call(pid, {:foundation_probe, observer}, 5000), do: {:ok, pid, grant}
-        _ -> {:error, :original_session_absent}
-      end
-    end
-    def foundation_probe(_, _), do: {:error, :not_original_remote_controller}
-    def foundation_probe_ack(pid, grant), do: GenServer.call(pid, {:foundation_probe_ack, grant}, 5000)
-  end
-
-  def spawn_remote_async(client, namespace, profile, args, opts) do
-    with {:ok, at} <- SubCore.Slots.deadline(opts),
-         {:ok, _} <- SubCore.Slots.trace(opts[:trace]) do
+  def remote_spawn_async(client, namespace, profile, args, opts) do
+    with :ok <- remote_route(client, namespace, profile, args),
+         {:ok, at} <- Sub.Runtime.Slots.deadline(opts),
+         {:ok, _} <- Sub.Runtime.Slots.trace(opts[:trace]) do
       Namespace.async(at, fn ticket, caller ->
-        prepare_remote_start(ticket, client, namespace, profile, args, Keyword.drop(opts, [:deadline]), at, caller)
+        prepare_remote(ticket, client, namespace, profile, args, Keyword.drop(opts, [:deadline]), at, caller)
       end)
     end
   end
 
-  def spawn_remote_until(client, namespace, profile, args, opts, absolute \\ nil) do
-    with {:ok, _} <- timeout(opts),
-         {:ok, at} <- SubCore.Slots.deadline(opts),
-         {:ok, _} <- SubCore.Slots.trace(opts[:trace]) do
-      deadline = absolute || at
+  def remote_spawn_until(client, namespace, profile, args, opts, absolute \\ nil) do
+    with :ok <- remote_route(client, namespace, profile, args),
+         {:ok, _} <- timeout(opts),
+         {:ok, at} <- Sub.Runtime.Slots.deadline(opts),
+         {:ok, _} <- Sub.Runtime.Slots.trace(opts[:trace]) do
+      deadline = if absolute, do: min(at, absolute), else: at
       Namespace.wait(deadline, fn ticket, caller ->
-        prepare_remote_start(ticket, client, namespace, profile, args, Keyword.drop(opts, [:deadline]), deadline, caller)
+        prepare_remote(ticket, client, namespace, profile, args, Keyword.drop(opts, [:deadline]), deadline, caller)
       end)
+    end
+  end
+
+  defp remote_route(%SubAgent{} = client, <<_::128>> = namespace, profile, args) do
+    if namespace != <<0::128>> and SubAgent.host?(client.host) and SubAgent.route?(client.route) and
+         SubAgent.valid_launch?(client, {:profile, profile}, args), do: :ok,
+      else: {:error, Error.new(:invalid_spec, :route)}
+  end
+  defp remote_route(_, _, _, _), do: {:error, Error.new(:invalid_spec, :route)}
+
+  defp prepare_remote(ticket, client, namespace, profile, args, opts, deadline, caller) do
+    with {:ok, ctx} <- Sub.Runtime.Slots.trace(opts[:trace]),
+         {:ok, plan} <- SubAgent.Direct.plan(client, namespace, profile, args, opts, deadline),
+         {:ok, spec, digest} <- Core.remote(plan.spec, args, opts, caller),
+         handle = %Handle{host: client.host, mode: :remote_direct, namespace: namespace,
+           id: spec.session_id || :crypto.strong_rand_bytes(16), incarnation: :crypto.strong_rand_bytes(16)},
+         config = %{handle: handle, lifetime: spec.lifetime, spec: spec, spec_digest: digest,
+           owner_death: spec.owner_death, start_deadline: deadline, platform: plan.platform,
+           artifact: %{remote: client, plan: plan, native: spec.native}, endpoint: caller, trace: ctx},
+         :ok <- Namespace.put_start(ticket, config),
+         {:ok, _pid} <- start_session(ticket) do
+      if deadline > System.monotonic_time(:millisecond) and Process.alive?(caller),
+        do: call(handle, :start, {:deadline, deadline}),
+        else: {:error, Error.new(:timeout, :spawn, :safe)}
     end
   end
 
@@ -129,8 +143,8 @@ defmodule Sub.Runtime do
 
     result =
       with {:ok, _} <- timeout(opts),
-           {:ok, at} <- SubCore.Slots.deadline(opts),
-           {:ok, _} <- SubCore.Slots.trace(opts[:trace]) do
+           {:ok, at} <- Sub.Runtime.Slots.deadline(opts),
+           {:ok, _} <- Sub.Runtime.Slots.trace(opts[:trace]) do
         deadline = absolute || at
 
         Namespace.wait(
@@ -159,37 +173,8 @@ defmodule Sub.Runtime do
   defdelegate run(exe, args, opts), to: Sub.Runtime.Run
   defdelegate run_remote(client, namespace, profile, args, opts), to: Sub.Runtime.Run
 
-  defp prepare_remote_start(ticket, client, namespace, profile, args, opts, deadline, caller) do
-    session = opts[:session_id] || :crypto.strong_rand_bytes(16)
-    incarnation = :crypto.strong_rand_bytes(16)
-    with true <- match?(<<_::128>>, namespace) and namespace != <<0::128>> and
-           match?(<<_::128>>, session) and session != <<0::128>>,
-         {:ok, ctx} <- SubCore.Slots.trace(opts[:trace]),
-         {:ok, plan} <- SubAgent.Direct.plan(client, namespace, profile, args, opts, session, incarnation, deadline),
-         native = plan.native,
-         scope when scope in [:root, :group, :strong] <- %{"root" => :root, "group" => :group, "strong" => :strong}[native["containment"]],
-         context = %{owner: caller, id: session, cwd: native["cwd"], env: %{}, windows: scope == :strong, transport: :port},
-         local_options = opts |> Keyword.drop([:trace, :containment]) |> Keyword.merge(
-           cwd: native["cwd"], env: Map.new(native["env"], fn [key, value] -> {key, value} end), env_mode: :replace, containment: scope),
-         {:ok, spec, digest} <- Core.validate(native["executable"], args, local_options, context),
-         true <- digest == plan.digest,
-         handle = %Handle{host: client.host, mode: :remote_direct, namespace: namespace, id: session, incarnation: incarnation},
-         config = %{handle: handle, lifetime: :terminate_on_vm_exit, spec: spec, spec_digest: digest,
-           owner_death: spec.owner_death, start_deadline: deadline, endpoint: caller, trace: ctx,
-           platform: if(scope == :strong, do: "windows", else: "linux"), artifact: %{remote: plan}},
-         :ok <- Namespace.put_start(ticket, config),
-         {:ok, _} <- start_session(ticket) do
-      if deadline > System.monotonic_time(:millisecond) and Process.alive?(caller),
-        do: call(handle, :start, {:deadline, deadline}),
-        else: {:error, Error.new(:timeout, :spawn, :safe)}
-    else
-      {:error, _} = error -> error
-      _ -> {:error, Error.new(:invalid_spec, :route)}
-    end
-  end
-
   defp prepare_start(ticket, exe, args, opts, deadline, caller) do
-    with {:ok, ctx} <- SubCore.Slots.trace(opts[:trace]),
+    with {:ok, ctx} <- Sub.Runtime.Slots.trace(opts[:trace]),
          {:ok, spec, digest} <-
            Core.validate(exe, args, Keyword.delete(opts, :trace), %{context() | owner: caller}),
          {:ok, config} <- config(spec, digest, deadline),
@@ -274,8 +259,8 @@ defmodule Sub.Runtime do
 
   def submit({__MODULE__, pid, table, {owner, monitor}}, command, opts)
       when owner == self() and is_reference(monitor) do
-    with {:ok, op} <- Core.operation(SubCore.Slots.normalize(command)),
-         do: SubCore.Slots.async({pid, table}, op, opts)
+    with {:ok, op} <- Core.operation(Sub.Runtime.Slots.normalize(command)),
+         do: Sub.Runtime.Slots.async({pid, table}, op, opts)
   end
 
   def submit(_, _, _), do: {:error, Error.new(:invalid_spec, :request)}
