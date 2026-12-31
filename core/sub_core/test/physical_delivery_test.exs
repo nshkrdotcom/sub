@@ -12,7 +12,7 @@ defmodule SubCore.PhysicalDeliveryTest do
       accepted = offset + size <= @last
       assert match?({:ok, _}, Parameters.operation({:read, :stdout, offset, size})) == accepted
 
-      assert match?({:ok, _}, Frame.encode(:credit, 1, 1, <<1, offset::64, size::32>>, @ctx)) ==
+      assert match?({:ok, _}, Frame.encode(:credit, 1, 1, <<1, offset::64, size::32>>, @ctx, subject(:credit))) ==
                accepted
     end
   end
@@ -27,7 +27,7 @@ defmodule SubCore.PhysicalDeliveryTest do
 
       assert match?(
                {:ok, _},
-               Frame.encode(:write, 1, 1, <<0::128, offset::64, data::binary>>, @ctx)
+               Frame.encode(:write, 1, 1, <<0::128, offset::64, data::binary>>, @ctx, subject(:write))
              ) == accepted
     end
   end
@@ -61,4 +61,10 @@ defmodule SubCore.PhysicalDeliveryTest do
       end
     end
   end
+  defp subject(kind) do
+    handle = %{namespace: :binary.copy(<<1>>, 16), id: :binary.copy(<<2>>, 16), incarnation: :binary.copy(<<3>>, 16)}
+    if kind in [:write, :close_stdin, :credit, :output, :ack, :gap, :stream_end],
+      do: Frame.subject(handle, :data, 1), else: Frame.subject(handle)
+  end
+
 end

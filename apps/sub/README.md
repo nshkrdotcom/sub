@@ -8,6 +8,14 @@
 
 # Sub · local and remote execution
 
+**Unreleased, incomplete foundation source.** The `0.2.0` metadata reserves the
+new package boundary. The native agent and BEAM remote transport are not yet a
+compatible service, Remote Direct's replacement lifecycle is incomplete, and
+the new system has not been built or qualified. These inherited usage examples
+are not evidence that the replacement currently supports their positive cells.
+The repository's `docs/foundation.md` records the remaining source work. Do not
+publish or deploy this checkout as a completed release.
+
 Use Sub to run a command, process a large file or talk to a worker from
 Elixir. With Direct custody, a native guardian watches the VM and stops the workload if the VM
 exits. Within the VM, the session’s owner policy determines what happens
@@ -167,7 +175,7 @@ your approved signing certificate.
 
 Keep the [workspace](https://github.com/nshkrdotcom/sub) layout intact.
 Add `{:sub, path: "../sub/apps/sub"}` to a sibling project's dependencies.
-Mix builds and verifies `subd` and `subd_ind` from the checkout. Set `config :sub, native: false` at build time for remote-only use. To run the app tests from
+Mix builds and verifies `subd` and `subd_ind` from the checkout. Set `config :sub, native: :none` at build time for remote-only use. To run the app tests from
 the repository root, use the following commands.
 
 ```sh

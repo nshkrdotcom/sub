@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use std::{io, time::Duration};
-use sub_wire::writer;
+use crate::writer;
 use tokio::{
     io::{AsyncReadExt, duplex},
     time::timeout,
@@ -33,7 +33,7 @@ fn queued_delivery_settles_only_after_flush() -> io::Result<()> {
             .prepare(Channel::Stdout, 0, 3, &mut [0; 3])
             .unwrap()
             .unwrap();
-        let mut queue = Outbox::new();
+        let mut queue = Outbox::data();
         queue.push(Bytes::from_static(b"abc"), Some(ticket))?;
         let mut bytes = [0; 7];
         for part in bytes[..6].chunks_mut(3) {

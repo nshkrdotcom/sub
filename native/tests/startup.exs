@@ -911,6 +911,7 @@ defmodule NativeStartupTest do
       stdin: "closed",
       stdout: "discard",
       stderr: "discard",
+      bootstrap: nil,
       deadline_ms: nil,
       idle_timeout_ms: nil,
       drain_timeout_ms: 100,

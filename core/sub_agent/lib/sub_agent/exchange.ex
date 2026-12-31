@@ -16,20 +16,24 @@ defmodule SubAgent.Exchange do
   defp nodes(v) when is_list(v), do: Enum.reduce(v, 1, &(nodes(&1) + &2))
   defp nodes(_), do: 1
 
-  def exchange(c, method, ns, fields, trace, at, progress, done) do
+  def exchange(c, method, ns, fields, trace, at, progress, done, role \\ :control) do
     with {:ok, _} <- budget(at, :before_connect, :safe),
          {:ok, _} <- budget(progress, :before_connect, :safe),
          true <- not is_nil(Process.whereis(:ssl_sup)) do
-      connect(c, method, ns, fields, trace, at, progress, done)
+      connect(c, method, ns, fields, trace, at, progress, done, role)
     else
       {:error, %Error{} = error} -> {:error, error}
       false -> {:error, Error.new(:host_unreachable, :agent, :safe, %{reason: :ssl_unavailable})}
     end
   end
 
-  defp connect(c, method, ns, fields, trace, at, progress, done) do
+  defp connect(c, method, ns, fields, trace, at, progress, done, role) when role in [:control, :data] do
     route = c.route
     method = Atom.to_string(method)
+    alpn = if role == :data, do: "sub-agent-data/2", else: "sub-agent-control/2"
+    address = if role == :data, do: route.data_address, else: route.address
+    port = if role == :data, do: route.data_port, else: route.port
+    limit = if role == :data, do: 4096, else: 524_288
 
     trace =
       if trace,
@@ -48,11 +52,12 @@ defmodule SubAgent.Exchange do
            :binary,
            active: false,
            packet: 4,
-           packet_size: 524_288,
+           packet_size: limit,
            verify: :verify_peer,
-           server_name_indication: String.to_charlist(c.host),
+           server_name_indication: String.to_charlist(route.server_name),
+           customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)],
            versions: [:"tlsv1.3"],
-           alpn_advertised_protocols: ["sub-agent/1"],
+           alpn_advertised_protocols: [alpn],
            certfile: String.to_charlist(route.certfile),
            keyfile: String.to_charlist(route.keyfile),
            cacertfile: String.to_charlist(route.cacertfile),
@@ -60,9 +65,9 @@ defmodule SubAgent.Exchange do
            send_timeout_close: true
          ],
          {:ok, connect_left} <- budget(at, :connect, :safe) do
-      case TLS.open(route.address, route.port, tls, connect_left) do
+      case TLS.open(address, port, tls, min(connect_left, 5000)) do
         {:ok, socket} ->
-          transfer(socket, c, method, id, trace, body, {at, progress}, done)
+          transfer(socket, c, method, id, trace, body, {at, progress}, done, alpn, limit)
 
         {:error, :timeout} ->
           {:error, timeout(:connect, :safe)}
@@ -73,10 +78,10 @@ defmodule SubAgent.Exchange do
     end
   end
 
-  defp transfer(socket, c, method, id, trace, body, {at, progress}, done) do
+  defp transfer(socket, c, method, id, trace, body, {at, progress}, done, alpn, limit) do
     result =
       try do
-        request(socket, c, method, id, trace, body, {at, progress}, done)
+        request(socket, c, method, id, trace, body, {at, progress}, done, alpn, limit)
       rescue
         _ -> unknown()
       end
@@ -85,13 +90,13 @@ defmodule SubAgent.Exchange do
     result
   end
 
-  defp request(socket, c, method, id, trace, body, {at, progress}, done) do
-    with {:ok, "sub-agent/1"} <- TLS.protocol(socket),
+  defp request(socket, c, method, id, trace, body, {at, progress}, done, alpn, limit) do
+    with {:ok, ^alpn} <- TLS.protocol(socket),
          {:ok, _} <- budget(at, :encode, :safe),
          {:ok, native_budget} <- budget(progress, :native_budget, :safe),
          data =
            JSON.encode!(%{
-             v: 1,
+             v: 2,
              kind: "request",
              call_id: id,
              method: method,
@@ -99,7 +104,7 @@ defmodule SubAgent.Exchange do
              trace: trace,
              body: body
            }),
-         true <- byte_size(data) <= 524_288,
+         true <- byte_size(data) <= limit,
          {:ok, left} <- budget(at, :before_send, :safe),
          :ok <- TLS.timeout(socket, left) do
       case TLS.send_bytes(socket, data) do
@@ -116,7 +121,7 @@ defmodule SubAgent.Exchange do
     with {:ok, left} <- budget(progress, :response, :reconcile),
          {:ok, raw} <- TLS.receive_bytes(socket, left),
          {:ok,
-          %{"v" => 1, "kind" => "reply", "method" => ^method, "call_id" => ^id, "trace" => echo} =
+          %{"v" => 2, "kind" => "reply", "method" => ^method, "call_id" => ^id, "trace" => echo} =
             reply} <- agent(raw),
          true <-
            echo == Map.new(trace, fn {k, v} -> {Atom.to_string(k), v} end) and

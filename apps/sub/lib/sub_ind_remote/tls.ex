@@ -1,6 +1,6 @@
 defmodule SubIndRemote.TLS do
   @moduledoc false
-  @behaviour SubInd.Transport.Adapter
+  @behaviour SubCore.Transport.Adapter
   import SubAgent.TLS
 
   @impl true

@@ -6,6 +6,30 @@ defmodule SubCore.Observation do
   @channels ~w(stdout stderr)
   @max 18_446_744_073_709_551_615
 
+  @doc "Exact original acquisition identity from an authoritative matching native status."
+  def identity(%{namespace: _, id: _, incarnation: _, mode: _, host: _} = handle,
+      %SubCore.Contract.Status{} = status) do
+    with mode when mode in [:local_direct, :local_independent, :remote_direct, :remote_independent] <- Map.get(handle, :mode),
+         host when is_binary(host) and byte_size(host) in 1..256 <- Map.get(handle, :host),
+         <<_::128>> <- handle.namespace,
+         <<_::128>> <- handle.id,
+         <<_::128>> <- handle.incarnation,
+         true <- status.id == handle.id and status.incarnation == handle.incarnation,
+         :authoritative <- status.freshness,
+         pid when is_integer(pid) and pid > 0 <- status.pid,
+         op when is_binary(op) and byte_size(op) == 32 <- status.startup_operation,
+         {:ok, <<_::128>> = bytes} <- Base.decode16(op, case: :lower),
+         false <- bytes == <<0::128>> do
+      {:ok, %{provider: :sub, mode: mode, host_id: host,
+        namespace_id: hex(handle.namespace), session_id: hex(handle.id),
+        incarnation: hex(handle.incarnation), startup_operation_id: op}}
+    else
+      _ -> {:error, :acquisition_not_observed}
+    end
+  end
+
+  def identity(_, _), do: {:error, :acquisition_not_observed}
+
   @doc "Project a validated status. Proof identifies the exact native cleanup observation."
   def custody(handle, status) do
     scope =
@@ -83,6 +107,7 @@ defmodule SubCore.Observation do
              &Map.has_key?(m, &1)
            ),
          true <- reasons?(m),
+         true <- interaction?(m["interaction"]),
          true <-
            attached?(s.handle, m, epoch),
          true <- platform in ["linux", "windows"] and e.platform in [nil, platform],
@@ -111,6 +136,19 @@ defmodule SubCore.Observation do
   end
 
   def decode(_, _, _), do: :error
+
+  defp interaction?(%{"selected" => selected, "resources" => resources} = value)
+      when map_size(value) == 2 and is_boolean(selected) and is_map(resources) do
+    limits = %{"engines" => 1, "readers" => 2, "writers" => 1, "retention_engines" => 1,
+      "drain_timers" => 1, "scratch_bytes" => 65_536, "data_listeners" => 1,
+      "data_live" => 1, "data_retiring" => 1, "data_candidates" => 1}
+    Enum.sort(Map.keys(resources)) == Enum.sort(Map.keys(limits)) and
+      Enum.all?(limits, fn {key, maximum} ->
+        count = resources[key]
+        is_integer(count) and count >= 0 and count <= maximum and (selected or count == 0)
+      end)
+  end
+  defp interaction?(_), do: false
 
   defp attached?(handle, m, epoch) do
     m["namespace_id"] == hex(handle.namespace) and m["session_id"] == hex(handle.id) and
@@ -141,14 +179,15 @@ defmodule SubCore.Observation do
   defp reasons?(m) do
     (is_nil(m["stop_reason"]) or m["stop_reason"] in @reasons) and
       (is_nil(m["startup_failure"]) or
-         m["startup_failure"] in ~w(spawn_failed unsupported_capability))
+         m["startup_failure"] in ~w(spawn_failed unsupported_capability bootstrap_failed))
   end
 
   defp scope?("windows", s), do: s == "strong"
   defp scope?("linux", s), do: s in ~w(root group)
 
   defp phase?(phase, pid, m) when phase in ~w(prepared starting running) do
-    phase == "running" == not is_nil(pid) and is_nil(m["root_exit"]) and is_nil(m["cleanup"]) and
+    acquired_bootstrap = phase == "starting" and not is_nil(pid) and bootstrap_pending?(m["bootstrap"])
+    ((phase == "running" == not is_nil(pid)) or acquired_bootstrap) and is_nil(m["root_exit"]) and is_nil(m["cleanup"]) and
       is_nil(m["startup_failure"]) and
       phase == "prepared" == is_nil(m["startup_operation"])
   end
@@ -162,6 +201,12 @@ defmodule SubCore.Observation do
     do: not is_nil(pid) and m["stdin_closed"] and not is_nil(m["root_exit"])
 
   defp phase?(_, _, _), do: false
+
+  defp bootstrap_pending?(%{"state" => "pending", "bytes" => n, "sha256" => digest, "written_prefix" => written} = value),
+    do: map_size(value) == 4 and n in 0..4096 and written in 0..(n + 4) and
+      is_binary(digest) and byte_size(digest) == 64 and match?({:ok, <<_::256>>}, Base.decode16(digest, case: :lower))
+  defp bootstrap_pending?(_), do: false
+
 
   defp exit?("linux", ["code", n]), do: n in 0..255
   defp exit?("linux", ["signal", n, nil, b]), do: n in 1..64 and is_boolean(b)

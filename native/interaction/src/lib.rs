@@ -49,20 +49,7 @@ pub async fn prepare(config: Config) -> io::Result<Prepared> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     if !config.input && !config.stdout && config.stderr == Output::Discard {
-        if config.output_bytes != 0 {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        return Ok(Prepared {
-            resources: Resources::Disabled {
-                close_requested: false,
-            },
-            child: [
-                File::open(null)?,
-                File::options().write(true).open(null)?,
-                File::options().write(true).open(null)?,
-            ],
-        });
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     let (pipes, child) = Pipes::prepare(config).await?;
     Ok(Prepared {
@@ -71,6 +58,18 @@ pub async fn prepare(config: Config) -> io::Result<Prepared> {
     })
 }
 impl Resources {
+    pub fn facts(&self) -> sub_core::interaction::InteractionFacts {
+        let (accepted_input, written_input, stdin_closed) = self.input_status();
+        sub_core::interaction::InteractionFacts {
+            selected: !matches!(self, Self::Disabled { .. }),
+            failed: matches!(self, Self::Failed(_)),
+            drained: self.drained(), output_complete: self.output_complete(),
+            accepted_input, written_input, stdin_closed,
+            close_requested: self.close_requested(), retained_bytes: self.retained(),
+            streams: [Channel::Stdout, Channel::Stderr].map(|channel|
+                self.managed().and_then(|pipes| pipes.summary(channel).ok())),
+        }
+    }
     pub fn managed(&self) -> Option<&Pipes> {
         match self {
             Self::Managed(p) | Self::Failed(p) => Some(p),
@@ -244,6 +243,14 @@ pub struct Pipes {
     drain: Option<Pin<Box<Sleep>>>,
 }
 impl Pipes {
+    pub fn facts(&self) -> sub_core::interaction::InteractionFacts {
+        let (accepted_input, written_input, stdin_closed) = self.input_status();
+        sub_core::interaction::InteractionFacts { selected: true, failed: false,
+            drained: self.drained(), output_complete: self.output_complete(),
+            accepted_input, written_input, stdin_closed, close_requested: self.close_requested(),
+            retained_bytes: self.retained(),
+            streams: [Channel::Stdout, Channel::Stderr].map(|channel| self.summary(channel).ok()) }
+    }
     async fn prepare(layout: Config) -> io::Result<(Self, [File; 3])> {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let capture = Capture::Pipes {

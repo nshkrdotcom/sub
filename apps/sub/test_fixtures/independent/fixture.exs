@@ -497,7 +497,7 @@ defmodule SubInd.Local.TestFixture do
       id: Base.decode16!(Path.basename(path), case: :lower),
       path: path,
       priv: root,
-      package_version: manifest["package_version"],
+      package_version: manifest["family_version"],
       sha256: manifest["sha256"],
       mode: Keyword.get(opts, :mode, :current)
     }

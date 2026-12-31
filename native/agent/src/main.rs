@@ -128,6 +128,15 @@ struct Agent {
 }
 type Tls = TlsStream<TcpStream>;
 fn main() -> io::Result<()> {
+    let arguments: Vec<_> = env::args().skip(1).collect();
+    if arguments.as_slice() == ["version"] || arguments.as_slice() == ["version", "--await-receipt"] {
+        use std::io::{Read, Write};
+        writeln!(io::stdout(), "sub-agent {} agent 1.0 protocol {}.{}",
+            env!("CARGO_PKG_VERSION"), PROTOCOL_MAJOR, PROTOCOL_MINOR)?;
+        io::stdout().flush()?;
+        if arguments.len() == 2 { io::stdin().read_exact(&mut [0])?; }
+        return Ok(());
+    }
     let path = env::args_os().nth(1).ok_or_else(invalid)?;
     #[cfg(feature = "direct")]
     if path == "--direct-owner" {

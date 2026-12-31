@@ -6,7 +6,7 @@ use sub_core::{
     owner::Termination,
     retention::{Channel, MAX_CREDIT},
 };
-use sub_guardian::workload::{Workload, finish_owner, step};
+use sub_native::session::{Session, finish_owner, step};
 use tokio::process::Command;
 
 const RENEW: Duration = Duration::from_secs(1);
@@ -161,7 +161,7 @@ pub(super) fn owner() -> io::Result<()> {
     io::stdin().read_exact(&mut input)?;
     let start: spec::Start = serde_json::from_slice(&input)?;
     start.spec.validate()?;
-    let mut owner = Workload::new(
+    let mut owner = Session::new(
         [
             env::args().nth(2).ok_or_else(invalid)?,
             start.op_id.as_str().to_owned(),
@@ -226,7 +226,7 @@ async fn watch(rx: &mut Echoes, mut end: Instant) -> io::Result<Value> {
     }
 }
 
-async fn execute(owner: &mut Workload) -> io::Result<Value> {
+async fn execute(owner: &mut Session) -> io::Result<Value> {
     owner.acquire().await?;
     while owner.final_result.is_none() {
         step::<

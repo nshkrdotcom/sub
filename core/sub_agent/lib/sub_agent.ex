@@ -1,6 +1,6 @@
 defmodule SubAgent do
   @moduledoc "Pinned agent route returned by SubRemote.client/1. Construct it through the product API. Keep credentials private."
-  use Boundary, type: :strict, deps: [SubCore], exports: [Exchange, TLS]
+  use Boundary, type: :strict, deps: [SubCore, SubCore.Context], exports: [Exchange, TLS, DataLane, DataTransport]
   alias SubCore.Contract.Error
   @derive {Inspect, only: [:host]}
   defstruct [:host, :route]
@@ -41,17 +41,30 @@ defmodule SubAgent do
         %{
           address: address,
           port: port,
+          data_address: data_address,
+          data_port: data_port,
+          server_name: server_name,
           certfile: crt,
           keyfile: key,
           cacertfile: ca,
           profiles: profiles
         } = route
       )
-      when port in 1..65_535 and is_map(profiles) and map_size(route) == 6 do
-    Enum.all?(profiles, &profile?/1) and Enum.all?([address, crt, key, ca], &text?/1)
+      when port in 1..65_535 and data_port in 1..65_535 and is_map(profiles) and map_size(route) == 9 do
+    Enum.all?(profiles, &profile?/1) and
+      Enum.all?([address, data_address, server_name, crt, key, ca], &text?/1) and
+      byte_size(address) <= 255 and byte_size(data_address) <= 255 and byte_size(server_name) <= 255 and
+      {address, port} != {data_address, data_port} and
+      Enum.all?([crt, key, ca], &(Path.type(&1) == :absolute))
   end
 
   def route?(_), do: false
+
+  @doc false
+  def data_endpoint(%{data_address: address, data_port: port}) do
+    host = if String.contains?(address, ":"), do: "[" <> address <> "]", else: address
+    "tls://" <> host <> ":" <> Integer.to_string(port)
+  end
 
   @doc false
   def host?(s), do: text?(s) and byte_size(s) <= 256

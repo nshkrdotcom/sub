@@ -75,6 +75,7 @@ defmodule Sub.ClientTest do
             "reason" => nil
           }
         },
+        "interaction" => %{"selected" => true, "resources" => %{"engines" => 0, "readers" => 0, "writers" => 0, "retention_engines" => 0, "drain_timers" => 0, "scratch_bytes" => 0, "data_listeners" => 0, "data_live" => 0, "data_retiring" => 0, "data_candidates" => 0}},
         "retained_bytes" => 0
       },
       opts
@@ -328,7 +329,7 @@ defmodule Sub.ClientTest do
     assert {:close, 1} in effects
   end
 
-  test "one stop passes a pending credit, preserves FIFO correlation and expires as uncertain" do
+  test "one stop passes a pending credit, retains both correlations and expires as uncertain" do
     {s, [{:io, token, {:request, 1, :credit, _}, 100}]} = read(connected())
     {s, []} = step(s, {:command, :second, self(), {:read, :stderr, 0, 8}, 100})
 
@@ -791,4 +792,20 @@ defmodule Sub.ClientTest do
         reply(prior, {:op_status, @op_id}, bad)
     end
   end
+  test "protected stop completes before an older matching snapshot without losing either receipt" do
+    {s, [{:io, status, {:request, 1, :snapshot, _}, 100}]} =
+      step(connected(), {:command, :observer, self(), :status, 100})
+    {s, [{:io, stop, {:request, 1, :cancel, _}, 100}]} =
+      step(s, {:command, :stopper, self(), {:control, :cancel, []}, 100})
+    stopped = snapshot(2, 1, %{"control_request" => "cancel"})
+    {s, [{:finish, :stopper, {:ok, observed}}]} = step(s, {:completed, stop, {:ok, stopped, []}, :connected})
+    assert observed["control_request"] == "cancel"
+    assert s.flight.token == status
+    assert s.stop_flight == nil
+    {s, [{:finish, :observer, {:ok, %Status{control_request: :cancel, event_seq: 2}}}]} =
+      step(s, {:completed, status, {:ok, snapshot(1, 1), []}, :connected})
+    assert s.connection == %{generation: 1, epoch: 1}
+    assert s.snapshot.event_seq == 2
+  end
+
 end

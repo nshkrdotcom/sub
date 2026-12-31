@@ -9,7 +9,8 @@ defmodule Sub.TransportTest do
     {:ok, conn} = NativeCommand.open_port(Sub.TestFixture.path(), ["transport", fault], self())
     # The peer is test-only; the actual port owner, framing and request
     # enqueue and correlation code are shared with Session.
-    conn = %{conn | epoch: 1, request: 1}
+    conn = conn |> Map.merge(%{epoch: 1, request: 1}) |> Map.put(:subject,
+      SubCore.Wire.Frame.subject(%{namespace: <<1::128>>, id: <<2::128>>, incarnation: <<3::128>>}))
 
     try do
       fun.(conn)
@@ -23,10 +24,10 @@ defmodule Sub.TransportTest do
       at = System.monotonic_time(:millisecond) + 5000
 
       assert {:ok, first} =
-               Transport.enqueue(conn, :ping, String.duplicate("p", 245_758), at, nil)
+               Transport.enqueue(conn, :op_status, String.duplicate("p", 245_758), at, nil)
 
       assert {:ok, next} = Transport.enqueue(first, :cancel, %{scope: :containment}, at, nil)
-      assert {:ok, %{}, [%{kind: :pong, request: 2}], _} = response(first, :ping, at)
+      assert {:ok, %{}, [%{kind: :reply, request: 2}], _} = response(first, :op_status, at)
 
       assert {:ok, %{"control_request" => "cancel"}, [%{request: 3}], _} =
                response(next, :cancel, at)
@@ -56,7 +57,7 @@ defmodule Sub.TransportTest do
 
       {conn, accepted} =
         Enum.reduce_while(1..16, {original, []}, fn _, {conn, accepted} ->
-          case Transport.enqueue(conn, :ping, String.duplicate("p", 245_758), at, nil) do
+          case Transport.enqueue(conn, :op_status, String.duplicate("p", 245_758), at, nil) do
             {:ok, next} ->
               {:cont, {next, accepted ++ [next]}}
 
@@ -69,13 +70,13 @@ defmodule Sub.TransportTest do
       File.write!(gate, "1")
 
       for sent <- accepted do
-        assert {:ok, %{}, [%{request: request}], _} = response(sent, :ping, at)
+        assert {:ok, %{}, [%{request: request}], _} = response(sent, :op_status, at)
         assert request == sent.request
       end
 
-      assert {:ok, next} = Transport.enqueue(conn, :ping, %{}, at, nil)
+      assert {:ok, next} = Transport.enqueue(conn, :op_status, %{}, at, nil)
       assert next.request == conn.request + 1
-      assert {:ok, %{}, [%{request: request}], _} = response(next, :ping, at)
+      assert {:ok, %{}, [%{request: request}], _} = response(next, :op_status, at)
       assert request == next.request
     end)
   end

@@ -7,6 +7,8 @@ defmodule SubCore.Contract.Status do
     :incarnation,
     :phase,
     :startup_operation,
+    :bootstrap,
+    :interaction,
     :root_exit,
     :final,
     :event_seq,
@@ -33,6 +35,8 @@ defmodule SubCore.Contract.Status do
       id: Base.decode16!(m["session_id"], case: :lower),
       incarnation: Base.decode16!(m["incarnation"], case: :lower),
       startup_operation: m["startup_operation"],
+      bootstrap: m["bootstrap"],
+      interaction: m["interaction"],
       phase:
         Enum.find(
           [:prepared, :starting, :running, :finalizing, :finalized],

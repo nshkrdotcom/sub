@@ -24,7 +24,7 @@ pub(super) fn launch(mode: &str, stdio: [File; 3]) -> io::Result<Root> {
             .args(["", "two words", "a\"b\\", "\u{3bb}"])
             .env("SUB_LAUNCH_TEST", "x=y");
     }
-    let root = Prepared::new(command, stdio)?.launch()?;
+    let root = Prepared::new(command, stdio, None)?.launch()?;
     let mut member = 0;
     // SAFETY: root owns both handles and member is writable.
     check(unsafe {

@@ -2,9 +2,10 @@ defmodule Sub.Workspace.MixProject do
   use Mix.Project
 
   def project do
+    System.put_env("SUB_DEPENDENCIES", "checkout")
     [
       app: :sub_workspace,
-      version: "0.1.0",
+      version: "0.2.0",
       elixir: ">= 1.18.0",
       elixirc_paths: [],
       deps: [{:blitz, "== 0.5.0", only: [:dev, :test], runtime: false}],

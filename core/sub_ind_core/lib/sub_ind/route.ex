@@ -48,6 +48,15 @@ defmodule SubInd.Route do
          do: claim.client.provider.connect(anchor, claim, at, progress, owner)
   end
 
+  def open_data(anchor, offer, owner, grant, deadline) do
+    with {:ok, _} <- validate(grant.client),
+      do: grant.client.provider.open_data(anchor, offer, owner, grant, deadline)
+  end
+
+  def close_data(binding) do
+    with {:ok, _} <- validate(binding.client), do: binding.client.provider.close_data(binding)
+  end
+
   defp unavailable, do: {:error, Error.new(:unsupported_capability, :route, :never)}
   defp invalid, do: {:error, Error.new(:invalid_spec, :route)}
 end

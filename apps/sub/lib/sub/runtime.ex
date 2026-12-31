@@ -8,6 +8,7 @@ defmodule Sub.Runtime do
       SubCore.Session,
       SubCore.Slots,
       SubCore,
+      SubCore.Host,
       Sub.Contract,
       Sub.Core,
       Sub.Transport
@@ -129,11 +130,11 @@ defmodule Sub.Runtime do
          {:ok, spec, digest} <-
            Core.validate(exe, args, Keyword.delete(opts, :trace), %{context() | owner: caller}),
          {:ok, config} <- config(spec, digest, deadline),
-         {:ok, path, identity} <- Transport.direct(self(), deadline),
+         {:ok, binding, identity} <- Transport.direct(self(), deadline),
          :ok <-
            Namespace.put_start(
              ticket,
-             Map.merge(config, %{artifact: {path, identity}, endpoint: caller, trace: ctx})
+             Map.merge(config, %{artifact: %{binding: binding, vm_identity: identity}, endpoint: caller, trace: ctx})
            ),
          {:ok, _pid} <- start_session(ticket) do
       remaining = deadline - System.monotonic_time(:millisecond)
@@ -198,7 +199,7 @@ defmodule Sub.Runtime do
   def unbind(_), do: {:error, Error.new(:invalid_spec, :request)}
 
   def bind(%Handle{} = h) do
-    case Registry.lookup(@registry, {h.namespace, h.id}) do
+    case Registry.lookup(@registry, Sub.Contract.Handle.key(h)) do
       [{pid, {^h, table}}] -> {:ok, {__MODULE__, pid, table, {self(), Process.monitor(pid)}}}
       _ -> {:error, Error.new(:stale_attachment, :request, :safe)}
     end
@@ -224,7 +225,7 @@ defmodule Sub.Runtime do
         timeout
       ) do
     with {:ok, op} <- Core.operation(op) do
-      case Registry.lookup(@registry, {h.namespace, h.id}) do
+      case Registry.lookup(@registry, Sub.Contract.Handle.key(h)) do
         [{pid, {^h, slots}}] ->
           Session.submit(pid, slots, identify_write(op), timeout)
 
@@ -232,7 +233,9 @@ defmodule Sub.Runtime do
           {:error, Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
 
         [] ->
-          {:error, Error.new(:not_found, :request)}
+          if registrations(h.host, h.mode, h.namespace, h.id) == [],
+            do: {:error, Error.new(:not_found, :request)},
+            else: {:error, Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
       end
     end
   rescue
@@ -254,8 +257,9 @@ defmodule Sub.Runtime do
   def lookup(<<_::128>> = id) do
     namespace = Namespace.id()
 
-    case Registry.lookup(@registry, {namespace, id}) do
-      [{_, {%Handle{namespace: ^namespace, id: ^id, incarnation: <<_::128>>} = handle, _}}] ->
+    case registrations("local", :local_direct, namespace, id) do
+      [{incarnation, _, {%Handle{host: "local", mode: :local_direct, namespace: ^namespace, id: ^id,
+              incarnation: incarnation} = handle, _}}] when is_binary(incarnation) and byte_size(incarnation) == 16 ->
         {:ok, handle}
 
       _ ->
@@ -268,6 +272,25 @@ defmodule Sub.Runtime do
   end
 
   def lookup(_), do: {:error, Error.new(:invalid_spec, :request)}
+
+  def lookup_remote(host, <<_::128>> = namespace, <<_::128>> = id) when is_binary(host) do
+    case registrations(host, :remote_direct, namespace, id) do
+      [{incarnation, _, {%Handle{host: ^host, mode: :remote_direct, namespace: ^namespace,
+          id: ^id, incarnation: incarnation} = handle, _}}]
+          when is_binary(incarnation) and byte_size(incarnation) == 16 -> {:ok, handle}
+      _ -> {:error, Error.new(:not_found, :request)}
+    end
+  rescue
+    ArgumentError -> unavailable()
+  end
+
+  def lookup_remote(_, _, _), do: {:error, Error.new(:invalid_spec, :request)}
+
+  defp registrations(host, mode, namespace, id) do
+    Registry.select(@registry, [
+      {{{host, mode, namespace, id, :"$1"}, :"$2", :"$3"}, [], [{{:"$1", :"$2", :"$3"}}]}
+    ])
+  end
 
   def attach(%Handle{} = h, opts) do
     with {:ok, timeout} <- timeout(opts), do: call(h, {:attach, opts}, timeout)

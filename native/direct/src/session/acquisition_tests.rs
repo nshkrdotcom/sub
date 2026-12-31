@@ -1,4 +1,5 @@
-use crate::workload::*;
+use super::*;
+use sub_guardian::workload::{self as custody, Next};
 use serde_json::json;
 use std::{cell::Cell, io, time::Duration};
 use sub_core::{
@@ -20,8 +21,8 @@ fn custody_child() -> io::Result<()> {
     Ok(())
 }
 
-fn owner(mode: &str, managed: bool) -> io::Result<Workload> {
-    let mut owner = Workload::new(["01".repeat(16), "02".repeat(16), "03".repeat(16)], || {
+fn owner(mode: &str, managed: bool) -> io::Result<Session> {
+    let mut owner = Session::new(["01".repeat(16), "02".repeat(16), "03".repeat(16)], || {
         json!({})
     })?;
     let mut env = vec![("SUB_CUSTODY_CHILD".to_owned(), mode.to_owned())];
@@ -31,11 +32,11 @@ fn owner(mode: &str, managed: bool) -> io::Result<Workload> {
     let start: Start = serde_json::from_value(json!({
         "op_id":"04".repeat(16), "spec_digest":"05".repeat(32),
         "spec": {"executable":std::env::current_exe()?,
-            "args":["--exact","acquisition_tests::custody_child","--nocapture"],
+            "args":["--exact","session::acquisition_tests::custody_child","--nocapture"],
             "cwd":std::env::current_dir()?,"env":env,
             "containment":if cfg!(windows) {"strong"} else {"root"},
             "stdin":"closed","stdout":if managed {"capture"} else {"discard"},"stderr":"discard",
-            "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":1000,
+            "bootstrap":null,"deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":1000,
             "required_capabilities":[],"overflow":"block","output_bytes":if managed {4096} else {0},
             "retention_ms":1000,"cancel_plan":[["kill",0]]}
     }))?;
@@ -56,14 +57,9 @@ fn disabled_custody_waits_and_stops_without_stream_debt() -> io::Result<()> {
         for mode in ["closed", "hold"] {
             let mut owner = owner(mode, false)?;
             owner.acquire().await?;
-            assert!(matches!(
-                owner.acquired.as_ref().unwrap().interaction,
-                Resources::Disabled { .. }
-            ));
-            assert_eq!(
-                owner.interaction().unwrap().resource_counts(),
-                (0, 0, 0, false)
-            );
+            assert!(owner.interaction().is_none());
+            assert!(!owner.interaction_facts.selected);
+            assert_eq!(owner.interaction_facts.retained_bytes, 0);
             if mode == "hold" {
                 owner.stop(Termination::Cancelled);
             }
@@ -222,16 +218,19 @@ fn natural_exit_and_managed_fault_preserve_the_first_execution_decision() -> io:
             )?;
             if natural_first {
                 let status = owner.root_mut().unwrap().wait().await?;
-                apply_next(&mut owner, Some(&mut attachment), Next::Root(Ok(status)))
+                custody::apply_next(&mut owner.custody, Some(&mut attachment), Next::Root(Ok(status)))
                     .map_err(io::Error::from)?;
+                owner.synchronize()?;
             }
             owner.interaction_mut().unwrap().withdraw()?;
-            apply_next(
-                &mut owner,
-                Some(&mut attachment),
-                Next::Pipe(Ok(sub_interaction::Progress::Failed)),
-            )
+            apply_interaction(&mut owner, Ok(sub_interaction::Progress::Failed))
             .map_err(io::Error::from)?;
+            // A diagnosed managed stream failure alone never requests custody
+            // termination. Explicit fixture cleanup is a separate decision.
+            assert!(owner.policy.reason().is_none());
+            if !natural_first {
+                assert_eq!(owner.root().unwrap().pid()?, owner.pid.unwrap());
+            }
             finish_owner(&mut owner, Termination::SpoolFailure).await;
             owner.finalize();
             assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);

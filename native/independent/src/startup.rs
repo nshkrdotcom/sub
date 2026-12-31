@@ -20,10 +20,9 @@ pub use sub_custody::linux::vm_identity;
 use sub_custody::scopes;
 #[cfg(windows)]
 pub use sub_custody::windows::vm_identity;
-use sub_guardian::workload::*;
-use sub_interaction::{Prepared, Resources};
+use crate::session::*;
 use sub_wire::{
-    spec::{Route, Spec, Start, Stdout},
+    spec::{Spec, Start},
     *,
 };
 use tokio::time::Instant;
@@ -39,33 +38,39 @@ enum Settlement {
 
 pub fn capabilities() -> Value {
     json!({"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
-        "protocol":[2,0],"transport":if cfg!(windows) {"local_pipe"} else {"local_socket"},"supported":true,
+        "protocol":[3,0],"transport":if cfg!(windows) {"local_pipe"} else {"local_socket"},"supported":true,"bootstrap_max_bytes":4096,
+        "mode":"local_independent","control_transport":if cfg!(windows) {"local_pipe"} else {"local_socket"},
+        "data_transport":if !cfg!(feature="managed") {"none"} else if cfg!(windows) {"local_pipe"} else {"local_socket"},
+        "separate_data_lane":cfg!(feature="managed"),"lifetime_kind":"independent_retention_or_lease",
+        "limits":{"control_packet_bytes":262144,"data_packet_bytes":65688,"metadata_bytes":4096,
+            "control_request_slots":3,"data_request_slots":1,"control_outbox_bytes":524288,
+            "data_outbox_bytes":524288,"protected_bytes":16384,"protected_frames":4},
         "vm_death_watch":false,
         "containment_available":scopes(),
-        "pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,
+        "pipe_binary":cfg!(feature="managed"),"independent_stderr":cfg!(feature="managed"),"stdin_half_close":cfg!(feature="managed"),
+        "native_product":"subd_ind","native_version":env!("CARGO_PKG_VERSION"),"native_variant":if cfg!(feature="managed") {"full"} else {"lean"},
         "terminal":"none","terminal_resize":false,"recoverable":true,
         "interrupt_modes":if cfg!(windows) { vec![] } else { vec!["sigint"] },"terminate_modes":if cfg!(windows) { vec![] } else { vec!["sigterm"] },"resource_limits":[],"credentials":["current"],
  "limitations":["private_local_independent","trusted_principal","ram_only"]})
 }
 
 pub fn independent_policy(spec: &Spec) -> bool {
-    spec.terminal.is_none()
+    let mut offered = capabilities();
+    offered["containment_actual"] = spec.containment.as_str().into();
+    (cfg!(feature = "managed") || (spec.stdin == sub_wire::spec::Stdin::Closed && spec.stdout == sub_wire::spec::Stdout::Discard && spec.stderr == sub_wire::spec::Route::Discard))
+        && spec.terminal.is_none()
         && spec.deadline_ms.is_none_or(|ms| ms <= 86_400_000)
         && spec.retention_ms <= 60_000
-        && spec.required_capabilities.is_empty()
-        && match (spec.stdout, spec.stderr, spec.overflow.as_str()) {
-            (Stdout::Discard, Route::Discard, "block")
-            | (Stdout::Discard, Route::Capture, "drop_oldest") => true,
-            (_, _, "block") => spec.deadline_ms.is_some(),
-            _ => false,
-        }
+        && spec.required_capabilities.iter().all(|(key, want)|
+            offered.get(key).is_some_and(|got| got == want
+                || got.as_array().is_some_and(|items| items.contains(want))))
 }
 
 type Published = (Box<Reservation>, io::Result<bool>);
 type Publication = tokio::task::JoinHandle<Published>;
 
 struct Owner {
-    work: Workload,
+    work: Session,
     claim_id: Option<String>,
     lease_at: Option<Instant>,
     lease_expired: bool,
@@ -79,20 +84,20 @@ struct Owner {
     reservation: Option<Box<Reservation>>,
 }
 impl Deref for Owner {
-    type Target = Workload;
-    fn deref(&self) -> &Workload {
+    type Target = Session;
+    fn deref(&self) -> &Session {
         &self.work
     }
 }
 impl DerefMut for Owner {
-    fn deref_mut(&mut self) -> &mut Workload {
+    fn deref_mut(&mut self) -> &mut Session {
         &mut self.work
     }
 }
 impl Owner {
     fn new(ids: [String; 3]) -> io::Result<Self> {
         Ok(Self {
-            work: Workload::new(ids, capabilities)?,
+            work: Session::new(ids, capabilities)?,
             claim_id: None,
             lease_at: None,
             lease_expired: false,
@@ -107,10 +112,15 @@ impl Owner {
     }
     fn independent(reservation: Reservation) -> io::Result<Self> {
         let ids = reservation.anchor().ids.clone();
-        Ok(Self {
+        let host = reservation.anchor().host.clone();
+        let directory = reservation.data_directory().to_path_buf();
+        let mut owner = Self {
             reservation: Some(Box::new(reservation)),
             ..Self::new(ids)?
-        })
+        };
+        owner.work.set_host(host)?;
+        owner.work.set_runtime_root(directory)?;
+        Ok(owner)
     }
     fn claim_at(&self) -> Option<Instant> {
         if self.policy.sealed() {
@@ -382,11 +392,11 @@ async fn dispatch<I, O>(
         } else {
             f.reply_error("stale_attachment", "request", "authority_expired")?
         };
-        attachment.tx.push(reply, None)?;
+        if renew { attachment.tx.protected(reply)?; } else { attachment.tx.push(reply, None)?; }
         return Ok(None);
     }
     let unstarted = owner.acquired.is_none() && owner.failure.is_none();
-    if let Some(start) = sub_guardian::workload::dispatch(&mut owner.work, attachment, f)? {
+    if let Some(start) = crate::session::dispatch(&mut owner.work, attachment, f)? {
         let response = if !owner.admits(&start) {
             f.reply_error("invalid_spec", "start", "admission_binding")?
         } else if owner.register(start).await? {
@@ -430,7 +440,7 @@ where
             if reservation.is_sealed() && owner.settlement.is_none() {
                 owner.begin_settlement(Settlement::Settled)?;
             }
-        } else if owner.expires.is_none() && owner.interaction().is_none_or(Resources::drained) {
+        } else if owner.expires.is_none() && owner.interaction_facts.drained {
             owner.expires = Some(Instant::now() + NEGATIVE_TTL);
         }
     }
@@ -447,7 +457,7 @@ where
     if let Some(job) = owner.publishing.as_mut() {
         let joined = match select(
             job,
-            pin!(sub_guardian::workload::step(&mut owner.work, attachment)),
+            pin!(crate::session::step(&mut owner.work, attachment)),
         )
         .await
         {
@@ -461,7 +471,7 @@ where
         && let Some(reply) = owner.settlement_reply.take()
         && let Some(peer) = attachment
     {
-        peer.tx.push(reply, None)?;
+        peer.tx.protected(reply)?;
         return Ok(Step::Progress);
     }
     let claim = owner.claim_at();
@@ -475,7 +485,7 @@ where
         if Instant::now() < at {
             match select(
                 pin!(timer(deadline)),
-                pin!(sub_guardian::workload::step(&mut owner.work, attachment)),
+                pin!(crate::session::step(&mut owner.work, attachment)),
             )
             .await
             {
@@ -496,7 +506,7 @@ where
         }
         Ok(Step::Progress)
     } else {
-        sub_guardian::workload::step(&mut owner.work, attachment).await
+        crate::session::step(&mut owner.work, attachment).await
     }
 }
 // The owner outlives every peer. A single persistent handshake future is
@@ -568,14 +578,36 @@ async fn independent(
                                     Ok(Some(())) => {
                                         // Accepted acquisition belongs to the owner. A
                                         // peer loss here affects its receipt, not launch.
-                                        owner.acquire().await?;
-                                        a.tx.push(start_reply(owner, &f)?, None)
-                                            .map(|()| Step::Progress)
-                                            .map_err(DriveError::from)
+                                        match owner.work.begin_data(a, &f) {
+                                            Ok(true) => Ok(Step::Progress),
+                                            Ok(false) => {
+                                                owner.acquire().await?;
+                                                publish_start(owner, a, &f).map(|()| Step::Progress).map_err(DriveError::from)
+                                            }
+                                            Err(_) => {
+                                                owner.abort(); owner.independent_acquisition_failed()?;
+                                                publish_start(owner, a, &f).map(|()| Step::Progress).map_err(DriveError::from)
+                                            }
+                                        }
                                     }
                                     Ok(None) => Ok(Step::Progress),
                                     Err(error) => Err(error),
                                 }
+                            }
+                            Ok(Step::Acquire(f)) => {
+                                let a = current.as_mut().ok_or_else(invalid)?;
+                                a.pending_start = None;
+                                if let Some(stop) = a.queued(owner).await? {
+                                    owner.abort();
+                                    owner.policy.request(if stop.kind == KILL { sub_core::owner::Control::Kill } else { sub_core::owner::Control::Cancel });
+                                    owner.independent_acquisition_failed()?;
+                                    a.tx.push(start_reply(owner, &f)?, None)?;
+                                    a.tx.protected(sub_wire::interaction::reply(&stop, owner.snapshot())?)?;
+                                } else {
+                                    owner.acquire().await?;
+                                    publish_start(owner, a, &f)?;
+                                }
+                                Ok(Step::Progress)
                             }
                             other => other,
                         };
@@ -588,7 +620,7 @@ async fn independent(
                                 }
                             }
                             Err(DriveError::Owner(error)) => return Err(error),
-                            Ok(Step::Command(_)) => return Err(invalid()),
+                            Ok(Step::Command(_) | Step::Acquire(_)) => return Err(invalid()),
                         }
                     }
                 }
@@ -636,5 +668,5 @@ async fn independent(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "managed"))]
 mod tests;

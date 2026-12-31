@@ -5,6 +5,9 @@ defmodule Sub.Runtime.Session do
   alias Sub.Runtime.{Ledger, Namespace}
   alias SubCore.Contract.Error
   alias SubCore.{Slots, Wire}
+  alias SubCore.Wire.Correlation
+  alias SubCore.Wire.DataBinding
+  alias SubCore.Host.DataLane
   defdelegate submit(pid, table, op, timeout), to: SubCore.Slots
   @registry Sub.Runtime.Registry
 
@@ -21,12 +24,12 @@ defmodule Sub.Runtime.Session do
   defp initialize(config) do
     Process.flag(:trap_exit, true)
     handle = config.handle
-    key = {handle.namespace, handle.id}
+    key = Sub.Contract.Handle.key(handle)
     admission = Slots.new()
     grant = make_ref()
 
     identity =
-      Map.take(handle, [:namespace, :id, :incarnation])
+      Map.take(handle, [:host, :mode, :namespace, :id, :incarnation])
       |> Map.put(:scope, config.spec.native.containment)
 
     with {:ok, _} <- Registry.register(@registry, key, registry_value(config, admission)),
@@ -55,6 +58,11 @@ defmodule Sub.Runtime.Session do
          artifact: config[:artifact],
          conn: nil,
          pending: [],
+         data: nil,
+         data_pending: nil,
+         data_retiring: %{},
+         data_watchers: %{},
+         data_retirement: nil,
          generation: nil,
          spec_digest: config.spec_digest,
          start_deadline: config.start_deadline,
@@ -156,6 +164,32 @@ defmodule Sub.Runtime.Session do
 
   def handle_info({:failed, t, e, link}, s), do: transition(s, {:completed, t, {:error, e}, link})
 
+  def handle_info({:data_ready, grant, token, actor}, %{data: %{grant: grant, binding: %{token: token}, actor: actor} = data} = s),
+    do: {:noreply, %{s | data: %{data | ready?: true}}}
+  def handle_info({:data_completed, grant, token, call, result}, s) do
+    if s.data_pending == {grant, token, call} and data_owned?(s, grant, token),
+      do: transition(%{s | data_pending: nil}, {:completed, call, result, :connected}), else: {:noreply, s}
+  end
+  def handle_info({:data_lost, grant, token, actor, error}, %{data: %{grant: grant, binding: %{token: token}, actor: actor} = data} = s) do
+    s = fail_data_pending(s, error, :connected)
+    next = %{s | data: nil, data_retiring: Map.put(s.data_retiring, grant, data), data_retirement: retirement(data.binding)}
+    {:noreply, retire_data_control(next)}
+  end
+  def handle_info({:data_disposed, grant, token, actor}, s) do
+    data = if s.data && s.data.grant == grant, do: s.data, else: s.data_retiring[grant]
+    if data && data.grant == grant && data.actor == actor && data.binding.token == token do
+      Process.demonitor(data.monitor, [:flush])
+      {:noreply, %{s | data: if(s.data && s.data.grant == grant, do: nil, else: s.data),
+        data_retiring: Map.delete(s.data_retiring, grant), data_watchers: Map.delete(s.data_watchers, data.monitor)}}
+    else
+      {:noreply, s}
+    end
+  end
+  def handle_info({:data_unresolved, _, _, _}, s), do: {:noreply, s}
+  def handle_info({:retirement_failed, token}, %{data_retirement: %{binding: %{token: token}}} = s),
+    do: lost(s, :guardian_lost)
+  def handle_info({:retirement_failed, _}, s), do: {:noreply, s}
+
   # The caller can die after start_child succeeds but before sending :start.
   # No native acquisition is possible yet, so retire that reservation.
   def handle_info(:unclaimed_start, %{startup_timer: timer} = s) when not is_nil(timer) do
@@ -174,6 +208,16 @@ defmodule Sub.Runtime.Session do
   end
 
   def handle_info({:DOWN, ref, :process, pid, _}, s) do
+    if data = s.data_watchers[ref] do
+      if s.data && s.data.grant == data.grant do
+        s = fail_data_pending(s, Error.new(:outcome_unknown, :data, :reconcile, %{effect: :possible}), :connected)
+        next = %{s | data: nil, data_retiring: Map.put(s.data_retiring, data.grant, data),
+          data_watchers: Map.delete(s.data_watchers, ref), data_retirement: retirement(data.binding)}
+        {:noreply, retire_data_control(next)}
+      else
+        {:noreply, %{s | data_watchers: Map.delete(s.data_watchers, ref)}}
+      end
+    else
     case Map.pop(s.watchers, ref) do
       {{:caller, id}, watchers} ->
         transition(%{s | watchers: watchers}, {:expire, id, :down})
@@ -186,6 +230,7 @@ defmodule Sub.Runtime.Session do
 
       _ ->
         {:noreply, s}
+    end
     end
   end
 
@@ -200,11 +245,11 @@ defmodule Sub.Runtime.Session do
         end
 
       {:ok, f} ->
-        case s.pending do
-          [{token, kind, sent, timer} | rest] ->
+        case Correlation.take(s.pending, f) do
+          {:ok, {token, kind, sent, timer}, rest} ->
             complete(s, f, conn, token, kind, sent, timer, rest)
 
-          [] ->
+          :error ->
             lost(s, :protocol_mismatch)
         end
 
@@ -214,18 +259,27 @@ defmodule Sub.Runtime.Session do
   end
 
   defp complete(s, f, conn, token, kind, sent, timer, rest) do
-    Process.cancel_timer(timer)
-
     case Wire.response(sent, kind, f) do
+      {:progress, offer, _} when kind == :start ->
+        case start_data(s, offer, s.start_deadline) do
+          {:ok, next} -> {:noreply, next}
+          {:error, _} -> lost(s, :protocol_mismatch)
+        end
+
+      {:ok, _value, _, _} when kind == :unbind_data ->
+        Process.cancel_timer(timer)
+        {:noreply, retire_data_control(%{s | pending: rest})}
       {:ok, value, _, _} when kind == :hello ->
+        Process.cancel_timer(timer)
         transition(
           %{s | conn: %{conn | epoch: 1}, pending: rest},
           {:completed, token, {:ok, value["state_summary"]}, :connected}
         )
 
       {:ok, value, frames, _} ->
+        Process.cancel_timer(timer)
         transition(
-          %{s | pending: rest},
+          retire_data_control(%{s | pending: rest}),
           {:completed, token, {:ok, value, frames}, :connected}
         )
 
@@ -233,8 +287,12 @@ defmodule Sub.Runtime.Session do
       when code in [:protocol_mismatch, :guardian_lost, :stale_attachment] ->
         lost(s, code)
 
+      {:error, _e, _} when kind == :unbind_data ->
+        lost(s, :protocol_mismatch)
+
       {:error, e, _} ->
-        transition(%{s | pending: rest}, {:completed, token, {:error, e}, :connected})
+        Process.cancel_timer(timer)
+        transition(retire_data_control(%{s | pending: rest}), {:completed, token, {:error, e}, :connected})
     end
   end
 
@@ -266,36 +324,45 @@ defmodule Sub.Runtime.Session do
 
     closed = close(s)
 
-    if s.pending == [],
-      do: transition(closed, {:down, s.generation}),
-      else: {:noreply, fail_pending(s, closed, Error.new(code, :transport, :reconcile))}
+    next = fail_pending(s, closed, Error.new(code, :transport, :reconcile))
+    if Enum.all?(s.pending, fn {_, kind, _, _} -> kind == :unbind_data end),
+      do: transition(next, {:down, s.generation}), else: {:noreply, next}
   end
 
   defp fail_pending(s, closed, error) do
-    for {t, _, _, timer} <- s.pending do
+    for {t, kind, _, timer} <- s.pending do
       Process.cancel_timer(timer)
-      send(self(), {:failed, t, error, :disconnected})
+      if kind != :unbind_data, do: send(self(), {:failed, t, error, :disconnected})
     end
 
     closed
   end
 
   defp close(s) do
+    s = fail_data_pending(s, Error.new(:guardian_lost, :data, :reconcile, %{effect: :possible}), :disconnected)
+    if s.data, do: DataLane.retire(s.data.actor, s.data.grant)
+    for {_, data} <- s.data_retiring, do: DataLane.retire(data.actor, data.grant)
     Transport.close(s.conn)
     %{s | conn: nil, pending: [], generation: nil}
   end
 
   defp dispatch(s, token, kind, payload, deadline) do
-    call =
-      pending_call(s, token)
-
-    trace =
-      case s.calls[call.id] do
-        %{from: {_, {:async, _, _, ctx}}} -> ctx
-        _ -> nil
+    if data_request?(s, kind, payload) do
+      case s.data do
+        %{ready?: true} = data when is_nil(s.data_pending) ->
+          DataLane.request(data.actor, data.grant, token, kind, payload, deadline, call_trace(s, token))
+          %{s | client: SubCore.Calls.submitted(s.client, token), data_pending: {data.grant, data.binding.token, token}}
+        _ ->
+          send(self(), {:failed, token, Error.new(:stale_attachment, :data, :safe, %{effect: :not_applied}), :connected})
+          s
       end
+    else
+      dispatch_control(s, token, kind, payload, deadline)
+    end
+  end
 
-    trace = if kind in [:hello, :start], do: s.launch_trace, else: trace
+  defp dispatch_control(s, token, kind, payload, deadline) do
+    trace = if kind in [:hello, :start], do: s.launch_trace, else: call_trace(s, token)
     now = System.monotonic_time(:millisecond)
 
     progress =
@@ -330,6 +397,84 @@ defmodule Sub.Runtime.Session do
     end
   end
 
+  defp fail_data_pending(%{data_pending: nil} = s, _, _), do: s
+  defp fail_data_pending(s, error, link) do
+    {_, _, token} = s.data_pending
+    send(self(), {:failed, token, error, link})
+    %{s | data_pending: nil}
+  end
+
+  defp data_request?(_, kind, _) when kind in [:write, :close_stdin, :credit, :ack], do: true
+  defp data_request?(%{client: %{start_operation: op}}, :op_status, payload) when is_binary(op),
+    do: payload[:op_id] != Base.encode16(op, case: :lower)
+  defp data_request?(_, :op_status, _), do: true
+  defp data_request?(_, _, _), do: false
+  defp data_owned?(s, grant, token) do
+    data = if s.data && s.data.grant == grant, do: s.data, else: s.data_retiring[grant]
+    data && data.binding.token == token
+  end
+
+  defp start_data(%{data: nil} = s, offer, deadline) do
+    with {:ok, binding} <- DataBinding.offer(s.client.handle, s.conn.epoch, offer, System.monotonic_time(:millisecond), deadline),
+         data_grant = make_ref(),
+         :ok <- Ledger.data_reserve(self(), s.grant, data_grant, binding.token) do
+      options = %{owner: self(), grant: data_grant, binding: binding,
+        artifact: s.artifact.binding, observer: {Ledger, s.grant}, trace: s.launch_trace}
+      case DataLane.start_link(options) do
+        {:ok, actor} ->
+          case Ledger.data_register(self(), s.grant, data_grant, actor) do
+            :ok ->
+              monitor = Process.monitor(actor)
+              data = %{actor: actor, monitor: monitor, grant: data_grant, binding: binding, ready?: false}
+              DataLane.activate(actor, data_grant)
+              {:ok, %{s | data: data, data_watchers: Map.put(s.data_watchers, monitor, data)}}
+            error ->
+              # Init is inert and activate has not been sent. Even if the
+              # register reply was lost, the ledger proves no open was allowed.
+              DataLane.retire(actor, data_grant)
+              Ledger.data_release_unopened(self(), s.grant, data_grant)
+              error
+          end
+        _ ->
+          Ledger.data_release_unopened(self(), s.grant, data_grant)
+          {:error, :data_actor_start}
+      end
+    end
+  end
+  defp start_data(_, _, _), do: {:error, :existing_data_owner}
+
+  defp retirement(binding), do: %{binding: binding, deadline: System.monotonic_time(:millisecond) + 5000}
+  defp retire_data_control(%{data_retirement: nil} = s), do: s
+  defp retire_data_control(%{conn: nil} = s), do: s
+  defp retire_data_control(s) do
+    if Correlation.available?(s.pending, :unbind_data) do
+      %{binding: binding, deadline: deadline} = s.data_retirement
+      case Transport.enqueue(s.conn, :unbind_data, DataBinding.unbind(binding), deadline, nil) do
+        {:ok, sent} ->
+          token = {:data_retirement, binding.token}
+          timer = Process.send_after(self(), {:wire_expired, token}, max(0, deadline - System.monotonic_time(:millisecond)))
+          %{s | conn: sent, data_retirement: nil, pending: s.pending ++ [{token, :unbind_data, sent, timer}]}
+        {:error, _} ->
+          # A failed protected disposal path does not mint a fresh deadline.
+          send(self(), {:retirement_failed, binding.token})
+          s
+      end
+    else
+      s
+    end
+  end
+
+  defp call_trace(s, token) do
+    case pending_call(s, token) do
+      %{id: id} ->
+        case s.calls[id] do
+          %{from: {_, {:async, _, _, ctx}}} -> ctx
+          _ -> nil
+        end
+      _ -> nil
+    end
+  end
+
   defp failed(s, token, kind, e) do
     s =
       if e.detail[:effect] == :not_applied,
@@ -348,6 +493,9 @@ defmodule Sub.Runtime.Session do
 
   defp enqueue(s, {kind, payload, deadline, trace}, progress, admission) do
     cond do
+      not Correlation.available?(s.pending, kind) ->
+        {:error, Error.new(:busy, :transport, :safe, %{effect: :not_applied})}
+
       progress == :expired or (kind == :start and not Process.alive?(s.endpoint)) ->
         {:error, Error.new(:timeout, :spawn, :safe, %{effect: :not_applied})}
 
@@ -369,8 +517,9 @@ defmodule Sub.Runtime.Session do
   end
 
   defp pending_call(s, token) do
-    case s.client.stop_flight do
-      {call, %{token: ^token}} -> call
+    case {s.client.stop_flight, s.client.progress_flight} do
+      {{call, %{token: ^token}}, _} -> call
+      {_, {call, %{token: ^token}}} -> call
       _ -> s.client.active
     end
   end
@@ -383,7 +532,7 @@ defmodule Sub.Runtime.Session do
                deadline,
                System.monotonic_time(:millisecond)
              ),
-           {:ok, conn, hello} <- Transport.open(s.artifact, s.client.handle) do
+           {:ok, conn, hello} <- Transport.open(s.artifact, s.client.handle, deadline) do
         {:ok, conn, hello, progress}
       else
         {:error, error} -> {:error, error}
@@ -438,7 +587,7 @@ defmodule Sub.Runtime.Session do
     # A successful forget must not leave a discoverable actor between replying
     # and the asynchronous Registry cleanup on process exit.
     h = s.client.handle
-    Registry.unregister(@registry, {h.namespace, h.id})
+    Registry.unregister(@registry, Sub.Contract.Handle.key(h))
 
     # The namespace monitor may not have observed this actor's exit yet.
     # Retire an already inactive direct slot before acknowledging forget.
@@ -468,5 +617,9 @@ defmodule Sub.Runtime.Session do
     do: status |> Map.put(:state, :redacted) |> Map.put(:message, :redacted)
 
   @impl true
-  def terminate(_, s), do: Transport.close(s.conn)
+  def terminate(_, s) do
+    if s.data, do: DataLane.retire(s.data.actor, s.data.grant)
+    for {_, data} <- s.data_retiring, do: DataLane.retire(data.actor, data.grant)
+    Transport.close(s.conn)
+  end
 end

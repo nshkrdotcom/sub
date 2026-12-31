@@ -20,7 +20,9 @@ struct Queued {
     deadline: tokio::time::Instant,
     bytes: Bytes,
     ticket: Option<Delivery>,
+    protected: bool,
 }
+struct Flight { size: usize, ticket: Option<Delivery>, protected: bool }
 #[derive(Debug)]
 pub struct OutboxFull;
 impl std::fmt::Display for OutboxFull {
@@ -30,31 +32,51 @@ impl std::fmt::Display for OutboxFull {
 }
 impl std::error::Error for OutboxFull {}
 
-#[derive(Default)]
 pub struct Outbox {
     #[cfg(any(test, feature = "test-probes"))]
     pub stalled_since: Option<std::time::Instant>,
     queue: VecDeque<Queued>,
-    flight: Option<(usize, Option<Delivery>)>,
+    flight: Option<Flight>,
     bytes: usize,
     timer: Option<Pin<Box<Sleep>>>,
+    data: bool,
+    ordinary_bytes: usize,
+    ordinary_frames: usize,
+    protected_frames: usize,
 }
+impl Default for Outbox { fn default() -> Self { Self::new() } }
 impl Outbox {
     pub fn new() -> Self {
-        Self::default()
+        Self { queue: VecDeque::new(), flight: None, bytes: 0, timer: None,
+            data: false, ordinary_bytes: 0, ordinary_frames: 0, protected_frames: 0,
+            #[cfg(any(test, feature = "test-probes"))] stalled_since: None }
     }
+    pub fn data() -> Self { Self { data: true, ..Self::new() } }
+    pub fn is_empty(&self) -> bool { self.queue.is_empty() && self.flight.is_none() }
     pub fn push(&mut self, bytes: Bytes, ticket: Option<Delivery>) -> io::Result<()> {
+        self.enqueue(bytes, ticket, false)
+    }
+    pub fn protected(&mut self, bytes: Bytes) -> io::Result<()> { self.enqueue(bytes, None, true) }
+    fn enqueue(&mut self, bytes: Bytes, ticket: Option<Delivery>, protected: bool) -> io::Result<()> {
+        if (!self.data && ticket.is_some()) || (protected && (self.data || bytes.len() > 4096)) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         if self.bytes + bytes.len() > OUT_LIMIT
             || self.queue.len() + self.flight.is_some() as usize >= OUT_FRAMES
+            || (!self.data && !protected && (self.ordinary_bytes + bytes.len() > OUT_LIMIT - 16 * 1024 || self.ordinary_frames >= OUT_FRAMES - 4))
+            || (protected && self.protected_frames >= 4)
         {
             return Err(io::Error::other(OutboxFull));
         }
         self.bytes += bytes.len();
+        if protected { self.protected_frames += 1; }
+        else { self.ordinary_bytes += bytes.len(); self.ordinary_frames += 1; }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         self.queue.push_back(Queued {
             bytes,
             ticket,
             deadline,
+            protected,
         });
         if self.timer.is_none() {
             self.timer = Some(Box::pin(tokio::time::sleep_until(deadline)));
@@ -81,10 +103,11 @@ impl Outbox {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(result) => result?,
             }
-            let q = self.queue.pop_front().unwrap();
+            let position = self.queue.iter().position(|item| item.protected).unwrap_or(0);
+            let q = self.queue.remove(position).unwrap();
             let n = q.bytes.len();
             Pin::new(&mut *out).start_send(q.bytes)?;
-            self.flight = Some((n, q.ticket));
+            self.flight = Some(Flight { size: n, ticket: q.ticket, protected: q.protected });
         }
         match Pin::new(out).poll_flush(cx) {
             Poll::Pending => {
@@ -99,15 +122,17 @@ impl Outbox {
                     self.stalled_since = None;
                 }
                 result?;
-                let (n, ticket) = self.flight.take().unwrap();
-                self.bytes -= n;
+                let flight = self.flight.take().unwrap();
+                self.bytes -= flight.size;
+                if flight.protected { self.protected_frames -= 1; }
+                else { self.ordinary_bytes -= flight.size; self.ordinary_frames -= 1; }
                 // Flushing earlier frames never extends an accepted obligation.
-                if let Some(next) = self.queue.front() {
-                    self.timer.as_mut().unwrap().as_mut().reset(next.deadline);
+                if let Some(end) = self.queue.iter().map(|item| item.deadline).min() {
+                    self.timer.as_mut().unwrap().as_mut().reset(end);
                 } else {
                     self.timer = None;
                 }
-                Poll::Ready(Ok(ticket))
+                Poll::Ready(Ok(flight.ticket))
             }
         }
     }

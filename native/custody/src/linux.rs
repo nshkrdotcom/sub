@@ -120,7 +120,11 @@ impl Prepared {
         mut command: Command,
         [input, output, error]: [File; 3],
         group: bool,
+        bootstrap: Option<crate::bootstrap::BootstrapReader>,
     ) -> io::Result<Self> {
+        if let Some(reader) = &bootstrap {
+            command.env(crate::bootstrap::FD_ENV, reader.descriptor().to_string());
+        }
         command
             .stdin(input)
             .stdout(output)
@@ -140,7 +144,7 @@ impl Prepared {
                 value.map(|v| CString::new([key.as_bytes(), b"=", v.as_bytes()].concat()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if args.len() > 4097 || env.len() > 4096 {
+        if args.len() > 4097 || env.len() > 4097 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let (handoff, sender) = if group {
@@ -160,8 +164,18 @@ impl Prepared {
                 if let Some(socket) = &sender {
                     pin_group(socket)?;
                 }
+                if let Some(reader) = &bootstrap {
+                    // Only the child copy becomes inheritable. The owned fd
+                    // was normalized >=3 before stdio installation and stays
+                    // retained by this closure through Command's status pipe.
+                    let fd = reader.descriptor();
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
                 let mut argv = [std::ptr::null(); 4098];
-                let mut envp = [std::ptr::null(); 4097];
+                let mut envp = [std::ptr::null(); 4098];
                 for (p, s) in argv.iter_mut().zip(&args) {
                     *p = s.as_ptr();
                 }

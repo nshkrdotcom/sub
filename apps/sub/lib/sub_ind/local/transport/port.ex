@@ -1,6 +1,6 @@
 defmodule SubInd.Local.Transport.Port do
   @moduledoc false
-  @behaviour SubInd.Transport.Adapter
+  @behaviour SubCore.Transport.Adapter
   alias SubCore.Host.NativeCommand
 
   def open(path, arguments, controller) do

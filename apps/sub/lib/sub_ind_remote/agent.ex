@@ -82,7 +82,7 @@ defmodule SubIndRemote.Agent do
       fn socket, reply, progress, _ ->
         with %{
                "anchor" => ^a,
-               "sp_major" => 2,
+               "sp_major" => 3,
                "attachment_epoch" => epoch,
                "attach_id" => id,
                "snapshot" => row
@@ -95,7 +95,7 @@ defmodule SubIndRemote.Agent do
              true <- Integer.to_string(n) == epoch,
              {:ok, _} <- budget(progress, :attach_transfer, :reconcile),
              {:ok, adopted} <- TLS.adopt(socket, owner),
-             conn = %{adopted | request: 2, epoch: n},
+             conn = Map.merge(adopted, %{request: 2, epoch: n, subject: SubCore.Wire.Frame.subject(anchor.handle)}),
              {:ok, value, _, next} <-
                Transport.handshake_request(conn, :snapshot, %{}, progress, claim.trace) do
           {:ok, value, next}
@@ -171,6 +171,7 @@ defmodule SubIndRemote.Agent do
 
     h = %Handle{
       host: c.host,
+      mode: :remote_independent,
       namespace: ns,
       id: opts[:session_id],
       incarnation: Base.decode16!(m["generation"], case: :lower)
@@ -217,7 +218,7 @@ defmodule SubIndRemote.Agent do
   defp decode({:capabilities, _}, _, b, _) do
     limits = b["limits"]
 
-    if map_size(b) == 10 and b["sp_major"] == 2 and
+    if map_size(b) == 10 and b["sp_major"] == 3 and
          b["max_frame_bytes"] == SubCore.Wire.Frame.packet_limit() and
          b["recoverable"] == true and
          Regex.match?(~r/\A[0-9a-f]{32}\z/, b["generation"]) and

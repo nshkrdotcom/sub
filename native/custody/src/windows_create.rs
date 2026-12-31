@@ -43,6 +43,44 @@ pub fn token_user(buffer: &mut [usize; 128]) -> io::Result<PSID> {
     }
 }
 
+/// Fresh local endpoints admit only the current token user and SYSTEM. The
+/// descriptor is private to the synchronous creation call, never a caller ACL.
+pub fn with_private_security<T>(
+    create: impl FnOnce(&mut SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
+    use windows_sys::Win32::{Foundation::LocalFree, Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    }};
+    let mut buffer = [0usize; 128];
+    let user = token_user(&mut buffer)?;
+    unsafe {
+        let mut sid_text = null_mut();
+        if ConvertSidToStringSidW(user, &mut sid_text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut len = 0;
+        while *sid_text.add(len) != 0 { len += 1; }
+        let sid = String::from_utf16(std::slice::from_raw_parts(sid_text, len));
+        LocalFree(sid_text.cast());
+        let sid = sid.map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        let sddl: Vec<u16> = format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)")
+            .encode_utf16().chain([0]).collect();
+        let mut descriptor = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(), 1, &mut descriptor, null_mut()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let result = create(&mut attributes);
+        LocalFree(descriptor);
+        result
+    }
+}
+
 fn with_owner<T>(
     path: &Path,
     create: impl FnOnce(*const u16, &SECURITY_ATTRIBUTES) -> io::Result<T>,

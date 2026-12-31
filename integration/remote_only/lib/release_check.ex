@@ -26,9 +26,12 @@ defmodule RemoteConsumer.ReleaseCheck do
     route = %{
       address: "127.0.0.1",
       port: 1,
-      certfile: "cert",
-      keyfile: "key",
-      cacertfile: "ca",
+      data_address: "127.0.0.1",
+      data_port: 2,
+      server_name: "h",
+      certfile: Path.expand("cert"),
+      keyfile: Path.expand("key"),
+      cacertfile: Path.expand("ca"),
       profiles: %{"p" => String.duplicate("a", 64)}
     }
 

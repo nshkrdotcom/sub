@@ -20,7 +20,7 @@ defmodule Sub.LookupIdentityTest do
         ] do
       register(h, value)
       assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
-      Registry.unregister(@registry, {ns, id})
+      Registry.unregister(@registry, Handle.key(h))
     end
 
     register(h, {h, make_ref()})
@@ -30,7 +30,7 @@ defmodule Sub.LookupIdentityTest do
     assert {:error, %Error{code: :outcome_unknown, detail: %{reason: :incarnation_mismatch}}} =
              Sub.status(wrong)
 
-    Registry.unregister(@registry, {ns, id})
+    Registry.unregister(@registry, Handle.key(h))
     assert {:error, %Error{code: :not_found}} = Sub.lookup(id)
   end
 
@@ -43,6 +43,6 @@ defmodule Sub.LookupIdentityTest do
   defp handle(ns, id), do: %Handle{namespace: ns, id: id, incarnation: fresh()}
 
   defp register(h, value) do
-    assert {:ok, _} = Registry.register(@registry, {h.namespace, h.id}, value)
+    assert {:ok, _} = Registry.register(@registry, Sub.Contract.Handle.key(h), value)
   end
 end

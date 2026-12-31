@@ -1,3 +1,6 @@
+#[cfg(feature = "managed")]
+mod data_lane;
+pub mod session;
 mod admission;
 pub mod bootstrap;
 mod local;

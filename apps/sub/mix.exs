@@ -4,9 +4,9 @@ defmodule Sub.MixProject do
   def project do
     [
       app: :sub,
-      version: "0.1.0",
+      version: "0.2.0",
       elixir: ">= 1.18.0",
-      sub_source_root: Path.expand("../..", __DIR__),
+      sub_source_root: source_root(),
       elixirc_paths: elixirc_paths(Mix.env()),
       compilers: [:boundary] ++ Mix.compilers() ++ [:sub_native],
       start_permanent: Mix.env() == :prod,
@@ -16,8 +16,9 @@ defmodule Sub.MixProject do
       source_url: "https://github.com/nshkrdotcom/sub",
       package: [
         licenses: ["MIT"],
+        executables: bundle_executables(),
         files:
-          ~w(lib assets guides mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE build_support native scripts/sign.ps1 scripts/dev.ps1 scripts/rustc-sign-wrapper.rs),
+          ~w(lib assets guides mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE build_support native scripts/sign.ps1 scripts/dev.ps1 scripts/installation.ps1 scripts/release-sign.ps1 scripts/native_bundle.exs scripts/native_bundle_merge.exs scripts/rustc-sign-wrapper.rs scripts/release.exs scripts/package_witness.exs) ++ bundle_files(),
         links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"}
       ],
       boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],
@@ -52,6 +53,27 @@ defmodule Sub.MixProject do
     ]
   end
 
+  defp source_root do
+    if System.get_env("SUB_DEPENDENCIES") == "checkout",
+      do: Path.expand("../..", __DIR__), else: __DIR__
+  end
+
+  defp bundle_files do
+    if File.dir?(Path.join(__DIR__, "priv/bundle")), do: ["priv/bundle"], else: []
+  end
+
+  defp bundle_executables do
+    # This is container mode metadata only. Authority and semantic validation
+    # stay with the pinned coordinator/native manifest owner. Project loading
+    # cannot call dependencies which have not yet been resolved or compiled.
+    Path.wildcard(Path.join(__DIR__, "priv/bundle/*"))
+    |> Enum.filter(fn path ->
+      Regex.match?(~r/\Asubd(?:_ind)?-(?:x86_64|aarch64)-unknown-linux-gnu-(?:full|lean)-[0-9a-f]{64}\z/, Path.basename(path))
+    end)
+    |> Enum.map(&Path.relative_to(&1, __DIR__))
+    |> Enum.sort()
+  end
+
   defp elixirc_paths(:test), do: ["lib", "test_fixtures/direct", "test_fixtures/independent"]
   defp elixirc_paths(_), do: ["lib"]
 
@@ -61,12 +83,20 @@ defmodule Sub.MixProject do
       |> Enum.map(&Path.relative_to(&1, __DIR__))
       |> Enum.sort()
 
+  defp family(name, path) do
+    case System.get_env("SUB_DEPENDENCIES") do
+      "checkout" -> {name, "== 0.2.0", path: path, env: Mix.env()}
+      mode when mode in [nil, "packages"] -> {name, "== 0.2.0"}
+      _ -> raise "SUB_DEPENDENCIES must be checkout or packages"
+    end
+  end
+
   defp deps do
     [
-      {:sub_core, "~> 0.1.0", path: "../../core/sub_core"},
-      {:sub_host, "~> 0.1.0", path: "../../core/sub_host", env: Mix.env()},
-      {:sub_agent, "~> 0.1.0", path: "../../core/sub_agent", env: Mix.env()},
-      {:sub_ind_core, "~> 0.1.0", path: "../../core/sub_ind_core", env: Mix.env()},
+      family(:sub_core, "../../core/sub_core"),
+      family(:sub_host, "../../core/sub_host"),
+      family(:sub_agent, "../../core/sub_agent"),
+      family(:sub_ind_core, "../../core/sub_ind_core"),
       {:boundary, "~> 0.12", runtime: false},
       {:telemetry, "~> 1.0"},
       {:stream_data, "~> 1.0", only: [:dev, :test], runtime: false},

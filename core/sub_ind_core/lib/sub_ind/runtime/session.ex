@@ -265,8 +265,9 @@ defmodule SubInd.Runtime.Session do
       end
 
     call =
-      case s.client.stop_flight do
-        {stop, %{token: ^token}} -> stop
+      case {s.client.stop_flight, s.client.progress_flight} do
+        {{stop, %{token: ^token}}, _} -> stop
+        {_, {progress, %{token: ^token}}} -> progress
         _ -> s.client.active
       end
 
@@ -307,9 +308,11 @@ defmodule SubInd.Runtime.Session do
 
   @impl true
   def terminate(_, s) do
+    # The connection and each registered data owner observe this exact
+    # process. They retain disposal receipts; killing them would erase the
+    # only owner of an overlapped operation or an unresolved bridge.
     Process.unlink(s.worker)
-    Process.exit(s.worker, :kill)
-
+    send(s.worker, {:owner_retire, self()})
     :ok
   end
 end

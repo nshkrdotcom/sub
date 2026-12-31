@@ -3,7 +3,7 @@ defmodule SubInd.Transport do
   use Boundary,
     type: :strict,
     deps: [SubCore, SubCore.Context, SubInd.Contract, SubInd.Core],
-    exports: [Adapter]
+    exports: []
 
   alias SubCore.Contract.Error
   alias SubCore.Wire

@@ -4,7 +4,7 @@ defmodule SubCore.Parameters do
   require SubCore.Contract.Cursor, as: Cursor
   alias SubCore.Wire.Codec
 
-  @common_options ~w(session_id cwd env env_mode launcher stdin stdout stderr containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output required_capabilities)a
+  @common_options ~w(session_id cwd env env_mode launcher stdin stdout stderr containment deadline_ms idle_timeout_ms cancel_plan drain_timeout_ms output required_capabilities bootstrap)a
   def keys, do: @common_options
 
   # Each allowed key is consumed once. A repeated or unknown key remains.
@@ -33,7 +33,8 @@ defmodule SubCore.Parameters do
              if(ctx.windows, do: [:strong], else: [:root, :group])
            ),
          {:ok, io} <- io_options(opts),
-         {:ok, deadline} <- duration(Keyword.get(opts, :deadline_ms, :infinity)),
+         {:ok, bootstrap} <- bootstrap(Keyword.get(opts, :bootstrap)),
+         {:ok, deadline} <- workload_duration(Keyword.get(opts, :deadline_ms, :infinity)),
          {:ok, idle} <- duration(Keyword.get(opts, :idle_timeout_ms, :infinity)),
          {:ok, drain} <- duration(Keyword.get(opts, :drain_timeout_ms, 5000), 60_000),
          {:ok, plan} <-
@@ -57,7 +58,8 @@ defmodule SubCore.Parameters do
           output_bytes: output.bytes,
           retention_ms: output.retention_ms,
           overflow: output.overflow,
-          required_capabilities: required
+          required_capabilities: required,
+          bootstrap: bootstrap
         })
 
       bounded_native(Map.merge(native, Map.get(ctx, :native_fields, %{})))
@@ -255,6 +257,7 @@ defmodule SubCore.Parameters do
       end)
 
     if map_size(result) <= 4096 and
+         Enum.all?(Map.keys(result), &(norm.(&1) not in ["SUB_BOOTSTRAP_FD", "SUB_BOOTSTRAP_HANDLE"])) and
          Enum.all?(result, fn {k, v} -> environment_key?(k) and text?(v) end) do
       {:ok, result}
     else
@@ -280,6 +283,12 @@ defmodule SubCore.Parameters do
 
   # One ordered representation, independent of the control object key limit.
   defp wire_environment(env), do: Enum.map(Enum.sort(env), fn {k, v} -> [k, v] end)
+  defp workload_duration(:infinity), do: {:ok, nil}
+  defp workload_duration(n), do: duration(n, 86_400_000)
+  defp bootstrap(nil), do: {:ok, nil}
+  defp bootstrap(bytes) when is_binary(bytes) and byte_size(bytes) <= 4096,
+    do: {:ok, %{bytes_hex: Base.encode16(bytes, case: :lower)}}
+  defp bootstrap(_), do: :error
   defp duration(:infinity), do: {:ok, nil}
   defp duration(n), do: duration(n, 9_007_199_254_740_991)
   defp duration(n, max) when is_integer(n) and n > 0 and n <= max, do: {:ok, n}

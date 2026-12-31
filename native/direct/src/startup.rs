@@ -16,17 +16,25 @@ use sub_custody::scopes;
 pub use sub_custody::windows::vm_identity;
 #[cfg(windows)]
 use sub_custody::windows::{VmWatch, vm_watch_available};
-use sub_guardian::{streams::reply, workload::*};
+use crate::session::*;
+use sub_wire::interaction::reply;
 use sub_wire::*;
 use tokio::time::timeout;
 
 const IO_LIMIT: Duration = Duration::from_secs(10);
 pub fn capabilities() -> Value {
     json!({"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
-        "protocol":[2,0],"transport":"port","supported":true,
+        "protocol":[3,0],"transport":"port","supported":true,"bootstrap_max_bytes":4096,
+        "mode":"local_direct","control_transport":"port",
+        "data_transport":if !cfg!(feature="managed") {"none"} else if cfg!(windows) {"local_pipe"} else {"local_socket"},
+        "separate_data_lane":cfg!(feature="managed"),"lifetime_kind":"original_vm_and_control",
+        "limits":{"control_packet_bytes":262144,"data_packet_bytes":65688,"metadata_bytes":4096,
+            "control_request_slots":3,"data_request_slots":1,"control_outbox_bytes":524288,
+            "data_outbox_bytes":524288,"protected_bytes":16384,"protected_frames":4},
         "vm_death_watch":vm_watch_available(),
         "containment_available":scopes(),
-        "pipe_binary":true,"independent_stderr":true,"stdin_half_close":true,
+        "pipe_binary":cfg!(feature="managed"),"independent_stderr":cfg!(feature="managed"),"stdin_half_close":cfg!(feature="managed"),
+        "native_product":"subd","native_version":env!("CARGO_PKG_VERSION"),"native_variant":if cfg!(feature="managed") {"full"} else {"lean"},
         "terminal":"none","terminal_resize":false,"recoverable":false,
         "interrupt_modes":if cfg!(windows) { vec![] } else { vec!["sigint"] },"terminate_modes":if cfg!(windows) { vec![] } else { vec!["sigterm"] },"resource_limits":[],"credentials":["current"],
         "limitations":if cfg!(windows) { vec!["direct_pipes_only"] } else { vec!["direct_pipes_only","root_only_descendants_unowned","process_group_escape"] }})
@@ -49,7 +57,7 @@ fn live_vm(vm: &VmWatch) -> io::Result<()> {
 // on both sides of lookahead and after acquisition. The enclosing direct()
 // also races the whole connection against VM death, with custody outside it.
 async fn acquire_direct<I, O>(
-    owner: &mut Workload,
+    owner: &mut Session,
     vm: &VmWatch,
     attachment: &mut Attachment<I, O>,
     f: &Frame,
@@ -111,12 +119,12 @@ where
         attachment.tx.push(start_reply(owner, f)?, None)?;
         attachment.tx.push(reply(&c, owner.snapshot())?, None)?;
     } else {
-        attachment.tx.push(start_reply(owner, f)?, None)?;
+        publish_start(owner, attachment, f)?;
     }
     Ok(true)
 }
 
-async fn serve(owner: &mut Workload, vm: &VmWatch, vm_digest: &str) -> io::Result<()> {
+async fn serve(owner: &mut Session, vm: &VmWatch, vm_digest: &str) -> io::Result<()> {
     let (mut input, out) = sub_guardian::open()?;
     let hello = Frame::decode(
         timeout(IO_LIMIT, input.try_next())
@@ -138,11 +146,24 @@ async fn serve(owner: &mut Workload, vm: &VmWatch, vm_digest: &str) -> io::Resul
         match step(owner, Some(&mut attachment)).await? {
             Step::Progress => {}
             Step::Closed | Step::Expired => return Ok(()),
+            Step::Acquire(f) => {
+                attachment.pending_start = None;
+                if !acquire_direct(owner, vm, &mut attachment, &f).await? { return Ok(()); }
+            }
             Step::Command(f) => {
                 if let Some(start) = dispatch(owner, &mut attachment, &f)? {
                     if owner.register(start) {
-                        if !acquire_direct(owner, vm, &mut attachment, &f).await? {
-                            return Ok(());
+                        if !owner.select_direct_profile() {
+                            if !acquire_direct(owner, vm, &mut attachment, &f).await? { return Ok(()); }
+                        } else {
+                            match owner.begin_data(&mut attachment, &f) {
+                                Ok(true) => {},
+                                Ok(false) => { if !acquire_direct(owner, vm, &mut attachment, &f).await? { return Ok(()); } },
+                                Err(_) => {
+                                    owner.abort(); owner.failure = Some(("spawn_failed", "data_endpoint"));
+                                    attachment.tx.push(start_reply(owner, &f)?, None)?;
+                                }
+                            }
                         }
                     } else {
                         // A valid START always has exactly one bounded reply.
@@ -166,7 +187,7 @@ pub async fn direct(ids: [String; 3], pid: u32, identity: &str) -> io::Result<()
         return Err(invalid());
     }
     let vm = VmWatch::open(pid, identity)?;
-    let mut owner = Workload::new(ids, capabilities)?;
+    let mut owner = Session::new(ids, capabilities)?;
     let vm_digest = digest(pid.to_string().as_bytes());
     let (result, reason) =
         match select(pin!(vm.wait()), pin!(serve(&mut owner, &vm, &vm_digest))).await {
@@ -213,7 +234,7 @@ mod tests {
                 .stderr(Stdio::null())
                 .spawn()?;
             let vm = VmWatch::open(controller.id(), &vm_identity(controller.id())?)?;
-            let mut owner = Workload::new(
+            let mut owner = Session::new(
                 ["01".repeat(16), "02".repeat(16), "03".repeat(16)],
                 capabilities,
             )?;
@@ -225,7 +246,7 @@ mod tests {
                 json!({"op_id":"04".repeat(16),"spec_digest":"05".repeat(32),
                 "spec":{"executable":std::env::current_exe()?,"args":["--exact",CASE],"cwd":std::env::current_dir()?,"env":env,
                 "containment":if cfg!(windows) {"strong"} else {"root"},"stdin":"closed","stdout":"discard","stderr":"discard",
-                "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":1000,"overflow":"block","output_bytes":0,
+                "bootstrap":null,"deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":1000,"overflow":"block","output_bytes":0,
                 "retention_ms":1000,"cancel_plan":[["kill",0]]}}),
             )?;
             assert!(owner.register(start));

@@ -353,6 +353,7 @@ defmodule SubInd.Local.Independent do
   end
 
   defp authenticate(conn, anchor, key, claim, deadline) do
+    conn = Map.put(conn, :subject, SubCore.Wire.Frame.subject(anchor.handle))
     [ns, sid, inc] = RecoveryAnchor.wire(anchor)["ids"]
     nonce = hex(:crypto.strong_rand_bytes(32))
 
@@ -375,7 +376,7 @@ defmodule SubInd.Local.Independent do
          true <- digest_text?(sn) and digest_text?(proof),
          transcript =
            IO.iodata_to_binary([
-             "sub-local-sp2/attach",
+             "sub-local-sp3/attach",
              0,
              RecoveryAnchor.fields([
                nonce,
@@ -411,14 +412,17 @@ defmodule SubInd.Local.Independent do
   defp send_auth(conn, kind, req, payload, deadline, claim) do
     ctx = SubCore.Context.new(claim[:trace])
 
-    with {:ok, frame} <- Wire.encode(kind, req, 0, payload, ctx),
+    with {:ok, frame} <- Wire.encode(kind, req, 0, payload, ctx, conn.subject),
          :ok <- Transport.send_frame(conn, frame, deadline),
          do: {:ok, ctx}
   end
 
   defp recv(conn, deadline) do
     case Transport.receive_frame(conn, deadline) do
-      {:ok, frame} -> Wire.decode(frame)
+      {:ok, frame} ->
+        with {:ok, decoded} <- Wire.decode(frame),
+             true <- decoded.subject == conn.subject,
+             do: {:ok, decoded}, else: (_ -> {:error, Error.new(:protocol_mismatch, :attach, :reconcile)})
       {:error, %Error{} = error} -> {:error, error}
       {:error, _} -> {:error, Error.new(:unreachable, :attach, :reconcile)}
     end

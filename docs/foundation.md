@@ -1,5 +1,32 @@
 # Foundation boundaries
 
+## Source status
+
+This is an unreleased and incomplete foundation source revision. The five Hex
+packages and eight private Rust crates use the coordinated `0.2.0` version, but
+no qualified release or compatible remote service is delivered by this tree.
+Rust, Elixir, native Windows, mTLS and installed-package execution have not been
+performed for the replacement. The source-level vector producer has run under
+Python 3.13; its output alone does not qualify either implementation.
+
+The following source gaps must close before a final host-only qualification
+session can be assigned:
+
+| Responsibility | Current source and required completion |
+| --- | --- |
+| Remote native service | `native/agent/src/main.rs` still owns the old single agent-v1 listener, while `core/sub_agent` selects separate agent-v2 control/data roles. Implement the bounded dual listeners, exact one-use pair table, relay admission and physical retirement before they can communicate. |
+| Remote Direct owner | `native/direct/src/remote.rs` contains the standalone product shell and protected native lease. The agent still invokes its old inline collector. Replace that caller with the pinned standalone helper, including Windows asynchronous inherited control pipes and actual child-wait ownership. |
+| Remote Direct API | `SubRemote.spawn_async/5` and the complete shared Direct lifecycle are absent. Implement them through the original control actor and common result collector; do not treat the inherited capture-only `run` as parity. |
+| Physical cancellation | Finish the Windows overlapped-operation storage audit and the control-bridge/native-command disposal owners. A timeout, `Port.close`, or cancellation request is not a physical completion receipt. |
+| Qualification and consumers | Migrate remaining SP2/agent-v1 fixtures, route examples and legacy expectations; implement actual native/foreign causal assertion producers and the full configuration matrix. No missing capability may pass through an unsupported result or a legacy suite exit code. |
+| Release | Complete the source above, compile and correct every target branch, create real locks/artifacts/signatures, and verify extracted package consumers. The existing producers and signing fixtures have not executed here. |
+
+The source has been reviewed and corrected in several bounded passes, but those
+passes do not establish source closure. The remaining sections describe current
+implemented boundaries and retained operational contracts; the public guides
+and older fixture documentation still need the final consumer reconciliation
+listed above. No runtime module depends on an external engineering report.
+
 Each workload has one native guardian. The Rust policy core decides from
 explicit inputs; the guardian supplies time and orchestrates effects. Custody
 owns exact OS identities and creation. Interaction owns selected endpoints
@@ -17,24 +44,31 @@ internal core packages (`core/sub_core`, `core/sub_host`, `core/sub_agent`, and
 `core/sub_ind_core`). When native helpers are enabled (default), `apps/sub` compiles
 and verifies both `subd` (`priv/installed-subd.json`) and `subd_ind`
 (`priv/installed-subd_ind.json`). Remote-only controllers opt out with
-`config :sub, native: false` or `SUB_NATIVE_MODE=none` so no Rust toolchain or local
+`config :sub, native: :none` or `SUB_NATIVE_MODE=none` so no Rust toolchain or local
 helpers are required. Independent sessions start on demand.
-Remote Direct uses a private agent child, challenge renewal and the same
-guardian workload engine. Its authority ends on connection loss or expiry.
+The new standalone Remote Direct shell uses the same guardian workload engine
+and a protected native controller lease. Its actual agent caller and BEAM public
+lifecycle remain incomplete. Lease expiry is bounded authority loss; it does
+not claim instantaneous revocation across a partition or observed OS cessation.
 
 The native workspace contains eight private crates: `sub-core`, `sub-custody`,
 `sub-interaction`, `sub-wire`, `sub-guardian`, `sub-native`, `sub-independent`
 and `sub-agent`. The dependency-free policy core remains `no_std` and
 unsafe-free. Custody and interaction are siblings; neither imports wire or
-the other's runtime. Guardian composes them and owns attachment delivery.
+the other's runtime. Guardian owns custody and bounded interaction facts. Each Direct/Independent product shell owns its optional managed engine and joins typed facts, lifecycle effects and physical delivery receipts. Guardian has no dependency on the interaction engine.
 Direct and Independent retain their separate VM and durable-authority rules.
 The agent uses canonical wire validation and Independent operations while
 enforcing the authenticated host's profile policy.
 
-The controller's Connection owns FIFO ordering, generation and absolute
-deadlines. TLS, local Unix sockets and the Windows Port bridge each implement
-the same private carrier contract. Their endpoint state belongs to Connection;
-Session remains available to handle timers and owner loss during attachment.
+The controller's control Connection owns generation, correlation and original
+absolute deadlines. It admits distinct ordinary, stop and progress classes;
+their exact replies may arrive out of order. Local managed data is owned by
+`SubCore.Host.DataLane`, and remote TLS data by `SubAgent.DataLane`, using pure
+frame, binding and correlation rules in `sub_core`. Independent chooses these
+effect shells through its static `open_data/5` and `close_data/1` provider
+callbacks. Each data owner starts dormant, is registered under the original
+ledger grant, and is activated only after authorization. Session remains
+available to handle timers and owner loss during attachment.
 There is no public adapter registry or automatic carrier fallback.
 
 ## Acquisition and optional interaction
@@ -42,17 +76,16 @@ There is no public adapter registry or automatic carrier fallback.
 Before creation, prepare the owned child bindings and guardian resources.
 Recheck the observed launch budget, stop intent and Direct VM identity before
 entering the single-use launch permit. Creation stays synchronous on the
-existing creator thread. Commit exact custody and the prepared interaction
-immediately on success, before PID queries, reactor registration or publication.
+existing creator thread. Commit exact custody immediately on success, before PID queries, reactor registration or publication.
 A post-create error retains the root through cleanup and cannot become a
 definitive no-execution receipt.
 
-Closed stdin with both outputs discarded selects Disabled interaction.
-It has null child bindings, no managed reader or writer, no retained-byte
+Closed stdin with both outputs discarded selects the absence of an interaction engine.
+Custody prepares null child bindings, with no managed reader or writer, no retained-byte
 allocation and no managed drain prerequisite. Input-only, capture-only,
 merged and hybrid layouts prepare only their selected endpoints. Lost managed
 resources remain a failed interaction with incomplete evidence; missing pipes
-never imply Disabled or successful output completion. Custody capacity and
+never imply an unselected engine or successful output completion. Custody capacity and
 scope cleanup remain charged and observed independently of stream selection.
 
 The synchronous create call has no hard response bound. If a Direct VM dies
@@ -65,16 +98,19 @@ still refuse before launch; PTY/ConPTY implementation is outside this version.
 
 ## Protocol and evidence
 
-A native frame has a 24-byte base header followed by a required 48-byte
-trace/attempt context. The header carries major 2, kind, flags 1, 64-bit request
-and epoch, and four zero reserved bytes in network order. Check the handshake at attach,
-then correlate connection, epoch, kind and request. Direct HELLO uses request 1
-at epoch 0 and binds the original VM and session identities. Direct stays on
-epoch 1. Only Independent supports challenge authentication and takeover.
-Only unsolicited events use request zero. Each CREDIT receives one correlated response containing data, a gap, stream end, busy or error. The packet cap
-is 262144 bytes, control cap 245760, chunk cap 65536 and credit cap 131072. The OTP port and its message queue use busy thresholds
-of one and two maximum packets including the four-byte prefix. This leaves
-room to submit a stop behind a large request without suspending the executor.
+A native SP3 frame has a 128-byte fixed header, including its required 48-byte
+trace/attempt context. It binds the control/data role, request, attachment epoch,
+data generation and exact namespace/session/incarnation. Control has generation
+zero; data has a positive generation. Check role and subject before correlating
+the immutable request context. Direct HELLO uses request 1 at epoch zero.
+Only unsolicited EVENT and protected native CHALLENGE use request zero. Each
+CREDIT receives one correlated response containing data, a gap, stream end,
+busy or error. The control packet cap is 262144 bytes, control JSON cap 245760,
+raw chunk cap 65536 and credit cap 131072. Data WRITE/OUTPUT packets have a 65688
+byte cap; other data metadata and pre-auth frames have a 4096 byte cap. Protected
+CHALLENGE, PING, PONG, UNBIND_DATA, CANCEL and KILL packets also have a 4096 byte
+cap. Control and data have separate output charges and endpoints; stop and
+progress retain reserved admission while an ordinary request remains pending.
 Unused IDs 0x15, 0x18, 0x19 and 0x33 are rejected. RELEASE at 0x1a is live
 and carries terminal forget or Independent lease renewal. Channels are stdout 1 and stderr 2. ACK echoes channel and cursor.
 Cursor text is canonical unsigned decimal through u64. Duplicate keys and
@@ -88,9 +124,9 @@ can have an unknown suffix. Kernel writes cannot prove application consumption.
 
 ## Following one output chunk
 
-1. The guardian reads into bounded scratch space and retains bytes for the
+1. The product-owned interaction engine reads into bounded scratch space and retains bytes for the
    channel. A read credit identifies the channel, starting cursor and limit.
-2. The guardian prepares the response in reusable scratch space, including
+2. The product connects the typed retention ticket to its encoded response in reusable scratch space, including
    its nine-byte channel and offset prefix. The validated outgoing packet
    owns its bytes while it waits for transport. Preparing a reply alone
    grants no acknowledgement rights.
@@ -110,7 +146,7 @@ a queue of snapshots.
 
 | Owner and site | Budget, interruption and positive evidence |
 | --- | --- |
-| Namespace, Session and Runtime.Connection | 32 startup tickets and 60 ordinary, 3 progress and 1 stop slots per session. Caller loss abandons the response. One stop can follow an ordinary request while its reply is pending. At submit, the progress end is now + min(60000, max(5000, caller remaining)); expired callers cannot begin an effect. The end is fixed across phases and events. Each stop has its own bounded end; FIFO replies cannot bypass missing predecessor evidence. Both local owners must end to return Independent credit. |
+| Namespace, Session and Runtime.Connection | 32 startup tickets and 60 ordinary, 3 progress and 1 stop slots per session. Caller loss abandons the response. Stop and protected progress retain separate physical request classes while an ordinary reply is pending. At submit, the progress end is now + min(60000, max(5000, caller remaining)); expired callers cannot begin an effect. The end is fixed across phases and events. Each exact reply consumes only its original request/context, even when another class completes first. All owned physical resources must retire before their Independent credit returns. |
 | Registry, Namespace and SessionSupervisor | One-for-all prevents a fresh registry from coexisting with old actors. Shared child loss tears down sessions. The ledger is an isolated one-for-one sibling. It restores exact bounded VM-lifetime rows and monitors without stopping unrelated actors. Unknown Direct custody remains charged to its original identity. Independent dormant owners must be registered and activated durably in this VM before opening local resources. |
 | bootstrap bounded, guard, reserve and publish | Synchronous opens, ACL checks, digest reads, sync and rename may block. Guard wait is 250 ms. A timed-out worker can still commit. Verify the exact record and life lock. Interrupted publication remains debt. |
 | startup register, acquisition and abort | Consume START once. Interrupted preparation keeps its charge. Independent acquisition has a 5 s budget and stays with the owner after peer loss. Recheck time and observed Direct VM state after preparation. Commit both resource halves before querying or registering the root. OS create itself is synchronous and unbounded. |
@@ -127,7 +163,31 @@ windows-spawn 0.1.0, rustix 1.1.6, libc 0.2.191 or windows-sys 0.61.2.
 | --- | --- | --- |
 | custody/src/linux.rs group_signal, Root, VmWatch | Borrow live pidfds. Prepare argv and environment before fork. Check parent and set death signal before literal execve. For groups, the child queues its pidfd over a private close-on-exec datagram socket before exec. A failed nonblocking send refuses execution. The parent already owns the raw child when it receives the descriptor. A failed runtime registration returns the pin to custody. AsyncFd owns a stable descriptor. Bound each adopted-child reap turn to 64 observations. Nonconsuming waitid peeks exclude the original root; only Child observes its status. A 25 ms wake maintains progress while the root lives. | Custody, launch refusal, group cancellation and VM death |
 | custody/src/windows.rs Watch, exited, Root, vm_handle, identity, vm_dead and VmWatch | Boxed notification outlives callback. Disarm and drain the wait before closing its process. Query identity and Job population with live handles. The pinned launcher assigns the private Job at creation and commits infallibly after successful creation. | Custody, placement and cancelled waits |
-| guardian/src/lib.rs inherited and interaction/src/lib.rs pair | Check pipe type, duplicate necessary ends and transfer each owned handle once. Abandoned overlapped input can have unobserved progress. | Wire, duplex and stalled write |
+| custody/src/local_channel.rs inherited and interaction/src/lib.rs pair | Check pipe type, duplicate necessary ends and transfer each owned handle once. Abandoned overlapped input can have unobserved progress. | Wire, duplex and stalled write |
 | independent/src/local.rs random, polling, pipe and peek | OS fills a bounded buffer. Borrow buffers and descriptors only during calls. Reject failed reads and stale peers. | Authenticated takeover and peer retirement |
 | independent/src/bootstrap/linux.rs spawn and bootstrap_reader | Set a new session and close-on-exec boundary in the child. Take bootstrap stdin ownership once. | Claim proof and worker death |
 | custody/src/windows_create.rs and independent/src/bootstrap/windows.rs | SID and ACL buffers live through creation. Free descriptors once. Check local file, directory, reparse and Job properties, wait on owned witnesses and transfer bootstrap handle once. | Private namespace checks, contested claims and placement refusal |
+
+## One-shot launch bootstrap and native variants
+
+Public `bootstrap: nil` or an omitted option supplies no launch record. A binary
+of 0 through 4,096 bytes becomes canonical native `bootstrap: {bytes_hex: ...}`;
+the native spec always contains this key, including null. Both reserved locator
+names are refused in the resolved environment, with Windows case folding.
+Linux normalizes the owned reader above fd2 before child stdio setup; Windows
+uses the launcher's explicit `env_handle` transaction under the private Job.
+The parent never prefills the pipe. Root is committed before delivery begins.
+The original startup end caps the asynchronous write, including partial progress.
+START completes only after delivery succeeds or fails. Metadata exposes computed
+length/digest and written prefix, not the record. Successful OS write is distinct
+from SDK parsing or application readiness. Failed delivery retains the same Root
+and cleanup obligation.
+
+The default `managed` feature links the selected endpoint engine. The full helper
+still creates no engine for a null layout. `cargo build --locked -p sub-native
+--no-default-features` and the corresponding `sub-independent` command select
+lean helpers. Their product shells refuse a managed layout before native create.
+The actual compiler-artifact closure is checked for each variant; manifest
+inspection alone is not qualification. Acquisition/registration and stream-failure
+witnesses moved with their concrete engine owner into `native/direct/src/session`.
+The Rust pure core carries only fixed-size `InteractionFacts`/`InteractionEffects`.

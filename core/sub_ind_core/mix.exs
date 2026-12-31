@@ -4,7 +4,7 @@ defmodule SubInd.MixProject do
   def project do
     [
       app: :sub_ind_core,
-      version: "0.1.0",
+      version: "0.2.0",
       elixir: ">= 1.18.0",
       compilers: [:boundary] ++ Mix.compilers(),
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -56,9 +56,17 @@ defmodule SubInd.MixProject do
       |> Enum.map(&Path.relative_to(&1, __DIR__))
       |> Enum.sort()
 
+  defp family(name, path) do
+    case System.get_env("SUB_DEPENDENCIES") do
+      "checkout" -> {name, "== 0.2.0", path: path, env: Mix.env()}
+      mode when mode in [nil, "packages"] -> {name, "== 0.2.0"}
+      _ -> raise "SUB_DEPENDENCIES must be checkout or packages"
+    end
+  end
+
   defp deps do
     [
-      {:sub_core, "~> 0.1.0", path: "../../core/sub_core"},
+      family(:sub_core, "../../core/sub_core"),
       {:boundary, "~> 0.12", runtime: false},
       {:telemetry, "~> 1.0"},
       {:stream_data, "~> 1.0", only: [:dev, :test], runtime: false},

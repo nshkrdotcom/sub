@@ -12,7 +12,7 @@ defmodule Sub.StartAdmissionTest do
       incarnation: :crypto.strong_rand_bytes(16)
     }
 
-    key = {handle.namespace, handle.id}
+    key = Sub.Contract.Handle.key(handle)
     capacity = :sys.get_state(Sub.Runtime.Ledger).capacity
 
     config = %{

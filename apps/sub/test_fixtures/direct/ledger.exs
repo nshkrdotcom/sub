@@ -15,7 +15,7 @@ defmodule Sub.TestLedger do
         output: %{bytes: 65_536, overflow: :block, retention_ms: 1000}
       )
 
-    [{actor, _}] = Registry.lookup(Sub.Runtime.Registry, {handle.namespace, handle.id})
+    [{actor, _}] = Registry.lookup(Sub.Runtime.Registry, Sub.Contract.Handle.key(handle))
     rows = :sys.get_state(Ledger).records
     restart(Process.whereis(Ledger))
     assert :sys.get_state(Ledger).records == rows
@@ -43,7 +43,7 @@ defmodule Sub.TestLedger do
              )
 
     SubTest.Marker.expect!(fixture, ready, "ready")
-    [{actor, _}] = Registry.lookup(Sub.Runtime.Registry, {handle.namespace, handle.id})
+    [{actor, _}] = Registry.lookup(Sub.Runtime.Registry, Sub.Contract.Handle.key(handle))
     ended = Process.monitor(actor)
     observer = self()
     result_ref = make_ref()
@@ -296,6 +296,8 @@ defmodule Sub.TestLedger do
         namespace: <<1::128>>,
         id: :crypto.strong_rand_bytes(16),
         incarnation: :crypto.strong_rand_bytes(16),
+        host: "local",
+        mode: :local_direct,
         scope: :root
       }
 

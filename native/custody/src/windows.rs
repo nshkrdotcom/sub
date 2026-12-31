@@ -73,7 +73,11 @@ pub struct Prepared {
     job: Job,
 }
 impl Prepared {
-    pub fn new(mut command: Command, [input, output, error]: [File; 3]) -> io::Result<Self> {
+    pub fn new(mut command: Command, [input, output, error]: [File; 3],
+        bootstrap: Option<crate::bootstrap::BootstrapReader>) -> io::Result<Self> {
+        if let Some(reader) = bootstrap {
+            command.env_handle(crate::bootstrap::HANDLE_ENV, &reader.0)?;
+        }
         command.stdin(input).stdout(output).stderr(error);
         let watch = Watch::new()?;
         let job = Job::create()?;

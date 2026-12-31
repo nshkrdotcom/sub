@@ -1,6 +1,6 @@
 [package]
 name = "sub-independent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 publish = false
@@ -13,7 +13,7 @@ hmac = "=0.12.1"
 hex = "=0.4.3"
 sub-guardian = { path = "../guardian" }
 sub-custody = { path = "../custody" }
-sub-interaction = { path = "../interaction" }
+sub-interaction = { optional = true, path = "../interaction" }
 sub-wire = { path = "../wire" }
 sub-core = { path = "../core" }
 serde = { version = "=1.0.230", features = ["derive"] }
@@ -38,3 +38,7 @@ sub-guardian = { path = "../guardian", features = ["test-probes"] }
 [[example]]
 name="startup_fixture_ind"
 path="../examples/startup_fixture.rs"
+
+[features]
+default = ["managed"]
+managed = ["dep:sub-interaction"]

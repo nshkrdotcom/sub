@@ -5,6 +5,29 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::runtime::Builder;
 use tokio::time::timeout;
 
+#[test]
+fn canonical_bootstrap_is_bounded_and_debug_is_redacted() -> io::Result<()> {
+    use crate::spec::Bootstrap;
+    for bytes in [vec![], vec![0, 255, 254], vec![1; 4096]] {
+        let encoded: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let value = serde_json::json!({"bytes_hex": encoded});
+        let parsed: Bootstrap = serde_json::from_value(value)?;
+        assert_eq!(parsed.bytes(), bytes);
+        assert_eq!(parsed.digest(), crate::spec::digest(&bytes));
+    }
+    for bad in [serde_json::json!({"bytes_hex":"0"}), serde_json::json!({"bytes_hex":"AF"}),
+        serde_json::json!({"bytes_hex":"gg"}), serde_json::json!({"bytes_hex":"00 "}),
+        serde_json::json!({"bytes_hex":"00".repeat(4097)}),
+        serde_json::json!({"bytes_hex":"", "length":0})] {
+        assert!(serde_json::from_value::<Bootstrap>(bad).is_err());
+    }
+    assert!(serde_json::from_str::<Bootstrap>(r#"{"bytes_hex":"00","bytes_hex":"01"}"#).is_err());
+    let secret: Bootstrap = serde_json::from_value(serde_json::json!({"bytes_hex":"736563726574"}))?;
+    let debug = format!("{secret:?}");
+    assert!(!debug.contains("secret") && !debug.contains("736563726574"));
+    Ok(())
+}
+
 fn run(test: impl Future<Output = io::Result<()>>) -> io::Result<()> {
     Builder::new_current_thread()
         .enable_time()
@@ -70,4 +93,26 @@ fn stalled_write_retains_exact_progress() -> io::Result<()> {
         assert_eq!(&bytes, b"\0\0\0\x03abc");
         Ok(())
     })
+}
+
+#[test]
+fn cumulative_json_node_budget_is_shared_by_all_siblings() {
+    let value = serde_json::json!([
+        vec![0u8; 4096], vec![0u8; 4096], vec![0u8; 4096], vec![0u8; 4091]
+    ]);
+    let encoded = encode_json(&value).unwrap();
+    assert_eq!(parse_json(&encoded).unwrap(), value);
+    let mut over = value;
+    over[3].as_array_mut().unwrap().push(0.into());
+    assert!(encode_json(&over).is_err());
+    assert!(parse_json(&serde_json::to_vec(&over).unwrap()).is_err());
+    assert!(encode_json(&serde_json::json!(1.5)).is_err());
+}
+
+#[test]
+fn encoded_string_expansion_is_charged_to_the_writer() {
+    assert!(encode_json(&serde_json::json!("\0".repeat(40_959))).is_ok());
+    assert!(encode_json(&serde_json::json!("\0".repeat(40_960))).is_err());
+    assert!(encode_json(&serde_json::json!("x".repeat(MAX_CONTROL - 2))).is_ok());
+    assert!(encode_json(&serde_json::json!("x".repeat(MAX_CONTROL - 1))).is_err());
 }

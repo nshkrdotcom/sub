@@ -13,6 +13,7 @@ mod placement;
 mod private_root;
 #[path = "support/workload.rs"]
 mod workload;
+mod bootstrap;
 use std::{
     env,
     fs::OpenOptions,
@@ -22,6 +23,12 @@ use std::{
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [mode, path] if mode == "bootstrap-read" || mode == "bootstrap-descendant" =>
+            return bootstrap::consume(std::path::Path::new(path), mode == "bootstrap-descendant"),
+        [mode, path] if mode == "bootstrap-close" =>
+            return bootstrap::early_close(std::path::Path::new(path)),
+        [mode, raw] if mode == "bootstrap-descendant-probe" =>
+            return bootstrap::descendant_probe(raw),
         [mode, marker, token] if mode == "application" => return application::serve(marker, token),
         [mode, path, bytes, ms] if mode == "wait-marker" => {
             let timeout = ms.parse::<u64>().map_err(io::Error::other)?;
@@ -676,7 +683,7 @@ fn witness_exited() -> io::Result<()> {
 // The witness then checks every accepted ID, including the next valid request.
 fn transport_busy(gate: &str) -> io::Result<()> {
     use bytes::Bytes;
-    use sub_wire::{Frame, PING, PONG};
+    use sub_wire::{Frame, OP_STATUS, REPLY};
     let _guard = workload::watchdog(15);
     marker::wait(std::path::Path::new(gate), 1, Duration::from_secs(10))?;
     let mut input = io::stdin().lock();
@@ -695,10 +702,10 @@ fn transport_busy(gate: &str) -> io::Result<()> {
         let mut bytes = vec![0; size];
         input.read_exact(&mut bytes)?;
         let request = Frame::decode(Bytes::from(bytes))?;
-        if (request.kind, request.request, request.epoch) != (PING, expected, 1) {
+        if (request.kind, request.request, request.epoch) != (OP_STATUS, expected, 1) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let reply = request.respond(PONG, 1, serde_json::json!({}))?;
+        let reply = request.respond(REPLY, 1, serde_json::json!({"status":"ok","result":{}}))?;
         output.write_all(&(reply.len() as u32).to_be_bytes())?;
         output.write_all(&reply)?;
         output.flush()?;
@@ -756,65 +763,17 @@ fn transport(fault: &str) -> io::Result<()> {
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            packet(&Frame::encode_context(
-                PONG,
-                request.request(),
-                request.epoch(),
-                b"{}",
-                request.context(),
-            )?)?;
-            packet(&Frame::encode_context(
-                REPLY,
-                stop.request(),
-                stop.epoch(),
-                br#"{"status":"ok","result":{"control_request":"cancel"}}"#,
-                stop.context(),
-            )?)?;
+            packet(&Frame::encode_context(REPLY, request.request(), request.epoch(), request.subject, br#"{"status":"ok","result":{}}"#, request.context())?)?;
+            packet(&Frame::encode_context(REPLY, stop.request(), stop.epoch(), stop.subject, br#"{"status":"ok","result":{"control_request":"cancel"}}"#, stop.context())?)?;
         }
-        "valid" => packet(&Frame::encode_context(
-            PONG,
-            request.request(),
-            request.epoch(),
-            b"{}",
-            request.context(),
-        )?)?,
-        "wrong_kind" => packet(&Frame::encode_context(
-            SNAPSHOT_REPLY,
-            request.request(),
-            request.epoch(),
-            b"{}",
-            request.context(),
-        )?)?,
-        "wrong_epoch" => packet(&Frame::encode_context(
-            PONG,
-            request.request(),
-            request.epoch() + 1,
-            b"{}",
-            request.context(),
-        )?)?,
-        "stale" => packet(&Frame::encode_context(
-            PONG,
-            request.request() - 1,
-            request.epoch(),
-            b"{}",
-            request.context(),
-        )?)?,
+        "valid" => packet(&Frame::encode_context(PONG, request.request(), request.epoch(), request.subject, b"{}", request.context())?)?,
+        "wrong_kind" => packet(&Frame::encode_context(SNAPSHOT_REPLY, request.request(), request.epoch(), request.subject, b"{}", request.context())?)?,
+        "wrong_epoch" => packet(&Frame::encode_context(PONG, request.request(), request.epoch() + 1, request.subject, b"{}", request.context())?)?,
+        "stale" => packet(&Frame::encode_context(PONG, request.request() - 1, request.epoch(), request.subject, b"{}", request.context())?)?,
         "malformed" => packet(b"not native frame")?,
-        "bad_error" => packet(&Frame::encode_context(
-            REPLY,
-            request.request(),
-            request.epoch(),
-            br#"{"status":"error","error":7}"#,
-            request.context(),
-        )?)?,
+        "bad_error" => packet(&Frame::encode_context(REPLY, request.request(), request.epoch(), request.subject, br#"{"status":"error","error":7}"#, request.context())?)?,
         "double_event" => {
-            let event = Frame::encode_context(
-                EVENT,
-                0,
-                request.epoch(),
-                br#"{"event_seq":1}"#,
-                request.context(),
-            )?;
+            let event = Frame::encode_context(EVENT, 0, request.epoch(), request.subject, br#"{"event_seq":1}"#, request.context())?;
             packet(&event)?;
             packet(&event)?;
         }

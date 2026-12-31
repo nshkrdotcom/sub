@@ -10,6 +10,9 @@ defmodule SubCore.Wire.Frame do
     attached: 4,
     snapshot: 5,
     snapshot_reply: 6,
+    data_offer: 7,
+    bind_data: 8,
+    unbind_data: 9,
     start: 0x10,
     write: 0x11,
     close_stdin: 0x12,
@@ -31,41 +34,81 @@ defmodule SubCore.Wire.Frame do
   }
   @reverse Map.new(@kinds, fn {k, v} -> {v, k} end)
   @raw [:write, :credit, :output, :ack]
-  @async [:event]
   @max 262_144
+  @data_max 65_688
+  @metadata_max 4096
+  @control [:hello, :challenge, :auth, :attached, :snapshot, :snapshot_reply, :data_offer,
+            :bind_data, :unbind_data, :start, :op_status, :interrupt, :kill, :cancel,
+            :release, :event, :event_ack, :ping, :pong, :reply]
+  @data [:hello, :attached, :write, :close_stdin, :op_status, :credit, :output, :ack, :gap, :stream_end, :reply]
+  @protected [:challenge, :ping, :pong, :unbind_data, :cancel, :kill]
+  @u64 18_446_744_073_709_551_615
   def packet_limit, do: @max
+  def packet_limit(:control), do: @max
+  def packet_limit(:data), do: @data_max
+  def metadata_limit, do: @metadata_max
 
-  def encode(kind, req, epoch, payload, ctx)
-      when is_integer(req) and req >= 0 and req <= 18_446_744_073_709_551_615 and
-             is_integer(epoch) and epoch >= 0 and epoch <= 18_446_744_073_709_551_615 do
+  def subject(%{namespace: namespace, id: id, incarnation: incarnation}, role \\ :control, generation \\ 0),
+    do: %{role: role, generation: generation, namespace: namespace, id: id, incarnation: incarnation}
+
+  def encode(kind, req, epoch, payload, ctx, subject)
+      when is_integer(req) and req in 0..@u64 and is_integer(epoch) and epoch in 0..@u64 do
     with {:ok, code} <- Map.fetch(@kinds, kind),
-         true <- req != 0 or kind in @async,
-         true <- kind not in @async or req == 0,
+         true <- valid_subject?(subject),
+         true <- allowed?(subject.role, kind),
+         true <- sequence?(kind, req, epoch, subject.role),
          {:ok, p} <- payload(kind, payload),
-         true <- byte_size(p) + 72 <= @max,
+         true <- fits?(subject.role, kind, epoch, byte_size(p) + 128),
          true <- valid_context?(ctx) do
-      {:ok, <<2, code, 1::16, req::64, epoch::64, 0::32, ctx::binary, p::binary>>}
+      role = if subject.role == :control, do: 0, else: 1
+      {:ok, <<3, code, role, 0, req::64, epoch::64, subject.generation::64,
+        subject.namespace::binary-size(16), subject.id::binary-size(16),
+        subject.incarnation::binary-size(16), 0::32, ctx::binary, p::binary>>}
     else
       _ -> {:error, :invalid_frame}
     end
   end
 
-  def encode(_, _, _, _, _), do: {:error, :invalid_frame}
+  def encode(_, _, _, _, _, _), do: {:error, :invalid_frame}
 
-  def decode(<<2, code, 1::16, req::64, epoch::64, 0::32, ctx::binary-size(48), p::binary>> = b)
-      when byte_size(b) <= @max do
-    with true <- valid_context?(ctx),
+  def decode(<<3, code, role, 0, req::64, epoch::64, generation::64,
+               namespace::binary-size(16), id::binary-size(16), incarnation::binary-size(16),
+               0::32, ctx::binary-size(48), p::binary>> = bytes) when role in 0..1 do
+    selected = if role == 0, do: :control, else: :data
+    subject = %{role: selected, generation: generation, namespace: namespace, id: id, incarnation: incarnation}
+    with true <- valid_subject?(subject) and valid_context?(ctx),
          {:ok, kind} <- Map.fetch(@reverse, code),
-         true <- req != 0 or kind in @async,
-         true <- kind not in @async or req == 0,
+         true <- allowed?(selected, kind) and sequence?(kind, req, epoch, selected),
+         true <- fits?(selected, kind, epoch, byte_size(bytes)),
          {:ok, payload} <- decode_payload(kind, p) do
-      {:ok, %{kind: kind, request: req, epoch: epoch, context: ctx, payload: payload}}
+      {:ok, %{kind: kind, request: req, epoch: epoch, subject: subject, context: ctx, payload: payload}}
     else
       _ -> {:error, :invalid_frame}
     end
   end
 
   def decode(_), do: {:error, :invalid_frame}
+  defp allowed?(:control, kind), do: kind in @control
+  defp allowed?(:data, kind), do: kind in @data
+  defp allowed?(_, _), do: false
+  defp sequence?(:event, req, epoch, :control), do: req == 0 and epoch > 0
+  defp sequence?(:challenge, 0, epoch, :control), do: epoch > 0
+  defp sequence?(_, 0, _, _), do: false
+  defp sequence?(_, _, 0, :data), do: false
+  defp sequence?(_, _, _, _), do: true
+  defp fits?(_, _, 0, size), do: size <= @metadata_max
+  defp fits?(:data, kind, _, size) when kind in [:write, :output], do: size <= @data_max
+  defp fits?(:data, _, _, size), do: size <= @metadata_max
+  defp fits?(:control, kind, _, size) when kind in @protected, do: size <= @metadata_max
+  defp fits?(:control, _, _, size), do: size <= @max
+
+  defp valid_subject?(%{role: role, generation: generation, namespace: <<n::128>>,
+                       id: <<s::128>>, incarnation: <<i::128>>} = subject) when map_size(subject) == 5 do
+    n > 0 and s > 0 and i > 0 and
+      ((role == :control and generation == 0) or
+       (role == :data and is_integer(generation) and generation in 1..@u64))
+  end
+  defp valid_subject?(_), do: false
 
   defp valid_context?(<<t::128, s::64, _::64, a::128>>), do: t != 0 and s != 0 and a != 0
   defp valid_context?(_), do: false
@@ -95,5 +138,8 @@ defmodule SubCore.Wire.Frame do
 
   defp decode_payload(:ack, <<ch, _::64>> = b) when ch in 1..2, do: {:ok, b}
   defp decode_payload(kind, _) when kind in @raw, do: {:error, :invalid_frame}
+  defp decode_payload(:close_stdin, p) do
+    with {:ok, value} when value == %{} <- Codec.decode(p), do: {:ok, value}, else: (_ -> {:error, :invalid_frame})
+  end
   defp decode_payload(_, p), do: Codec.decode(p)
 end

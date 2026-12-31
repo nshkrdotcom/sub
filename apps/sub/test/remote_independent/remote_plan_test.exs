@@ -41,6 +41,9 @@ defmodule SubInd.RemotePlanTest do
     route = %{
       address: "127.0.0.1",
       port: 19_431,
+      data_address: "127.0.0.1",
+      data_port: 19_432,
+      server_name: "worker",
       certfile: "/unread/client.pem",
       keyfile: "/unread/client.key",
       cacertfile: "/unread/ca.pem",
@@ -117,6 +120,7 @@ defmodule SubInd.RemotePlanTest do
       "stdin" => Atom.to_string(stdin),
       "stdout" => "discard",
       "stderr" => "discard",
+      "bootstrap" => nil,
       "deadline_ms" => 30_000,
       "idle_timeout_ms" => nil,
       "drain_timeout_ms" => 1000,

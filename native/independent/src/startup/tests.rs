@@ -15,8 +15,10 @@ use std::{
 use std::{future::pending, task::Poll};
 use sub_core::lifecycle::Grace;
 use sub_core::owner::Stop;
-use sub_guardian::streams;
-use sub_guardian::streams::packet;
+use sub_wire::interaction as streams;
+use sub_guardian::workload::Next;
+use sub_core::input::Operation;
+use sub_guardian::control::packet;
 use sub_guardian::workload::apply_next;
 use sub_wire::digest;
 use tokio::time::timeout;
@@ -75,13 +77,13 @@ fn spec(mode: &str, deadline: Option<u64>) -> io::Result<Value> {
         "args":["--exact","startup::tests::attachment_workload_fixture","--nocapture"],
         "cwd":std::env::current_dir()?, "env":env,
         "containment":DEFAULT_SCOPE,"stdin":"pipe","stdout":"capture","stderr":"capture",
-        "deadline_ms":deadline,"idle_timeout_ms":null,"drain_timeout_ms":3000,
+        "bootstrap":null,"deadline_ms":deadline,"idle_timeout_ms":null,"drain_timeout_ms":3000,
         "required_capabilities":[],"overflow":"block","output_bytes":65536,
         "detach_policy":"retain","lease_ms":null,"retention_ms":60000,"cancel_plan":[["kill",0]]
     }))
 }
 fn control(kind: u8, req: u64, epoch: u64, value: Value) -> io::Result<Frame> {
-    Frame::decode(packet(kind, req, epoch, value)?)
+    Frame::decode(packet(kind, req, epoch, test_subject(kind), value)?)
 }
 fn start(req: u64, epoch: u64, spec: &Value, op: &str) -> io::Result<Frame> {
     control(
@@ -301,7 +303,7 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
             result(&command(&mut owner, &mut first, &f).await?)["ack"],
             "2"
         );
-        let mut facts = streams::pipe_summaries(owner.pipes().unwrap());
+        let mut facts = streams::summaries(&owner.pipes().unwrap().facts());
         let mut bytes = owner.pipes().unwrap().retained();
         owner.work.retire_attachment(owner.work.epoch);
         drop(first);
@@ -338,7 +340,7 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
                     ));
                     assert!(old.out.flight.is_some());
                     assert_eq!(owner.pipes().unwrap().retained(), bytes + 1);
-                    facts = streams::pipe_summaries(owner.pipes().unwrap());
+                    facts = streams::summaries(&owner.pipes().unwrap().facts());
                     bytes += 1;
                     let mut blocked = std::pin::pin!(step(&mut owner, Some(&mut old)));
                     assert!(futures_util::FutureExt::now_or_never(blocked.as_mut()).is_none());
@@ -358,7 +360,7 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
             }
             owner.work.retire_attachment(owner.work.epoch);
             drop(old);
-            assert_eq!(streams::pipe_summaries(owner.pipes().unwrap()), facts);
+            assert_eq!(streams::summaries(&owner.pipes().unwrap().facts()), facts);
             assert_eq!(owner.pipes().unwrap().retained(), bytes);
             let mut new = quiet_attach(&mut owner)?;
             let f = ack(2, new.epoch, 1, 4)?;
@@ -375,7 +377,7 @@ fn attachment_retires_real_outbox_failure_paths() -> io::Result<()> {
             );
             owner.work.retire_attachment(owner.work.epoch);
         }
-        sub_guardian::workload::finish_owner(&mut owner.work, Termination::Cancelled).await;
+        crate::session::finish_owner(&mut owner.work, Termination::Cancelled).await;
         Ok(())
     })
 }
@@ -408,7 +410,7 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
         let pipes = owner.pipes().unwrap();
         assert_eq!(pipes.input_status(), (6, 0, false));
         assert_eq!(
-            streams::status(pipes, WRITE_OP).unwrap()["state"],
+            streams::receipt(pipes.status(Operation(u128::from_str_radix(WRITE_OP, 16).unwrap().to_be_bytes())).unwrap())["state"],
             "accepted"
         );
         let seq = owner.policy.sequence();
@@ -416,7 +418,7 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
         drop(old);
         while {
             let p = owner.pipes().unwrap();
-            p.input_status().1 != 6 || streams::pipe_summaries(p)["stderr"]["next"] != "6"
+            p.input_status().1 != 6 || streams::summaries(&p.facts())["stderr"]["next"] != "6"
         } {
             detached(&mut owner).await?;
         }
@@ -502,7 +504,7 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
                 .is_err()
         );
         assert_eq!(
-            streams::pipe_summaries(owner.pipes().unwrap())["stderr"]["ack"],
+            streams::summaries(&owner.pipes().unwrap().facts())["stderr"]["ack"],
             "0"
         );
         let close = control(CLOSE_STDIN, 11, 2, json!({}))?;
@@ -630,7 +632,7 @@ fn attachment_fragmented_input_survives_pipe_progress_but_not_retirement() -> io
         };
         assert_eq!(f.epoch, 2);
         assert_eq!(f.value()?["marker"], "fresh");
-        sub_guardian::workload::finish_owner(&mut owner.work, Termination::Cancelled).await;
+        crate::session::finish_owner(&mut owner.work, Termination::Cancelled).await;
         Ok(())
     })
 }
@@ -916,9 +918,9 @@ fn independent_late_retirement_and_error_origin() -> io::Result<()> {
             matches!(step(&mut owner, Some(&mut new)).await, Err(DriveError::Peer(e)) if e.kind() == io::ErrorKind::BrokenPipe)
         );
         assert!(
-            matches!(apply_next(&mut owner, Some(&mut new), Next::Pipe(Err(io::ErrorKind::BrokenPipe.into()))), Err(DriveError::Owner(e)) if e.kind() == io::ErrorKind::BrokenPipe)
+            matches!(crate::session::apply_interaction(&mut owner, Err(io::ErrorKind::BrokenPipe.into())), Err(DriveError::Owner(e)) if e.kind() == io::ErrorKind::BrokenPipe)
         );
-        sub_guardian::workload::finish_owner(&mut owner.work, Termination::Cancelled).await;
+        crate::session::finish_owner(&mut owner.work, Termination::Cancelled).await;
         Ok(())
     })
 }
@@ -1554,7 +1556,7 @@ fn operator_interrupted_after_live_stop_preserves_intent_and_retention() -> io::
 }
 
 fn encode(kind: u8, request: u64, epoch: u64, payload: &[u8]) -> std::io::Result<bytes::Bytes> {
-    sub_wire::Frame::encode_context(kind, request, epoch, payload, &[1; 48])
+    Frame::encode_context(kind, request, epoch, test_subject(kind), payload, &[1; 48])
 }
 
 // Carrier tests still own a real acquired root. The duplicate child ends are
@@ -1590,4 +1592,9 @@ fn quiet_attach(owner: &mut Owner) -> io::Result<TestAttachment> {
     let mut attachment = attach(owner)?;
     attachment.event_pending = Some(0);
     Ok(attachment)
+}
+
+fn test_subject(kind: u8) -> sub_wire::Subject {
+    let subject = sub_wire::Subject::control(["aa".repeat(16).as_str(), "bb".repeat(16).as_str(), "cc".repeat(16).as_str()]).unwrap();
+    if matches!(kind, sub_wire::WRITE | sub_wire::CLOSE_STDIN | sub_wire::CREDIT | sub_wire::OUTPUT | sub_wire::ACK | sub_wire::GAP | sub_wire::STREAM_END) { subject.data(1).unwrap() } else { subject }
 }

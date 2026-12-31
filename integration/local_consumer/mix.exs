@@ -8,10 +8,10 @@ defmodule LocalConsumer.MixProject do
       app: :local_consumer,
       version: "0.1.0",
       elixir: ">= 1.18.0",
-      deps: [{:sub, "~> 0.1.0", path: "../../apps/sub"}],
+      deps: [{:sub, "== 0.2.0", path: "../../apps/sub"}],
       releases: [
         local_consumer: [
-          sub_native: true,
+          sub_native: :source,
           steps: [&SubBuild.Release.prepare!/1, :assemble, &SubBuild.Release.finish!/1]
         ]
       ]

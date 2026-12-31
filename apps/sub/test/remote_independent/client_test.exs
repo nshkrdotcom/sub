@@ -57,6 +57,9 @@ defmodule SubInd.ClientTest do
     %{
       address: "127.0.0.1",
       port: 19_431,
+      data_address: "127.0.0.1",
+      data_port: 19_432,
+      server_name: "worker",
       certfile: "/private/client.pem",
       keyfile: "/private/client.key",
       cacertfile: "/private/ca.pem",

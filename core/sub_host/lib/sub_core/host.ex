@@ -3,6 +3,6 @@ defmodule SubCore.Host do
   use Boundary,
     top_level?: true,
     type: :strict,
-    deps: [SubCore],
-    exports: [Artifact, NativeCommand]
+    deps: [SubCore, SubCore.Context],
+    exports: [Artifact, NativeCommand, NativeManifest, Signature, DataLane, DataTransport]
 end

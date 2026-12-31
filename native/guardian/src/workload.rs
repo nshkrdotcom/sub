@@ -1,7 +1,6 @@
-use crate::{
-    outbox::{Outbox, OutboxFull},
-    streams::{self, packet, reply},
-};
+use crate::control::packet;
+use sub_wire::outbox::{Outbox, OutboxFull};
+use sub_wire::interaction::{self as streams, reply};
 use bytes::Bytes;
 use futures_util::{
     FutureExt, Sink, Stream, StreamExt, TryStreamExt,
@@ -18,8 +17,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use sub_core::lifecycle::{Cleanup, CleanupState, Grace, Population};
-use sub_custody::{ChildBindings, CommandInput, PreparedLaunch, Root, check_cwd, scopes};
-use sub_interaction::{Pipes, Prepared, Progress, Resources};
+use sub_custody::{PreparedChildIo, CommandInput, PreparedLaunch, Root, check_cwd, scopes};
+use sub_custody::bootstrap::{self, BootstrapWriter, Delivery as BootstrapDelivery};
+use sub_core::interaction::{InteractionFacts, InteractionEffects, ResourceFacts};
 use sub_wire::{
     spec::{Containment, Spec, Start},
     *,
@@ -27,30 +27,6 @@ use sub_wire::{
 use tokio::time::{Instant, sleep_until};
 
 pub const CLEANUP_LIMIT: Duration = Duration::from_secs(5);
-/// Map normalized layout once; custody and interaction never inspect wire.
-pub async fn prepare_interaction(spec: &Spec) -> io::Result<Prepared> {
-    if spec.terminal.is_some() {
-        return Err(io::ErrorKind::Unsupported.into());
-    }
-    let layout = spec.layout();
-    sub_interaction::prepare(sub_interaction::Config {
-        input: layout.input,
-        stdout: layout.stdout,
-        stderr: match layout.stderr {
-            sub_wire::spec::Route::Capture => sub_interaction::Output::Capture,
-            sub_wire::spec::Route::Merge => sub_interaction::Output::Merge,
-            sub_wire::spec::Route::Discard => sub_interaction::Output::Discard,
-        },
-        output_bytes: spec.output_bytes as usize,
-        overflow: match spec.overflow.as_str() {
-            "block" => sub_core::retention::Overflow::Block,
-            "drop_oldest" => sub_core::retention::Overflow::DropOldest,
-            _ => sub_core::retention::Overflow::Terminate,
-        },
-        drain_timeout: Duration::from_millis(spec.drain_timeout_ms),
-    })
-    .await
-}
 /// Resolve the host offer once. Requirements and later observations use
 /// the same facts, even if the host also supports a different I/O mode.
 pub fn direct_profile(spec: &Spec, mut cap: Value) -> Option<Value> {
@@ -92,11 +68,6 @@ pub fn direct_profile(spec: &Spec, mut cap: Value) -> Option<Value> {
             })
         })
         .then_some(cap)
-}
-
-pub struct AcquiredWorkload {
-    pub custody: Root,
-    pub interaction: Resources,
 }
 
 use sub_core::owner::{Acquisition, Control, OwnerPolicy, Phase, Stop, Termination};
@@ -147,15 +118,15 @@ impl Origin {
     }
 }
 
-pub struct Workload {
+pub struct CustodyOwner {
     pub lease_state: &'static str,
     pub origin: Origin,
     pub policy: OwnerPolicy,
     #[cfg(any(test, feature = "test-probes"))]
     pub flush_probe: Option<(u64, std::sync::mpsc::Sender<()>)>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fail_registration: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fail_pid: bool,
     // Identity is chosen once by the bootstrap, never by an attachment.
     pub namespace: NamespaceId,
@@ -166,7 +137,12 @@ pub struct Workload {
     // accept a second, freely supplied Spec. No extra spec clone on direct.
     pub admitted_spec: Option<Spec>,
     pub acquisition_at: Option<Instant>,
-    pub acquired: Option<AcquiredWorkload>,
+    pub acquired: Option<Root>,
+    pub interaction_facts: InteractionFacts,
+    pub interaction_effects: InteractionEffects,
+    pub interaction_resources: ResourceFacts,
+    pub bootstrap_info: Option<(usize, String, usize, BootstrapDelivery)>,
+    pub bootstrap_stop: bool,
     pub pid: Option<u32>,
     pub status: Option<ExitStatus>,
     pub launch_error: Option<Value>,
@@ -202,7 +178,7 @@ fn record_root_time(started: Option<(Instant, u64)>, finished: &mut Option<(u64,
     }
 }
 
-impl Workload {
+impl CustodyOwner {
     pub fn new(
         [namespace, session, incarnation]: [String; 3],
         capabilities: fn() -> Value,
@@ -216,14 +192,19 @@ impl Workload {
             origin: Origin::default(),
             #[cfg(any(test, feature = "test-probes"))]
             flush_probe: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-probes"))]
             fail_registration: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-probes"))]
             fail_pid: false,
             intent: None,
             admitted_spec: None,
             acquisition_at: None,
             acquired: None,
+            interaction_facts: InteractionFacts::default(),
+            interaction_effects: InteractionEffects::default(),
+            interaction_resources: ResourceFacts::default(),
+            bootstrap_info: None,
+            bootstrap_stop: false,
             pid: None,
             status: None,
             launch_error: None,
@@ -263,6 +244,7 @@ impl Workload {
             epoch: self.epoch,
             last: first_request,
             held: None,
+            pending_start: None,
             tx: Outbox::new(),
             notified: 0,
             event_pending: None,
@@ -271,6 +253,14 @@ impl Workload {
             out,
         })
     }
+    pub fn advertise_remote_lease(&mut self, lease_ms: u64) -> io::Result<()> {
+        if self.policy.sealed() || self.connected || self.capabilities["mode"] != "remote_direct"
+            || !(1000..=60_000).contains(&lease_ms) { return Err(invalid()); }
+        self.capabilities["remote_lease_ms"] = lease_ms.into();
+        self.capabilities["remote_challenge_cadence_ms"] = 1000_u64.min(lease_ms / 3).into();
+        Ok(())
+    }
+    pub fn capabilities(&self) -> &Value { &self.capabilities }
     // Invalidate delivery rights even if the connection future was dropped
     // or a prepared ticket never reached the queue. No queue walk is needed.
     pub fn retire_attachment(&mut self, expected_epoch: u64) -> bool {
@@ -278,9 +268,6 @@ impl Workload {
             return false;
         }
         self.connected = false;
-        if let Some(pipes) = self.interaction_mut() {
-            pipes.retire_attachment();
-        }
         true
     }
     fn check_attachment<I, O>(&self, attachment: &Attachment<I, O>) -> io::Result<()> {
@@ -295,7 +282,7 @@ impl Workload {
         frame: &Frame,
     ) -> io::Result<()> {
         self.check_attachment(attachment)?;
-        if frame.epoch != self.epoch || attachment.last.checked_add(1) != Some(frame.request) {
+        if frame.subject != self.subject() || frame.epoch != self.epoch || attachment.last.checked_add(1) != Some(frame.request) {
             return Err(invalid());
         }
         Ok(())
@@ -337,37 +324,25 @@ impl Workload {
         };
         self.launch_error = Some(json!({"phase":phase,"cause":cause,"os_code":err.raw_os_error()}));
     }
-    pub fn root(&self) -> Option<&Root> {
-        self.acquired.as_ref().map(|a| &a.custody)
+    pub fn subject(&self) -> Subject {
+        Subject::control([self.namespace.as_str(), self.session.as_str(), self.incarnation.as_str()]).expect("validated native identity")
     }
-    pub fn root_mut(&mut self) -> Option<&mut Root> {
-        self.acquired.as_mut().map(|a| &mut a.custody)
-    }
-    pub fn interaction(&self) -> Option<&Resources> {
-        self.acquired.as_ref().map(|a| &a.interaction)
-    }
-    pub fn interaction_mut(&mut self) -> Option<&mut Resources> {
-        self.acquired.as_mut().map(|a| &mut a.interaction)
-    }
-    pub fn pipes(&self) -> Option<&Pipes> {
-        self.interaction()?.managed()
-    }
-    pub fn pipes_mut(&mut self) -> Option<&mut Pipes> {
-        self.interaction_mut()?.managed_mut()
-    }
-    pub async fn acquire(&mut self) -> io::Result<()> {
-        self.acquire_with(prepare_interaction, || Ok(())).await
+    pub fn root(&self) -> Option<&Root> { self.acquired.as_ref() }
+    pub fn root_mut(&mut self) -> Option<&mut Root> { self.acquired.as_mut() }
+    pub fn bootstrap_pending(&self) -> bool {
+        self.bootstrap_info.as_ref().is_some_and(|info| info.3 == BootstrapDelivery::Pending)
     }
     pub async fn acquire_with(
         &mut self,
-        prepare: impl AsyncFnOnce(&Spec) -> io::Result<Prepared>,
+        prepare: impl AsyncFnOnce(&Spec) -> io::Result<PreparedChildIo>,
         before_launch: impl FnOnce() -> io::Result<()>,
+        bootstrap_slot: &mut Option<BootstrapWriter>,
     ) -> io::Result<()> {
         if !self.policy.begin_acquisition() {
             return Err(invalid());
         }
         let spec = self.admitted_spec.take().ok_or_else(invalid)?;
-        let result = self.acquire_inner(&spec, prepare, before_launch).await;
+        let result = self.acquire_inner(&spec, prepare, before_launch, bootstrap_slot).await;
         self.acquisition_at = None;
         if result.is_err() {
             self.policy.preparation_failed();
@@ -389,8 +364,9 @@ impl Workload {
     async fn acquire_inner(
         &mut self,
         spec: &Spec,
-        prepare: impl AsyncFnOnce(&Spec) -> io::Result<Prepared>,
+        prepare: impl AsyncFnOnce(&Spec) -> io::Result<PreparedChildIo>,
         before_launch: impl FnOnce() -> io::Result<()>,
+        bootstrap_slot: &mut Option<BootstrapWriter>,
     ) -> io::Result<()> {
         // Consume the supplied execution budget before preparation can wait.
         // The same absolute end is checked at the irreversible launch boundary.
@@ -402,7 +378,8 @@ impl Workload {
                     .ok_or_else(invalid)
             })
             .transpose()?;
-        let prepare_end = self.acquisition_at.into_iter().chain(deadline).min();
+        let original_end = self.acquisition_at.unwrap_or(now + Duration::from_secs(10));
+        let prepare_end = Some(deadline.map_or(original_end, |end| end.min(original_end)));
         let prepared = if let Some(at) = prepare_end {
             if Instant::now() >= at {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -420,6 +397,14 @@ impl Workload {
             self.record_failure("cwd", &err);
             return Err(err);
         }
+        let prepared_bootstrap = match &spec.bootstrap {
+            Some(record) => Some(bootstrap::prepare(record.bytes(), prepare_end.unwrap()).await?),
+            None => None,
+        };
+        let (bootstrap_reader, bootstrap_writer) = match prepared_bootstrap {
+            Some(prepared) => (Some(prepared.child), Some(prepared.writer)),
+            None => (None, None),
+        };
         let launch = PreparedLaunch::new(
             CommandInput {
                 executable: &spec.executable,
@@ -428,19 +413,16 @@ impl Workload {
                 env: &spec.env,
                 group: spec.containment == Containment::Group,
             },
-            ChildBindings {
-                stdio: prepared.child,
+            PreparedChildIo {
+                stdio: prepared.stdio,
+                bootstrap: bootstrap_reader,
             },
         )?;
         // Allocate launch metadata before entering the single-use permit.
         // Keep it local so pre-effect refusal cannot arm a workload deadline.
         let cancel_plan = spec.cancel_plan.clone();
-        if self
-            .acquisition_at
-            .into_iter()
-            .chain(deadline)
-            .any(|at| Instant::now() >= at)
-        {
+        let bootstrap_info = spec.bootstrap.as_ref().map(|b| (b.len(), b.digest(), 0, BootstrapDelivery::Pending));
+        if Instant::now() >= prepare_end.expect("original acquisition end") {
             return Err(io::ErrorKind::TimedOut.into());
         }
         // Direct supplies its pinned VM check after potentially slow resource
@@ -449,11 +431,11 @@ impl Workload {
         let permit = self.policy.enter_launch().ok_or_else(invalid)?;
         match launch.launch() {
             Ok(custody) => {
-                self.acquired = Some(AcquiredWorkload {
-                    custody,
-                    interaction: prepared.resources,
-                });
+                self.acquired = Some(custody);
                 permit.acquired();
+                *bootstrap_slot = bootstrap_writer;
+                self.bootstrap_info = bootstrap_info;
+                if let Some(writer) = bootstrap_slot { writer.acquired(Instant::now()); }
                 self.containment_requested = Some(spec.containment);
                 self.deadline = deadline;
                 self.idle_duration = idle_duration;
@@ -470,18 +452,26 @@ impl Workload {
         // Exact custody and both halves are committed before fallible
         // observation, allocation, publication or suspension.
         self.started = Some((Instant::now(), wall_ms()));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-probes"))]
         if self.fail_pid {
             return Err(io::Error::other("injected PID observation failure"));
         }
         self.pid = Some(self.root().unwrap().pid()?);
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(any(test, feature = "test-probes"), target_os = "linux"))]
         if self.fail_registration {
             return Err(io::Error::other("injected reactor registration failure"));
         }
         #[cfg(target_os = "linux")]
         self.root_mut().unwrap().register()?;
         self.policy.changed();
+        // A synchronous OS create may return after its original deadline. Its
+        // Root is still the acquired Root; stop that scope instead of calling
+        // this a pre-create refusal or minting a new preparation budget.
+        if Instant::now() >= prepare_end.expect("original acquisition end") {
+            self.failure = Some(("timeout", "acquisition"));
+            self.stop(Termination::Deadline);
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         Ok(())
     }
     fn observe(&mut self, status: ExitStatus) {
@@ -493,9 +483,7 @@ impl Workload {
         self.idle_at = None;
         self.root_wait_failed = false;
         record_root_time(self.started, &mut self.finished);
-        if let Some(pipes) = self.interaction_mut() {
-            pipes.begin_drain(false);
-        }
+        self.interaction_effects.begin_drain(false);
     }
     // A fresh stop samples native exit first; the first committed execution
     // decision and the original absolute cleanup budget cannot be replaced.
@@ -506,6 +494,8 @@ impl Workload {
         self.request_stop(reason, true);
     }
     fn request_stop(&mut self, reason: Termination, graceful: bool) {
+        if self.bootstrap_pending() { self.failure = Some(("bootstrap_failed", "acquired")); }
+        self.bootstrap_stop = true;
         if self.acquired.is_none() || self.cleanup.is_some() || (graceful && self.grace.is_some()) {
             return;
         }
@@ -518,9 +508,7 @@ impl Workload {
         }
         self.deadline = None;
         self.idle_at = None;
-        if let Some(pipes) = self.interaction_mut() {
-            pipes.prepare_cancel();
-        }
+        self.interaction_effects.cancel_input = true;
         self.grace = Some(Grace::new(
             std::mem::take(&mut self.cancel_plan),
             self.origin.now(),
@@ -552,7 +540,7 @@ impl Workload {
         }
         self.begin_cleanup();
     }
-    fn activity(&mut self) {
+    pub fn activity(&mut self) {
         if self.idle_at.is_some() {
             self.idle_at = self
                 .idle_duration
@@ -572,12 +560,14 @@ impl Workload {
         if self.acquired.is_none() || self.cleanup.is_some() {
             return;
         }
+        if self.bootstrap_pending() {
+            self.failure = Some(("bootstrap_failed", "acquired"));
+            self.bootstrap_stop = true;
+        }
         self.deadline = None;
         self.idle_at = None;
         let cancelled = self.policy.reason().is_some();
-        if let Some(pipes) = self.interaction_mut() {
-            pipes.begin_drain(cancelled);
-        }
+        self.interaction_effects.begin_drain(cancelled);
         let now = self.origin.now();
         let budget = self
             .grace
@@ -598,7 +588,7 @@ impl Workload {
     }
     fn probe_cleanup(&mut self) {
         self.sample_root();
-        let root = &self.acquired.as_ref().unwrap().custody;
+        let root = self.acquired.as_ref().unwrap();
         let cleanup = self.cleanup.as_mut().unwrap();
         let before = cleanup.state();
         cleanup.observe(
@@ -636,7 +626,7 @@ impl Workload {
     // change live retention, never the frozen result. Unconfirmed custody
     // cannot release namespace capacity.
     pub fn finalize(&mut self) {
-        let (Some(status), Some((_, started)), Some((finished, elapsed)), Some(acquired)) = (
+        let (Some(status), Some((_, started)), Some((finished, elapsed)), Some(_acquired)) = (
             self.status,
             self.started,
             self.finished,
@@ -644,15 +634,15 @@ impl Workload {
         ) else {
             return;
         };
-        let drained = acquired.interaction.drained();
+        let drained = self.interaction_facts.drained;
         let Some(frozen) = self.policy.freeze(drained, self.cleanup_state()) else {
             return;
         };
-        let interaction = &self.acquired.as_ref().unwrap().interaction;
+        let interaction = &self.interaction_facts;
         self.final_result = Some(json!({"id":self.session,"incarnation":self.incarnation,
             "root_exit":exit_value(status),"termination_reason":frozen.reason.map_or("natural",termination),
             "started_at_wall_ms":started,"finished_at_wall_ms":finished,"elapsed_ms":elapsed,
-            "stream_summaries":streams::summaries(interaction),"output_complete":interaction.output_complete(),
+            "stream_summaries":streams::summaries(interaction),"output_complete":interaction.output_complete,
             "containment_requested":self.containment_requested,"containment_actual":self.scope(),
             "cleanup":self.cleanup_value(frozen.cleanup),"final_event_seq":frozen.sequence}));
         if self.cleanup_state() == CleanupState::Confirmed {
@@ -678,25 +668,36 @@ impl Workload {
         value
     }
     pub fn snapshot(&self) -> Value {
-        let phase = match self.policy.phase(self.failure.is_some()) {
+        let phase = if self.bootstrap_pending() { "starting" } else { match self.policy.phase(self.failure.is_some()) {
             Phase::Prepared => "prepared",
             Phase::Starting => "starting",
             Phase::Running => "running",
             Phase::Finalizing => "finalizing",
             Phase::Finalized => "finalized",
-        };
-        let (accepted, written, closed) = self
-            .interaction()
-            .map_or((0, 0, true), Resources::input_status);
+        }};
+        let facts = &self.interaction_facts;
+        let resources = self.interaction_resources;
+        let interaction_selected = self.admitted_spec.as_ref().is_some_and(|spec|
+            spec.stdin == spec::Stdin::Pipe || spec.stdout == spec::Stdout::Capture || spec.stderr == spec::Route::Capture);
+        let (accepted, written, closed) = (facts.accepted_input, facts.written_input, facts.stdin_closed);
         json!({"lease":self.lease_state,"namespace_id":self.namespace,"session_id":self.session,"incarnation":self.incarnation,"phase":phase,
             "pid":self.pid,"containment_actual":self.pid.map(|_| self.scope()),"root_exit":self.status.map(exit_value),"final":self.final_result,
             "startup_operation":self.intent.as_ref().map(|(op,_)|op),"startup_failure":self.failure.map(|(code,_)|code),
+            "bootstrap": self.bootstrap_info.as_ref().map(|(len, digest, written, state)| json!({"bytes":len,"sha256":digest,
+                "written_prefix":written,
+                "state": match state { BootstrapDelivery::Complete => "complete",
+                    BootstrapDelivery::Pending => "pending", _ => "failed" }})),
             "cleanup":self.cleanup_value(self.cleanup_state()),
             "accepted_input":accepted.to_string(),"written_input":written.to_string(),"stdin_closed":closed,"event_seq":self.policy.sequence(),
-            "stdin_close_requested":self.interaction().is_some_and(Resources::close_requested),
+            "stdin_close_requested":facts.close_requested,
             "control_request":match self.policy.control() {Control::None=>"none",Control::Cancel=>"cancel",Control::Kill=>"kill"},
             "stop_reason":self.policy.reason().map(termination),
-            "attachment_epoch":self.epoch.to_string(),"attached":self.connected,"freshness":"authoritative","streams":self.interaction().map_or(json!({}),streams::summaries),"retained_bytes":self.interaction().map_or(0,Resources::retained),
+            "attachment_epoch":self.epoch.to_string(),"attached":self.connected,"freshness":"authoritative","streams":streams::summaries(facts),"retained_bytes":facts.retained_bytes,
+            "interaction":{"selected":interaction_selected,"resources":{
+                "engines":resources.engines,"readers":resources.readers,"writers":resources.writers,
+                "retention_engines":resources.retention_engines,"drain_timers":resources.drain_timers,
+                "scratch_bytes":resources.scratch_bytes,"data_listeners":resources.data_listeners,
+                "data_live":resources.data_live,"data_retiring":resources.data_retiring,"data_candidates":resources.data_candidates}},
             "capabilities":self.profile_capabilities()})
     }
 }
@@ -721,7 +722,7 @@ fn exit_value(status: ExitStatus) -> Value {
         json!(["unknown", "exit_status"])
     }
 }
-pub fn start_reply(owner: &Workload, f: &Frame) -> io::Result<Bytes> {
+pub fn start_reply(owner: &CustodyOwner, f: &Frame) -> io::Result<Bytes> {
     match owner.failure {
         Some((code, reason)) => f.respond(REPLY, f.epoch,
             json!({"status":"error","error":{"code":code,"stage":"start","retry":"never",
@@ -747,12 +748,24 @@ pub struct Attachment<I, O> {
     pub epoch: u64,
     pub last: u64,
     pub held: Option<Frame>,
+    pub pending_start: Option<Frame>,
     pub tx: Outbox,
     pub notified: u64,
     pub event_pending: Option<u64>,
     pub favor_pipe: bool,
     pub input: I,
     pub out: O,
+}
+/// Preserve only a fixed correlation header while the one-shot writer is
+/// pending. The secret-bearing START representation is not copied here.
+pub fn publish_start<I, O>(owner: &CustodyOwner, attachment: &mut Attachment<I, O>, f: &Frame) -> io::Result<()> {
+    if owner.bootstrap_pending() {
+        if attachment.pending_start.is_some() { return Err(invalid()); }
+        attachment.pending_start = Some(Frame::decode(f.respond(START, f.epoch, json!({}))?)?);
+        Ok(())
+    } else {
+        attachment.tx.push(start_reply(owner, f)?, None)
+    }
 }
 
 impl<I, O> Attachment<I, O>
@@ -761,7 +774,7 @@ where
 {
     // One bounded lookahead before/after acquisition. Validate without
     // consuming the request number until the frame is actually dispatched.
-    pub async fn queued(&mut self, owner: &Workload) -> io::Result<Option<Frame>> {
+    pub async fn queued(&mut self, owner: &CustodyOwner) -> io::Result<Option<Frame>> {
         owner.check_attachment(self)?;
         if self.held.is_some() {
             return Ok(None);
@@ -786,10 +799,10 @@ pub enum Next {
     Root(io::Result<ExitStatus>),
     Expired,
     Deadline,
+    AcquisitionExpired,
     Grace,
     Cleanup,
     Input(io::Result<Option<Bytes>>),
-    Pipe(io::Result<Progress>),
     Sent(io::Result<Option<sub_core::retention::Delivery>>),
 }
 pub async fn timer(at: Option<Instant>) {
@@ -798,7 +811,7 @@ pub async fn timer(at: Option<Instant>) {
         None => pending().await,
     }
 }
-async fn next<I, O>(owner: &mut Workload, mut attachment: Option<&mut Attachment<I, O>>) -> Next
+async fn next<I, O>(owner: &mut CustodyOwner, mut attachment: Option<&mut Attachment<I, O>>) -> Next
 where
     I: Stream<Item = io::Result<Bytes>> + Unpin,
     O: Sink<Bytes, Error = io::Error> + Unpin,
@@ -807,6 +820,7 @@ where
     let mut expiration = pin!(timer(owner.expires));
     let deadline_at = owner.deadline.into_iter().chain(owner.idle_at).min();
     let mut deadline = pin!(timer(deadline_at));
+    let mut acquisition = pin!(timer(if owner.acquired.is_none() { owner.acquisition_at } else { None }));
     let mut grace = pin!(timer(owner.grace.as_ref().map(|g| owner.origin.at(g.at()))));
     let mut cleanup = pin!(timer(
         owner
@@ -815,11 +829,7 @@ where
             .and_then(Cleanup::next_probe)
             .map(|tick| owner.origin.at(tick))
     ));
-    let (root_slot, interaction) = match owner.acquired.as_mut() {
-        Some(acquired) => (Some(&mut acquired.custody), Some(&mut acquired.interaction)),
-        None => (None, None),
-    };
-    let favor_pipe = attachment.as_ref().is_some_and(|a| a.favor_pipe);
+    let root_slot = owner.acquired.as_mut();
     let mut root = pin!(async {
         if observed {
             return pending().await;
@@ -829,11 +839,11 @@ where
             None => pending().await,
         }
     });
-    let mut interaction = interaction;
     poll_fn(|cx| {
         if expiration.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Next::Expired);
         }
+        if acquisition.as_mut().poll(cx).is_ready() { return Poll::Ready(Next::AcquisitionExpired); }
         if let Poll::Ready(result) = root.as_mut().poll(cx) {
             return Poll::Ready(Next::Root(result));
         }
@@ -859,20 +869,9 @@ where
             {
                 let _ = owner.flush_probe.take().unwrap().1.send(());
             }
-            if !favor_pipe && let Poll::Ready(result) = a.input.poll_next_unpin(cx) {
+            if let Poll::Ready(result) = a.input.poll_next_unpin(cx) {
                 return Poll::Ready(Next::Input(result.transpose()));
             }
-        }
-        if let Some(resources) = &mut interaction
-            && let Poll::Ready(result) = resources.poll(cx)
-        {
-            return Poll::Ready(Next::Pipe(result));
-        }
-        if favor_pipe
-            && let Some(a) = &mut attachment
-            && let Poll::Ready(result) = a.input.poll_next_unpin(cx)
-        {
-            return Poll::Ready(Next::Input(result.transpose()));
         }
         Poll::Pending
     })
@@ -906,6 +905,7 @@ impl From<DriveError> for io::Error {
 
 pub enum Step {
     Progress,
+    Acquire(Frame),
     Command(Frame),
     Closed,
     Expired,
@@ -914,7 +914,7 @@ pub enum Step {
 // One owner transition. With no attachment, native readiness and deadlines
 // are unchanged; there is simply no parser, reply flush or event backlog.
 pub async fn step<I, O>(
-    owner: &mut Workload,
+    owner: &mut CustodyOwner,
     mut attachment: Option<&mut Attachment<I, O>>,
 ) -> Result<Step, DriveError>
 where
@@ -935,6 +935,10 @@ where
         return Ok(Step::Progress);
     }
     if let Some(a) = &mut attachment {
+        if !owner.bootstrap_pending() && (owner.acquired.is_some() || owner.policy.acquisition().negative())
+            && let Some(start) = a.pending_start.take() {
+            a.tx.push(start_reply(owner, &start)?, None)?;
+        }
         if owner.pid.is_some() && a.event_pending.is_none() && owner.policy.sequence() > a.notified
         {
             a.notified = owner.policy.sequence();
@@ -943,6 +947,7 @@ where
                     EVENT,
                     0,
                     owner.epoch,
+                    owner.subject(),
                     json!({"event_seq":a.notified,
                         "tag":if owner.final_result.is_some() {"finalized"} else {"snapshot"},
                         "snapshot":owner.snapshot(),"data":null}),
@@ -962,8 +967,8 @@ where
 // Error origin is preserved where an observation enters the owner, rather
 // than inferred from io::ErrorKind by the independent adapter.
 pub fn apply_next<I, O>(
-    owner: &mut Workload,
-    mut attachment: Option<&mut Attachment<I, O>>,
+    owner: &mut CustodyOwner,
+    attachment: Option<&mut Attachment<I, O>>,
     ready: Next,
 ) -> Result<Step, DriveError> {
     match ready {
@@ -982,30 +987,15 @@ pub fn apply_next<I, O>(
             }
         }
         Next::Deadline => owner.cancel(Termination::Deadline),
+        Next::AcquisitionExpired => {
+            owner.abort(); owner.failure = Some(("timeout", "data_handshake"));
+        }
         Next::Grace => owner.advance_grace(),
         Next::Cleanup => owner.probe_cleanup(),
         Next::Sent(result) => {
             let a = attachment.as_ref().ok_or_else(invalid)?;
             owner.check_attachment(a).map_err(DriveError::Peer)?;
-            if let Some(ticket) = result.map_err(DriveError::Peer)? {
-                owner.pipes_mut().ok_or_else(invalid)?.settle(ticket)?;
-            }
-        }
-        Next::Pipe(result) => {
-            if let Some(a) = &mut attachment {
-                a.favor_pipe = false;
-            }
-            owner.policy.changed();
-            match result.map_err(DriveError::Owner)? {
-                Progress::Activity => owner.activity(),
-                Progress::Changed => {}
-                Progress::Quota | Progress::Failed if owner.status.is_some() => {}
-                progress => owner.stop(if matches!(progress, Progress::Quota) {
-                    Termination::OutputQuota
-                } else {
-                    Termination::SpoolFailure
-                }),
-            }
+            if result.map_err(DriveError::Peer)?.is_some() { return Err(invalid().into()); }
         }
         Next::Input(bytes) => {
             return match bytes.map_err(DriveError::Peer)? {
@@ -1022,15 +1012,17 @@ pub fn apply_next<I, O>(
 // Admit a command only through the owner's current epoch. A fresh START
 // leaves the actual verified intent in the owner for acquisition.
 pub fn dispatch<I, O>(
-    owner: &mut Workload,
+    owner: &mut CustodyOwner,
     attachment: &mut Attachment<I, O>,
     f: &Frame,
 ) -> Result<Option<Start>, DriveError> {
     owner.check_order(attachment, f).map_err(DriveError::Peer)?;
     attachment.last = f.request;
     attachment.favor_pipe = true;
-    let terminal_confirmed =
-        owner.final_result.is_some() && owner.cleanup_state() == CleanupState::Confirmed;
+    if attachment.pending_start.is_some() && !matches!(f.kind, CANCEL | KILL | PING | EVENT_ACK) {
+        attachment.tx.push(f.reply_error("busy", "startup", "original_start_pending")?, None)?;
+        return Ok(None);
+    }
     let response = match f.kind {
         START => match verified_start(f) {
             Err(_) => f.reply_error("invalid_spec", "start", "spec_or_digest")?,
@@ -1108,73 +1100,23 @@ pub fn dispatch<I, O>(
                 .is_some_and(|(id, _)| Some(id.as_str()) == op)
             {
                 start_reply(owner, f)?
-            } else if let Some(value) = op.and_then(|op| streams::status(owner.pipes()?, op)) {
-                reply(f, value)?
+
             } else {
                 f.reply_error("operation_expired", "op_status", "unknown_operation")?
             }
         }
-        WRITE | CLOSE_STDIN | CREDIT | ACK => {
-            let Some(acquired) = owner.acquired.as_mut() else {
-                attachment.tx.push(
-                    f.reply_error("invalid_spec", "request", "not_started")?,
-                    None,
-                )?;
-                return Ok(None);
-            };
-            if f.kind == CLOSE_STDIN {
-                let before = acquired.interaction.close_requested();
-                let response = streams::close(&mut acquired.interaction, f)?;
-                if acquired.interaction.close_requested() != before {
-                    owner.policy.changed();
-                }
-                response
-            } else if let Some(pipes) = acquired.interaction.managed_mut() {
-                match f.kind {
-                    WRITE => {
-                        streams::write(pipes, f, owner.intent.as_ref().map(|(op, _)| op.as_str()))?
-                    }
-                    CREDIT => {
-                        streams::credit(pipes, f, &mut attachment.tx)?;
-                        return Ok(None);
-                    }
-                    _ => {
-                        let (response, advanced) = streams::ack(pipes, f, terminal_confirmed)?;
-                        if advanced {
-                            owner.policy.changed();
-                        }
-                        response
-                    }
-                }
-            } else if f.kind == WRITE {
-                streams::closed_write(f, owner.intent.as_ref().map(|(op, _)| op.as_str()))?
-            } else {
-                f.reply_error(
-                    "invalid_spec",
-                    if f.kind == CREDIT { "read" } else { "ack" },
-                    if f.kind == CREDIT {
-                        "channel_or_cursor"
-                    } else {
-                        "undelivered_cursor"
-                    },
-                )?
-            }
-        }
         _ => f.reply_error("unsupported_capability", "request", "unsupported_request")?,
     };
-    attachment.tx.push(response, None)?;
+    if matches!(f.kind, CANCEL | KILL | PING) { attachment.tx.protected(response)?; }
+    else { attachment.tx.push(response, None)?; }
     Ok(None)
 }
 
 // Both adapters retain custody outside connection futures and reconcile an
 // owner-fatal exit with the existing force/observation path. No retry of force.
-pub async fn finish_owner(owner: &mut Workload, reason: Termination) {
+pub async fn finish_owner(owner: &mut CustodyOwner, reason: Termination) {
     owner.retire_attachment(owner.epoch);
     owner.stop(reason);
-    if let Some(resources) = owner.interaction_mut() {
-        // Withdrawing managed resources cannot manufacture Disabled or EOF.
-        let _ = resources.withdraw();
-    }
     while let Some(at) = owner
         .cleanup
         .as_ref()
@@ -1196,75 +1138,5 @@ pub async fn finish_owner(owner: &mut Workload, reason: Termination) {
             sleep_until(at).await;
         }
         owner.probe_cleanup();
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pid_survives_reactor_registration_failure() -> io::Result<()> {
-        if std::env::var_os("SUB_REACTOR_CHILD").is_some() {
-            // The owner retains the input pipe until explicit cleanup. Child
-            // survival must not depend on the scheduler beating a timer.
-            std::io::Read::read_exact(&mut std::io::stdin(), &mut [0])?;
-            return Ok(());
-        }
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                let mut owner = Workload::new(
-                    ["01".repeat(16), "02".repeat(16), "03".repeat(16)],
-                    || json!({"platform":"linux","transport":"port"}),
-                )?;
-                let spec = json!({"executable":std::env::current_exe()?,
-                "args":["--exact","workload::tests::pid_survives_reactor_registration_failure"],
-                "cwd":std::env::current_dir()?,"env":[["SUB_REACTOR_CHILD","1"]],
-                "containment":"root","stdin":"pipe","stdout":"capture","stderr":"discard",
-                "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":100,
-                "required_capabilities":[],"overflow":"block","output_bytes":4096,
-                "retention_ms":1000,"cancel_plan":[["kill",0]]});
-                let start: Start = serde_json::from_value(json!({"op_id":format!("{:032x}", 4),
-                "spec_digest":"05".repeat(32),"spec":spec}))?;
-                assert!(owner.register(start));
-                owner.fail_registration = true;
-                assert!(owner.acquire().await.is_err());
-                let original = owner.root().unwrap().pid()?;
-                assert_eq!(owner.pid, Some(original));
-                owner.failure = Some(("spawn_failed", "acquisition"));
-                let request = Frame::decode(crate::streams::packet_raw(START, 2, 1, b"{}")?)?;
-                let response = Frame::decode(start_reply(&owner, &request)?)?;
-                assert_eq!(response.value()?["error"]["detail"]["outcome"], "acquired");
-                let expected: Value =
-                    serde_json::from_str(include_str!("../../tests/contracts/start_failure.json"))?;
-                assert_eq!(response.value()?, &expected);
-                assert_eq!(owner.snapshot()["pid"], original);
-                assert!(owner.snapshot()["streams"]["stdout"].is_object());
-                let mut attachment = owner.attach(
-                    1,
-                    futures_util::stream::pending(),
-                    sub_wire::writer(tokio::io::sink()),
-                    1,
-                )?;
-                owner.stop(Termination::SpawnError);
-                tokio::time::timeout(Duration::from_secs(6), async {
-                    while owner.final_result.is_none() {
-                        step(&mut owner, Some(&mut attachment))
-                            .await
-                            .map_err(io::Error::from)?;
-                    }
-                    Ok::<_, io::Error>(())
-                })
-                .await??;
-                assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
-                assert!(owner.status.is_some());
-                assert_eq!(owner.pid, Some(original));
-                let final_snapshot = owner.snapshot();
-                assert_eq!(final_snapshot["phase"], "finalized");
-                assert!(final_snapshot["final"]["stream_summaries"]["stdout"].is_object());
-                Ok(())
-            })
     }
 }

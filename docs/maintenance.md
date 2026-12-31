@@ -74,7 +74,7 @@ separately from those partial results.
 This workspace has one public application (`apps/sub`) and four supporting core Mix
 projects (`core/sub_core`, `core/sub_host`, `core/sub_agent`, `core/sub_ind_core`).
 Local Direct and Independent modes support native source builds on x86-64 Linux GNU
-and Windows MSVC. Remote-only controllers set `config :sub, native: false` (or
+and Windows MSVC. Remote-only controllers set `config :sub, native: :none` (or
 `SUB_NATIVE_MODE=none`) to start OTP TLS without Cargo or local helpers. The remote
 execution host separately installs verified `sub-agent` and `subd_ind`.
 
@@ -84,8 +84,8 @@ execution host separately installs verified `sub-agent` and `subd_ind`.
 | `core/sub_host` | None | None |
 | `core/sub_agent` | None | None |
 | `core/sub_ind_core` | None | None |
-| `apps/sub` (default `native: true`) | `Mix.Tasks.Compile.SubNative` / `:sub_native` | `:sub`, products `subd` (`priv/installed-subd.json`) and `subd_ind` (`priv/installed-subd_ind.json`) |
-| `apps/sub` (`config :sub, native: false`) | No-op (`:sub_native` skipped) | None (pure BEAM remote-only controller) |
+| `apps/sub` (default `native: :prebuilt`) | `Mix.Tasks.Compile.SubNative` / `:sub_native` | `:sub`, products `subd` (`priv/installed-subd.json`) and `subd_ind` (`priv/installed-subd_ind.json`) |
+| `apps/sub` (`config :sub, native: :none`) | No-op (`:sub_native` skipped) | None (pure BEAM remote-only controller) |
 
 Build from the checkout or assemble a source distribution into a new directory.
 
@@ -488,4 +488,4 @@ Direct-only requires an empty namespaces map and explicit namespace grants on th
 
 ## Migration to one public application
 
-Use `SubInd.Local.client()` from `apps/sub` and configure local installations under `:sub` (`:independent_namespaces`). The shared controller runs in `core/sub_ind_core`. Retain original immutable installation paths and digests for existing workloads. Use `SubIndRemote.client` for Independent and `SubRemote.client` for Direct with the same authenticated route options, setting `config :sub, native: false` on remote-only controllers. Both Independent providers use the same `SubInd` workflow. No custody mode is inferred from credentials.
+Use `SubInd.Local.client()` from `apps/sub` and configure local installations under `:sub` (`:independent_namespaces`). The shared controller runs in `core/sub_ind_core`. Retain original immutable installation paths and digests for existing workloads. Use `SubIndRemote.client` for Independent and `SubRemote.client` for Direct with the same authenticated route options, setting `config :sub, native: :none` on remote-only controllers. Both Independent providers use the same `SubInd` workflow. No custody mode is inferred from credentials.

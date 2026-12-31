@@ -6,7 +6,7 @@ defmodule Sub.Core.Validate do
   alias SubCore.Parameters
   import SubCore.Parameters, only: [compact: 1, request_options: 2]
   @direct_options Parameters.keys() ++ ~w(owner owner_death transport timeout terminal)a
-  @run_keys ~w(cwd env env_mode launcher containment)a
+  @run_keys ~w(cwd env env_mode launcher containment bootstrap)a
   def reduce_options(opts) do
     with true <- Parameters.valid_keys?(opts, @run_keys ++ [:input, :timeout, :max_stderr_bytes]),
          cap when cap in 0..67_108_864 <- Keyword.get(opts, :max_stderr_bytes, 1_048_576),

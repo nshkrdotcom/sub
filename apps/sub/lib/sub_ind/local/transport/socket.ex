@@ -1,10 +1,11 @@
 defmodule SubInd.Local.Transport.Socket do
   @moduledoc false
-  @behaviour SubInd.Transport.Adapter
+  @behaviour SubCore.Transport.Adapter
   alias SubCore.Contract.Error
 
   def open(endpoint, timeout, controller) do
     options = [
+      {:inet_backend, :inet},
       :binary,
       packet: 4,
       packet_size: SubCore.Wire.Frame.packet_limit(),

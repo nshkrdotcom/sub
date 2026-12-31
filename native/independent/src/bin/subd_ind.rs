@@ -18,9 +18,12 @@ fn main() -> io::Result<()> {
         .as_slice()
     {
         ["version"] | ["version", "--await-receipt"] => line(
-            &format!("subd_ind {} protocol 2.0", package_version()),
+            &format!("subd_ind {} protocol 3.0", package_version()),
             args.len() == 2,
         ),
+        #[cfg(windows)]
+        ["data-bridge", endpoint, remaining] => tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(
+            sub_custody::local_channel::data_bridge(endpoint, remaining.parse().map_err(|_| invalid())?)),
         [
             "independent-prepare"
             | "independent-owner"

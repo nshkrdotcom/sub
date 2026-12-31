@@ -1,6 +1,6 @@
 [package]
 name = "sub-native"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 publish = false
@@ -9,6 +9,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+sub-interaction = { optional = true, path = "../interaction" }
 sub-guardian = { path = "../guardian" }
 sub-custody = { path = "../custody", features = ["direct-watch"] }
 sub-wire = { path = "../wire" }
@@ -29,6 +30,8 @@ libc = "=0.2.191"
 rustix = { version = "1.1", features = ["process", "fs", "event", "net"] }
 
 [features]
+default = ["managed"]
+managed = ["dep:sub-interaction"]
 qualification = []
 
 [[test]]
@@ -48,3 +51,6 @@ path="../tests/wire.rs"
 [[example]]
 name="beam"
 path="../examples/beam.rs"
+
+[dev-dependencies]
+sub-guardian = { path = "../guardian", features = ["test-probes"] }

@@ -11,6 +11,8 @@ pub(crate) struct Profile {
     pub(super) containment: String,
     #[serde(default)]
     pub(super) stdin: ProfileStdin,
+    #[serde(default)]
+    pub(super) allow_bootstrap: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,7 +68,7 @@ impl Profile {
         }
         let spec = json!({"executable":self.executable,"args":argv,"cwd":self.cwd,"env":self.env,
              "containment":self.containment,"stdin":"closed","stdout":"capture","stderr":"capture",
-             "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":2000,
+             "bootstrap":null,"deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":2000,
              "required_capabilities":[],"overflow":"terminate","output_bytes":65536,
              "retention_ms":1000,"cancel_plan":[["kill",0]]});
         serde_json::from_value::<spec::Spec>(spec.clone())?.validate()?;

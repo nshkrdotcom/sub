@@ -5,10 +5,10 @@ use sub_wire::Frame;
 #[test]
 fn shared_frame_vectors() {
     let corpus: Value = serde_json::from_str(include_str!("contracts/frames.json")).unwrap();
-    assert_eq!(corpus["schema"], 1);
+    assert_eq!(corpus["schema"], 2);
     assert_eq!(corpus["generation"], 1);
     assert_eq!(corpus["record"], 1);
-    assert_eq!(corpus["header_bytes"], 72);
+    assert_eq!(corpus["header_bytes"], 128);
     let contract = &corpus["transactions"];
     assert_eq!(contract["packet_max"], sub_wire::MAX_PACKET);
     assert_eq!(contract["control_max"], sub_wire::MAX_CONTROL);
@@ -32,7 +32,7 @@ fn shared_frame_vectors() {
             assert_eq!(widths[0], payload.len());
         }
         assert!(encode(id, request, 1, &payload).is_ok(), "{name}");
-        assert!(encode(id, 1 - request, 1, &payload).is_err(), "{name}");
+        assert_eq!(encode(id, 1 - request, 1, &payload).is_ok(), id == sub_wire::CHALLENGE, "{name}");
     }
     let decode = |hex: &str| {
         (0..hex.len())
@@ -79,5 +79,10 @@ fn shared_frame_vectors() {
 }
 
 fn encode(kind: u8, request: u64, epoch: u64, payload: &[u8]) -> std::io::Result<bytes::Bytes> {
-    sub_wire::Frame::encode_context(kind, request, epoch, payload, &[1; 48])
+    Frame::encode_context(kind, request, epoch, test_subject(kind), payload, &[1; 48])
+}
+
+fn test_subject(kind: u8) -> sub_wire::Subject {
+    let subject = sub_wire::Subject::control(["01".repeat(16).as_str(), "02".repeat(16).as_str(), "03".repeat(16).as_str()]).unwrap();
+    if matches!(kind, sub_wire::WRITE | sub_wire::CLOSE_STDIN | sub_wire::CREDIT | sub_wire::OUTPUT | sub_wire::ACK | sub_wire::GAP | sub_wire::STREAM_END) { subject.data(1).unwrap() } else { subject }
 }

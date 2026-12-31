@@ -6,7 +6,7 @@ type Dispatch = (Value, Option<(String, Authority)>);
 use super::profile::{Profile, ProfileStdin};
 fn plan_stdin(options: &Value) -> io::Result<ProfileStdin> {
     let base =
-        "deadline_ms drain_timeout_ms stdout stderr output containment detach_policy lease_ms";
+        "bootstrap required_capabilities deadline_ms drain_timeout_ms stdout stderr output containment detach_policy lease_ms";
     if options.get("stdin").is_some() {
         keys(options, &format!("{base} stdin"))?;
         serde_json::from_value(options["stdin"].clone()).map_err(|_| invalid())
@@ -123,13 +123,13 @@ fn endpoint_refusal_requires_exact_native_anchor() {
 pub(crate) fn check_spec(p: &Profile, v: &Value) -> io::Result<()> {
     keys(
         v,
-        "executable args cwd env containment stdin stdout stderr deadline_ms idle_timeout_ms drain_timeout_ms required_capabilities overflow output_bytes retention_ms cancel_plan detach_policy lease_ms",
+        "bootstrap executable args cwd env containment stdin stdout stderr deadline_ms idle_timeout_ms drain_timeout_ms required_capabilities overflow output_bytes retention_ms cancel_plan detach_policy lease_ms",
     )?;
     let spec: sub_wire::spec::Spec = serde_json::from_value(v.clone())?;
     spec.validate()?;
-    if !matches!(v["stderr"].as_str(), Some("capture" | "discard"))
+    if (spec.bootstrap.is_some() && !p.allow_bootstrap)
         || !sub_custody::scopes().contains(&p.containment.as_str())
-        || !startup::independent_policy(&spec)
+        || spec.terminal.is_some() || spec.retention_ms > 60_000
         || spec.executable != p.executable
         || spec.cwd != p.cwd
         || v["env"] != json!(p.env)
@@ -239,7 +239,7 @@ impl Agent {
         let mut result = match method {
             "capabilities" => {
                 let inventory = manage(&["admission"]).await?;
-                json!({"generation":inventory["generation"],"agent_instance_id":self.id,"sp_major":2,"containment_available":startup::capabilities()["containment_available"],"recoverable":true,"max_frame_bytes":sub_wire::MAX_PACKET,"native_artifacts":[guardian.sha256],"limits":{"resident":32,"records":256,"retained_bytes":2147483648u64,"relay_slots":64}})
+                json!({"generation":inventory["generation"],"agent_instance_id":self.id,"sp_major":3,"containment_available":startup::capabilities()["containment_available"],"recoverable":true,"max_frame_bytes":sub_wire::MAX_PACKET,"native_artifacts":[guardian.sha256],"limits":{"resident":32,"records":256,"retained_bytes":2147483648u64,"relay_slots":64}})
             }
             "plan" => {
                 id(&b["session_id"])?;
@@ -257,9 +257,9 @@ impl Agent {
                     return Err(invalid());
                 }
                 let finite = o["deadline_ms"] != "infinity";
-                let spec = json!({"executable":p.executable,"args":b["args"],"cwd":p.cwd,"env":p.env,"containment":o["containment"],"stdin":stdin.as_str(),"stdout":o["stdout"],"stderr":o["stderr"],"deadline_ms":finite.then_some(&o["deadline_ms"]),"idle_timeout_ms":null,"drain_timeout_ms":o["drain_timeout_ms"],"required_capabilities":[],"overflow":limits["overflow"],"output_bytes":limits["bytes"],"retention_ms":limits["retention_ms"],"cancel_plan":[["kill",0]],"detach_policy":o["detach_policy"],"lease_ms":o["lease_ms"]});
+                let spec = json!({"executable":p.executable,"args":b["args"],"cwd":p.cwd,"env":p.env,"containment":o["containment"],"stdin":stdin.as_str(),"stdout":o["stdout"],"stderr":o["stderr"],"bootstrap":o["bootstrap"],"deadline_ms":finite.then_some(&o["deadline_ms"]),"idle_timeout_ms":null,"drain_timeout_ms":o["drain_timeout_ms"],"required_capabilities":o["required_capabilities"],"overflow":limits["overflow"],"output_bytes":limits["bytes"],"retention_ms":limits["retention_ms"],"cancel_plan":[["kill",0]],"detach_policy":o["detach_policy"],"lease_ms":o["lease_ms"]});
                 check_spec(&p, &spec)?;
-                let raw = serde_json::to_vec(&spec)?;
+                let raw = sub_wire::encode_json(&spec)?;
                 if raw.len() > 245504 {
                     return Err(invalid());
                 }
@@ -436,7 +436,7 @@ impl Agent {
                         _ => return Err(denied()),
                     }
                     attach = Some((endpoint, auth));
-                    json!({"anchor":a,"snapshot":row,"sp_major":2,"attach_id":b["attach_id"],"lease_ms":facts["lease_ms"],"detach_policy":if facts["lease_ms"].is_null(){"retain"}else{"terminate_on_lease_expiry"}})
+                    json!({"anchor":a,"snapshot":row,"sp_major":3,"attach_id":b["attach_id"],"lease_ms":facts["lease_ms"],"detach_policy":if facts["lease_ms"].is_null(){"retain"}else{"terminate_on_lease_expiry"}})
                 }
             }
             "reclaim" => {
@@ -614,7 +614,7 @@ fn profile_stdin_default_and_authorization_are_exact() -> io::Result<()> {
     let closed: Profile = serde_json::from_value(closed)?;
     let mut spec = json!({"executable":value["executable"],"args":[],"cwd":value["cwd"],"env":[],
         "containment":value["containment"],"stdin":"closed","stdout":"discard","stderr":"discard",
-        "deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":1000,"required_capabilities":[],
+        "bootstrap":null,"deadline_ms":null,"idle_timeout_ms":null,"drain_timeout_ms":1000,"required_capabilities":[],
         "overflow":"block","output_bytes":0,"retention_ms":1000,"cancel_plan":[["kill",0]],
         "detach_policy":"retain","lease_ms":null});
     assert!(check_spec(&closed, &spec).is_ok());
@@ -622,6 +622,13 @@ fn profile_stdin_default_and_authorization_are_exact() -> io::Result<()> {
     spec["stdin"] = json!("pipe");
     assert!(check_spec(&closed, &spec).is_err());
     assert!(check_spec(&legacy, &spec).is_ok());
+    spec["bootstrap"] = json!({"bytes_hex":"00ff"});
+    assert!(check_spec(&legacy, &spec).is_err());
+    let mut explicitly_permitted = value.clone();
+    explicitly_permitted["allow_bootstrap"] = true.into();
+    let permitted: Profile = serde_json::from_value(explicitly_permitted)?;
+    assert!(check_spec(&permitted, &spec).is_ok());
+    spec["bootstrap"] = Value::Null;
     for bad in [Value::Null, json!("inherit"), json!(true), json!(0)] {
         let mut invalid = value.clone();
         invalid["stdin"] = bad;
@@ -636,7 +643,7 @@ fn profile_stdin_default_and_authorization_are_exact() -> io::Result<()> {
 
 #[test]
 fn plan_stdin_rejects_unknown_null_and_unauthorized_layout() -> io::Result<()> {
-    let base = json!({"deadline_ms":"infinity","drain_timeout_ms":1000,
+    let base = json!({"bootstrap":null,"required_capabilities":[],"deadline_ms":"infinity","drain_timeout_ms":1000,
         "stdout":"discard","stderr":"discard","output":{"bytes":0,"overflow":"block","retention_ms":1000},
         "containment":if cfg!(windows) {"strong"} else {"root"},"detach_policy":"retain","lease_ms":null});
     assert_eq!(plan_stdin(&base)?, ProfileStdin::Pipe);

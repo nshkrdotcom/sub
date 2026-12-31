@@ -216,19 +216,13 @@ defmodule SubInd.Local.IsolatedArtifacts do
   end
 
   defp priv, do: to_string(:code.priv_dir(:sub))
-  defp helper(manifest), do: Path.join([priv(), "native", manifest["name"]])
+  defp helper(receipt), do: SubTest.NativeInstallation.helper(priv(), receipt)
   defp fresh, do: :crypto.strong_rand_bytes(16)
   defp hex(bytes), do: Base.encode16(bytes, case: :lower)
 
   defp inert_artifact(current) do
-    bytes = "not a helper, test only: " <> hex(fresh())
-    digest = hex(:crypto.hash(:sha256, bytes))
-    name = "subd_ind-#{current["package_version"]}-#{current["target"]}-#{digest}#{@suffix}"
-    fake = Map.merge(current, %{"sha256" => digest, "size" => byte_size(bytes), "name" => name})
-    path = helper(fake)
-    receipt = Path.join([priv(), "native", "verified-#{digest}.json"])
-    File.write!(path, bytes, [:binary, :exclusive])
-    unless @windows, do: File.chmod!(path, 0o700)
+    {path, fake} = SubTest.NativeInstallation.inert(priv(), current)
+    receipt = Path.join([priv(), "native", "verified-#{fake["sha256"]}.json"])
     {path, receipt, fake}
   end
 

@@ -22,6 +22,12 @@ defmodule SubBuild.Qualification do
     scripts/release.exs
     scripts/sign.ps1
     scripts/dev.ps1
+    scripts/installation.ps1
+    scripts/release-sign.ps1
+    scripts/signature-fixtures.ps1
+    scripts/native_bundle.exs
+    scripts/native_bundle_merge.exs
+    scripts/package_witness.exs
     scripts/rustc-sign-wrapper.rs
     LICENSE
     CHANGELOG.md
@@ -29,8 +35,10 @@ defmodule SubBuild.Qualification do
   )
 
   def run(scope) when scope in [:routine, :full] do
+    System.put_env("SUB_DEPENDENCIES", "checkout")
+    System.put_env("SUB_NATIVE_MODE", "source")
     native = Path.join(@root, "native")
-    target = Path.expand(System.get_env("CARGO_TARGET_DIR", "target"), native)
+    target = System.fetch_env!("CARGO_TARGET_DIR") |> Path.expand()
     System.put_env("CARGO_TARGET_DIR", target)
     System.put_env("RUSTUP_AUTO_INSTALL", "0")
     bin = fn name -> Path.join([target, "release", name <> suffix()]) end
@@ -47,7 +55,9 @@ defmodule SubBuild.Qualification do
     for args <- [
           ~w(fmt --all --check),
           ~w(clippy --workspace --locked --all-targets -- -D warnings),
-          ~w(test --workspace --locked)
+          ~w(test --workspace --locked),
+      ~w(test --locked -p sub-native --no-default-features --lib),
+      ~w(test --locked -p sub-independent --no-default-features --lib)
         ] do
       run!("cargo", args, native)
     end
@@ -84,7 +94,7 @@ defmodule SubBuild.Qualification do
 
     run!(
       "cargo",
-      ~w(test --locked -p sub-independent -- --ignored --test-threads=1),
+      ~w(test --locked -p sub-independent -- --ignored),
       native
     )
 
@@ -135,6 +145,7 @@ defmodule SubBuild.Qualification do
     run!("elixir", ["examples/beam.exs", bin.("examples/beam")], native)
     releases(fixture)
     sources(fixture)
+    packages!()
 
     IO.puts(
       "Sub workspace qualification passed (apps/sub + core/*, no-Rust remote_only release, and detached sources)."
@@ -157,10 +168,10 @@ defmodule SubBuild.Qualification do
     for {product, binary, sibling, watch} <- [
           {"sub-native", "subd", "sub-independent", ["direct-watch"]},
           {"sub-independent", "subd_ind", "sub-native", []}
-        ] do
+        ], variant <- [:full, :lean] do
       args =
         ~w(build --locked --offline --release --message-format=json-render-diagnostics -p) ++
-          [product, "--bin", binary]
+          [product, "--bin", binary] ++ if(variant == :lean, do: ["--no-default-features"], else: [])
 
       artifacts =
         for line <- String.split(cmd!("cargo", args, native), "\n", trim: true),
@@ -169,7 +180,8 @@ defmodule SubBuild.Qualification do
             ],
             do: {Map.fetch!(names, id), features}
 
-      forbidden = [sibling | ~w(sub-agent tokio-rustls rustls ring)]
+      forbidden = [sibling | ~w(sub-agent tokio-rustls rustls ring)] ++
+        if(variant == :lean, do: ["sub-interaction"], else: [])
       unexpected = for {name, _} <- artifacts, name in forbidden, do: name
       custody = for {"sub-custody", features} <- artifacts, do: Enum.sort(features)
 
@@ -178,13 +190,30 @@ defmodule SubBuild.Qualification do
             Enum.any?(features, &(&1 in ["test-probes", "qualification"])),
             do: name
 
+      managed = List.keymember?(artifacts, "sub-interaction", 0)
       unless List.keymember?(artifacts, product, 0) and custody == [watch] and
-               unexpected == [] and test_features == [] do
+               managed == (variant == :full) and unexpected == [] and test_features == [] do
         raise "#{product} production graph rejected: forbidden=#{inspect(unexpected)} custody=#{inspect(custody)} test_features=#{inspect(test_features)}"
       end
 
-      IO.puts("#{product} production feature closure passed")
+      IO.puts("#{product} #{variant} production compiler-artifact closure passed")
     end
+  end
+
+  # DIST-C05 has one cross-repository owner. A portable source tar and a
+  # successful package-create command are distinct evidence, never this gate.
+  defp packages! do
+    repositories = Path.dirname(@root)
+    coordinator = Path.join([repositories, "snakepit", "integration", "contracts"])
+    inputs = System.get_env("SUB_PACKAGE_INPUTS") ||
+      Path.join(coordinator, "qualification/packages/inputs.json")
+    output = System.fetch_env!("SUB_PACKAGE_ROOT") |> Path.expand()
+    unless File.regular?(inputs), do: raise("missing reviewed package input: #{inputs}")
+    env = [{"SUB_DEPENDENCIES", "packages"}]
+    run!("mix", ["snakepit.packages", "prepare", "--repositories", repositories,
+      "--inputs", Path.expand(inputs), "--output", output], coordinator, env)
+    run!("mix", ["snakepit.packages", "verify", "--artifacts", Path.join(output, "artifacts.json"),
+      "--graph", "all", "--output", Path.join(output, "results")], coordinator, env)
   end
 
   def releases(fixture \\ nil) do
@@ -297,7 +326,7 @@ defmodule SubBuild.Qualification do
 
     priv = Path.join(dir, "_build/prod/lib/sub/priv")
 
-    for name <- ~w(native test-fixtures installed-subd.json installed-subd_ind.json),
+    for name <- ~w(native manifests test-fixtures installed-subd.json installed-subd_ind.json),
         File.exists?(Path.join(priv, name)),
         do: raise("native opt-out left #{name}")
   end
@@ -377,7 +406,7 @@ defmodule SubBuild.Qualification do
 
   defp qualification_fixture! do
     native = Path.join(@root, "native")
-    target = Path.expand(System.get_env("CARGO_TARGET_DIR", "target"), native)
+    target = System.fetch_env!("CARGO_TARGET_DIR") |> Path.expand()
     path = Path.join([target, "release/examples/startup_fixture" <> suffix()])
 
     unless File.regular?(path) do

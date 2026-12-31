@@ -1,6 +1,6 @@
 [package]
 name = "sub-agent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 publish = false
@@ -11,14 +11,13 @@ path = "src/main.rs"
 
 [features]
 default = ["direct", "independent"]
-direct = ["dep:sub-native", "dep:sub-guardian"]
+direct = ["dep:sub-native"]
 independent = ["dep:sub-independent"]
 
 [dependencies]
-sub-independent = { optional = true, path = "../independent" }
+sub-independent = { optional = true, default-features = false, path = "../independent" }
 sub-core = { path = "../core" }
 sub-native = { optional = true, path = "../direct" }
-sub-guardian = { optional = true, path = "../guardian" }
 sub-custody = { path = "../custody" }
 sub-wire = { path = "../wire" }
 tokio = { version = "1.54.2", features = ["net", "process", "rt-multi-thread", "time", "io-util", "sync"] }

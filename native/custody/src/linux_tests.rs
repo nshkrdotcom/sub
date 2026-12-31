@@ -87,6 +87,7 @@ fn controller_loss_during_exec_handshake_retains_the_created_root() -> io::Resul
                     File::options().write(true).open("/dev/null")?,
                 ],
                 false,
+                None,
             )?
             .launch()?;
             let returned = Instant::now();

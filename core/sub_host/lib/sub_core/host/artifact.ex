@@ -1,7 +1,8 @@
 defmodule SubCore.Host.Artifact do
   @moduledoc false
   alias SubCore.Contract.Error
-  @max_manifest 8192
+  @max_manifest 65_536
+  alias SubCore.Host.{NativeManifest, Signature}
   @max_bytes 64 * 1024 * 1024
 
   def installed(app, product) do
@@ -40,74 +41,127 @@ defmodule SubCore.Host.Artifact do
     end
   end
 
-  def target({:win32, _}, arch, 8),
-    do:
-      if(String.contains?(arch, ["x86_64", "amd64"]),
-        do: {:ok, "x86_64-pc-windows-msvc"},
-        else: {:error, "unsupported Windows architecture"}
-      )
+  def target({:win32, _}, arch, 8) do
+    cond do
+      String.contains?(arch, ["aarch64", "arm64"]) -> {:ok, "aarch64-pc-windows-msvc"}
+      String.contains?(arch, ["x86_64", "amd64"]) -> {:ok, "x86_64-pc-windows-msvc"}
+      true -> {:error, "unsupported Windows architecture"}
+    end
+  end
 
-  def target({:unix, :linux}, arch, 8),
-    do:
-      if(String.starts_with?(arch, "x86_64") and not String.contains?(arch, "musl"),
-        do: {:ok, "x86_64-unknown-linux-gnu"},
-        else: {:error, "unsupported Linux architecture or ABI"}
-      )
+  def target({:unix, :linux}, arch, 8) do
+    cond do
+      String.contains?(arch, "musl") -> {:error, "unsupported Linux ABI"}
+      String.starts_with?(arch, ["aarch64", "arm64"]) -> {:ok, "aarch64-unknown-linux-gnu"}
+      String.starts_with?(arch, "x86_64") -> {:ok, "x86_64-unknown-linux-gnu"}
+      true -> {:error, "unsupported Linux architecture"}
+    end
+  end
 
-  def target(_, _, _),
-    do: {:error, "native source build supports x86-64 Linux GNU and Windows MSVC"}
-
+  def target(_, _, _), do: {:error, "native targets require Linux GNU or Windows MSVC, x86_64 or aarch64"}
   defp unsupported, do: {:error, Error.new(:unsupported_platform, :artifact)}
 
-  def manifest_name(product) when product in ["subd", "subd_ind"],
+  def manifest_name(product) when product in ["subd", "subd_ind", "sub-agent"],
     do: "installed-#{product}.json"
 
   def verify(dir, version, product) do
     with {:ok, target} <- target(),
-         {:ok, raw, _} <-
-           read_regular(Path.join(dir, manifest_name(product)), @max_manifest, :manifest),
-         {:ok, manifest} <- decode_manifest(raw),
-         {:ok, name, size, hash} <- validate_manifest(manifest, target, version, product),
-         path = Path.join([dir, "native", name]),
-         :ok <- verify_helper(path, size, hash) do
-      {:ok, %{path: path, sha256: hash}}
-    end
-  end
-
-  defp decode_manifest(raw) do
-    case JSON.decode(raw) do
-      {:ok, manifest} when is_map(manifest) -> {:ok, manifest}
-      _ -> integrity(:manifest_json)
-    end
-  end
-
-  defp validate_manifest(manifest, target, version, product) do
-    windows = target == "x86_64-pc-windows-msvc"
-    suffix = if windows, do: ".exe", else: ""
-    provenances = if windows, do: ["source", "source-development-signed"], else: ["source"]
-
-    with %{
-           "schema" => 1,
-           "product" => ^product,
-           "target" => ^target,
-           "name" => name,
-           "size" => size,
-           "sha256" => hash,
-           "protocol_major" => 2,
-           "package_version" => ^version,
-           "provenance" => provenance
-         }
-         when map_size(manifest) == 9 <- manifest,
-         true <- provenance in provenances,
-         true <- Regex.match?(~r/\A[0-9A-Za-z.+-]{1,64}\z/, version),
-         true <- is_binary(hash) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash),
-         true <- is_integer(size) and size in 1..@max_bytes,
-         true <- name == "#{product}-#{version}-#{target}-#{hash}#{suffix}" do
-      {:ok, name, size, hash}
+         {:ok, receipt} <- receipt(dir, version, product),
+         pin = receipt["manifest_sha256"],
+         {:ok, manifest_path} <- plain_path(dir, ["manifests", pin <> ".json"]),
+         {:ok, manifest_raw, _} <- read_regular(manifest_path, @max_manifest, :manifest),
+         true <- digest(manifest_raw) == pin,
+         {:ok, manifest} <- NativeManifest.decode(manifest_raw),
+         {:ok, entry} <- NativeManifest.select(manifest, product, target, receipt["variant"], version),
+         true <- entry["sha256"] == receipt["sha256"],
+         {:ok, store} <- store_root(dir, receipt),
+         {:ok, path} <- plain_path(store, [version, target, entry["sha256"], entry["name"]]),
+         :ok <- verify_helper(path, entry["size"], entry["sha256"]),
+         :ok <- Signature.verify(path, entry["signature_policy"], target, System.monotonic_time(:millisecond) + 10_000) do
+      {:ok, %{path: path, sha256: entry["sha256"], manifest_sha256: pin,
+              target: target, product: product, variant: entry["variant"], manifest: manifest,
+              entry: entry}}
     else
+      {:error, %Error{}} = error -> error
       _ -> integrity(:manifest_identity)
     end
   end
+
+  # Revalidate the selected immutable installation when it is used again. A
+  # current package switch never substitutes a different helper for old work.
+  def recheck(%{path: path, target: target, entry: entry}, deadline) do
+    with :ok <- verify_helper(path, entry["size"], entry["sha256"]),
+         :ok <- Signature.verify(path, entry["signature_policy"], target, deadline), do: :ok
+  end
+  def recheck(_, _), do: integrity(:pinned_helper_identity)
+
+  def receipt(dir, version, product) do
+    with {:ok, target} <- target(),
+         {:ok, raw, _} <- read_regular(Path.join(dir, manifest_name(product)), 4096, :receipt),
+         {:ok, receipt} <- SubCore.Wire.Codec.decode(raw),
+         :ok <- receipt_identity(receipt, version, target, product) do
+      {:ok, receipt}
+    else
+      {:error, %Error{}} = error -> error
+      _ -> integrity(:receipt_identity)
+    end
+  end
+
+  # Standalone bundles have no authenticated Hex package context: require the
+  # separately approved digest as an explicit argument before reading assets.
+  def verify_bundle(dir, raw, approved_digest, version, product, target, variant) do
+    with true <- NativeManifest.hash?(approved_digest) and digest(raw) == approved_digest,
+         {:ok, manifest} <- NativeManifest.decode(raw),
+         {:ok, entry} <- NativeManifest.select(manifest, product, target, variant, version),
+         {:ok, path} <- plain_path(dir, [entry["name"]]),
+         :ok <- verify_helper(path, entry["size"], entry["sha256"]),
+         :ok <- Signature.verify(path, entry["signature_policy"], target, System.monotonic_time(:millisecond) + 10_000) do
+      {:ok, %{path: path, entry: entry, manifest: manifest, manifest_sha256: approved_digest}}
+    else
+      {:error, %Error{}} = error -> error
+      _ -> integrity(:bundle_identity)
+    end
+  end
+
+  defp receipt_identity(%{"schema" => "sub.native-installed/2", "family_version" => version,
+                          "target" => target, "product" => product, "variant" => variant,
+                          "manifest_sha256" => manifest_hash, "sha256" => hash,
+                          "store_kind" => kind, "store_root" => root} = receipt,
+                          version, target, product) when map_size(receipt) == 9 do
+    if NativeManifest.identifier?(variant) and NativeManifest.hash?(manifest_hash) and
+         NativeManifest.hash?(hash) and valid_store?(kind, root), do: :ok, else: integrity(:receipt_identity)
+  end
+  defp receipt_identity(_, _, _, _), do: integrity(:receipt_identity)
+
+  defp valid_store?("absolute", root), do: is_binary(root) and byte_size(root) in 1..4096 and
+    not String.contains?(root, <<0>>) and Path.type(root) == :absolute and Path.expand(root) == root
+  defp valid_store?("release", ".sub-native-store"), do: true
+  defp valid_store?("self", "."), do: true
+  defp valid_store?(_, _), do: false
+
+  defp store_root(_dir, %{"store_kind" => "absolute", "store_root" => root}), do: {:ok, root}
+  defp store_root(dir, %{"store_kind" => "release", "store_root" => ".sub-native-store"}),
+    do: {:ok, Path.join(Path.expand("../../..", dir), ".sub-native-store")}
+  defp store_root(dir, %{"store_kind" => "self", "store_root" => "."}),
+    do: {:ok, Path.expand("../../..", dir)}
+  defp store_root(_, _), do: integrity(:installation_store)
+
+  defp plain_path(root, components) do
+    with {:ok, %File.Stat{type: :directory}} <- File.lstat(root) do
+      Enum.reduce_while(Enum.with_index(components), {:ok, root}, fn {name, index}, {:ok, parent} ->
+        path = Path.join(parent, name)
+        type = if index == length(components) - 1, do: :regular, else: :directory
+        case File.lstat(path) do
+          {:ok, %File.Stat{type: ^type}} -> {:cont, {:ok, path}}
+          _ -> {:halt, integrity(:asset_path)}
+        end
+      end)
+    else
+      _ -> integrity(:asset_path)
+    end
+  end
+
+  defp digest(bytes), do: Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
 
   defp read_regular(path, limit, kind) do
     case File.lstat(path) do

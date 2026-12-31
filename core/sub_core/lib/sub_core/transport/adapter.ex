@@ -1,4 +1,4 @@
-defmodule SubInd.Transport.Adapter do
+defmodule SubCore.Transport.Adapter do
   @moduledoc false
   @type endpoint :: map()
   @callback adopt(term(), pid()) :: {:ok, endpoint()} | {:error, term()}

@@ -11,10 +11,10 @@ fn frame(kind: u8, request: u64, epoch: u64, value: &Value) -> Frame {
 
 #[test]
 fn frozen_ping_and_raw_vectors() {
-    let ping = Frame::encode_context(PING, 1, 9, b"{}", &[1; 48]).unwrap();
+    let ping = Frame::encode_context(PING, 1, 9, test_subject(PING), b"{}", &[1; 48]).unwrap();
     assert_eq!(
         &ping[..24],
-        b"\x02\x30\0\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x09\0\0\0\0"
+        b"\x03\x30\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x09\0\0\0\0"
     );
     let last = (u64::MAX - 1).to_be_bytes();
     let max = u64::MAX.to_be_bytes();
@@ -50,12 +50,12 @@ fn frozen_ping_and_raw_vectors() {
 #[test]
 fn invalid_headers_and_request_domains() {
     let good = encode(PING, 1, 9, b"{}").unwrap();
-    for (at, bad) in [(0, 1), (1, 7), (2, 1), (3, 0), (20, 1), (23, 1)] {
+    for (at, bad) in [(0, 2), (1, 255), (2, 1), (3, 1), (20, 1), (23, 1), (76, 1), (79, 1)] {
         let mut packet = good.to_vec();
         packet[at] = bad;
         assert!(Frame::decode(Bytes::from(packet)).is_err());
     }
-    for n in 0..72 {
+    for n in 0..128 {
         assert!(Frame::decode(good.slice(..n)).is_err());
     }
     assert!(encode(PING, 0, 0, b"{}").is_err());
@@ -145,7 +145,7 @@ fn start() -> Value {
     json!({"op_id":"06".repeat(16),"spec_digest":"07".repeat(32),"spec":{
         "executable":std::env::current_exe().unwrap(), "args":["argument"], "cwd":std::env::current_dir().unwrap().to_str().unwrap(),
         "env":[["PATH","example"]], "containment":"root", "stdin":"pipe", "stdout":"capture", "stderr":"capture",
-        "deadline_ms":null, "idle_timeout_ms":null, "drain_timeout_ms":100,
+        "bootstrap":null,"deadline_ms":null, "idle_timeout_ms":null, "drain_timeout_ms":100,
         "required_capabilities":[],
         "overflow":"block", "output_bytes":1, "retention_ms":1,
         "cancel_plan":[["kill",0]]}})
@@ -282,5 +282,10 @@ fn requirements_match_the_selected_session() {
 }
 
 fn encode(kind: u8, request: u64, epoch: u64, payload: &[u8]) -> std::io::Result<bytes::Bytes> {
-    sub_wire::Frame::encode_context(kind, request, epoch, payload, &[1; 48])
+    Frame::encode_context(kind, request, epoch, test_subject(kind), payload, &[1; 48])
+}
+
+fn test_subject(kind: u8) -> sub_wire::Subject {
+    let subject = sub_wire::Subject::control(["01".repeat(16).as_str(), "02".repeat(16).as_str(), "03".repeat(16).as_str()]).unwrap();
+    if matches!(kind, sub_wire::WRITE | sub_wire::CLOSE_STDIN | sub_wire::CREDIT | sub_wire::OUTPUT | sub_wire::ACK | sub_wire::GAP | sub_wire::STREAM_END) { subject.data(1).unwrap() } else { subject }
 }

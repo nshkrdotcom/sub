@@ -4,7 +4,7 @@ defmodule SubCore.MixProject do
   def project do
     [
       app: :sub_core,
-      version: "0.1.0",
+      version: "0.2.0",
       elixir: ">= 1.18.0",
       compilers: [:boundary] ++ Mix.compilers(),
       boundary: [default: [type: :strict]],

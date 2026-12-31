@@ -4,6 +4,8 @@ defmodule SubCore do
     type: :strict,
     deps: [],
     exports: [
+      Transport.Adapter,
+      Transport.DataAdapter,
       Exchange,
       Deadline,
       Contract.Status,
@@ -11,6 +13,8 @@ defmodule SubCore do
       Wire,
       Wire.Frame,
       Wire.Codec,
+      Wire.Correlation,
+      Wire.DataBinding,
       Observation,
       Monitors,
       Delivery,

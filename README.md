@@ -8,6 +8,21 @@
 
 # Sub
 
+## Unreleased foundation source
+
+This checkout contains an incomplete foundation revision. Its `0.2.0` package
+versions reserve the coordinated source boundary; they do not identify a usable
+or qualified release. The BEAM remote transport and the native agent currently
+implement different protocol generations. Remote Direct's new public lifecycle,
+the native agent's separate control/data service, remaining Windows completion
+ownership, and the corresponding causal qualification fixtures still require
+implementation. Do not deploy or publish this source as a completed release.
+
+The product guides below include inherited baseline behavior and require final
+reconciliation with the completed implementation. See
+[foundation source status](docs/foundation.md#source-status) for the concrete
+repository-owned gaps and the distinction between source work and host execution.
+
 Contained local and remote subprocess execution for Elixir with Direct (VM-bound) and Independent (crash-surviving) custody.
 
 Add `{:sub, path: "../sub/apps/sub"}` to a sibling Mix project. Keep the checkout intact so Mix can resolve the cores and native build inputs. See [all four modes in one VM](examples/README.md).
@@ -34,7 +49,7 @@ Sub is a Blitz Elixir workspace organized into one public application (`apps/sub
 By default, `:sub` builds and installs verified `subd` and `subd_ind` native helpers under `priv/native/`. Controllers that only talk to remote agents (`SubRemote` / `SubIndRemote`) can opt out of Rust compilation and native artifact bundling:
 
 ```elixir
-config :sub, native: false
+config :sub, native: :none
 ```
 
 Or set `SUB_NATIVE_MODE=none` in the build environment.

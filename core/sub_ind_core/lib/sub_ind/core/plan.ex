@@ -18,6 +18,7 @@ defmodule SubInd.Core.Plan do
          true <- m["output_bytes"] == a.bytes and m["lease_ms"] == a.lease_ms,
          true <-
            m["detach_policy"] == if(a.lease_ms, do: "terminate_on_lease_expiry", else: "retain"),
+         {:ok, bootstrap} <- bootstrap(m["bootstrap"]),
          opts = [
            session_id: a.handle.id,
            cwd: m["cwd"],
@@ -26,6 +27,10 @@ defmodule SubInd.Core.Plan do
            stdin: String.to_existing_atom(m["stdin"]),
            stdout: String.to_existing_atom(m["stdout"]),
            stderr: String.to_existing_atom(m["stderr"]),
+           bootstrap: bootstrap,
+           required_capabilities: Enum.map(m["required_capabilities"], fn [key, value] ->
+             {String.to_existing_atom(key), value}
+           end),
            containment: String.to_existing_atom(m["containment"]),
            deadline_ms: m["deadline_ms"] || :infinity,
            idle_timeout_ms: m["idle_timeout_ms"] || :infinity,
@@ -40,7 +45,7 @@ defmodule SubInd.Core.Plan do
          ],
          {:ok, _, _, validated} <- Validate.encode_spec(m["executable"], m["args"], opts, context),
          true <-
-           map_size(m) == 18 and
+           map_size(m) == 19 and
              JSON.decode!(validated) == comparison(m, environment_order) do
       :ok
     else
@@ -49,6 +54,11 @@ defmodule SubInd.Core.Plan do
   rescue
     _ -> {:error, Error.new(:invalid_spec, :validation)}
   end
+
+  defp bootstrap(nil), do: {:ok, nil}
+  defp bootstrap(%{"bytes_hex" => hex} = value) when map_size(value) == 1 and is_binary(hex) and byte_size(hex) <= 8192,
+    do: Base.decode16(hex, case: :lower)
+  defp bootstrap(_), do: :error
 
   # The native approved profile stores environment pairs in their declared
   # order. Compare their canonical meaning without rewriting the raw intent.

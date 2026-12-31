@@ -422,7 +422,9 @@ defmodule Sub.IsolatedArtifacts do
       assert {:error, %Error{code: :artifact_integrity}} = Sub.spawn(fixture, ["noop"])
       # Windows can still hold the image after forget. Exercise the same
       # helper size mismatch through the isolated manifest.
-      File.write!(manifest, JSON.encode!(%{decoded | "size" => decoded["size"] + 1}))
+      entry = SubTest.NativeInstallation.entry(priv(), decoded)
+      changed = SubTest.NativeInstallation.replace_entry(priv(), decoded, %{"size" => entry["size"] + 1})
+      File.write!(manifest, JSON.encode!(changed))
 
       assert {:error, %Error{code: :artifact_integrity, detail: %{reason: :helper_size}}} =
                Sub.spawn(fixture, ["noop"])
@@ -458,8 +460,8 @@ defmodule Sub.IsolatedArtifacts do
             {"schema", 999},
             {"target", "other-target"},
             {"product", "subd_ind"},
-            {"name", "subd-wrong" <> @suffix},
-            {"package_version", "99.0.0"},
+            {"variant", "unknown"},
+            {"family_version", "99.0.0"},
             {"provenance", "untrusted"},
             {"protocol_major", 1},
             {"size", 0},
@@ -484,7 +486,7 @@ defmodule Sub.IsolatedArtifacts do
       File.mkdir!(manifest)
 
       try do
-        assert {:error, %Error{code: :artifact_integrity, detail: %{reason: {:manifest, :type}}}} =
+        assert {:error, %Error{code: :artifact_integrity, detail: %{reason: {:receipt, :type}}}} =
                  Artifacts.verified()
       after
         File.rmdir!(manifest)
@@ -494,7 +496,7 @@ defmodule Sub.IsolatedArtifacts do
 
       try do
         File.write!(manifest, JSON.encode!(fake))
-        File.write!(alternate, :binary.copy(<<0>>, fake["size"]))
+        File.write!(alternate, :binary.copy(<<0>>, SubTest.NativeInstallation.entry(priv(), fake)["size"]))
 
         assert {:error, %Error{code: :artifact_integrity, detail: %{reason: :helper_digest}}} =
                  Artifacts.verified()
@@ -515,18 +517,12 @@ defmodule Sub.IsolatedArtifacts do
   end
 
   defp priv, do: to_string(:code.priv_dir(:sub))
-  defp helper(manifest), do: Path.join([priv(), "native", manifest["name"]])
+  defp helper(receipt), do: SubTest.NativeInstallation.helper(priv(), receipt)
   defp fresh, do: :crypto.strong_rand_bytes(16)
   defp hex(bytes), do: Base.encode16(bytes, case: :lower)
 
   defp inert_artifact(current) do
-    bytes = "not a helper, test only: " <> hex(fresh())
-    digest = hex(:crypto.hash(:sha256, bytes))
-    name = "subd-#{current["package_version"]}-#{current["target"]}-#{digest}#{@suffix}"
-    fake = Map.merge(current, %{"sha256" => digest, "size" => byte_size(bytes), "name" => name})
-    path = helper(fake)
-    File.write!(path, bytes, [:binary, :exclusive])
-    unless @windows, do: File.chmod!(path, 0o700)
+    {path, fake} = SubTest.NativeInstallation.inert(priv(), current)
     {path, fake}
   end
 
@@ -535,7 +531,7 @@ defmodule Sub.IsolatedArtifacts do
     priv = :code.priv_dir(:sub) |> List.to_string()
     manifest = Path.join(priv, "installed-subd.json")
     raw = File.read!(manifest)
-    path = Path.join([priv, "native", JSON.decode!(raw)["name"]])
+    path = SubTest.NativeInstallation.helper(priv, JSON.decode!(raw))
     true = File.regular?(path)
 
     try do
@@ -600,6 +596,6 @@ defmodule Sub.IsolatedNamespace do
   defp handle(ns, id), do: %Handle{namespace: ns, id: id, incarnation: fresh()}
 
   defp register(h, value) do
-    assert {:ok, _} = Registry.register(@registry, {h.namespace, h.id}, value)
+    assert {:ok, _} = Registry.register(@registry, Sub.Contract.Handle.key(h), value)
   end
 end

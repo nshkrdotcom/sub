@@ -16,7 +16,7 @@ defmodule Sub.Transport do
 
   defdelegate direct(controller, deadline), to: Artifacts
 
-  def open({path, identity}, h) do
+  def open(%{binding: %{path: path} = binding, vm_identity: identity}, h, deadline) do
     hello = %{
       namespace_id: hex(h.namespace),
       session_id: hex(h.id),
@@ -34,8 +34,10 @@ defmodule Sub.Transport do
       identity
     ]
 
-    with {:ok, conn} <- SubCore.Host.NativeCommand.open_port(path, args, self()),
-         do: {:ok, conn, hello}
+    with :ok <- SubCore.Host.Artifact.recheck(binding, deadline),
+         true <- deadline > System.monotonic_time(:millisecond),
+         {:ok, conn} <- SubCore.Host.NativeCommand.open_port(path, args, self()),
+         do: {:ok, Map.put(conn, :subject, SubCore.Wire.Frame.subject(h)), hello}
   end
 
   defp hex(b), do: Base.encode16(b, case: :lower)

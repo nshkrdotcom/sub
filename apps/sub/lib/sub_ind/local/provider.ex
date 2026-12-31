@@ -50,7 +50,7 @@ defmodule SubInd.Local.Provider do
          "host_id" => c.host,
          "namespace_id" => hex(ns),
          "generation" => generation,
-         "sp_major" => 2,
+         "sp_major" => 3,
          "recoverable" => true,
          "native_artifacts" => [digest],
          "max_frame_bytes" => SubCore.Wire.Frame.packet_limit(),
@@ -104,6 +104,21 @@ defmodule SubInd.Local.Provider do
 
   @impl true
   defdelegate connect(anchor, claim, at, progress, owner), to: Independent
+
+  @impl true
+  def open_data(anchor, offer, owner, grant, deadline) do
+    with {:ok, artifact} <- Artifacts.for_namespace(anchor.handle.namespace, :recover),
+         true <- artifact.sha256 == anchor.artifact and offer.deadline == deadline do
+      SubCore.Host.DataLane.start_link(%{owner: owner, grant: grant.id, binding: offer,
+        observer: grant.observer, trace: grant.trace, artifact: artifact})
+    else
+      {:error, _} = error -> error
+      _ -> {:error, Error.new(:artifact_integrity, :data)}
+    end
+  end
+
+  @impl true
+  def close_data(%{actor: actor, grant: grant}), do: SubCore.Host.DataLane.retire(actor, grant)
 
   defp hex(value), do: Base.encode16(value, case: :lower)
 end

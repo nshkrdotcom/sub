@@ -483,7 +483,7 @@ defmodule Sub.DirectTest do
   defp now, do: System.monotonic_time(:millisecond)
 
   defp admission(h) do
-    [{pid, {^h, table}}] = Registry.lookup(Sub.Runtime.Registry, {h.namespace, h.id})
+    [{pid, {^h, table}}] = Registry.lookup(Sub.Runtime.Registry, Sub.Contract.Handle.key(h))
 
     # START replies before the actor finishes releasing its admission row.
     # Cross that actor boundary before injecting a full-capacity fixture.

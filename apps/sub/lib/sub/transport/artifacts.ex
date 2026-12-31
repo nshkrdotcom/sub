@@ -12,10 +12,10 @@ defmodule Sub.Transport.Artifacts do
 
   def direct(controller, deadline) do
     with {:ok, _} <- budget(controller, deadline),
-         {:ok, path} <- executable(),
-         {:ok, id} <- identity(controller, deadline, path),
+         {:ok, binding} <- verified(),
+         {:ok, id} <- identity(controller, deadline, binding.path),
          {:ok, _} <- budget(controller, deadline) do
-      {:ok, path, id}
+      {:ok, binding, id}
     end
   end
 

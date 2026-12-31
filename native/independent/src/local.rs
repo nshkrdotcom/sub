@@ -13,7 +13,7 @@ use tokio::time::timeout;
 
 const AUTH_LIMIT: Duration = Duration::from_secs(1);
 const AUTH_PACKET: usize = 4096;
-const DOMAIN: &[u8] = b"sub-local-sp2/attach\0";
+const DOMAIN: &[u8] = b"sub-local-sp3/attach\0";
 
 pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -129,7 +129,8 @@ impl Authority {
                 .await?
                 .ok_or(io::ErrorKind::UnexpectedEof)?,
         )?;
-        if h.kind != HELLO || h.epoch != 0 || h.request != 1 {
+        if h.kind != HELLO || h.epoch != 0 || h.request != 1
+            || h.subject != Subject::control([&self.anchor.ids[0], &self.anchor.ids[1], &self.anchor.ids[2]])? {
             return Err(invalid());
         }
         let hello = LocalHello::deserialize(h.value()?).map_err(|_| invalid())?;
@@ -155,7 +156,7 @@ impl Authority {
                 .await?
                 .ok_or(io::ErrorKind::UnexpectedEof)?,
         )?;
-        if a.kind != AUTH || a.epoch != 0 || a.request != 2 {
+        if a.kind != AUTH || a.epoch != 0 || a.request != 2 || a.subject != h.subject {
             return Err(invalid());
         }
         let proof = Proof::deserialize(a.value()?).map_err(|_| invalid())?;
@@ -476,7 +477,7 @@ pub async fn handshake(
     impl Sink<Bytes, Error = io::Error> + Unpin + use<>,
     serde_json::Value,
 )> {
-    use sub_guardian::streams::packet;
+    use sub_guardian::control::packet;
     #[cfg(windows)]
     let peer = tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint)?;
     #[cfg(target_os = "linux")]
@@ -496,13 +497,15 @@ pub async fn handshake(
         expected_epoch,
         attach_id,
     };
-    let request = Frame::decode(packet(HELLO, 1, 0, json!(hello))?)?;
+    let subject = Subject::control([&auth.anchor.ids[0], &auth.anchor.ids[1], &auth.anchor.ids[2]])?;
+    let request = Frame::decode(packet(HELLO, 1, 0, subject, json!(hello))?)?;
     let context = *request.context();
     out.send(request.into_packet()).await?;
     let challenge = Frame::decode(input.try_next().await?.ok_or_else(invalid)?)?;
     let value = challenge.value()?;
     let nonce = value["server_nonce"].as_str().ok_or_else(invalid)?;
     if (challenge.kind, challenge.request, challenge.epoch) != (CHALLENGE, 1, 0)
+        || challenge.subject != subject
         || challenge.context() != &context
         || !fixed_hex(nonce, 32)
     {
@@ -519,12 +522,13 @@ pub async fn handshake(
         AUTH,
         2,
         0,
+        subject,
         json!({"proof":hex(mac(&auth.key,&transcript,b"client"))}),
     )?)?;
     let context = *request.context();
     out.send(request.into_packet()).await?;
     let attached = Frame::decode(input.try_next().await?.ok_or_else(invalid)?)?;
-    if attached.context() != &context {
+    if attached.context() != &context || attached.subject != subject {
         return Err(invalid());
     }
     if mode == "inspect" {
@@ -573,7 +577,8 @@ fn ready_for_settlement(state: &Value) -> bool {
 }
 
 pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()> {
-    use sub_guardian::streams::packet;
+    use sub_guardian::control::packet;
+    let subject = Subject::control([&auth.anchor.ids[0], &auth.anchor.ids[1], &auth.anchor.ids[2]])?;
     let (_, _, observed) = handshake(endpoint, &auth, "inspect", None, None).await?;
     let epoch = observed["attachment_epoch"].as_str().map(str::to_owned);
     let mode = if epoch.is_some() {
@@ -608,6 +613,7 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
             CANCEL,
             request,
             epoch,
+            subject,
             json!({"scope":"containment"}),
         )?)
         .await?;
@@ -617,7 +623,7 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
     loop {
         if final_seen && pending.is_none() {
             request += 1;
-            out.send(packet(PING, request, epoch, barrier.clone())?)
+            out.send(packet(PING, request, epoch, subject, barrier.clone())?)
                 .await?;
             pending = Some(request);
         }
@@ -637,6 +643,7 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
                         EVENT_ACK,
                         request,
                         epoch,
+                        subject,
                         json!({"event_seq":value["event_seq"]}),
                     )?)
                     .await?;
@@ -668,6 +675,7 @@ pub(crate) mod tests {
     pub(crate) struct RawPeer {
         client: RawClient,
         pending_event: Option<u64>,
+        subject: Option<Subject>,
     }
 
     const PEER_WAIT: Duration = Duration::from_secs(5);
@@ -699,6 +707,7 @@ pub(crate) mod tests {
             Ok(Self {
                 client,
                 pending_event: None,
+                subject: None,
             })
         }
 
@@ -800,7 +809,7 @@ pub(crate) mod tests {
                 let mut prefix = [0; 4];
                 client.read_exact(&mut prefix)?;
                 let size = u32::from_be_bytes(prefix) as usize;
-                if !(24..=sub_wire::MAX_PACKET).contains(&size) {
+                if !(sub_wire::HEADER..=sub_wire::MAX_PACKET).contains(&size) {
                     return Err(invalid());
                 }
                 let mut body = vec![0; size];
@@ -841,8 +850,10 @@ pub(crate) mod tests {
                 attach_id: Some(hex(random()?)[..32].to_owned()),
             };
             let payload = json!(hello);
-            self.send(Frame::decode(sub_guardian::streams::packet(
-                HELLO, 1, 0, payload,
+            let subject = Subject::control([&anchor.ids[0], &anchor.ids[1], &anchor.ids[2]])?;
+            self.subject = Some(subject);
+            self.send(Frame::decode(sub_guardian::control::packet(
+                HELLO, 1, 0, subject, payload,
             )?)?)?;
             Ok(hello)
         }
@@ -877,10 +888,11 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn prove(&mut self, proof: &str) -> io::Result<()> {
-            self.send(Frame::decode(sub_guardian::streams::packet(
+            self.send(Frame::decode(sub_guardian::control::packet(
                 AUTH,
                 2,
                 0,
+                self.subject.ok_or_else(invalid)?,
                 json!({"proof":proof}),
             )?)?)
         }
@@ -939,10 +951,11 @@ pub(crate) mod tests {
         pub(crate) fn change(&mut self, request: u64, epoch: u64) -> io::Result<()> {
             self.consume_event(epoch)?;
             let seq = self.pending_event.take().unwrap();
-            let ack = Frame::decode(sub_guardian::streams::packet(
+            let ack = Frame::decode(sub_guardian::control::packet(
                 EVENT_ACK,
                 request,
                 epoch,
+                self.subject.ok_or_else(invalid)?,
                 json!({"event_seq":seq}),
             )?)?;
             assert_eq!(self.call(ack, REPLY)?.value()?["result"]["event_seq"], seq);

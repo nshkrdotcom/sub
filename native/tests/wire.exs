@@ -24,6 +24,7 @@ defmodule NativeWireTest do
       stdin: "pipe",
       stdout: "capture",
       stderr: "capture",
+      bootstrap: nil,
       deadline_ms: nil,
       idle_timeout_ms: nil,
       drain_timeout_ms: 100,

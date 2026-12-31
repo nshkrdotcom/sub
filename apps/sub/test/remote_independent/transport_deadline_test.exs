@@ -30,9 +30,13 @@ defmodule SubInd.TransportDeadlineTest do
       route: %{
         address: "127.0.0.1",
         port: 1,
+        data_address: "127.0.0.1",
+        data_port: 2,
+        server_name: "localhost",
         certfile: "/absent/client",
         keyfile: "/absent/key",
-        cacertfile: "/absent/ca"
+        cacertfile: "/absent/ca",
+        profiles: %{}
       }
     }
 

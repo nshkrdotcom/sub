@@ -7,7 +7,7 @@ defmodule SubCore.Exchange do
   alias SubCore.{Delivery, Monitors, Observation}
   import SubCore.Calls
 
-  @control_fields ~w(lease namespace_id session_id incarnation phase pid containment_actual root_exit final startup_operation startup_failure cleanup accepted_input written_input stdin_closed event_seq stdin_close_requested control_request stop_reason attachment_epoch attached freshness streams retained_bytes capabilities)
+  @control_fields ~w(lease namespace_id session_id incarnation phase pid containment_actual root_exit final startup_operation startup_failure cleanup accepted_input written_input stdin_closed event_seq stdin_close_requested control_request stop_reason attachment_epoch attached freshness streams retained_bytes interaction capabilities)
   @event_tags ~w(snapshot finalized monitor_overrun)a
 
   # Only client coordination is kept here. Process phase, final result, stream
@@ -33,6 +33,7 @@ defmodule SubCore.Exchange do
       active: nil,
       flight: nil,
       stop_flight: nil,
+      progress_flight: nil,
       serial: 0,
       monitors: %{},
       event_ack: nil,
@@ -95,7 +96,31 @@ defmodule SubCore.Exchange do
     {%{s | stop_flight: {%{call | abandoned?: true}, flight}}, effects}
   end
 
+  defp reduce(%{progress_flight: {call, flight}} = s, {:expire, id, reason}, _f) when call.id == id do
+    effects = if reason == :timeout and not call.abandoned?,
+      do: [{:reply, id, timeout_result(%{s | active: call})}], else: []
+    {%{s | progress_flight: {%{call | abandoned?: true}, flight}}, effects}
+  end
+
   defp reduce(s, {:expire, id, reason}, _f), do: expire(s, id, reason)
+
+  defp reduce(%{stop_flight: {call, %{token: token} = flight}} = s,
+        {:completed, token, result, link}, facts) do
+    ordinary = {s.active, s.flight}
+    {next, effects} = reduce(%{s | active: call, flight: flight, stop_flight: nil},
+      {:completed, token, result, link}, facts)
+    {active, original_flight} = ordinary
+    {%{next | active: active, flight: original_flight}, effects}
+  end
+
+  defp reduce(%{progress_flight: {call, %{token: token} = flight}} = s,
+        {:completed, token, result, link}, facts) do
+    ordinary = {s.active, s.flight}
+    {next, effects} = reduce(%{s | active: call, flight: flight, progress_flight: nil},
+      {:completed, token, result, link}, facts)
+    {active, original_flight} = ordinary
+    {%{next | active: active, flight: original_flight}, effects}
+  end
 
   defp reduce(
          %{flight: %{token: token, continuation: next, action: action}} = s,
@@ -151,7 +176,7 @@ defmodule SubCore.Exchange do
        )
        when is_integer(seq) and seq >= 0 and is_map(snapshot) do
     with true <- snapshot["event_seq"] === seq,
-         {:ok, s, effects} <- accept_snapshot(s, snapshot) do
+         {:ok, s, effects} <- accept_snapshot(s, snapshot, :none, :event) do
       snap = s.snapshot
 
       tag =
@@ -225,13 +250,31 @@ defmodule SubCore.Exchange do
   defp connected(s, _, {:error, _} = e, next, f), do: continue(stale(s), next, e, f)
 
   defp pump(%{stopping?: true} = s, _), do: {s, []}
-  # Native replies stay FIFO. Only a monotone stop can follow an outstanding
-  # exchange. Never split a launch, a forget or an implicit-offset WRITE.
+  # A protected monotone stop may overtake an ordinary data exchange or a
+  # pending START. Its fixed correlation slot does not complete the original
+  # operation or turn an accepted write into a negative result.
   defp pump(%{active: nil, flight: nil, stop_flight: {call, flight}} = s, _) do
     {%{s | active: call, flight: flight, stop_flight: nil}, []}
   end
 
-  defp pump(
+  defp pump(%{active: nil, flight: nil, progress_flight: {call, flight}} = s, _) do
+    {%{s | active: call, flight: flight, progress_flight: nil}, []}
+  end
+
+  defp pump(%{lifetime: :independent, progress_flight: nil,
+        connection: %{generation: generation}, flight: %{action: {:request, generation, kind, _}},
+        active: active} = s, facts) when kind != :ping do
+    case Enum.split_while(s.queue, fn call -> not match?({:renew, _}, call.op) end) do
+      {before, [%{op: {:renew, _}, generation: ^generation} = progress | after_progress]}
+          when progress.deadline > facts.now ->
+        {next, effects} = command(%{s | active: progress, flight: nil, queue: before ++ after_progress}, progress.op, facts)
+        {%{next | active: active, flight: s.flight, progress_flight: {next.active, next.flight}}, effects}
+      _ -> pump_without_progress(s, facts)
+    end
+  end
+  defp pump(s, facts), do: pump_without_progress(s, facts)
+
+  defp pump_without_progress(
          %{
            stop_flight: nil,
            connection: %{generation: gen},
@@ -241,7 +284,7 @@ defmodule SubCore.Exchange do
          } = s,
          f
        )
-       when kind in [:cancel, :kill] and current not in [:start, :cancel, :kill] and
+       when kind in [:cancel, :kill] and current not in [:cancel, :kill] and
               active.op != :forget and stop.deadline > f.now and stop.generation == gen do
     if current == :snapshot and match?({:write, _, _}, active.op) do
       {s, []}
@@ -253,10 +296,10 @@ defmodule SubCore.Exchange do
     end
   end
 
-  defp pump(%{active: active} = s, _) when not is_nil(active), do: {s, []}
-  defp pump(%{flight: flight} = s, _) when not is_nil(flight), do: {s, []}
+  defp pump_without_progress(%{active: active} = s, _) when not is_nil(active), do: {s, []}
+  defp pump_without_progress(%{flight: flight} = s, _) when not is_nil(flight), do: {s, []}
 
-  defp pump(%{owner_action: action} = s, f) when not is_nil(action) do
+  defp pump_without_progress(%{owner_action: action} = s, f) when not is_nil(action) do
     s = %{s | owner_action: nil}
 
     case action do
@@ -281,12 +324,12 @@ defmodule SubCore.Exchange do
     end
   end
 
-  defp pump(%{event_ack: {gen, seq}, connection: %{generation: gen}} = s, f) do
+  defp pump_without_progress(%{event_ack: {gen, seq}, connection: %{generation: gen}} = s, f) do
     s = internal(%{s | event_ack: nil}, :native_ack, f)
     request(s, :event_ack, %{event_seq: seq}, {:event_ack, seq}, :local, f)
   end
 
-  defp pump(%{queue: [call | rest]} = s, f) do
+  defp pump_without_progress(%{queue: [call | rest]} = s, f) do
     s = %{s | active: call, queue: rest}
 
     {s, effects} =
@@ -304,7 +347,7 @@ defmodule SubCore.Exchange do
     prepend(pump(s, f), effects)
   end
 
-  defp pump(s, _), do: {s, []}
+  defp pump_without_progress(s, _), do: {s, []}
 
   defp command(%{connection: nil, lifetime: :independent} = s, {:independent_connect, mode}, f) do
     {s, effects} = adopt(s, s.active.caller)
@@ -524,7 +567,15 @@ defmodule SubCore.Exchange do
       {:ok, s, effects} ->
         if snapshot["startup_operation"] == hex(s.anchor.operation_id) and
              s.snapshot.phase != :prepared do
-          prepend(finish(%{s | start_state: :resolved}, {:ok, s.snapshot}, f), effects)
+          s = %{s | start_state: :resolved}
+          result = if kind == :reconciled_start and is_integer(s.snapshot.pid) and
+              s.snapshot.interaction["selected"] do
+            request(s, :bind_data, %{remaining_ms: min(10_000, max(1, s.active.deadline - f.now))},
+              {:rebound_start, s.snapshot}, :observe, f)
+          else
+            finish(s, {:ok, s.snapshot}, f)
+          end
+          prepend(result, effects)
         else
           prepend(finish(s, start_unknown(s), f), effects)
         end
@@ -534,6 +585,11 @@ defmodule SubCore.Exchange do
         prepend(finish(s, start_unknown(s), f), effects)
     end
   end
+
+  defp continue(s, {:rebound_start, snapshot}, {:ok, %{"data_ready" => true}, []}, f),
+    do: finish(s, {:ok, snapshot}, f)
+  defp continue(s, {:rebound_start, _}, {:error, %Error{} = error}, f),
+    do: finish(s, {:error, bind_start(s, error)}, f)
 
   defp continue(
          s,
@@ -861,9 +917,10 @@ defmodule SubCore.Exchange do
     )
   end
 
-  defp accept_snapshot(s, v, required \\ :none) do
+  defp accept_snapshot(s, v, required \\ :none, source \\ :request) do
     transport =
       cond do
+        s.handle.mode in [:remote_direct, :remote_independent] -> "agent_tls"
         s.lifetime != :independent -> "port"
         v["capabilities"]["platform"] == "windows" -> "local_pipe"
         true -> "local_socket"
@@ -873,7 +930,12 @@ defmodule SubCore.Exchange do
       {:ok, raw} ->
         snap = Status.from_wire(raw)
 
-        advance(s, snap, required)
+        case advance(s, snap, required) do
+          :stale when source == :request ->
+            if control_rank(snap.control_request) >= control_rank(required) and
+                Observation.advances?(snap, s.snapshot), do: {:ok, s, []}, else: :error
+          result -> result
+        end
 
       :error ->
         :error

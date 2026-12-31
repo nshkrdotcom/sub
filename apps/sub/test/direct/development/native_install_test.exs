@@ -6,20 +6,21 @@ defmodule Sub.NativeInstallTest do
 
   test "unchanged verified install is noop but missing or corrupt evidence is observed" do
     dir = Sub.TestFixture.private_dir!(:installation)
+    store = Sub.TestFixture.private_dir!(:installation)
     assert {:ok, %{path: source}} = Artifacts.verified()
     bytes = File.read!(source)
     {:ok, target} = SubCore.Host.Artifact.target()
-    args = [bytes, target, "source", nil, dir, Mix.Project.config()[:version]]
+    args = [bytes, target, "source", Native.development_signing!(), dir, Mix.Project.config()[:version], "subd", store]
     assert :ok = apply(Native, :install!, args)
     manifest = Path.join(dir, "installed-subd.json")
     fields = [:size, :mtime, :ctime, :mode, :inode]
     first = File.stat!(manifest, time: :posix) |> Map.take(fields)
 
-    %{"name" => name, "product" => "subd", "package_version" => version} =
+    %{"sha256" => hash, "variant" => _variant, "product" => "subd", "family_version" => version} =
       JSON.decode!(File.read!(manifest))
 
     assert version == Mix.Project.config()[:version]
-    installed = Path.join([dir, "native", name])
+    installed = SubTest.NativeInstallation.helper(dir, JSON.decode!(File.read!(manifest)))
     first_binary = File.stat!(installed, time: :posix) |> Map.take(fields)
     assert :noop = apply(Native, :install!, args)
     assert Map.take(File.stat!(manifest, time: :posix), fields) == first
@@ -34,17 +35,17 @@ defmodule Sub.NativeInstallTest do
 
     File.rm!(manifest)
     assert :ok = apply(Native, :install!, args)
-    assert JSON.decode!(File.read!(manifest))["name"] == name
+    assert JSON.decode!(File.read!(manifest))["sha256"] == hash
     File.rm!(installed)
     assert :ok = apply(Native, :install!, args)
     File.write!(installed, "corrupt")
 
-    assert_raise Mix.Error, ~r/native artifact integrity failure/, fn ->
+    assert_raise Mix.Error, ~r/immutable native asset changed/, fn ->
       apply(Native, :install!, args)
     end
   end
 
-  test "clean removes both installations and fixtures without removing unrelated files" do
+  test "clean removes only staged assets; operational store is outside its deletion authority" do
     dir = Sub.TestFixture.private_dir!(:installation)
 
     for name <-

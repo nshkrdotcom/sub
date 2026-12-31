@@ -1137,6 +1137,7 @@ pub(crate) struct Reservation {
     _life: File,
 }
 impl Reservation {
+    pub(crate) fn data_directory(&self) -> &Path { &self.dir }
     pub(crate) fn anchor(&self) -> &Anchor {
         &self.record.anchor
     }

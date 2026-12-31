@@ -25,7 +25,6 @@ defmodule SubInd do
       Core.Plan,
       Core.Management,
       Transport,
-      Transport.Adapter,
       Route,
       Contract.RecoveryAnchor,
       Contract.Handle,

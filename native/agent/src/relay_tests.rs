@@ -34,7 +34,7 @@ impl Fixture {
         let pin = hash(&bytes);
         let spec = serde_json::to_vec(&json!({"executable":executable, "args":[],
             "cwd":directory, "env":[], "containment":scope, "stdin":"pipe",
-            "stdout":"discard", "stderr":"discard", "deadline_ms":30000,
+            "stdout":"discard", "stderr":"discard", "bootstrap":null,"deadline_ms":30000,
             "idle_timeout_ms":null, "drain_timeout_ms":1000, "required_capabilities":[],
             "overflow":"block", "output_bytes":0, "retention_ms":1000,
             "cancel_plan":[["kill",0]], "detach_policy":"retain", "lease_ms":null}))?;
@@ -338,5 +338,10 @@ fn failed_authorization_never_sends_start_or_skips_its_id_for_stop() -> io::Resu
 }
 
 fn encode(kind: u8, request: u64, epoch: u64, payload: &[u8]) -> std::io::Result<bytes::Bytes> {
-    sub_wire::Frame::encode_context(kind, request, epoch, payload, &[1; 48])
+    Frame::encode_context(kind, request, epoch, test_subject(kind), payload, &[1; 48])
+}
+
+fn test_subject(kind: u8) -> sub_wire::Subject {
+    let subject = sub_wire::Subject::control(["aa".repeat(16).as_str(), "bb".repeat(16).as_str(), "cc".repeat(16).as_str()]).unwrap();
+    if matches!(kind, sub_wire::WRITE | sub_wire::CLOSE_STDIN | sub_wire::CREDIT | sub_wire::OUTPUT | sub_wire::ACK | sub_wire::GAP | sub_wire::STREAM_END) { subject.data(1).unwrap() } else { subject }
 }

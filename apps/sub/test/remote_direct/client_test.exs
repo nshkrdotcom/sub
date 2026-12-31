@@ -7,9 +7,12 @@ defmodule SubRemoteTest do
     route = %{
       address: "localhost",
       port: 1,
-      certfile: "certificate",
-      keyfile: "secret",
-      cacertfile: "ca",
+      data_address: "localhost",
+      data_port: 2,
+      server_name: "host",
+      certfile: Path.expand("certificate"),
+      keyfile: Path.expand("secret"),
+      cacertfile: Path.expand("ca"),
       profiles: %{}
     }
 

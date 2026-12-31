@@ -10,7 +10,13 @@ $subDevPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershel
 $subDevRustup = (Get-Command rustup.exe -CommandType Application -ErrorAction Stop).Source
 $subDevChannel = (Get-Content -LiteralPath (Join-Path $subDevNative 'rust-toolchain') -Raw).Trim()
 if ($subDevChannel -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid native Rust pin.' }
-$subDevToolchain = "$subDevChannel-x86_64-pc-windows-msvc"
+$subDevArchitecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+$subDevTargetTriple = switch ($subDevArchitecture) {
+    'X64' { 'x86_64-pc-windows-msvc' }
+    'Arm64' { 'aarch64-pc-windows-msvc' }
+    default { throw "Unsupported native Windows architecture: $subDevArchitecture" }
+}
+$subDevToolchain = "$subDevChannel-$subDevTargetTriple"
 $subDevNames = @('SUB_DEV_SIGNING','SUB_DEV_SIGN_THUMBPRINT','SUB_DEV_SIGN_SCRIPT','RUSTC_WRAPPER',
     'CARGO_TARGET_DIR','CARGO_BUILD_TARGET_DIR','CARGO_BUILD_BUILD_DIR','RUSTUP_AUTO_INSTALL')
 $subDevPrior = @{}
@@ -26,7 +32,7 @@ try {
     $subDevThumb = & $subDevSign -CheckCertificate -Thumbprint $Thumbprint
     if ($subDevThumb -isnot [string] -or $subDevThumb -cnotmatch '^[0-9A-F]{40}$') { throw 'Invalid certificate check response.' }
     $subDevHost = & $subDevRustup run $subDevToolchain rustc --print host-tuple
-    if ($LASTEXITCODE -ne 0 -or $subDevHost -cne 'x86_64-pc-windows-msvc') { throw 'Unexpected Rust compiler host.' }
+    if ($LASTEXITCODE -ne 0 -or $subDevHost -cne $subDevTargetTriple) { throw 'Unexpected Rust compiler host.' }
     $subDevCompiler = & $subDevRustup which --toolchain $subDevToolchain rustc
     if ($LASTEXITCODE -ne 0) { throw 'Missing pinned Rust compiler.' }
     $subDevHashes = @($subDevThumb, $subDevToolchain)
