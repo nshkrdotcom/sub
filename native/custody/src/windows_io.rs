@@ -26,9 +26,7 @@ use windows_sys::Win32::{
     },
     System::{
         IO::{CancelIoEx, OVERLAPPED},
-        Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_REJECT_REMOTE_CLIENTS,
-        },
+        Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS},
         Threading::{
             CancelThreadpoolIo, CloseThreadpoolIo, CreateThreadpoolIo, PTP_CALLBACK_INSTANCE,
             PTP_IO, StartThreadpoolIo, WaitForThreadpoolIoCallbacks,
@@ -451,11 +449,9 @@ impl Pipe {
         if pending || state.pending() {
             return Poll::Pending;
         }
-        if state.server {
-            unsafe {
-                DisconnectNamedPipe(state.handle.as_raw_handle());
-            }
-        }
+        // Each instance is single-use. Closing the last server handle
+        // preserves queued bytes for the reader. DisconnectNamedPipe would
+        // discard them, racing bootstrap and stdin against the child's read.
         #[cfg(any(test, feature = "test-probes"))]
         {
             self.retired_evidence = Some(self.evidence());
