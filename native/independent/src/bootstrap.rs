@@ -1081,8 +1081,11 @@ impl Namespace {
         let (dir, record) = self.lookup(&self.read_generation(false)?, sid, expected)?;
         let life = open_file(&dir.join("life"), false, false, true)?;
         let lifetime_locked = !lock(&life)?;
-        if resolve && (!lifetime_locked || record.endpoint.is_none()) {
-            return Err(denied("owner unavailable or build mismatch"));
+        if resolve && !lifetime_locked {
+            return Err(denied("owner lifetime lock released"));
+        }
+        if resolve && record.endpoint.is_none() {
+            return Err(denied("owner endpoint unpublished"));
         }
         Ok(Observation {
             record,
@@ -1330,7 +1333,8 @@ fn prepare(
     // debt on errors, including uncertain rollback. The identity cannot be
     // silently recycled or retried. A witnessed exit below can release it.
     let (mut ready, notify) = io::pipe()?;
-    let mut child = platform::spawn(exe, &ns.root, args, reader, notify)?;
+    let mut child = platform::spawn(exe, &ns.root, args, reader, notify)
+        .map_err(|e| io::Error::new(e.kind(), format!("spawn owner: {e}")))?;
     writer.write_all(&launch)?;
     drop(writer);
     let pid = platform::child_pid(&child)?;

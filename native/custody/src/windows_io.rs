@@ -92,8 +92,9 @@ impl Operation {
     }
     fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         if self.active.load(Ordering::Acquire) {
-            *self.waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(cx.waker().clone());
+            let mut waiter = self.waker.lock().unwrap_or_else(|p| p.into_inner());
             if self.active.load(Ordering::Acquire) {
+                *waiter = Some(cx.waker().clone());
                 return Poll::Pending;
             }
         }
@@ -146,12 +147,13 @@ unsafe extern "system" fn completed(
     operation.result.store(result, Ordering::Relaxed);
     operation.transferred.store(transferred, Ordering::Relaxed);
     operation.completed.fetch_add(1, Ordering::Relaxed);
-    let wake = operation
-        .waker
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
-    operation.active.store(false, Ordering::Release);
+    // Publish completion before releasing the waiter slot. A concurrent poll
+    // must either see the result or supply the waker that receives it.
+    let wake = {
+        let mut waiter = operation.waker.lock().unwrap_or_else(|p| p.into_inner());
+        operation.active.store(false, Ordering::Release);
+        waiter.take()
+    };
     if let Some(wake) = wake {
         wake.wake();
     }
@@ -680,7 +682,7 @@ mod tests {
             let original_buffer = writer.inner.as_ref().unwrap().write.buffer.get();
             let original_overlapped = writer.inner.as_ref().unwrap().write.overlapped.get();
             let bytes = vec![0x5a; 16];
-            assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut writer).poll_write(cx, &bytes).is_pending())).await);
+            assert!(Pin::new(&mut writer).poll_write(&mut Context::from_waker(Waker::noop()), &bytes).is_pending());
             barrier.entered(Duration::from_secs(5))?;
             // The kernel may have completed successfully before cancellation.
             // Its original callback still owns the exact storage in either order.
@@ -695,8 +697,16 @@ mod tests {
             assert_eq!(writer.inner.as_ref().unwrap().write.buffer.get(), original_buffer);
             assert_eq!(writer.inner.as_ref().unwrap().write.overlapped.get(), original_overlapped);
             assert_eq!(writer.evidence()[1], (1, 0, 1, 0, true));
+            struct Signal(tokio::sync::Notify);
+            impl std::task::Wake for Signal {
+                fn wake(self: Arc<Self>) { self.0.notify_one(); }
+            }
+            let signal = Arc::new(Signal(tokio::sync::Notify::new()));
+            let waiter = Waker::from(signal.clone());
+            assert!(writer.poll_retired(&mut Context::from_waker(&waiter)).is_pending());
             barrier.release();
-            tokio::time::timeout(Duration::from_secs(5), poll_fn(|cx| writer.poll_retired(cx))).await??;
+            tokio::time::timeout(Duration::from_secs(5), signal.0.notified()).await?;
+            assert!(matches!(writer.poll_retired(&mut Context::from_waker(&waiter)), Poll::Ready(Ok(()))));
             assert_eq!(writer.evidence()[1], (1, 1, 1, 0, false));
             assert!(!barrier.failed());
             assert!(writer.inner.is_none());

@@ -33,8 +33,12 @@ fn wire_check(count: u16) -> io::Result<()> {
         })
 }
 
-fn main() -> io::Result<()> {
+fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    sub_guardian::command::finish(&args, run(&args))
+}
+
+fn run(args: &[String]) -> io::Result<()> {
     match args
         .iter()
         .map(String::as_str)

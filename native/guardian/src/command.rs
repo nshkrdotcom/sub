@@ -5,6 +5,35 @@ use std::{
     time::Duration,
 };
 
+pub fn finish(args: &[String], result: io::Result<()>) -> std::process::ExitCode {
+    let Err(error) = result else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    // Do not print arbitrary command arguments, paths or credentials.
+    let operation = args.first().map(String::as_str).unwrap_or_default();
+    let (mode, id) = match operation {
+        "direct" => (operation, args.get(2)),
+        "remote-owner"
+        | "independent-owner"
+        | "independent-prepare"
+        | "independent-bridge"
+        | "independent-inspect"
+        | "independent-resolve"
+        | "independent-claim" => (operation, args.get(3)),
+        "data-bridge" => (operation, None),
+        _ => ("command", None),
+    };
+    let session = id
+        .filter(|s| sub_wire::fixed_hex(s, 16))
+        .map_or("-", String::as_str);
+    let _ = writeln!(
+        io::stderr(),
+        "sub pid={} operation={mode} session={session} error={error:?}",
+        std::process::id()
+    );
+    std::process::ExitCode::FAILURE
+}
+
 pub fn line(value: &str, receipt: bool) -> io::Result<()> {
     {
         let mut out = io::stdout().lock();

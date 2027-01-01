@@ -9,8 +9,12 @@ fn package_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-fn main() -> io::Result<()> {
+fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    sub_guardian::command::finish(&args, run(&args))
+}
+
+fn run(args: &[String]) -> io::Result<()> {
     match args
         .iter()
         .map(String::as_str)
@@ -21,15 +25,6 @@ fn main() -> io::Result<()> {
             &format!("subd_ind {} protocol 3.0", package_version()),
             args.len() == 2,
         ),
-        #[cfg(windows)]
-        ["bridge-stop", pid, identity, "--await-receipt"] => {
-            let pid = pid.parse().map_err(|_| invalid())?;
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(sub_custody::windows::stop_bridge_process(pid, identity))?;
-            line("bridge-stopped", true)
-        }
         #[cfg(windows)]
         ["data-bridge", endpoint, remaining] => tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -50,7 +45,7 @@ fn main() -> io::Result<()> {
             | "independent-resolve"
             | "independent-bridge",
             ..,
-        ] => sub_independent::bootstrap::command(&args),
+        ] => sub_independent::bootstrap::command(args),
         _ => Err(invalid()),
     }
 }

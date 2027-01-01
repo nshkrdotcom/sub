@@ -8,7 +8,7 @@ defmodule SubCore.Host.NativeCommand.Owner do
   @generation {__MODULE__, :generation}
   @ordinary 0..23
   @progress 24..31
-  @progress_commands ~w(independent-admission independent-inspect independent-claim independent-retire bridge-stop)
+  @progress_commands ~w(independent-admission independent-inspect independent-claim independent-retire)
 
   def run(kind, path, args, deadline, opts) do
     now = System.monotonic_time(:millisecond)

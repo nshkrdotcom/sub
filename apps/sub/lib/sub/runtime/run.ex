@@ -260,6 +260,7 @@ defmodule Sub.Runtime.Run do
   defp write(_, <<>>, offset, _), do: {:ok, offset}
 
   defp write(h, input, offset, deadline) do
+    :proc_lib.set_label({:sub, h.id, :stdin, offset, now()})
     size = min(byte_size(input), @block)
     <<chunk::binary-size(^size), rest::binary>> = input
     op = :crypto.strong_rand_bytes(16)
@@ -287,6 +288,8 @@ defmodule Sub.Runtime.Run do
 
   # No next read until the coordinator has charged this chunk and ACK has returned.
   defp read(owner, h, ch, cursor, deadline, sink) do
+    :proc_lib.set_label({:sub, h.id, ch, cursor, now()})
+
     case call(h, {:read, ch, cursor, @block}, deadline) do
       {:ok, %{eof?: true}} ->
         if sink != :capture, do: send(owner, {:reduced, self(), elem(sink, 1)})
@@ -399,10 +402,28 @@ defmodule Sub.Runtime.Run do
     unresolved(s, Error.new(:cleanup_unconfirmed, :wait, :reconcile))
   end
 
+  # Capture only confirmed offsets and the age of the last progress before
+  # cancellation. Neither command bytes nor reducer state belong in an error.
+  defp run_error(%Error{code: :timeout} = e, %{h: %{id: id}, workers: workers}) do
+    at = now()
+
+    progress =
+      for {pid, role} <- workers,
+          {:sub, ^id, ^role, offset, since} <- [:proc_lib.get_label(pid)],
+          is_integer(offset) and is_integer(since),
+          into: %{},
+          do: {role, %{offset: offset, idle_ms: max(at - since, 0)}}
+
+    %{e | session_id: id, detail: Map.put(e.detail, :progress, progress)}
+  end
+
+  defp run_error(e, _), do: e
+
   defp fail(%{error: %Error{}} = s, _), do: s
 
   defp fail(s, e) do
     deadline = now() + @cleanup
+    e = run_error(e, s)
 
     for {pid, role} <- s.workers,
         role == :stdin or (s.reducing and role == :stdout),

@@ -23,10 +23,6 @@ defmodule SubCore.Host.ControlBridge.Worker do
       retiring: false,
       eof: false,
       status: nil,
-      stop: nil,
-      stop_result: nil,
-      stop_decided: false,
-      cleanup_end: nil,
       receipt: nil
     }
 
@@ -138,35 +134,8 @@ defmodule SubCore.Host.ControlBridge.Worker do
               )
             )
 
-      {:bridge_stop_result, worker, result} ->
-        if state.stop && elem(state.stop, 0) == worker,
-          do: loop(%{state | stop_result: result}),
-          else: loop(state)
-
-      {:DOWN, ref, :process, worker, _} ->
-        cond do
-          ref in state.monitors ->
-            loop(retire(state))
-
-          state.stop == {worker, ref} ->
-            next = %{
-              state
-              | stop: nil,
-                stop_decided: not match?({:error, %{effect: :not_applied}}, state.stop_result)
-            }
-
-            if match?({:error, %{effect: :not_applied}}, state.stop_result) and
-                 now() < state.cleanup_end,
-               do: :erlang.start_timer(20, self(), :retry_stop)
-
-            maybe_finished(next)
-
-          true ->
-            loop(state)
-        end
-
-      {:timeout, _, :retry_stop} ->
-        loop(begin_stop(state))
+      {:DOWN, ref, :process, _, _} ->
+        loop(if ref in state.monitors, do: retire(state), else: state)
 
       _ ->
         loop(state)
@@ -217,46 +186,26 @@ defmodule SubCore.Host.ControlBridge.Worker do
   defp first_report(state, _),
     do: retire(publish(state, {:error, Error.new(:protocol_mismatch, :attach, :reconcile)}))
 
+  defp retire(%{retiring: true} = state), do: state
+
   defp retire(state) do
     notify(
       state,
       {:control_bridge_retiring, state.job.ownership.row, state.job.ownership.grant, self()}
     )
 
-    begin_stop(%{state | retiring: true})
-  end
-
-  defp begin_stop(%{status: code} = state) when is_integer(code), do: state
-  defp begin_stop(%{stop_decided: true} = state), do: state
-  defp begin_stop(%{identity: nil} = state), do: state
-  defp begin_stop(%{stop: stop} = state) when not is_nil(stop), do: state
-
-  defp begin_stop(state) do
-    end_at = state.cleanup_end || now() + 5_000
-
-    if now() < end_at do
-      owner = self()
-
-      {worker, ref} =
-        spawn_monitor(fn ->
-          result =
-            NativeCommand.run(
-              state.job.path,
-              ["bridge-stop", Integer.to_string(state.pid), state.identity],
-              end_at,
-              max_bytes: 1024
-            )
-
-          send(owner, {:bridge_stop_result, self(), result})
-        end)
-
-      %{state | cleanup_end: end_at, stop: {worker, ref}, stop_result: nil}
-    else
-      state
+    # An empty packet is private to the original port. The bridge drains its
+    # callbacks before exiting. Only EOF and exit status discharge this slot.
+    try do
+      Port.command(state.port, <<>>)
+    rescue
+      ArgumentError -> :closed
     end
+
+    %{state | retiring: true}
   end
 
-  defp maybe_finished(%{eof: true, status: code, stop: nil} = state) when is_integer(code) do
+  defp maybe_finished(%{eof: true, status: code} = state) when is_integer(code) do
     state = publish(state, {:error, Error.new(:unreachable, :attach, :reconcile)})
     # Native process exit is the auxiliary resource boundary. No conclusion
     # about the Independent Root or its containment follows from this receipt.

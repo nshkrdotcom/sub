@@ -633,10 +633,18 @@ pub async fn data_bridge(endpoint: &str, connect_ms: u64) -> io::Result<()> {
         std::future::poll_fn(|cx| {
             use std::{future::Future, task::Poll};
             if let Poll::Ready(result) = upstream.as_mut().poll(cx) {
-                return Poll::Ready(result.map(|_| ()));
+                return Poll::Ready(
+                    result
+                        .map(|_| ())
+                        .map_err(|e| io::Error::new(e.kind(), format!("data to owner: {e}"))),
+                );
             }
             if let Poll::Ready(result) = downstream.as_mut().poll(cx) {
-                return Poll::Ready(result.map(|_| ()));
+                return Poll::Ready(
+                    result
+                        .map(|_| ())
+                        .map_err(|e| io::Error::new(e.kind(), format!("data to client: {e}"))),
+                );
             }
             Poll::Pending
         })

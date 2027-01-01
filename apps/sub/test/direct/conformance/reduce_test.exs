@@ -112,10 +112,25 @@ defmodule Sub.ReduceTest do
       end)
 
     assert_receive {:held, reader}, 5000
+    {:sub, id, :stdout, 0, _} = :proc_lib.get_label(reader)
+    assert {:ok, handle} = Sub.lookup(id)
+    assert {:ok, ref} = Sub.monitor(handle)
+
+    # Observe an actually full retention window before exercising the sibling.
+    SubTest.Signals.await_snapshot!(
+      &Sub.ack_monitor/2,
+      ref,
+      id,
+      &(&1.retained_bytes == 4 * 65_536)
+    )
+
+    assert :ok = Sub.demonitor(ref)
     assert {:ok, %{stdout: 1}} = run(["s"], &count/2)
     refute_received :exhausted
     send(reader, :continue)
-    assert {:ok, %{stdout: 8_388_608}} = Task.await(task, 15_000)
+    assert {:ok, %{stdout: 8_388_608, result: result}} = Task.await(task, :infinity)
+    assert result.output_complete?
+    assert {:confirmed, _} = result.cleanup
     assert_received :exhausted
   end
 

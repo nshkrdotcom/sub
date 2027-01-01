@@ -291,6 +291,38 @@ impl Listener {
     }
 }
 
+// The controller owns one request at a time. Read the next port packet
+// concurrently so retirement can cancel a write even if the peer stops reading.
+// The private zero-length packet never reaches the authenticated SP3 socket.
+#[cfg(any(windows, test))]
+async fn forward_control(
+    input: impl tokio::io::AsyncRead + Unpin,
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> io::Result<()> {
+    use futures_util::future::{Either, select};
+    use std::pin::pin;
+    use tokio::io::AsyncWriteExt;
+
+    let mut frames = sub_wire::frame_reader(input, sub_wire::MAX_PACKET);
+    let mut next = frames.try_next().await?;
+    while let Some(frame) = next.filter(|f| f.len() > 4) {
+        next = match select(pin!(output.write_all(&frame)), pin!(frames.try_next())).await {
+            Either::Left((sent, read)) => {
+                sent?;
+                read.await?
+            }
+            Either::Right((read, sent)) => {
+                let Some(frame) = read?.filter(|f| f.len() > 4) else {
+                    break;
+                };
+                sent.await?;
+                Some(frame)
+            }
+        };
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(crate) async fn bridge(endpoint: &str, report: Vec<u8>) -> io::Result<()> {
     use futures_util::future::{Either, select};
@@ -307,12 +339,17 @@ pub(crate) async fn bridge(endpoint: &str, report: Vec<u8>) -> io::Result<()> {
     let result = async {
         let (mut from_peer, mut to_peer) = tokio::io::split(&mut peer);
         match select(
-            pin!(tokio::io::copy(&mut input, &mut to_peer)),
+            pin!(forward_control(&mut input, &mut to_peer)),
             pin!(tokio::io::copy(&mut from_peer, &mut output)),
         )
         .await
         {
-            Either::Left((result, _)) | Either::Right((result, _)) => result.map(|_| ()),
+            Either::Left((result, _)) => {
+                result.map_err(|e| io::Error::new(e.kind(), format!("control to owner: {e}")))
+            }
+            Either::Right((result, _)) => result
+                .map(|_| ())
+                .map_err(|e| io::Error::new(e.kind(), format!("control to client: {e}"))),
         }
     }
     .await;
@@ -967,6 +1004,25 @@ mod listener_tests {
                 timeout(AUTH_LIMIT, other.retire()).await??;
                 timeout(AUTH_LIMIT, listener.retire()).await??;
                 drop(other);
+                Ok(())
+            })
+    }
+
+    #[test]
+    fn control_retirement_interrupts_a_blocked_peer_without_forwarding_the_marker() -> io::Result<()>
+    {
+        use tokio::io::{AsyncReadExt, duplex};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let input = b"\x00\x00\x00\x03abc\x00\x00\x00\x03def\x00\x00\x00\x00";
+                let (mut tx, mut rx) = duplex(7);
+                timeout(Duration::from_secs(5), forward_control(&input[..], &mut tx)).await??;
+                drop(tx);
+                let mut bytes = Vec::new();
+                rx.read_to_end(&mut bytes).await?;
+                assert_eq!(bytes, &input[..7]);
                 Ok(())
             })
     }
