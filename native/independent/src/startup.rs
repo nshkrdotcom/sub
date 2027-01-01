@@ -37,10 +37,21 @@ enum Settlement {
 }
 
 pub fn capabilities() -> Value {
+    independent_capabilities(false)
+}
+
+fn independent_capabilities(remote: bool) -> Value {
+    let transport = if remote {
+        "agent_tls"
+    } else if cfg!(windows) {
+        "local_pipe"
+    } else {
+        "local_socket"
+    };
     json!({"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
-        "protocol":[3,0],"transport":if cfg!(windows) {"local_pipe"} else {"local_socket"},"supported":true,"bootstrap_max_bytes":4096,
-        "mode":"local_independent","control_transport":if cfg!(windows) {"local_pipe"} else {"local_socket"},
-        "data_transport":if !cfg!(feature="managed") {"none"} else if cfg!(windows) {"local_pipe"} else {"local_socket"},
+        "protocol":[3,0],"transport":transport,"supported":true,"bootstrap_max_bytes":4096,
+        "mode":if remote {"remote_independent"} else {"local_independent"},"control_transport":transport,
+        "data_transport":if cfg!(feature="managed") {transport} else {"none"},
         "separate_data_lane":cfg!(feature="managed"),"lifetime_kind":"independent_retention_or_lease",
         "limits":{"control_packet_bytes":262144,"data_packet_bytes":65688,"metadata_bytes":4096,
             "control_request_slots":3,"data_request_slots":1,"control_outbox_bytes":524288,
@@ -51,11 +62,10 @@ pub fn capabilities() -> Value {
         "native_product":"subd_ind","native_version":env!("CARGO_PKG_VERSION"),"native_variant":if cfg!(feature="managed") {"full"} else {"lean"},
         "terminal":"none","terminal_resize":false,"recoverable":true,
         "interrupt_modes":if cfg!(windows) { vec![] } else { vec!["sigint"] },"terminate_modes":if cfg!(windows) { vec![] } else { vec!["sigterm"] },"resource_limits":[],"credentials":["current"],
- "limitations":["private_local_independent","trusted_principal","ram_only"]})
+ "limitations":[if remote {"trusted_agent_relay"} else {"private_local_independent"},"trusted_principal","ram_only"]})
 }
 
-pub fn independent_policy(spec: &Spec) -> bool {
-    let mut offered = capabilities();
+fn independent_policy(spec: &Spec, mut offered: Value) -> bool {
     offered["containment_actual"] = spec.containment.as_str().into();
     (cfg!(feature = "managed")
         || (spec.stdin == sub_wire::spec::Stdin::Closed
@@ -100,7 +110,14 @@ impl DerefMut for Owner {
     }
 }
 impl Owner {
-    fn new(ids: [String; 3]) -> io::Result<Self> {
+    fn new(ids: [String; 3], principal: &str) -> io::Result<Self> {
+        // Only local reservations use the reserved "local" principal. The
+        // controller of an agent reservation sees TLS on both managed lanes.
+        let capabilities: fn() -> Value = if principal == "local" {
+            capabilities
+        } else {
+            || independent_capabilities(true)
+        };
         Ok(Self {
             work: Session::new(ids, capabilities)?,
             claim_id: None,
@@ -119,10 +136,8 @@ impl Owner {
         let ids = reservation.anchor().ids.clone();
         let host = reservation.anchor().host.clone();
         let directory = reservation.data_directory().to_path_buf();
-        let mut owner = Self {
-            reservation: Some(Box::new(reservation)),
-            ..Self::new(ids)?
-        };
+        let mut owner = Self::new(ids, &reservation.anchor().principal)?;
+        owner.reservation = Some(Box::new(reservation));
         owner.work.set_host(host)?;
         owner.work.set_runtime_root(directory)?;
         Ok(owner)
@@ -245,7 +260,7 @@ impl Owner {
                     } else {
                         "retain"
                     })
-                && independent_policy(&start.spec)
+                && independent_policy(&start.spec, self.profile_capabilities())
                 && scopes().contains(&start.spec.containment.as_str())
         })
     }

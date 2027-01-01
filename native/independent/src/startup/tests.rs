@@ -225,7 +225,7 @@ fn output(frames: &[Frame], channel: u8, from: u64) -> Vec<u8> {
 #[test]
 fn attachment_lookahead_and_owner_epoch_fence() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::new(ids())?;
+        let mut owner = Owner::new(ids(), "local")?;
         let ping = control(PING, 11, 1, json!({}))?;
         let stop = cancel(CANCEL, 12, 1)?;
         let mut old = owner.attach(
@@ -395,7 +395,7 @@ async fn acquire(owner: &mut Owner, a: &mut TestAttachment, spec: &Value) -> io:
 #[test]
 fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::new(ids())?;
+        let mut owner = Owner::new(ids(), "local")?;
         let spec = spec("echo", None)?;
         let mut old = attach(&mut owner)?;
         acquire(&mut owner, &mut old, &spec).await?;
@@ -550,7 +550,7 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
 #[ignore = "real-time Independent deadline and retention qualification"]
 fn attachment_unattached_deadline_cleans_real_root() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::new(ids())?;
+        let mut owner = Owner::new(ids(), "local")?;
         let mut a = attach(&mut owner)?;
         let before_start = Instant::now();
         acquire(&mut owner, &mut a, &spec("hold", Some(3000))?).await?;
@@ -1301,7 +1301,7 @@ fn independent_final_expiry_preserves_unsettled_debt() -> io::Result<()> {
 #[test]
 fn state_request_close_lost_reply_preserves_pending_write() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::new(ids())?;
+        let mut owner = Owner::new(ids(), "local")?;
         let mut a = attach(&mut owner)?;
         acquire(&mut owner, &mut a, &spec("echo", None)?).await?;
         let pid = owner.pid;
@@ -1351,7 +1351,7 @@ fn state_request_close_lost_reply_preserves_pending_write() -> io::Result<()> {
 #[test]
 fn state_request_cancel_lost_reply_force_is_monotonic() -> io::Result<()> {
     run(async {
-        let mut owner = Owner::new(ids())?;
+        let mut owner = Owner::new(ids(), "local")?;
         let mut a = attach(&mut owner)?;
         acquire(&mut owner, &mut a, &spec("hold", None)?).await?;
         let pid = owner.pid;
@@ -1458,11 +1458,31 @@ fn independent_admission_requires_available_scope_and_matching_predicates() -> i
 }
 
 #[test]
+fn independent_transport_follows_the_reserved_principal() -> io::Result<()> {
+    let local = Owner::new(ids(), "local")?.snapshot();
+    let remote = Owner::new(ids(), "controller")?.snapshot();
+    let cap = &remote["capabilities"];
+    assert_eq!(local["capabilities"]["mode"], "local_independent");
+    assert_eq!(cap["mode"], "remote_independent");
+    assert_eq!(cap["transport"], "agent_tls");
+    assert_eq!(cap["control_transport"], "agent_tls");
+    assert_eq!(
+        cap["data_transport"],
+        if cfg!(feature = "managed") {
+            "agent_tls"
+        } else {
+            "none"
+        }
+    );
+    Ok(())
+}
+
+#[test]
 fn independent_layout_and_deadline_are_bound_before_acquisition() -> io::Result<()> {
     let mut v = spec("hold", None)?;
     let policy = |v: &Value| -> io::Result<bool> {
         let start = Start::parse(&start(1, 1, v, START_OP)?)?;
-        Ok(independent_policy(&start.spec))
+        Ok(independent_policy(&start.spec, capabilities()))
     };
     assert!(policy(&v)?);
     v["deadline_ms"] = json!(86_400_001);
@@ -1568,7 +1588,7 @@ fn encode(kind: u8, request: u64, epoch: u64, payload: &[u8]) -> std::io::Result
 // Carrier tests still own a real acquired root. The duplicate child ends are
 // deliberate causal stimuli and are retained only for this test's lifetime.
 async fn pipe_fixture_owner() -> io::Result<(Owner, [std::fs::File; 3])> {
-    let mut owner = Owner::new(ids())?;
+    let mut owner = Owner::new(ids(), "local")?;
     let value = spec("hold", Some(20_000))?;
     assert!(
         owner
