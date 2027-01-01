@@ -12,6 +12,7 @@ defmodule SubInd.Local do
     deps: [
       SubCore,
       SubCore.Context,
+      SubCore.Effects,
       SubCore.Host,
       SubInd
     ],

@@ -734,14 +734,12 @@ defmodule SubBuild.Qualification do
           do: raise("Windows command arguments require metacharacter-free paths and file inputs")
       end
 
-      script = "\"" <> Enum.map_join([executable | args], " ", &("\"" <> &1 <> "\"")) <> "\""
-      if byte_size(script) > 8191, do: raise("Windows command-script input exceeds its bound")
-
-      {System.find_executable("cmd.exe") || raise("Windows command processor unavailable"),
-       ["/D", "/S", "/C", script]}
-    else
-      {executable, args}
+      if Enum.sum_by([executable | args], &(byte_size(&1) + 3)) > 8191,
+        do: raise("Windows command-script input exceeds its bound")
     end
+
+    # ERTS launches batch files through the native command processor.
+    {executable, args}
   end
 
   defp fresh_output!(label) do

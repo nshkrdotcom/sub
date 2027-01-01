@@ -1,14 +1,14 @@
-defmodule SubCore.Host.DataLane do
+defmodule SubCore.Effects.DataLane do
   @moduledoc false
   use GenServer, restart: :temporary
-  alias SubCore.Host.DataTransport
   alias SubCore.{Context, Wire}
   alias SubCore.Wire.DataBinding
   alias SubCore.Contract.Error
 
   # The controller reserves/registers the actor before sending activate. Init
   # performs no socket, Port, bridge or native endpoint operation.
-  def start_link(
+  def start(
+        transport,
         %{owner: owner, grant: grant, binding: binding, observer: {observer, custody_grant}} =
           options
       )
@@ -20,7 +20,9 @@ defmodule SubCore.Host.DataLane do
              {:data_starting, owner, custody_grant, grant, binding.token},
              left
            ) do
-      GenServer.start_link(__MODULE__, options, timeout: max(1, binding.deadline - now()))
+      # The owner's DOWN starts disposal. A parent link would terminate this
+      # actor before it could deliver the original physical disposal receipt.
+      GenServer.start(__MODULE__, {transport, options}, timeout: max(1, binding.deadline - now()))
     end
   catch
     :exit, _ -> {:error, Error.new(:guardian_lost, :data, :reconcile)}
@@ -34,13 +36,14 @@ defmodule SubCore.Host.DataLane do
   def retire(pid, grant), do: GenServer.cast(pid, {:retire, grant})
 
   @impl true
-  def init(%{owner: owner, grant: grant, binding: binding} = options) do
+  def init({transport, %{owner: owner, grant: grant, binding: binding} = options}) do
     Process.flag(:trap_exit, true)
     monitor = Process.monitor(owner)
 
     with :ok <- claim(options) do
       {:ok,
        %{
+         transport: transport,
          owner: owner,
          owner_monitor: monitor,
          grant: grant,
@@ -75,7 +78,7 @@ defmodule SubCore.Host.DataLane do
 
   @impl true
   def handle_cast({:activate, grant}, %{grant: grant, phase: :dormant} = s) do
-    result = with :ok <- authorize_open(s), do: DataTransport.open(s.options, self())
+    result = with :ok <- authorize_open(s), do: s.transport.open(s.options, self())
 
     case result do
       {:ok, conn} ->
@@ -148,7 +151,7 @@ defmodule SubCore.Host.DataLane do
   end
 
   def handle_info(message, %{conn: conn} = s) when not is_nil(conn) do
-    case DataTransport.normalize(conn, message) do
+    case s.transport.normalize(conn, message) do
       {:data, bytes} -> packet(s, bytes)
       {:exit_status, code} -> bridge_terminal(%{s | bridge_exit: code})
       :eof -> bridge_terminal(%{s | bridge_eof: true})
@@ -163,8 +166,8 @@ defmodule SubCore.Host.DataLane do
     with {:ok, left} <- remaining(deadline),
          {:ok, bytes, sent} <-
            Wire.propose(s.conn, kind, payload, Context.new(trace, :crypto.strong_rand_bytes(40))),
-         :ok <- DataTransport.send_frame(s.conn, bytes, left),
-         :ok <- DataTransport.rearm(s.conn) do
+         :ok <- s.transport.send_frame(s.conn, bytes, left),
+         :ok <- s.transport.rearm(s.conn) do
       timer = :erlang.start_timer(max(0, deadline - now()), self(), :data_timeout)
       {:ok, %{s | conn: sent, pending: {token, kind, sent}, timer: timer}}
     else
@@ -192,7 +195,7 @@ defmodule SubCore.Host.DataLane do
           next = %{s | pending: nil, timer: nil}
 
           if token == :association do
-            if DataBinding.ready?(s.binding, value) and DataTransport.ready(s.conn) == :ok do
+            if DataBinding.ready?(s.binding, value) and s.transport.ready(s.conn) == :ok do
               send(s.owner, {:data_ready, s.grant, s.binding.token, self()})
               observe(s, :live)
               {:noreply, %{next | phase: :ready}}
@@ -241,7 +244,7 @@ defmodule SubCore.Host.DataLane do
     send(s.owner, {:data_lost, s.grant, s.binding.token, self(), error})
     observe(s, :retiring)
 
-    case if(s.conn, do: DataTransport.retire(s.conn), else: :disposed) do
+    case if(s.conn, do: s.transport.retire(s.conn), else: :disposed) do
       :pending ->
         timer = :erlang.start_timer(10_000, self(), :disposal_timeout)
         # Native conditional UNBIND closes the far endpoint. Wait for actual
@@ -333,5 +336,5 @@ defmodule SubCore.Host.DataLane do
 
   @impl true
   def terminate(_, %{conn: nil}), do: :ok
-  def terminate(_, s), do: DataTransport.retire(s.conn)
+  def terminate(_, s), do: s.transport.retire(s.conn)
 end

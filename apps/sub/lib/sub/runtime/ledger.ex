@@ -215,6 +215,11 @@ defmodule Sub.Runtime.Ledger do
       %{actor: ^actor, phase: :inactive, data: data} when map_size(data) == 0 ->
         {:reply, :ok, retire(s, grant)}
 
+      %{actor: ^actor, phase: :inactive} = row ->
+        # Forget ends the authority to submit terminal proofs. Persist that
+        # fact before replying, keeping the charge until the lane is disposed.
+        {:reply, :ok, put(s, grant, %{row | operation: nil})}
+
       _ ->
         {:reply, :ok, s}
     end
@@ -375,7 +380,7 @@ defmodule Sub.Runtime.Ledger do
 
   def handle_info(_, s), do: {:noreply, s}
 
-  defp terminal?(%{identity: identity, operation: op, bytes: bytes}, %Status{
+  defp terminal?(%{identity: identity, operation: <<_::128>> = op, bytes: bytes}, %Status{
          id: id,
          incarnation: incarnation,
          phase: :finalized,

@@ -49,7 +49,13 @@ defmodule SubCore.Effects.Tickets do
               if :ets.select_replace(table, [
                    {{slot, token, caller, nil}, [], [{{slot, token, self(), nil}}]}
                  ]) == 1 and Process.alive?(caller) and at > System.monotonic_time(:millisecond) do
-                fun.(reservation, caller)
+                try do
+                  fun.(reservation, caller)
+                after
+                  # Only this live resolver owns the slot. Drop potentially
+                  # sensitive input before publishing its result.
+                  :ets.update_element(table, slot, {4, nil})
+                end
               else
                 {:error, Error.new(:timeout, :spawn, :safe)}
               end

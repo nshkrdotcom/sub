@@ -38,10 +38,10 @@ enforcing the authenticated host's profile policy.
 
 The controller's control Connection owns generation, correlation and original
 absolute deadlines. It admits distinct ordinary, stop and progress classes;
-their exact replies may arrive out of order. Local managed data is owned by
-`SubCore.Host.DataLane`, and remote TLS data by `SubAgent.DataLane`, using pure
-frame, binding and correlation rules in `sub_core`. Independent chooses these
-effect shells through its static `open_data/5` and `close_data/1` provider
+their exact replies may arrive out of order. `SubCore.Effects.DataLane` monitors
+its owner and survives owner loss until it can record physical disposal.
+`SubCore.Host.DataTransport` handles local I/O and `SubAgent.DataTransport`
+handles remote TLS. Independent chooses the adapter through its static `open_data/5` and `close_data/1` provider
 callbacks. Each data owner starts dormant, is registered under the original
 ledger grant, and is activated only after authorization. Session remains
 available to handle timers and owner loss during attachment.

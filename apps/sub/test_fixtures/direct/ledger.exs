@@ -163,7 +163,7 @@ defmodule Sub.TestLedger do
   # production DataLane.init/1. The ledger persistence barrier holds the child
   # before its claim acknowledgement, then its original parent really dies.
   def data_actual_init_retirement do
-    for module <- [SubCore.Host.DataLane, SubAgent.DataLane] do
+    for transport <- [SubCore.Host.DataTransport, SubAgent.DataTransport] do
       grant = make_ref()
       data = make_ref()
       token = :crypto.strong_rand_bytes(16)
@@ -199,7 +199,7 @@ defmodule Sub.TestLedger do
           :ok = Ledger.reserve(self(), grant, identity, 2)
           :ok = Ledger.data_reserve(self(), grant, data, token)
 
-          module.start_link(%{
+          SubCore.Effects.DataLane.start(transport, %{
             owner: self(),
             grant: data,
             binding: %{token: token, deadline: now() + 10_000},
@@ -402,7 +402,8 @@ defmodule Sub.TestLedger do
     row = Enum.find_value(rows, fn {_, row} -> if row.actor == actor, do: row end)
 
     if (cut == :after_final and match?(%{phase: :inactive}, row)) or
-         (cut == :after_forget and is_nil(row)) do
+         (cut == :after_forget and
+            (is_nil(row) or match?(%{phase: :inactive, operation: nil}, row))) do
       send(observer, {:terminal_persisted, self()})
 
       receive do

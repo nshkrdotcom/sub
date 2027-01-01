@@ -9,7 +9,7 @@ defmodule Sub.Runtime.Session do
   alias SubCore.Wire.Correlation
   alias SubCore.Wire.DataBinding
   alias SubCore.Wire.DirectLease
-  alias SubCore.Host.DataLane
+  alias SubCore.Effects.DataLane
   defdelegate submit(pid, table, op, timeout), to: SubCore.Effects.Slots
   @registry Sub.Runtime.Registry
 
@@ -65,7 +65,6 @@ defmodule Sub.Runtime.Session do
          lease_timer: nil,
          lease_ms:
            if(handle.mode == :remote_direct, do: config.artifact.plan.lease_ms, else: nil),
-         data_module: if(handle.mode == :remote_direct, do: SubAgent.DataLane, else: DataLane),
          data: nil,
          data_pending: nil,
          data_retiring: %{},
@@ -131,35 +130,6 @@ defmodule Sub.Runtime.Session do
   def handle_info({:admitted, slot, wake}, s),
     do: Slots.consume(s, slot, wake, &admit/5)
 
-  if Application.compile_env(:sub, :transport_reply_loss_test_hook, false) do
-    # Delay the entire ordered input stream from the ACK reply onward.
-    # A following stop reply cannot overtake the withheld packet.
-    def handle_info(:resume_input, %{held: packets} = s) do
-      Enum.reduce_while(Enum.reverse(packets), {:noreply, Map.delete(s, :held)}, fn packet,
-                                                                                    {:noreply, s} ->
-        case handle_info(packet, s) do
-          {:noreply, _} = next -> {:cont, next}
-          other -> {:halt, other}
-        end
-      end)
-    end
-
-    def handle_info({port, {:data, _}} = packet, %{conn: %{port: port}, held: packets} = s),
-      do: {:noreply, %{s | held: [packet | packets]}}
-
-    def handle_info(
-          {port, {:data, packet}} = msg,
-          %{conn: %{port: port}, pending: [{_, :ack, _, _} | _]} = s
-        ) do
-      if observer = :persistent_term.get({Sub.Transport, self()}, nil) do
-        send(observer, {:ack, self()})
-        {:noreply, Map.put(s, :held, [msg])}
-      else
-        receive_packet(s, packet)
-      end
-    end
-  end
-
   def handle_info({port, {:data, packet}}, %{conn: %{port: port}} = s),
     do: receive_packet(s, packet)
 
@@ -212,10 +182,11 @@ defmodule Sub.Runtime.Session do
       ),
       do: {:noreply, %{s | data: %{data | ready?: true}}}
 
-  def handle_info({:data_completed, grant, token, call, result}, s) do
-    if s.data_pending == {grant, token, call} and data_owned?(s, grant, token),
-      do: transition(%{s | data_pending: nil}, {:completed, call, result, :connected}),
-      else: {:noreply, s}
+  def handle_info({:data_completed, grant, token, call, result} = msg, s) do
+    if s.data_pending == {grant, token, call} and data_owned?(s, grant, token) and
+         not hold_ack?(s.client.active, msg),
+       do: transition(%{s | data_pending: nil}, {:completed, call, result, :connected}),
+       else: {:noreply, s}
   end
 
   def handle_info(
@@ -491,8 +462,8 @@ defmodule Sub.Runtime.Session do
         :disconnected
       )
 
-    if s.data, do: s.data.module.retire(s.data.actor, s.data.grant)
-    for {_, data} <- s.data_retiring, do: data.module.retire(data.actor, data.grant)
+    if s.data, do: DataLane.retire(s.data.actor, s.data.grant)
+    for {_, data} <- s.data_retiring, do: DataLane.retire(data.actor, data.grant)
     Transport.close(s.conn)
     if s.lease_timer, do: Process.cancel_timer(s.lease_timer)
     %{s | conn: nil, pending: [], generation: nil, lease_timer: nil}
@@ -502,7 +473,7 @@ defmodule Sub.Runtime.Session do
     if data_request?(s, kind, payload) do
       case s.data do
         %{ready?: true} = data when is_nil(s.data_pending) ->
-          data.module.request(
+          DataLane.request(
             data.actor,
             data.grant,
             token,
@@ -584,9 +555,22 @@ defmodule Sub.Runtime.Session do
   defp data_request?(_, :op_status, _), do: true
   defp data_request?(_, _, _), do: false
 
+  if Application.compile_env(:sub, :transport_reply_loss_test_hook, false) do
+    defp hold_ack?(%{op: {:ack, _, _}}, msg) do
+      if observer = :persistent_term.get({Sub.Transport, self()}, nil) do
+        send(observer, {:ack, self(), msg})
+        true
+      else
+        false
+      end
+    end
+  end
+
+  defp hold_ack?(_, _), do: false
+
   defp data_owned?(s, grant, token) do
     data = if s.data && s.data.grant == grant, do: s.data, else: s.data_retiring[grant]
-    data && data.binding.token == token
+    not is_nil(data) and data.binding.token == token
   end
 
   defp forget_data(s, data) do
@@ -617,19 +601,18 @@ defmodule Sub.Runtime.Session do
         trace: s.launch_trace
       }
 
-      options =
+      {transport, options} =
         if s.client.handle.mode == :remote_direct,
-          do: Map.put(options, :client, s.artifact.remote),
-          else: Map.put(options, :artifact, s.artifact.binding)
+          do: {SubAgent.DataTransport, Map.put(options, :client, s.artifact.remote)},
+          else: {SubCore.Host.DataTransport, Map.put(options, :artifact, s.artifact.binding)}
 
-      case s.data_module.start_link(options) do
+      case DataLane.start(transport, options) do
         {:ok, actor} ->
           case Ledger.data_register(self(), s.grant, data_grant, actor) do
             :ok ->
               monitor = Process.monitor(actor)
 
               data = %{
-                module: s.data_module,
                 actor: actor,
                 monitor: monitor,
                 grant: data_grant,
@@ -637,13 +620,13 @@ defmodule Sub.Runtime.Session do
                 ready?: false
               }
 
-              s.data_module.activate(actor, data_grant)
+              DataLane.activate(actor, data_grant)
               {:ok, %{s | data: data, data_watchers: Map.put(s.data_watchers, monitor, data)}}
 
             error ->
               # Init is inert and activate has not been sent. Even if the
               # register reply was lost, the ledger proves no open was allowed.
-              s.data_module.retire(actor, data_grant)
+              DataLane.retire(actor, data_grant)
               Ledger.data_release_unopened(self(), s.grant, data_grant)
               error
           end
@@ -940,8 +923,8 @@ defmodule Sub.Runtime.Session do
 
   @impl true
   def terminate(_, s) do
-    if s.data, do: s.data.module.retire(s.data.actor, s.data.grant)
-    for {_, data} <- s.data_retiring, do: data.module.retire(data.actor, data.grant)
+    if s.data, do: DataLane.retire(s.data.actor, s.data.grant)
+    for {_, data} <- s.data_retiring, do: DataLane.retire(data.actor, data.grant)
     Transport.close(s.conn)
   end
 end

@@ -3,7 +3,7 @@ defmodule SubAgent do
   use Boundary,
     type: :strict,
     deps: [SubCore, SubCore.Context],
-    exports: [Exchange, TLS, DataLane, DataTransport, Direct]
+    exports: [Exchange, TLS, DataTransport, Direct]
 
   alias SubCore.Contract.Error
   @derive {Inspect, only: [:host]}

@@ -109,7 +109,7 @@ defmodule SubInd.Local.Provider do
   def open_data(anchor, offer, owner, grant, deadline) do
     with {:ok, artifact} <- Artifacts.for_namespace(anchor.handle.namespace, :recover),
          true <- artifact.sha256 == anchor.artifact and offer.deadline == deadline do
-      SubCore.Host.DataLane.start_link(%{
+      SubCore.Effects.DataLane.start(SubCore.Host.DataTransport, %{
         owner: owner,
         grant: grant.id,
         binding: offer,
@@ -124,7 +124,7 @@ defmodule SubInd.Local.Provider do
   end
 
   @impl true
-  def close_data(%{actor: actor, grant: grant}), do: SubCore.Host.DataLane.retire(actor, grant)
+  def close_data(%{actor: actor, grant: grant}), do: SubCore.Effects.DataLane.retire(actor, grant)
 
   defp hex(value), do: Base.encode16(value, case: :lower)
 end

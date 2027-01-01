@@ -163,12 +163,12 @@ defmodule Sub.IsolatedAdmission do
 
         try do
           File.write!(gate, "1")
-          assert_receive {:ack, ^executor}, 5000
+          assert_receive {:ack, ^executor, completion}, 5000
 
-          ack_cut(mode, session, state, reader, deadline, key)
+          ack_cut(mode, session, state, reader, deadline, key, completion)
 
           assert_receive {:DOWN, ^closed, :process, ^executor, _}, 10_000
-          refute_received {:ack, ^executor}
+          refute_received {:ack, ^executor, _}
         after
           :persistent_term.erase(key)
         end
@@ -178,7 +178,7 @@ defmodule Sub.IsolatedAdmission do
     assert_receive {:DOWN, ^retired, :process, ^session, _}, 10_000
   end
 
-  defp ack_cut(mode, session, state, reader, deadline, key) do
+  defp ack_cut(mode, session, state, reader, deadline, key, completion) do
     if mode == :lost do
       Process.exit(session, :kill)
       id = state.client.handle.id
@@ -204,7 +204,7 @@ defmodule Sub.IsolatedAdmission do
       )
 
       :persistent_term.erase(key)
-      send(session, :resume_input)
+      send(session, completion)
       assert_receive {:outcome, :ack, {:error, %Error{code: :timeout}}}, 10_000
     end
   end
@@ -221,6 +221,8 @@ defmodule Sub.IsolatedAdmission do
   end
 
   def saturation(fixture, dir) do
+    # Saturate START admission independently of the smaller cold-probe pool.
+    {:ok, _} = Sub.Transport.vm_identity(self())
     marker = Path.join(dir, "must-not-launch")
     parent = self()
     supervisor = Process.whereis(@supervisor)
@@ -282,7 +284,8 @@ defmodule Sub.IsolatedAdmission do
         assert_receive {:DOWN, ^mon, :process, _, :normal}, 10_000
       end
 
-      assert :ets.info(@table, :size) == 0
+      assert ready_starts() == 0
+      assert :ok = reserve_all(Enum.count(SubCore.Tickets.start_slots()))
       refute File.exists?(marker)
     after
       Enum.each(callers, &Process.exit(&1, :kill))
@@ -303,7 +306,7 @@ defmodule Sub.IsolatedAdmission do
     assert File.regular?(Path.join(dir, "replacement"))
     refute File.exists?(marker)
     refute_received {:unexpected_launch, _}
-    assert :ets.info(@table, :size) == 0
+    assert ready_starts() == 0
   end
 
   def expiry(fixture, dir) do
@@ -346,8 +349,12 @@ defmodule Sub.IsolatedAdmission do
     assert_receive {:expired_start, {:error, %Error{code: :timeout, retry: retry}}}, 5000
     assert retry in [:safe, :reconcile]
     refute File.exists?(marker)
-    assert :ets.info(@table, :size) == 0
+    assert ready_starts() == 0
+    assert :ok = reserve_all(Enum.count(SubCore.Tickets.start_slots()))
   end
+
+  defp reserve_all(0), do: :ok
+  defp reserve_all(n), do: Sub.Runtime.Namespace.with_start(fn _ -> reserve_all(n - 1) end)
 
   defp ready_starts do
     :ets.select_count(@table, [{{:_, :_, :_, :"$1"}, [{:is_map, :"$1"}], [true]}])

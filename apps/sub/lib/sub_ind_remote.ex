@@ -1,6 +1,6 @@
 defmodule SubIndRemote do
   @moduledoc "Authenticated profile execution. Pass a client to SubInd for Independent custody."
-  use Boundary, type: :strict, deps: [SubAgent, SubCore, SubInd], exports: []
+  use Boundary, type: :strict, deps: [SubAgent, SubCore, SubCore.Effects, SubInd], exports: []
   @behaviour SubInd.Provider
   alias SubCore.Contract.Error
 
@@ -13,7 +13,7 @@ defmodule SubIndRemote do
   @impl true
   def open_data(_anchor, offer, owner, grant, deadline) do
     if offer.deadline == deadline do
-      SubAgent.DataLane.start_link(%{
+      SubCore.Effects.DataLane.start(SubAgent.DataTransport, %{
         owner: owner,
         grant: grant.id,
         binding: offer,
@@ -27,7 +27,7 @@ defmodule SubIndRemote do
   end
 
   @impl true
-  def close_data(%{actor: actor, grant: grant}), do: SubAgent.DataLane.retire(actor, grant)
+  def close_data(%{actor: actor, grant: grant}), do: SubCore.Effects.DataLane.retire(actor, grant)
   @impl true
   def platform, do: nil
   @doc false

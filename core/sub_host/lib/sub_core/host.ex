@@ -9,7 +9,6 @@ defmodule SubCore.Host do
       NativeCommand,
       NativeManifest,
       Signature,
-      DataLane,
       DataTransport,
       ControlBridge
     ]

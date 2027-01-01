@@ -4,6 +4,6 @@ defmodule SubCore.Effects do
   use Boundary,
     top_level?: true,
     type: :strict,
-    deps: [SubCore],
-    exports: [Slots, Tickets, SessionEffects]
+    deps: [SubCore, SubCore.Context],
+    exports: [DataLane, Slots, Tickets, SessionEffects]
 end
