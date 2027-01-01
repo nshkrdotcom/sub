@@ -4,5 +4,13 @@ defmodule SubCore.Host do
     top_level?: true,
     type: :strict,
     deps: [SubCore, SubCore.Context],
-    exports: [Artifact, NativeCommand, NativeManifest, Signature, DataLane, DataTransport, ControlBridge]
+    exports: [
+      Artifact,
+      NativeCommand,
+      NativeManifest,
+      Signature,
+      DataLane,
+      DataTransport,
+      ControlBridge
+    ]
 end

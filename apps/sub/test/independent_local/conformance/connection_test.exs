@@ -47,7 +47,8 @@ defmodule SubInd.ConnectionTest do
       request: 2,
       epoch: 1,
       event_pending: nil,
-      subject: Wire.Frame.subject(%{namespace: <<1::128>>, id: <<2::128>>, incarnation: <<3::128>>})
+      subject:
+        Wire.Frame.subject(%{namespace: <<1::128>>, id: <<2::128>>, incarnation: <<3::128>>})
     }
 
     :ok = :gen_tcp.controlling_process(socket, owner)
@@ -98,7 +99,10 @@ defmodule SubInd.ConnectionTest do
     send(c.owner, {:run, token, {:request, 1, :ping, %{}}, now() + 5000, nil})
     assert_receive {:io_submitted, _, ^token}, 1000
     request = recv(c.peer)
-    {:ok, forged} = Wire.encode(:pong, request.request, request.epoch, %{}, request.context, request.subject)
+
+    {:ok, forged} =
+      Wire.encode(:pong, request.request, request.epoch, %{}, request.context, request.subject)
+
     send(c.owner, {:ssl, c.conn.port, forged})
     send(c.owner, {c.conn.port, {:data, forged}})
     assert [{^token, :ping, _, _}] = :sys.get_state(c.owner).pending
@@ -132,7 +136,8 @@ defmodule SubInd.ConnectionTest do
     assert_receive {:io_completed, _, ^token, {:ok, %{}, _}, :connected}, 1000
   end
 
-  test "ordinary, stop and progress correlate independently without replacing another receipt", c do
+  test "ordinary, stop and progress correlate independently without replacing another receipt",
+       c do
     ordinary = make_ref()
     stop = make_ref()
     progress = make_ref()
@@ -225,7 +230,10 @@ defmodule SubInd.ConnectionTest do
 
   test "an already validated event precedes a failed rearm and transport-down", c do
     passive(c.owner)
-    {:ok, event} = Wire.encode(:event, 0, 1, %{event_seq: 1}, :binary.copy(<<1>>, 48), c.conn.subject)
+
+    {:ok, event} =
+      Wire.encode(:event, 0, 1, %{event_seq: 1}, :binary.copy(<<1>>, 48), c.conn.subject)
+
     assert :ok = peer_call(c.peer, {:send, event})
     close_before_delivery(c.owner)
 
@@ -271,7 +279,9 @@ defmodule SubInd.ConnectionTest do
   end
 
   defp reply(peer, request, kind, value) do
-    {:ok, frame} = Wire.encode(kind, request.request, request.epoch, value, request.context, request.subject)
+    {:ok, frame} =
+      Wire.encode(kind, request.request, request.epoch, value, request.context, request.subject)
+
     assert :ok = peer_call(peer, {:send, frame})
   end
 

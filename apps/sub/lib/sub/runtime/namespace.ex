@@ -2,7 +2,8 @@ defmodule Sub.Runtime.Namespace do
   @moduledoc false
   use GenServer
   @start_table :sub_pending_starts
-  def async(at, fun, target \\ self()), do: SubCore.Effects.Tickets.async(@start_table, at, fun, target)
+  def async(at, fun, target \\ self()),
+    do: SubCore.Effects.Tickets.async(@start_table, at, fun, target)
 
   def wait(at, fun), do: SubCore.Effects.Tickets.wait(@start_table, at, fun)
 

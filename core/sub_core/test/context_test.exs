@@ -9,7 +9,10 @@ defmodule SubCore.ContextTest do
 
     assert <<^trace::binary-size(16), ^span::binary-size(8), ^parent::binary-size(8),
              attempt::binary-size(16)>> =
-             SubCore.Context.new(%{trace_id: trace, span_id: span, parent_span_id: parent}, entropy)
+             SubCore.Context.new(
+               %{trace_id: trace, span_id: span, parent_span_id: parent},
+               entropy
+             )
 
     assert byte_size(attempt) == 16
 

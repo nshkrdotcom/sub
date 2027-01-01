@@ -8,7 +8,11 @@ defmodule Sub.Core.Validate do
   @direct_options Parameters.keys() ++ ~w(owner owner_death transport timeout terminal)a
   @run_keys ~w(cwd env env_mode launcher containment bootstrap)a
   def reduce_options(opts) do
-    with true <- Parameters.valid_keys?(opts, @run_keys ++ [:input, :timeout, :deadline, :max_stderr_bytes]),
+    with true <-
+           Parameters.valid_keys?(
+             opts,
+             @run_keys ++ [:input, :timeout, :deadline, :max_stderr_bytes]
+           ),
          cap when cap in 0..67_108_864 <- Keyword.get(opts, :max_stderr_bytes, 1_048_576),
          {:ok, timeout} <- run_end(opts, 60_000, 86_400_000) do
       input = Keyword.get(opts, :input, [])
@@ -41,10 +45,17 @@ defmodule Sub.Core.Validate do
   # entry and checks the selected bound without recreating a relative timeout.
   defp run_end(opts, default, maximum) do
     case {Keyword.fetch(opts, :deadline), Keyword.fetch(opts, :timeout)} do
-      {{:ok, at}, :error} when is_integer(at) -> {:ok, {:deadline, at}}
-      {:error, {:ok, timeout}} when is_integer(timeout) and timeout in 1..maximum -> {:ok, timeout}
-      {:error, :error} when is_integer(default) -> {:ok, default}
-      _ -> {:error, Error.new(:invalid_spec, :validation)}
+      {{:ok, at}, :error} when is_integer(at) ->
+        {:ok, {:deadline, at}}
+
+      {:error, {:ok, timeout}} when is_integer(timeout) and timeout in 1..maximum//1 ->
+        {:ok, timeout}
+
+      {:error, :error} when is_integer(default) ->
+        {:ok, default}
+
+      _ ->
+        {:error, Error.new(:invalid_spec, :validation)}
     end
   end
 
@@ -56,10 +67,17 @@ defmodule Sub.Core.Validate do
   def remote(value, args, opts, caller) do
     owner = Keyword.get(opts, :owner, caller)
     death = Keyword.get(opts, :owner_death, :terminate)
+
     with true <- (is_pid(owner) or is_nil(owner)) and death in [:detach, :terminate],
          {:ok, native, digest} <- Parameters.remote_native(value, args, opts) do
-      {:ok, %SpawnSpec{session_id: opts[:session_id], lifetime: :terminate_on_controller_lease,
-        owner: owner, owner_death: death, native: native}, digest}
+      {:ok,
+       %SpawnSpec{
+         session_id: opts[:session_id],
+         lifetime: :terminate_on_controller_lease,
+         owner: owner,
+         owner_death: death,
+         native: native
+       }, digest}
     else
       {:error, %Error{}} = error -> error
       _ -> {:error, Error.new(:invalid_spec, :validation)}

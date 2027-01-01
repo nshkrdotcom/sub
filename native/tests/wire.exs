@@ -205,9 +205,10 @@ defmodule NativeWireTest do
   end
 
   defp raw_json(payload),
-    do: <<3, 48, 0, 0, 1::64, 9::64, 0::64, :binary.copy(<<1>>, 16)::binary,
-      :binary.copy(<<2>>, 16)::binary, :binary.copy(<<3>>, 16)::binary, 0::32,
-      :binary.copy(<<1>>, 48)::binary, payload::binary>>
+    do:
+      <<3, 48, 0, 0, 1::64, 9::64, 0::64, :binary.copy(<<1>>, 16)::binary,
+        :binary.copy(<<2>>, 16)::binary, :binary.copy(<<3>>, 16)::binary, 0::32,
+        :binary.copy(<<1>>, 48)::binary, payload::binary>>
 
   defp encode(k, r, e, p) do
     {:ok, packet} = Frame.encode(k, r, e, p, :binary.copy(<<1>>, 48), subject(k))
@@ -216,8 +217,14 @@ defmodule NativeWireTest do
 
   defp subject(kind) do
     data = kind in [:write, :close_stdin, :credit, :output, :ack, :gap, :stream_end]
-    %{role: if(data, do: :data, else: :control), generation: if(data, do: 1, else: 0),
-      namespace: :binary.copy(<<1>>, 16), id: :binary.copy(<<2>>, 16), incarnation: :binary.copy(<<3>>, 16)}
+
+    %{
+      role: if(data, do: :data, else: :control),
+      generation: if(data, do: 1, else: 0),
+      namespace: :binary.copy(<<1>>, 16),
+      id: :binary.copy(<<2>>, 16),
+      incarnation: :binary.copy(<<3>>, 16)
+    }
   end
 
   defp exchange(exe, packets) do

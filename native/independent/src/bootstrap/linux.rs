@@ -154,10 +154,13 @@ pub(super) fn bootstrap_reader() -> io::Result<File> {
 }
 
 pub(super) fn retire_stale_endpoint(dir: &Path) -> io::Result<()> {
-    let path = dir.join("socket");
-    match check_socket(&path) {
-        Ok(()) => fs::remove_file(path),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+    for name in ["socket", "data"] {
+        let path = dir.join(name);
+        match check_socket(&path) {
+            Ok(()) => fs::remove_file(path)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
     }
+    Ok(())
 }

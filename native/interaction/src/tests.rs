@@ -23,7 +23,11 @@ fn selected_endpoints_and_disabled_resources_are_distinct() -> io::Result<()> {
         .block_on(async {
             // Disabled/null construction belongs to custody; linking this
             // managed engine must never instantiate it for a disabled layout.
-            assert!(prepare(config(false, false, Output::Discard)).await.is_err());
+            assert!(
+                prepare(config(false, false, Output::Discard))
+                    .await
+                    .is_err()
+            );
             for (input, stdout, stderr, readers, writers) in [
                 (true, false, Output::Discard, 0, 1),
                 (false, true, Output::Discard, 1, 0),
@@ -41,7 +45,9 @@ fn selected_endpoints_and_disabled_resources_are_distinct() -> io::Result<()> {
                 assert!(!draining);
                 resources.withdraw()?;
                 assert!(matches!(resources, Resources::Failed(_)));
-                while !resources.drained() {std::future::poll_fn(|cx|resources.poll(cx)).await?;}
+                while !resources.drained() {
+                    std::future::poll_fn(|cx| resources.poll(cx)).await?;
+                }
                 assert_eq!(resources.resource_counts().0, 0);
                 assert_eq!(resources.resource_counts().1, 0);
                 assert_eq!(resources.output_complete(), readers == 0);

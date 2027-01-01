@@ -58,7 +58,9 @@ defmodule SubCore.Host.Artifact do
     end
   end
 
-  def target(_, _, _), do: {:error, "native targets require Linux GNU or Windows MSVC, x86_64 or aarch64"}
+  def target(_, _, _),
+    do: {:error, "native targets require Linux GNU or Windows MSVC, x86_64 or aarch64"}
+
   defp unsupported, do: {:error, Error.new(:unsupported_platform, :artifact)}
 
   def manifest_name(product) when product in ["subd", "subd_ind", "sub-agent"],
@@ -72,15 +74,30 @@ defmodule SubCore.Host.Artifact do
          {:ok, manifest_raw, _} <- read_regular(manifest_path, @max_manifest, :manifest),
          true <- digest(manifest_raw) == pin,
          {:ok, manifest} <- NativeManifest.decode(manifest_raw),
-         {:ok, entry} <- NativeManifest.select(manifest, product, target, receipt["variant"], version),
+         {:ok, entry} <-
+           NativeManifest.select(manifest, product, target, receipt["variant"], version),
          true <- entry["sha256"] == receipt["sha256"],
          {:ok, store} <- store_root(dir, receipt),
          {:ok, path} <- plain_path(store, [version, target, entry["sha256"], entry["name"]]),
          :ok <- verify_helper(path, entry["size"], entry["sha256"]),
-         :ok <- Signature.verify(path, entry["signature_policy"], target, System.monotonic_time(:millisecond) + 10_000) do
-      {:ok, %{path: path, sha256: entry["sha256"], manifest_sha256: pin,
-              target: target, product: product, variant: entry["variant"], manifest: manifest,
-              entry: entry}}
+         :ok <-
+           Signature.verify(
+             path,
+             entry["signature_policy"],
+             target,
+             System.monotonic_time(:millisecond) + 10_000
+           ) do
+      {:ok,
+       %{
+         path: path,
+         sha256: entry["sha256"],
+         manifest_sha256: pin,
+         target: target,
+         product: product,
+         variant: entry["variant"],
+         manifest: manifest,
+         entry: entry
+       }}
     else
       {:error, %Error{}} = error -> error
       _ -> integrity(:manifest_identity)
@@ -91,8 +108,10 @@ defmodule SubCore.Host.Artifact do
   # current package switch never substitutes a different helper for old work.
   def recheck(%{path: path, target: target, entry: entry}, deadline) do
     with :ok <- verify_helper(path, entry["size"], entry["sha256"]),
-         :ok <- Signature.verify(path, entry["signature_policy"], target, deadline), do: :ok
+         :ok <- Signature.verify(path, entry["signature_policy"], target, deadline),
+         do: :ok
   end
+
   def recheck(_, _), do: integrity(:pinned_helper_identity)
 
   def receipt(dir, version, product) do
@@ -115,7 +134,13 @@ defmodule SubCore.Host.Artifact do
          {:ok, entry} <- NativeManifest.select(manifest, product, target, variant, version),
          {:ok, path} <- plain_path(dir, [entry["name"]]),
          :ok <- verify_helper(path, entry["size"], entry["sha256"]),
-         :ok <- Signature.verify(path, entry["signature_policy"], target, System.monotonic_time(:millisecond) + 10_000) do
+         :ok <-
+           Signature.verify(
+             path,
+             entry["signature_policy"],
+             target,
+             System.monotonic_time(:millisecond) + 10_000
+           ) do
       {:ok, %{path: path, entry: entry, manifest: manifest, manifest_sha256: approved_digest}}
     else
       {:error, %Error{}} = error -> error
@@ -123,34 +148,58 @@ defmodule SubCore.Host.Artifact do
     end
   end
 
-  defp receipt_identity(%{"schema" => "sub.native-installed/2", "family_version" => version,
-                          "target" => target, "product" => product, "variant" => variant,
-                          "manifest_sha256" => manifest_hash, "sha256" => hash,
-                          "store_kind" => kind, "store_root" => root} = receipt,
-                          version, target, product) when map_size(receipt) == 9 do
+  defp receipt_identity(
+         %{
+           "schema" => "sub.native-installed/2",
+           "family_version" => version,
+           "target" => target,
+           "product" => product,
+           "variant" => variant,
+           "manifest_sha256" => manifest_hash,
+           "sha256" => hash,
+           "store_kind" => kind,
+           "store_root" => root
+         } = receipt,
+         version,
+         target,
+         product
+       )
+       when map_size(receipt) == 9 do
     if NativeManifest.identifier?(variant) and NativeManifest.hash?(manifest_hash) and
-         NativeManifest.hash?(hash) and valid_store?(kind, root), do: :ok, else: integrity(:receipt_identity)
+         NativeManifest.hash?(hash) and valid_store?(kind, root),
+       do: :ok,
+       else: integrity(:receipt_identity)
   end
+
   defp receipt_identity(_, _, _, _), do: integrity(:receipt_identity)
 
-  defp valid_store?("absolute", root), do: is_binary(root) and byte_size(root) in 1..4096 and
-    not String.contains?(root, <<0>>) and Path.type(root) == :absolute and Path.expand(root) == root
+  defp valid_store?("absolute", root),
+    do:
+      is_binary(root) and byte_size(root) in 1..4096 and
+        not String.contains?(root, <<0>>) and Path.type(root) == :absolute and
+        Path.expand(root) == root
+
   defp valid_store?("release", ".sub-native-store"), do: true
   defp valid_store?("self", "."), do: true
   defp valid_store?(_, _), do: false
 
   defp store_root(_dir, %{"store_kind" => "absolute", "store_root" => root}), do: {:ok, root}
+
   defp store_root(dir, %{"store_kind" => "release", "store_root" => ".sub-native-store"}),
     do: {:ok, Path.join(Path.expand("../../..", dir), ".sub-native-store")}
+
   defp store_root(dir, %{"store_kind" => "self", "store_root" => "."}),
     do: {:ok, Path.expand("../../..", dir)}
+
   defp store_root(_, _), do: integrity(:installation_store)
 
   defp plain_path(root, components) do
     with {:ok, %File.Stat{type: :directory}} <- File.lstat(root) do
-      Enum.reduce_while(Enum.with_index(components), {:ok, root}, fn {name, index}, {:ok, parent} ->
+      Enum.reduce_while(Enum.with_index(components), {:ok, root}, fn {name, index},
+                                                                     {:ok, parent} ->
         path = Path.join(parent, name)
         type = if index == length(components) - 1, do: :regular, else: :directory
+
         case File.lstat(path) do
           {:ok, %File.Stat{type: ^type}} -> {:cont, {:ok, path}}
           _ -> {:halt, integrity(:asset_path)}

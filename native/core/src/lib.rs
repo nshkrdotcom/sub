@@ -12,7 +12,7 @@ pub mod lifecycle;
 pub mod owner;
 pub mod retention;
 
-pub mod interaction;
+pub mod control_flights;
 pub mod data_binding;
 pub mod direct_lease;
-pub mod control_flights;
+pub mod interaction;

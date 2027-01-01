@@ -13,6 +13,7 @@ defmodule SubInd.Local.Transport.Port do
       when is_port(port) and is_pid(owner) and is_reference(ticket) do
     {:ok, conn |> Map.put(:transport, __MODULE__) |> Map.put(:controller, controller)}
   end
+
   def adopt(_, _), do: {:error, :not_owner}
 
   @impl true

@@ -9,8 +9,17 @@ defmodule Sub.TransportTest do
     {:ok, conn} = NativeCommand.open_port(Sub.TestFixture.path(), ["transport", fault], self())
     # The peer is test-only; the actual port owner, framing and request
     # enqueue and correlation code are shared with Session.
-    conn = conn |> Map.merge(%{epoch: 1, request: 1}) |> Map.put(:subject,
-      SubCore.Wire.Frame.subject(%{namespace: <<1::128>>, id: <<2::128>>, incarnation: <<3::128>>}))
+    conn =
+      conn
+      |> Map.merge(%{epoch: 1, request: 1})
+      |> Map.put(
+        :subject,
+        SubCore.Wire.Frame.subject(%{
+          namespace: <<1::128>>,
+          id: <<2::128>>,
+          incarnation: <<3::128>>
+        })
+      )
 
     try do
       fun.(conn)

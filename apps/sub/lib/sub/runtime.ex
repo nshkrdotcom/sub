@@ -5,6 +5,7 @@ defmodule Sub.Runtime do
     type: :strict,
     deps: [
       SubCore,
+      SubCore.Effects,
       SubCore.Host,
       Sub.Contract,
       Sub.Core,
@@ -97,7 +98,16 @@ defmodule Sub.Runtime do
          {:ok, at} <- SubCore.Effects.Slots.deadline(opts),
          {:ok, _} <- SubCore.Effects.Slots.trace(opts[:trace]) do
       Namespace.async(at, fn ticket, caller ->
-        prepare_remote(ticket, client, namespace, profile, args, Keyword.drop(opts, [:deadline]), at, caller)
+        prepare_remote(
+          ticket,
+          client,
+          namespace,
+          profile,
+          args,
+          Keyword.drop(opts, [:deadline]),
+          at,
+          caller
+        )
       end)
     end
   end
@@ -108,28 +118,54 @@ defmodule Sub.Runtime do
          {:ok, at} <- SubCore.Effects.Slots.deadline(opts),
          {:ok, _} <- SubCore.Effects.Slots.trace(opts[:trace]) do
       deadline = if absolute, do: min(at, absolute), else: at
+
       Namespace.wait(deadline, fn ticket, caller ->
-        prepare_remote(ticket, client, namespace, profile, args, Keyword.drop(opts, [:deadline]), deadline, caller)
+        prepare_remote(
+          ticket,
+          client,
+          namespace,
+          profile,
+          args,
+          Keyword.drop(opts, [:deadline]),
+          deadline,
+          caller
+        )
       end)
     end
   end
 
   defp remote_route(%SubAgent{} = client, <<_::128>> = namespace, profile, args) do
     if namespace != <<0::128>> and SubAgent.host?(client.host) and SubAgent.route?(client.route) and
-         SubAgent.valid_launch?(client, {:profile, profile}, args), do: :ok,
-      else: {:error, Error.new(:invalid_spec, :route)}
+         SubAgent.valid_launch?(client, {:profile, profile}, args),
+       do: :ok,
+       else: {:error, Error.new(:invalid_spec, :route)}
   end
+
   defp remote_route(_, _, _, _), do: {:error, Error.new(:invalid_spec, :route)}
 
   defp prepare_remote(ticket, client, namespace, profile, args, opts, deadline, caller) do
     with {:ok, ctx} <- SubCore.Effects.Slots.trace(opts[:trace]),
          {:ok, plan} <- SubAgent.Direct.plan(client, namespace, profile, args, opts, deadline),
          {:ok, spec, digest} <- Core.remote(plan.spec, args, opts, caller),
-         handle = %Handle{host: client.host, mode: :remote_direct, namespace: namespace,
-           id: spec.session_id || :crypto.strong_rand_bytes(16), incarnation: :crypto.strong_rand_bytes(16)},
-         config = %{handle: handle, lifetime: spec.lifetime, spec: spec, spec_digest: digest,
-           owner_death: spec.owner_death, start_deadline: deadline, platform: plan.platform,
-           artifact: %{remote: client, plan: plan, native: spec.native}, endpoint: caller, trace: ctx},
+         handle = %Handle{
+           host: client.host,
+           mode: :remote_direct,
+           namespace: namespace,
+           id: spec.session_id || :crypto.strong_rand_bytes(16),
+           incarnation: :crypto.strong_rand_bytes(16)
+         },
+         config = %{
+           handle: handle,
+           lifetime: spec.lifetime,
+           spec: spec,
+           spec_digest: digest,
+           owner_death: spec.owner_death,
+           start_deadline: deadline,
+           platform: plan.platform,
+           artifact: %{remote: client, plan: plan, native: spec.native},
+           endpoint: caller,
+           trace: ctx
+         },
          :ok <- Namespace.put_start(ticket, config),
          {:ok, _pid} <- start_session(ticket) do
       if deadline > System.monotonic_time(:millisecond) and Process.alive?(caller),
@@ -182,7 +218,11 @@ defmodule Sub.Runtime do
          :ok <-
            Namespace.put_start(
              ticket,
-             Map.merge(config, %{artifact: %{binding: binding, vm_identity: identity}, endpoint: caller, trace: ctx})
+             Map.merge(config, %{
+               artifact: %{binding: binding, vm_identity: identity},
+               endpoint: caller,
+               trace: ctx
+             })
            ),
          {:ok, _pid} <- start_session(ticket) do
       remaining = deadline - System.monotonic_time(:millisecond)
@@ -283,7 +323,9 @@ defmodule Sub.Runtime do
         [] ->
           if registrations(h.host, h.mode, h.namespace, h.id) == [],
             do: {:error, Error.new(:not_found, :request)},
-            else: {:error, Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
+            else:
+              {:error,
+               Error.new(:outcome_unknown, :attach, :never, %{reason: :incarnation_mismatch})}
       end
     end
   rescue
@@ -306,8 +348,17 @@ defmodule Sub.Runtime do
     namespace = Namespace.id()
 
     case registrations("local", :local_direct, namespace, id) do
-      [{incarnation, _, {%Handle{host: "local", mode: :local_direct, namespace: ^namespace, id: ^id,
-              incarnation: incarnation} = handle, _}}] when is_binary(incarnation) and byte_size(incarnation) == 16 ->
+      [
+        {incarnation, _,
+         {%Handle{
+            host: "local",
+            mode: :local_direct,
+            namespace: ^namespace,
+            id: ^id,
+            incarnation: incarnation
+          } = handle, _}}
+      ]
+      when is_binary(incarnation) and byte_size(incarnation) == 16 ->
         {:ok, handle}
 
       _ ->
@@ -323,10 +374,21 @@ defmodule Sub.Runtime do
 
   def lookup_remote(host, <<_::128>> = namespace, <<_::128>> = id) when is_binary(host) do
     case registrations(host, :remote_direct, namespace, id) do
-      [{incarnation, _, {%Handle{host: ^host, mode: :remote_direct, namespace: ^namespace,
-          id: ^id, incarnation: incarnation} = handle, _}}]
-          when is_binary(incarnation) and byte_size(incarnation) == 16 -> {:ok, handle}
-      _ -> {:error, Error.new(:not_found, :request)}
+      [
+        {incarnation, _,
+         {%Handle{
+            host: ^host,
+            mode: :remote_direct,
+            namespace: ^namespace,
+            id: ^id,
+            incarnation: incarnation
+          } = handle, _}}
+      ]
+      when is_binary(incarnation) and byte_size(incarnation) == 16 ->
+        {:ok, handle}
+
+      _ ->
+        {:error, Error.new(:not_found, :request)}
     end
   rescue
     ArgumentError -> unavailable()

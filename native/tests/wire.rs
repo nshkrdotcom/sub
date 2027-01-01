@@ -50,7 +50,16 @@ fn frozen_ping_and_raw_vectors() {
 #[test]
 fn invalid_headers_and_request_domains() {
     let good = encode(PING, 1, 9, b"{}").unwrap();
-    for (at, bad) in [(0, 2), (1, 255), (2, 1), (3, 1), (20, 1), (23, 1), (76, 1), (79, 1)] {
+    for (at, bad) in [
+        (0, 2),
+        (1, 255),
+        (2, 1),
+        (3, 1),
+        (20, 1),
+        (23, 1),
+        (76, 1),
+        (79, 1),
+    ] {
         let mut packet = good.to_vec();
         packet[at] = bad;
         assert!(Frame::decode(Bytes::from(packet)).is_err());
@@ -218,7 +227,7 @@ fn start_pairs_and_constraints() {
     let mut bad = good.clone();
     bad["op_id"] = json!("bad");
     assert!(Start::parse(&frame(START, 2, 1, &bad)).is_err());
-    assert!(Start::parse(&frame(START, 2, 0, &good)).is_err());
+    assert!(encode(START, 2, 0, &serde_json::to_vec(&good).unwrap()).is_err());
     good["spec"]["env"] = json!([["Path", "a"], ["PATH", "b"]]);
     assert_eq!(
         Start::parse(&frame(START, 2, 1, &good)).is_ok(),
@@ -286,6 +295,24 @@ fn encode(kind: u8, request: u64, epoch: u64, payload: &[u8]) -> std::io::Result
 }
 
 fn test_subject(kind: u8) -> sub_wire::Subject {
-    let subject = sub_wire::Subject::control(["01".repeat(16).as_str(), "02".repeat(16).as_str(), "03".repeat(16).as_str()]).unwrap();
-    if matches!(kind, sub_wire::WRITE | sub_wire::CLOSE_STDIN | sub_wire::CREDIT | sub_wire::OUTPUT | sub_wire::ACK | sub_wire::GAP | sub_wire::STREAM_END) { subject.data(1).unwrap() } else { subject }
+    let subject = sub_wire::Subject::control([
+        "01".repeat(16).as_str(),
+        "02".repeat(16).as_str(),
+        "03".repeat(16).as_str(),
+    ])
+    .unwrap();
+    if matches!(
+        kind,
+        sub_wire::WRITE
+            | sub_wire::CLOSE_STDIN
+            | sub_wire::CREDIT
+            | sub_wire::OUTPUT
+            | sub_wire::ACK
+            | sub_wire::GAP
+            | sub_wire::STREAM_END
+    ) {
+        subject.data(1).unwrap()
+    } else {
+        subject
+    }
 }

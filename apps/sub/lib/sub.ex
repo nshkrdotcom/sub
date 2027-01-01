@@ -18,6 +18,7 @@ defmodule Sub do
     deps: [
       SubCore,
       SubCore.Host,
+      SubAgent,
       SubCore.Effects,
       SubCore.Context
     ],
@@ -40,7 +41,16 @@ defmodule Sub do
   }
 
   alias Sub.{Core, Runtime}
-  @doc "Bounded local admission diagnostics; this never clears original custody debt."
+  @doc false
+  defdelegate remote_spawn_async(client, namespace, profile, args, opts), to: Sub.Runtime
+  @doc false
+  defdelegate remote_spawn_until(client, namespace, profile, args, opts), to: Sub.Runtime
+  @doc false
+  defdelegate run_remote(client, namespace, profile, args, opts), to: Sub.Runtime
+  @doc false
+  defdelegate lookup_remote(host, namespace, session), to: Sub.Runtime
+
+  @doc "Bounded local admission diagnostics. This never clears original custody debt."
   defdelegate reconcile(), to: Sub.Runtime
 
   @doc "Current local admission charges. Lost evidence fences only this product."

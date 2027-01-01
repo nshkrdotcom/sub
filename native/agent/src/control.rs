@@ -5,8 +5,7 @@ use tokio::process::Command;
 type Dispatch = (Value, Option<(String, Authority)>);
 use super::profile::{Profile, ProfileStdin};
 fn plan_stdin(options: &Value) -> io::Result<ProfileStdin> {
-    let base =
-        "bootstrap required_capabilities deadline_ms drain_timeout_ms stdout stderr output containment detach_policy lease_ms";
+    let base = "bootstrap required_capabilities deadline_ms drain_timeout_ms stdout stderr output containment detach_policy lease_ms";
     if options.get("stdin").is_some() {
         keys(options, &format!("{base} stdin"))?;
         serde_json::from_value(options["stdin"].clone()).map_err(|_| invalid())
@@ -121,7 +120,9 @@ fn endpoint_refusal_requires_exact_native_anchor() {
 }
 
 pub(crate) fn check_spec(p: &Profile, v: &Value) -> io::Result<()> {
-    if serde_json::to_vec(v)?.len() > sub_wire::spec::MAX_RAW_SPEC_BYTES { return Err(denied()); }
+    if serde_json::to_vec(v)?.len() > sub_wire::spec::MAX_RAW_SPEC_BYTES {
+        return Err(denied());
+    }
     keys(
         v,
         "bootstrap executable args cwd env containment stdin stdout stderr deadline_ms idle_timeout_ms drain_timeout_ms required_capabilities overflow output_bytes retention_ms cancel_plan detach_policy lease_ms",
@@ -130,7 +131,8 @@ pub(crate) fn check_spec(p: &Profile, v: &Value) -> io::Result<()> {
     spec.validate()?;
     if (spec.bootstrap.is_some() && !p.allow_bootstrap)
         || !sub_custody::scopes().contains(&p.containment.as_str())
-        || spec.terminal.is_some() || spec.retention_ms > 60_000
+        || spec.terminal.is_some()
+        || spec.retention_ms > 60_000
         || spec.executable != p.executable
         || spec.cwd != p.cwd
         || v["env"] != json!(p.env)
@@ -157,7 +159,7 @@ impl Agent {
         method: &str,
         b: &Value,
         deadline: Instant,
-        retirement:Arc<tokio::sync::OwnedSemaphorePermit>,
+        retirement: Arc<tokio::sync::OwnedSemaphorePermit>,
     ) -> io::Result<Dispatch> {
         let ns = id(&b["namespace_id"])?;
         let installation = self.host.namespaces.get(ns).ok_or_else(denied)?;
@@ -407,9 +409,18 @@ impl Agent {
                     return Err(denied());
                 }
                 if method == "inspect" {
-                    let (_, _, proof) =
-                        timeout_at(deadline, handshake_owned(&endpoint, &auth, "inspect", None, None, retirement.clone()))
-                            .await??;
+                    let (_, _, proof) = timeout_at(
+                        deadline,
+                        handshake_owned(
+                            &endpoint,
+                            &auth,
+                            "inspect",
+                            None,
+                            None,
+                            retirement.clone(),
+                        ),
+                    )
+                    .await??;
                     json!({"generation":report["generation"],"session_id":sid,"anchor":a,"lease_ms":facts["lease_ms"],"record":row,"attachment_epoch":proof["attachment_epoch"],"attach_id":proof["attach_id"]})
                 } else {
                     id(&b["attach_id"])?;

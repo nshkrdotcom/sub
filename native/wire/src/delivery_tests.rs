@@ -1,6 +1,6 @@
+use crate::writer;
 use bytes::Bytes;
 use std::{io, time::Duration};
-use crate::writer;
 use tokio::{
     io::{AsyncReadExt, duplex},
     time::timeout,

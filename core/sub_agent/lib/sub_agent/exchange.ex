@@ -27,7 +27,8 @@ defmodule SubAgent.Exchange do
     end
   end
 
-  defp connect(c, method, ns, fields, trace, at, progress, done, role) when role in [:control, :data] do
+  defp connect(c, method, ns, fields, trace, at, progress, done, role)
+       when role in [:control, :data] do
     route = c.route
     method = Atom.to_string(method)
     alpn = if role == :data, do: "sub-agent-data/2", else: "sub-agent-control/2"
@@ -55,7 +56,9 @@ defmodule SubAgent.Exchange do
            packet_size: limit,
            verify: :verify_peer,
            server_name_indication: String.to_charlist(route.server_name),
-           customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)],
+           customize_hostname_check: [
+             match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+           ],
            versions: [:"tlsv1.3"],
            alpn_advertised_protocols: [alpn],
            certfile: String.to_charlist(route.certfile),

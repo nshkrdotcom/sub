@@ -4,6 +4,7 @@ defmodule SubInd.Runtime do
     type: :strict,
     deps: [
       SubCore,
+      SubCore.Effects,
       SubInd,
       SubInd.Contract,
       SubInd.Core,

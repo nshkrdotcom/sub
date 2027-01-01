@@ -17,15 +17,27 @@ defmodule SubCore.Parameters do
          {:ok, deadline} <- workload_duration(Keyword.get(opts, :deadline_ms, :infinity)),
          {:ok, idle} <- duration(Keyword.get(opts, :idle_timeout_ms, :infinity)),
          {:ok, drain} <- duration(Keyword.get(opts, :drain_timeout_ms, 5000), 60_000),
-         {:ok, plan} <- cancel_plan(Keyword.get(opts, :cancel_plan, interrupt: 2000, terminate: 5000, kill: 0)),
+         {:ok, plan} <-
+           cancel_plan(Keyword.get(opts, :cancel_plan, interrupt: 2000, terminate: 5000, kill: 0)),
          {:ok, output} <- output(Keyword.get(opts, :output, %{}), io),
          {:ok, required} <- required_capabilities(Keyword.get(opts, :required_capabilities, [])),
          true <- opts[:containment] in [nil, :root, :group, :strong],
-         true <- is_nil(opts[:session_id]) or (match?(<<_::128>>, opts[:session_id]) and opts[:session_id] != <<0::128>>) do
-      {:ok, Map.merge(io, %{containment: opts[:containment], bootstrap: bootstrap,
-        deadline_ms: deadline, idle_timeout_ms: idle, drain_timeout_ms: drain,
-        cancel_plan: plan, output_bytes: output.bytes, retention_ms: output.retention_ms,
-        overflow: output.overflow, required_capabilities: required})}
+         true <-
+           is_nil(opts[:session_id]) or
+             (match?(<<_::128>>, opts[:session_id]) and opts[:session_id] != <<0::128>>) do
+      {:ok,
+       Map.merge(io, %{
+         containment: opts[:containment],
+         bootstrap: bootstrap,
+         deadline_ms: deadline,
+         idle_timeout_ms: idle,
+         drain_timeout_ms: drain,
+         cancel_plan: plan,
+         output_bytes: output.bytes,
+         retention_ms: output.retention_ms,
+         overflow: output.overflow,
+         required_capabilities: required
+       })}
     else
       {:error, %Error{}} = error -> error
       _ -> {:error, Error.new(:invalid_spec, :validation)}
@@ -38,19 +50,27 @@ defmodule SubCore.Parameters do
          {:ok, requested} <- remote_options(opts),
          {:ok, encoded} <- Codec.encode(requested),
          {:ok, requested} <- Codec.decode(encoded),
-         true <- Enum.all?(requested, fn {key, selected} ->
-           (key == "containment" and is_nil(selected)) or value[key] == selected
-         end),
+         true <-
+           Enum.all?(requested, fn {key, selected} ->
+             (key == "containment" and is_nil(selected)) or value[key] == selected
+           end),
          true <- value["args"] == args,
          env when is_list(env) <- value["env"],
          true <- Enum.all?(env, &match?([key, item] when is_binary(key) and is_binary(item), &1)),
          true <- length(env) == map_size(Map.new(env, fn [key, item] -> {key, item} end)),
          scope when scope in [:root, :group, :strong] <- scope_atom(value["containment"]),
-         native_opts = Keyword.take(opts, @common_options) |> Keyword.put(:containment, scope)
-           |> Keyword.put(:cwd, value["cwd"]) |> Keyword.put(:env_mode, :replace)
+         native_opts =
+           Keyword.take(opts, @common_options)
+           |> Keyword.put(:containment, scope)
+           |> Keyword.put(:cwd, value["cwd"])
+           |> Keyword.put(:env_mode, :replace)
            |> Keyword.put(:env, Map.new(env, fn [key, item] -> {key, item} end)),
-         {:ok, native, digest, raw} <- native(value["executable"], args, native_opts,
-           %{cwd: value["cwd"], env: %{}, windows: scope == :strong}),
+         {:ok, native, digest, raw} <-
+           native(value["executable"], args, native_opts, %{
+             cwd: value["cwd"],
+             env: %{},
+             windows: scope == :strong
+           }),
          {:ok, ^value} <- Codec.decode(raw) do
       {:ok, native, digest}
     else
@@ -59,6 +79,7 @@ defmodule SubCore.Parameters do
   rescue
     _ -> {:error, Error.new(:protocol_mismatch, :agent, :never)}
   end
+
   def remote_native(_, _, _), do: {:error, Error.new(:protocol_mismatch, :agent, :never)}
   defp scope_atom("root"), do: :root
   defp scope_atom("group"), do: :group
@@ -315,7 +336,10 @@ defmodule SubCore.Parameters do
       end)
 
     if map_size(result) <= 4096 and
-         Enum.all?(Map.keys(result), &(norm.(&1) not in ["SUB_BOOTSTRAP_FD", "SUB_BOOTSTRAP_HANDLE"])) and
+         Enum.all?(
+           Map.keys(result),
+           &(norm.(&1) not in ["SUB_BOOTSTRAP_FD", "SUB_BOOTSTRAP_HANDLE"])
+         ) and
          Enum.all?(result, fn {k, v} -> environment_key?(k) and text?(v) end) do
       {:ok, result}
     else
@@ -344,8 +368,10 @@ defmodule SubCore.Parameters do
   defp workload_duration(:infinity), do: {:ok, nil}
   defp workload_duration(n), do: duration(n, 86_400_000)
   defp bootstrap(nil), do: {:ok, nil}
+
   defp bootstrap(bytes) when is_binary(bytes) and byte_size(bytes) <= 4096,
     do: {:ok, %{bytes_hex: Base.encode16(bytes, case: :lower)}}
+
   defp bootstrap(_), do: :error
   defp duration(:infinity), do: {:ok, nil}
   defp duration(n), do: duration(n, 9_007_199_254_740_991)

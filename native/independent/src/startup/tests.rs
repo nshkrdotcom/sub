@@ -13,14 +13,14 @@ use std::{
     task::Context,
 };
 use std::{future::pending, task::Poll};
+use sub_core::input::Operation;
 use sub_core::lifecycle::Grace;
 use sub_core::owner::Stop;
-use sub_wire::interaction as streams;
-use sub_guardian::workload::Next;
-use sub_core::input::Operation;
 use sub_guardian::control::packet;
+use sub_guardian::workload::Next;
 use sub_guardian::workload::apply_next;
 use sub_wire::digest;
+use sub_wire::interaction as streams;
 use tokio::time::timeout;
 use tokio::{
     io::{AsyncWriteExt, duplex},
@@ -410,7 +410,13 @@ fn attachment_unattached_write_lifecycle_and_replay() -> io::Result<()> {
         let pipes = owner.pipes().unwrap();
         assert_eq!(pipes.input_status(), (6, 0, false));
         assert_eq!(
-            streams::receipt(pipes.status(Operation(u128::from_str_radix(WRITE_OP, 16).unwrap().to_be_bytes())).unwrap())["state"],
+            streams::receipt(
+                pipes
+                    .status(Operation(
+                        u128::from_str_radix(WRITE_OP, 16).unwrap().to_be_bytes()
+                    ))
+                    .unwrap()
+            )["state"],
             "accepted"
         );
         let seq = owner.policy.sequence();
@@ -1435,7 +1441,7 @@ fn state_request_cancel_lost_reply_force_is_monotonic() -> io::Result<()> {
 }
 
 #[test]
-fn independent_admission_requires_available_scope_and_no_predicates() -> io::Result<()> {
+fn independent_admission_requires_available_scope_and_matching_predicates() -> io::Result<()> {
     isolated_namespace!();
     run(async {
         for scope in ["root", "group", "strong"] {
@@ -1450,7 +1456,7 @@ fn independent_admission_requires_available_scope_and_no_predicates() -> io::Res
                 let intent = verified_start(&start(2, 1, &value, START_OP)?)?;
                 assert_eq!(
                     owner.admits(&intent),
-                    requirement.is_none() && scopes().contains(&scope),
+                    requirement != Some(false) && scopes().contains(&scope),
                     "scope={scope}, pipe_binary={requirement:?}"
                 );
             }
@@ -1466,7 +1472,10 @@ fn independent_layout_and_deadline_are_bound_before_acquisition() -> io::Result<
         let start = Start::parse(&start(1, 1, v, START_OP)?)?;
         Ok(independent_policy(&start.spec))
     };
+    assert!(policy(&v)?);
+    v["deadline_ms"] = json!(86_400_001);
     assert!(!policy(&v)?);
+    v["deadline_ms"] = Value::Null;
     let mut merged = spec("hold", Some(3000))?;
     merged["stderr"] = json!("merge");
     assert!(policy(&merged)?);
@@ -1600,6 +1609,24 @@ fn quiet_attach(owner: &mut Owner) -> io::Result<TestAttachment> {
 }
 
 fn test_subject(kind: u8) -> sub_wire::Subject {
-    let subject = sub_wire::Subject::control(["aa".repeat(16).as_str(), "bb".repeat(16).as_str(), "cc".repeat(16).as_str()]).unwrap();
-    if matches!(kind, sub_wire::WRITE | sub_wire::CLOSE_STDIN | sub_wire::CREDIT | sub_wire::OUTPUT | sub_wire::ACK | sub_wire::GAP | sub_wire::STREAM_END) { subject.data(1).unwrap() } else { subject }
+    let subject = sub_wire::Subject::control([
+        "aa".repeat(16).as_str(),
+        "bb".repeat(16).as_str(),
+        "cc".repeat(16).as_str(),
+    ])
+    .unwrap();
+    if matches!(
+        kind,
+        sub_wire::WRITE
+            | sub_wire::CLOSE_STDIN
+            | sub_wire::CREDIT
+            | sub_wire::OUTPUT
+            | sub_wire::ACK
+            | sub_wire::GAP
+            | sub_wire::STREAM_END
+    ) {
+        subject.data(1).unwrap()
+    } else {
+        subject
+    }
 }

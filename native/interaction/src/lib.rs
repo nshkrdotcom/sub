@@ -1,7 +1,7 @@
 //! Selected endpoints and bounded byte progress, independent of custody and wire.
 pub mod endpoint;
-use endpoint::{ReadOwner,WriteOwner};
 use bytes::Bytes;
+use endpoint::{ReadOwner, WriteOwner};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -66,11 +66,15 @@ impl Resources {
         sub_core::interaction::InteractionFacts {
             selected: !matches!(self, Self::Disabled { .. }),
             failed: matches!(self, Self::Failed(_)),
-            drained: self.drained(), output_complete: self.output_complete(),
-            accepted_input, written_input, stdin_closed,
-            close_requested: self.close_requested(), retained_bytes: self.retained(),
-            streams: [Channel::Stdout, Channel::Stderr].map(|channel|
-                self.managed().and_then(|pipes| pipes.summary(channel).ok())),
+            drained: self.drained(),
+            output_complete: self.output_complete(),
+            accepted_input,
+            written_input,
+            stdin_closed,
+            close_requested: self.close_requested(),
+            retained_bytes: self.retained(),
+            streams: [Channel::Stdout, Channel::Stderr]
+                .map(|channel| self.managed().and_then(|pipes| pipes.summary(channel).ok())),
         }
     }
     pub fn managed(&self) -> Option<&Pipes> {
@@ -169,26 +173,53 @@ const CHANNELS: [Channel; 2] = [Channel::Stdout, Channel::Stderr];
 pub type Reader = Box<dyn ReadOwner>;
 pub type Writer = Box<dyn WriteOwner>;
 pub struct PreparedEndpoints {
-    pub writer: Option<Writer>, pub readers: [Option<Reader>;2], pub child: [File;3],
+    pub writer: Option<Writer>,
+    pub readers: [Option<Reader>; 2],
+    pub child: [File; 3],
 }
 #[cfg(target_os = "linux")]
 async fn input_pair() -> io::Result<(Writer, File)> {
     let (w, r) = tokio::net::unix::pipe::pipe()?;
-    Ok((Box::new(endpoint::Endpoint::new(w, |_|{}, |_,_|Poll::Ready(Ok(())))), r.into_blocking_fd()?.into()))
+    Ok((
+        Box::new(endpoint::Endpoint::new(
+            w,
+            |_| {},
+            |_, _| Poll::Ready(Ok(())),
+        )),
+        r.into_blocking_fd()?.into(),
+    ))
 }
 #[cfg(target_os = "linux")]
 async fn output_pair() -> io::Result<(Reader, File)> {
     let (w, r) = tokio::net::unix::pipe::pipe()?;
-    Ok((Box::new(endpoint::Endpoint::new(r, |_|{}, |_,_|Poll::Ready(Ok(())))), w.into_blocking_fd()?.into()))
+    Ok((
+        Box::new(endpoint::Endpoint::new(
+            r,
+            |_| {},
+            |_, _| Poll::Ready(Ok(())),
+        )),
+        w.into_blocking_fd()?.into(),
+    ))
 }
-pub fn prepare_from(config:Config, endpoints:PreparedEndpoints)->io::Result<Prepared> {
-    let PreparedEndpoints {writer,readers,child}=endpoints;
-    if config.input!=writer.is_some() || config.stdout!=readers[0].is_some()
-        || (config.stderr==Output::Capture)!=readers[1].is_some()
-        || (!config.input && !config.stdout && config.stderr==Output::Discard)
-        || (config.stderr==Output::Merge && !config.stdout) {return Err(io::ErrorKind::InvalidInput.into());}
-    let pipes=Pipes::from_endpoints(config,writer,readers)?;
-    Ok(Prepared {resources:Resources::Managed(pipes),child})
+pub fn prepare_from(config: Config, endpoints: PreparedEndpoints) -> io::Result<Prepared> {
+    let PreparedEndpoints {
+        writer,
+        readers,
+        child,
+    } = endpoints;
+    if config.input != writer.is_some()
+        || config.stdout != readers[0].is_some()
+        || (config.stderr == Output::Capture) != readers[1].is_some()
+        || (!config.input && !config.stdout && config.stderr == Output::Discard)
+        || (config.stderr == Output::Merge && !config.stdout)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let pipes = Pipes::from_endpoints(config, writer, readers)?;
+    Ok(Prepared {
+        resources: Resources::Managed(pipes),
+        child,
+    })
 }
 
 pub enum Progress {
@@ -200,7 +231,7 @@ pub enum Progress {
 pub struct Pipes {
     writer: Option<Writer>,
     readers: [Option<Reader>; 2],
-    retiring_readers: [bool;2],
+    retiring_readers: [bool; 2],
     retiring_writer: bool,
     retention: Retention,
     scratch: Vec<u8>,
@@ -213,11 +244,18 @@ pub struct Pipes {
 impl Pipes {
     pub fn facts(&self) -> sub_core::interaction::InteractionFacts {
         let (accepted_input, written_input, stdin_closed) = self.input_status();
-        sub_core::interaction::InteractionFacts { selected: true, failed: false,
-            drained: self.drained(), output_complete: self.output_complete(),
-            accepted_input, written_input, stdin_closed, close_requested: self.close_requested(),
+        sub_core::interaction::InteractionFacts {
+            selected: true,
+            failed: false,
+            drained: self.drained(),
+            output_complete: self.output_complete(),
+            accepted_input,
+            written_input,
+            stdin_closed,
+            close_requested: self.close_requested(),
             retained_bytes: self.retained(),
-            streams: [Channel::Stdout, Channel::Stderr].map(|channel| self.summary(channel).ok()) }
+            streams: [Channel::Stdout, Channel::Stderr].map(|channel| self.summary(channel).ok()),
+        }
     }
     #[cfg(target_os = "linux")]
     async fn prepare(layout: Config) -> io::Result<(Self, [File; 3])> {
@@ -242,17 +280,48 @@ impl Pipes {
             Output::Merge => (None, output.try_clone()?),
             Output::Discard => (None, File::options().write(true).open(null)?),
         };
-        Ok((Self::from_endpoints(layout,writer,[stdout,stderr])?,[input,output,error]))
+        Ok((
+            Self::from_endpoints(layout, writer, [stdout, stderr])?,
+            [input, output, error],
+        ))
     }
-    fn from_endpoints(layout:Config,writer:Option<Writer>,readers:[Option<Reader>;2])->io::Result<Self> {
-        let capture=Capture::Pipes {stdout:layout.stdout,stderr:layout.stderr==Output::Capture};
-        let retention=Retention::new(capture,layout.output_bytes,layout.overflow).map_err(retention_error)?;
-        Ok(Self {writer,readers,retiring_readers:[false;2],retiring_writer:false,retention,
-            scratch:vec![0;if layout.stdout || layout.stderr==Output::Capture {retention::CHUNK} else {0}],
-            write:None,input:Input::default(),turn:0,drain_duration:layout.drain_timeout,drain:None})
+    fn from_endpoints(
+        layout: Config,
+        writer: Option<Writer>,
+        readers: [Option<Reader>; 2],
+    ) -> io::Result<Self> {
+        let capture = Capture::Pipes {
+            stdout: layout.stdout,
+            stderr: layout.stderr == Output::Capture,
+        };
+        let retention = Retention::new(capture, layout.output_bytes, layout.overflow)
+            .map_err(retention_error)?;
+        Ok(Self {
+            writer,
+            readers,
+            retiring_readers: [false; 2],
+            retiring_writer: false,
+            retention,
+            scratch: vec![
+                0;
+                if layout.stdout || layout.stderr == Output::Capture {
+                    retention::CHUNK
+                } else {
+                    0
+                }
+            ],
+            write: None,
+            input: Input::default(),
+            turn: 0,
+            drain_duration: layout.drain_timeout,
+            drain: None,
+        })
     }
     pub fn stop_input(&mut self) {
-        if let Some(writer)=&mut self.writer { writer.retire(); self.retiring_writer=true; }
+        if let Some(writer) = &mut self.writer {
+            writer.retire();
+            self.retiring_writer = true;
+        }
         // The OS-owned buffer and endpoint remain present through the exact
         // completion callback. Unknown physical progress is not a retirement.
         self.input.stop(cfg!(windows));
@@ -272,26 +341,45 @@ impl Pipes {
         }
     }
     fn end(&mut self, index: usize, reason: End) -> io::Result<()> {
-        if let Some(reader)=&mut self.readers[index] {reader.retire();self.retiring_readers[index]=true;}
+        if let Some(reader) = &mut self.readers[index] {
+            reader.retire();
+            self.retiring_readers[index] = true;
+        }
         self.retention
             .finish(CHANNELS[index], reason)
             .map_err(retention_error)?;
-        if self.readers.iter().enumerate().all(|(i,r)|r.is_none() || self.retiring_readers[i]) {self.drain=None;}
+        if self
+            .readers
+            .iter()
+            .enumerate()
+            .all(|(i, r)| r.is_none() || self.retiring_readers[i])
+        {
+            self.drain = None;
+        }
         Ok(())
     }
     // Poll at most one completed native action per turn. Rotate between
     // input and the two outputs; full block credit parks only the readers.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Progress>> {
-        if self.retiring_writer && let Some(writer)=&mut self.writer {
-            if let Poll::Ready(result)=writer.poll_retired(cx) {
-                result?;self.writer=None;self.write=None;self.retiring_writer=false;
+        if self.retiring_writer
+            && let Some(writer) = &mut self.writer
+        {
+            if let Poll::Ready(result) = writer.poll_retired(cx) {
+                result?;
+                self.writer = None;
+                self.write = None;
+                self.retiring_writer = false;
                 return Poll::Ready(Ok(Progress::Changed));
             }
         }
         for i in 0..2 {
-            if self.retiring_readers[i] && let Some(reader)=&mut self.readers[i] {
-                if let Poll::Ready(result)=reader.poll_retired(cx) {
-                    result?;self.readers[i]=None;self.retiring_readers[i]=false;
+            if self.retiring_readers[i]
+                && let Some(reader) = &mut self.readers[i]
+            {
+                if let Poll::Ready(result) = reader.poll_retired(cx) {
+                    result?;
+                    self.readers[i] = None;
+                    self.retiring_readers[i] = false;
                     return Poll::Ready(Ok(Progress::Changed));
                 }
             }
@@ -318,7 +406,9 @@ impl Pipes {
         for delta in 0..3 {
             let slot = (self.turn + delta) % 3;
             if slot == 2 {
-                if self.retiring_writer {continue;}
+                if self.retiring_writer {
+                    continue;
+                }
                 let (Some(w), Some(data)) = (&mut self.writer, &self.write) else {
                     continue;
                 };
@@ -330,7 +420,9 @@ impl Pipes {
                             == Completion::Written
                         {
                             self.write = None;
-                            if self.input.closing() {self.stop_input();}
+                            if self.input.closing() {
+                                self.stop_input();
+                            }
                         }
                         Progress::Activity
                     }
@@ -342,7 +434,9 @@ impl Pipes {
                 self.turn = 0;
                 return Poll::Ready(Ok(progress));
             }
-            if self.retiring_readers[slot] {continue;}
+            if self.retiring_readers[slot] {
+                continue;
+            }
             let allowance = self.retention.read_allowance();
             if allowance == 0 {
                 continue;
@@ -429,7 +523,9 @@ impl Pipes {
     }
     pub fn close(&mut self) {
         self.input.close();
-        if self.write.is_none() {self.stop_input();}
+        if self.write.is_none() {
+            self.stop_input();
+        }
     }
     pub fn prepare_delivery(
         &mut self,
@@ -484,5 +580,5 @@ pub struct PreparedDelivery<'a> {
     pub bytes: &'a [u8],
 }
 
-#[cfg(all(test,target_os = "linux"))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

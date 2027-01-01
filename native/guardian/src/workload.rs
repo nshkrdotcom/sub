@@ -1,6 +1,4 @@
 use crate::control::packet;
-use sub_wire::outbox::{Outbox, OutboxFull};
-use sub_wire::interaction::{self as streams, reply};
 use bytes::Bytes;
 use futures_util::{
     FutureExt, Sink, Stream, StreamExt, TryStreamExt,
@@ -16,10 +14,12 @@ use std::{
     task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use sub_core::interaction::{InteractionEffects, InteractionFacts, ResourceFacts};
 use sub_core::lifecycle::{Cleanup, CleanupState, Grace, Population};
-use sub_custody::{PreparedChildIo, CommandInput, PreparedLaunch, Root, check_cwd, scopes};
 use sub_custody::bootstrap::{self, BootstrapWriter, Delivery as BootstrapDelivery};
-use sub_core::interaction::{InteractionFacts, InteractionEffects, ResourceFacts};
+use sub_custody::{CommandInput, PreparedChildIo, PreparedLaunch, Root, check_cwd, scopes};
+use sub_wire::interaction::{self as streams, reply};
+use sub_wire::outbox::{Outbox, OutboxFull};
 use sub_wire::{
     spec::{Containment, Spec, Start},
     *,
@@ -254,13 +254,20 @@ impl CustodyOwner {
         })
     }
     pub fn advertise_remote_lease(&mut self, lease_ms: u64) -> io::Result<()> {
-        if self.policy.sealed() || self.connected || self.capabilities["mode"] != "remote_direct"
-            || !(1000..=60_000).contains(&lease_ms) { return Err(invalid()); }
+        if self.policy.sealed()
+            || self.connected
+            || self.capabilities["mode"] != "remote_direct"
+            || !(1000..=60_000).contains(&lease_ms)
+        {
+            return Err(invalid());
+        }
         self.capabilities["remote_lease_ms"] = lease_ms.into();
         self.capabilities["remote_challenge_cadence_ms"] = 1000_u64.min(lease_ms / 3).into();
         Ok(())
     }
-    pub fn capabilities(&self) -> &Value { &self.capabilities }
+    pub fn capabilities(&self) -> &Value {
+        &self.capabilities
+    }
     // Invalidate delivery rights even if the connection future was dropped
     // or a prepared ticket never reached the queue. No queue walk is needed.
     pub fn retire_attachment(&mut self, expected_epoch: u64) -> bool {
@@ -282,7 +289,10 @@ impl CustodyOwner {
         frame: &Frame,
     ) -> io::Result<()> {
         self.check_attachment(attachment)?;
-        if frame.subject != self.subject() || frame.epoch != self.epoch || attachment.last.checked_add(1) != Some(frame.request) {
+        if frame.subject != self.subject()
+            || frame.epoch != self.epoch
+            || attachment.last.checked_add(1) != Some(frame.request)
+        {
             return Err(invalid());
         }
         Ok(())
@@ -325,12 +335,23 @@ impl CustodyOwner {
         self.launch_error = Some(json!({"phase":phase,"cause":cause,"os_code":err.raw_os_error()}));
     }
     pub fn subject(&self) -> Subject {
-        Subject::control([self.namespace.as_str(), self.session.as_str(), self.incarnation.as_str()]).expect("validated native identity")
+        Subject::control([
+            self.namespace.as_str(),
+            self.session.as_str(),
+            self.incarnation.as_str(),
+        ])
+        .expect("validated native identity")
     }
-    pub fn root(&self) -> Option<&Root> { self.acquired.as_ref() }
-    pub fn root_mut(&mut self) -> Option<&mut Root> { self.acquired.as_mut() }
+    pub fn root(&self) -> Option<&Root> {
+        self.acquired.as_ref()
+    }
+    pub fn root_mut(&mut self) -> Option<&mut Root> {
+        self.acquired.as_mut()
+    }
     pub fn bootstrap_pending(&self) -> bool {
-        self.bootstrap_info.as_ref().is_some_and(|info| info.3 == BootstrapDelivery::Pending)
+        self.bootstrap_info
+            .as_ref()
+            .is_some_and(|info| info.3 == BootstrapDelivery::Pending)
     }
     pub async fn acquire_with(
         &mut self,
@@ -342,7 +363,9 @@ impl CustodyOwner {
             return Err(invalid());
         }
         let spec = self.admitted_spec.take().ok_or_else(invalid)?;
-        let result = self.acquire_inner(&spec, prepare, before_launch, bootstrap_slot).await;
+        let result = self
+            .acquire_inner(&spec, prepare, before_launch, bootstrap_slot)
+            .await;
         self.acquisition_at = None;
         if result.is_err() {
             self.policy.preparation_failed();
@@ -421,7 +444,10 @@ impl CustodyOwner {
         // Allocate launch metadata before entering the single-use permit.
         // Keep it local so pre-effect refusal cannot arm a workload deadline.
         let cancel_plan = spec.cancel_plan.clone();
-        let bootstrap_info = spec.bootstrap.as_ref().map(|b| (b.len(), b.digest(), 0, BootstrapDelivery::Pending));
+        let bootstrap_info = spec
+            .bootstrap
+            .as_ref()
+            .map(|b| (b.len(), b.digest(), 0, BootstrapDelivery::Pending));
         if Instant::now() >= prepare_end.expect("original acquisition end") {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -440,7 +466,9 @@ impl CustodyOwner {
                 permit.acquired();
                 *bootstrap_slot = bootstrap_writer;
                 self.bootstrap_info = bootstrap_info;
-                if let Some(writer) = bootstrap_slot { writer.acquired(Instant::now()); }
+                if let Some(writer) = bootstrap_slot {
+                    writer.acquired(Instant::now());
+                }
                 self.containment_requested = Some(spec.containment);
                 self.deadline = deadline;
                 self.idle_duration = idle_duration;
@@ -499,7 +527,9 @@ impl CustodyOwner {
         self.request_stop(reason, true);
     }
     fn request_stop(&mut self, reason: Termination, graceful: bool) {
-        if self.bootstrap_pending() { self.failure = Some(("bootstrap_failed", "acquired")); }
+        if self.bootstrap_pending() {
+            self.failure = Some(("bootstrap_failed", "acquired"));
+        }
         self.bootstrap_stop = true;
         if self.acquired.is_none() || self.cleanup.is_some() || (graceful && self.grace.is_some()) {
             return;
@@ -673,18 +703,30 @@ impl CustodyOwner {
         value
     }
     pub fn snapshot(&self) -> Value {
-        let phase = if self.bootstrap_pending() { "starting" } else { match self.policy.phase(self.failure.is_some()) {
-            Phase::Prepared => "prepared",
-            Phase::Starting => "starting",
-            Phase::Running => "running",
-            Phase::Finalizing => "finalizing",
-            Phase::Finalized => "finalized",
-        }};
+        let phase = if self.bootstrap_pending() {
+            "starting"
+        } else {
+            match self.policy.phase(self.failure.is_some()) {
+                Phase::Prepared => "prepared",
+                Phase::Starting => "starting",
+                Phase::Running => "running",
+                Phase::Finalizing => "finalizing",
+                Phase::Finalized => "finalized",
+            }
+        };
         let facts = &self.interaction_facts;
         let resources = self.interaction_resources;
-        let interaction_selected = self.admitted_spec.as_ref().is_some_and(|spec|
-            spec.stdin == spec::Stdin::Pipe || spec.stdout == spec::Stdout::Capture || spec.stderr == spec::Route::Capture);
-        let (accepted, written, closed) = (facts.accepted_input, facts.written_input, facts.stdin_closed);
+        let interaction_selected = facts.selected
+            || self.admitted_spec.as_ref().is_some_and(|spec| {
+                spec.stdin == spec::Stdin::Pipe
+                    || spec.stdout == spec::Stdout::Capture
+                    || spec.stderr == spec::Route::Capture
+            });
+        let (accepted, written, closed) = (
+            facts.accepted_input,
+            facts.written_input,
+            facts.stdin_closed,
+        );
         json!({"lease":self.lease_state,"namespace_id":self.namespace,"session_id":self.session,"incarnation":self.incarnation,"phase":phase,
             "pid":self.pid,"containment_actual":self.pid.map(|_| self.scope()),"root_exit":self.status.map(exit_value),"final":self.final_result,
             "startup_operation":self.intent.as_ref().map(|(op,_)|op),"startup_failure":self.failure.map(|(code,_)|code),
@@ -763,9 +805,15 @@ pub struct Attachment<I, O> {
 }
 /// Preserve only a fixed correlation header while the one-shot writer is
 /// pending. The secret-bearing START representation is not copied here.
-pub fn publish_start<I, O>(owner: &CustodyOwner, attachment: &mut Attachment<I, O>, f: &Frame) -> io::Result<()> {
+pub fn publish_start<I, O>(
+    owner: &CustodyOwner,
+    attachment: &mut Attachment<I, O>,
+    f: &Frame,
+) -> io::Result<()> {
     if owner.bootstrap_pending() {
-        if attachment.pending_start.is_some() { return Err(invalid()); }
+        if attachment.pending_start.is_some() {
+            return Err(invalid());
+        }
         attachment.pending_start = Some(Frame::decode(f.respond(START, f.epoch, json!({}))?)?);
         Ok(())
     } else {
@@ -825,7 +873,11 @@ where
     let mut expiration = pin!(timer(owner.expires));
     let deadline_at = owner.deadline.into_iter().chain(owner.idle_at).min();
     let mut deadline = pin!(timer(deadline_at));
-    let mut acquisition = pin!(timer(if owner.acquired.is_none() { owner.acquisition_at } else { None }));
+    let mut acquisition = pin!(timer(if owner.acquired.is_none() {
+        owner.acquisition_at
+    } else {
+        None
+    }));
     let mut grace = pin!(timer(owner.grace.as_ref().map(|g| owner.origin.at(g.at()))));
     let mut cleanup = pin!(timer(
         owner
@@ -848,7 +900,9 @@ where
         if expiration.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Next::Expired);
         }
-        if acquisition.as_mut().poll(cx).is_ready() { return Poll::Ready(Next::AcquisitionExpired); }
+        if acquisition.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Next::AcquisitionExpired);
+        }
         if let Poll::Ready(result) = root.as_mut().poll(cx) {
             return Poll::Ready(Next::Root(result));
         }
@@ -940,8 +994,10 @@ where
         return Ok(Step::Progress);
     }
     if let Some(a) = &mut attachment {
-        if !owner.bootstrap_pending() && (owner.acquired.is_some() || owner.policy.acquisition().negative())
-            && let Some(start) = a.pending_start.take() {
+        if !owner.bootstrap_pending()
+            && (owner.acquired.is_some() || owner.policy.acquisition().negative())
+            && let Some(start) = a.pending_start.take()
+        {
             a.tx.push(start_reply(owner, &start)?, None)?;
         }
         if owner.pid.is_some() && a.event_pending.is_none() && owner.policy.sequence() > a.notified
@@ -993,14 +1049,17 @@ pub fn apply_next<I, O>(
         }
         Next::Deadline => owner.cancel(Termination::Deadline),
         Next::AcquisitionExpired => {
-            owner.abort(); owner.failure = Some(("timeout", "data_handshake"));
+            owner.abort();
+            owner.failure = Some(("timeout", "data_handshake"));
         }
         Next::Grace => owner.advance_grace(),
         Next::Cleanup => owner.probe_cleanup(),
         Next::Sent(result) => {
             let a = attachment.as_ref().ok_or_else(invalid)?;
             owner.check_attachment(a).map_err(DriveError::Peer)?;
-            if result.map_err(DriveError::Peer)?.is_some() { return Err(invalid().into()); }
+            if result.map_err(DriveError::Peer)?.is_some() {
+                return Err(invalid().into());
+            }
         }
         Next::Input(bytes) => {
             return match bytes.map_err(DriveError::Peer)? {
@@ -1025,7 +1084,10 @@ pub fn dispatch<I, O>(
     attachment.last = f.request;
     attachment.favor_pipe = true;
     if attachment.pending_start.is_some() && !matches!(f.kind, CANCEL | KILL | PING | EVENT_ACK) {
-        attachment.tx.push(f.reply_error("busy", "startup", "original_start_pending")?, None)?;
+        attachment.tx.push(
+            f.reply_error("busy", "startup", "original_start_pending")?,
+            None,
+        )?;
         return Ok(None);
     }
     let response = match f.kind {
@@ -1105,15 +1167,17 @@ pub fn dispatch<I, O>(
                 .is_some_and(|(id, _)| Some(id.as_str()) == op)
             {
                 start_reply(owner, f)?
-
             } else {
                 f.reply_error("operation_expired", "op_status", "unknown_operation")?
             }
         }
         _ => f.reply_error("unsupported_capability", "request", "unsupported_request")?,
     };
-    if matches!(f.kind, CANCEL | KILL | PING) { attachment.tx.protected(response)?; }
-    else { attachment.tx.push(response, None)?; }
+    if matches!(f.kind, CANCEL | KILL | PING) {
+        attachment.tx.protected(response)?;
+    } else {
+        attachment.tx.push(response, None)?;
+    }
     Ok(None)
 }
 

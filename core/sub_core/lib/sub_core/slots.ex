@@ -5,6 +5,7 @@ defmodule SubCore.Slots do
   @progress_slots 61..63
   @stop_slot 64
   def all_slots, do: 1..@stop_slot
+
   def deadline(opts, sampled_at, default \\ 5000) do
     with true <- Keyword.keyword?(opts),
          true <- length(opts) == length(Keyword.keys(opts) |> Enum.uniq()),

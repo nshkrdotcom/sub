@@ -16,9 +16,15 @@ defmodule Sub.Runtime.Ledger do
 
   def shrink(actor, grant, proof), do: call({:shrink, actor, grant, proof})
   def release_terminal(actor, grant), do: call({:release_terminal, actor, grant})
-  def data_reserve(actor, grant, data_grant, token), do: call({:data_reserve, actor, grant, data_grant, token})
-  def data_register(actor, grant, data_grant, data_actor), do: call({:data_register, actor, grant, data_grant, data_actor})
-  def data_release_unopened(actor, grant, data_grant), do: call({:data_release_unopened, actor, grant, data_grant})
+
+  def data_reserve(actor, grant, data_grant, token),
+    do: call({:data_reserve, actor, grant, data_grant, token})
+
+  def data_register(actor, grant, data_grant, data_actor),
+    do: call({:data_register, actor, grant, data_grant, data_actor})
+
+  def data_release_unopened(actor, grant, data_grant),
+    do: call({:data_release_unopened, actor, grant, data_grant})
 
   defp call(message) do
     GenServer.call(__MODULE__, message)
@@ -33,17 +39,35 @@ defmodule Sub.Runtime.Ledger do
         records =
           for {{@row_key, grant}, row} <- :persistent_term.get(), into: %{}, do: {grant, row}
 
-        domain = case :persistent_term.get(@domain_key, nil) do
-          nil ->
-            generation = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
-            value = %{kind: :direct_vm_installation, generation: generation,
-              lifetime: :original_live_beam_vm, coverage: :this_controller_domain}
-            :persistent_term.put(@domain_key, value)
-            value
-          value -> value
-        end
+        domain =
+          case :persistent_term.get(@domain_key, nil) do
+            nil ->
+              generation = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+
+              value = %{
+                kind: :direct_vm_installation,
+                generation: generation,
+                lifetime: :original_live_beam_vm,
+                coverage: :this_controller_domain
+              }
+
+              :persistent_term.put(@domain_key, value)
+              value
+
+            value ->
+              value
+          end
+
         records = Map.new(records, fn {key, row} -> {key, Map.put_new(row, :data, %{})} end)
-        state = %{records: records, monitors: %{}, data_monitors: %{}, capacity: capacity, domain: domain}
+
+        state = %{
+          records: records,
+          monitors: %{},
+          data_monitors: %{},
+          capacity: capacity,
+          domain: domain
+        }
+
         {:ok, Enum.reduce(records, state, &restore_monitor/2)}
 
       {:error, error} ->
@@ -52,15 +76,26 @@ defmodule Sub.Runtime.Ledger do
   end
 
   defp restore_monitor({grant, row}, s) do
-    s = Enum.reduce(row.data, s, fn {data_grant, data}, acc ->
-      cond do
-        is_pid(data.actor) -> monitor_data(acc, grant, data_grant, data.actor)
-        data.phase == :reserved -> data_phase(acc, grant, data_grant, :disposed)
-        data.phase in [:starting, :unresolved_start] -> data_phase(acc, grant, data_grant, :unresolved_start)
-        true -> data_phase(acc, grant, data_grant, :unresolved)
-      end
-    end)
-    if Map.has_key?(s.records, grant) and Process.alive?(row.actor), do: monitor(s, grant, row.actor), else: ended(s, grant)
+    s =
+      Enum.reduce(row.data, s, fn {data_grant, data}, acc ->
+        cond do
+          is_pid(data.actor) ->
+            monitor_data(acc, grant, data_grant, data.actor)
+
+          data.phase == :reserved ->
+            data_phase(acc, grant, data_grant, :disposed)
+
+          data.phase in [:starting, :unresolved_start] ->
+            data_phase(acc, grant, data_grant, :unresolved_start)
+
+          true ->
+            data_phase(acc, grant, data_grant, :unresolved)
+        end
+      end)
+
+    if Map.has_key?(s.records, grant) and Process.alive?(row.actor),
+      do: monitor(s, grant, row.actor),
+      else: ended(s, grant)
   end
 
   @impl true
@@ -80,12 +115,21 @@ defmodule Sub.Runtime.Ledger do
        bytes: Enum.sum_by(rows, & &1.bytes),
        control_transports: Enum.count(rows, &(&1.phase in [:engaged, :uncertain])),
        data_lanes: Enum.sum_by(rows, &map_size(&1.data)),
-       data_phases: rows |> Enum.flat_map(&Map.values(&1.data)) |> Enum.frequencies_by(& &1.phase),
+       data_phases:
+         rows |> Enum.flat_map(&Map.values(&1.data)) |> Enum.frequencies_by(& &1.phase),
        bridge_processes: rows |> Enum.flat_map(&Map.values(&1.data)) |> Enum.count(& &1.bridge?),
        oldest_unresolved_ms: if(unresolved != [], do: max(0, now() - Enum.min(unresolved))),
-       safe_action: if(unresolved != [] or Enum.any?(rows, fn row ->
-         Enum.any?(row.data, fn {_, data} -> data.phase in [:starting, :unresolved_start, :unresolved] end)
-       end), do: :inspect_original_custody, else: :none),
+       safe_action:
+         if(
+           unresolved != [] or
+             Enum.any?(rows, fn row ->
+               Enum.any?(row.data, fn {_, data} ->
+                 data.phase in [:starting, :unresolved_start, :unresolved]
+               end)
+             end),
+           do: :inspect_original_custody,
+           else: :none
+         ),
        fenced?: false
      }, s}
   end
@@ -137,10 +181,18 @@ defmodule Sub.Runtime.Ledger do
       when phase in [:reserved, :engaged] do
     case s.records[grant] do
       %{actor: ^actor, phase: ^phase, operation: ^operation} = row ->
-        next = if map_size(row.data) == 0, do: retire(s, grant), else: put(s, grant, %{row | phase: :inactive, bytes: 0})
+        next =
+          if map_size(row.data) == 0,
+            do: retire(s, grant),
+            else: put(s, grant, %{row | phase: :inactive, bytes: 0})
+
         {:reply, :ok, next}
-      nil -> {:reply, :ok, s}
-      _ -> invalid(s)
+
+      nil ->
+        {:reply, :ok, s}
+
+      _ ->
+        invalid(s)
     end
   end
 
@@ -160,8 +212,11 @@ defmodule Sub.Runtime.Ledger do
 
   def handle_call({:release_terminal, actor, grant}, {actor, _}, s) do
     case s.records[grant] do
-      %{actor: ^actor, phase: :inactive, data: data} when map_size(data) == 0 -> {:reply, :ok, retire(s, grant)}
-      _ -> {:reply, :ok, s}
+      %{actor: ^actor, phase: :inactive, data: data} when map_size(data) == 0 ->
+        {:reply, :ok, retire(s, grant)}
+
+      _ ->
+        {:reply, :ok, s}
     end
   end
 
@@ -169,11 +224,25 @@ defmodule Sub.Runtime.Ledger do
       when is_reference(data_grant) do
     case s.records[grant] do
       %{actor: ^actor, data: data} = row when map_size(data) < 2 ->
-        if Map.has_key?(data, data_grant), do: invalid(s), else:
-          {:reply, :ok, put(s, grant, %{row | data: Map.put(data, data_grant,
-            %{actor: nil, token: token, phase: :reserved, down?: false,
-              bridge?: row.identity.mode == :local_direct and match?({:win32, _}, :os.type())})})}
-      _ -> {:reply, {:error, Error.new(:quota_exceeded, :data, :safe, %{effect: :not_applied})}, s}
+        if Map.has_key?(data, data_grant),
+          do: invalid(s),
+          else:
+            {:reply, :ok,
+             put(s, grant, %{
+               row
+               | data:
+                   Map.put(data, data_grant, %{
+                     actor: nil,
+                     token: token,
+                     phase: :reserved,
+                     down?: false,
+                     bridge?:
+                       row.identity.mode == :local_direct and match?({:win32, _}, :os.type())
+                   })
+             })}
+
+      _ ->
+        {:reply, {:error, Error.new(:quota_exceeded, :data, :safe, %{effect: :not_applied})}, s}
     end
   end
 
@@ -192,7 +261,11 @@ defmodule Sub.Runtime.Ledger do
   # The child claims the original reservation before init acknowledgement.
   # The original starter may already be dead; claiming only records this
   # dormant actor and never grants permission to create a physical endpoint.
-  def handle_call({:data_claim, starter, grant, data_grant, data_actor, token}, {data_actor, _}, s)
+  def handle_call(
+        {:data_claim, starter, grant, data_grant, data_actor, token},
+        {data_actor, _},
+        s
+      )
       when is_pid(data_actor) do
     with %{data: data} = row <- s.records[grant],
          %{actor: nil, token: ^token, starter: ^starter, phase: phase} = entry <- data[data_grant],
@@ -208,9 +281,14 @@ defmodule Sub.Runtime.Ledger do
   def handle_call({:data_register, actor, grant, data_grant, data_actor}, {actor, _}, s)
       when is_pid(data_actor) do
     case s.records[grant] do
-      %{actor: ^actor, data: %{^data_grant => %{actor: ^data_actor, starter: ^actor, phase: :reserved}}} ->
+      %{
+        actor: ^actor,
+        data: %{^data_grant => %{actor: ^data_actor, starter: ^actor, phase: :reserved}}
+      } ->
         {:reply, :ok, s}
-      _ -> invalid(s)
+
+      _ ->
+        invalid(s)
     end
   end
 
@@ -218,7 +296,8 @@ defmodule Sub.Runtime.Ledger do
     with %{actor: owner, data: data} = row <- s.records[grant],
          true <- Process.alive?(owner),
          %{actor: ^data_actor, token: ^token, phase: :reserved} = entry <- data[data_grant] do
-      {:reply, :ok, put(s, grant, %{row | data: Map.put(data, data_grant, %{entry | phase: :opening})})}
+      {:reply, :ok,
+       put(s, grant, %{row | data: Map.put(data, data_grant, %{entry | phase: :opening})})}
     else
       _ -> invalid(s)
     end
@@ -228,8 +307,12 @@ defmodule Sub.Runtime.Ledger do
     case s.records[grant] do
       %{actor: ^actor, data: %{^data_grant => %{phase: :reserved}}} ->
         {:reply, :ok, data_phase(s, grant, data_grant, :disposed)}
-      %{actor: ^actor, data: data} when not is_map_key(data, data_grant) -> {:reply, :ok, s}
-      _ -> invalid(s)
+
+      %{actor: ^actor, data: data} when not is_map_key(data, data_grant) ->
+        {:reply, :ok, s}
+
+      _ ->
+        invalid(s)
     end
   end
 
@@ -238,9 +321,15 @@ defmodule Sub.Runtime.Ledger do
     case s.records[grant] do
       %{data: %{^data_grant => %{actor: ^actor, token: ^token}}} ->
         {:reply, :ok, data_phase(s, grant, data_grant, phase)}
-      %{data: data} when phase == :disposed and not is_map_key(data, data_grant) -> {:reply, :ok, s}
-      nil when phase == :disposed -> {:reply, :ok, s}
-      _ -> invalid(s)
+
+      %{data: data} when phase == :disposed and not is_map_key(data, data_grant) ->
+        {:reply, :ok, s}
+
+      nil when phase == :disposed ->
+        {:reply, :ok, s}
+
+      _ ->
+        invalid(s)
     end
   end
 
@@ -252,16 +341,28 @@ defmodule Sub.Runtime.Ledger do
     case s.records[grant] do
       %{data: %{^data_grant => %{actor: ^actor, token: ^token}}} ->
         {:noreply, data_phase(s, grant, data_grant, phase)}
-      _ -> {:noreply, s}
+
+      _ ->
+        {:noreply, s}
     end
   end
+
   def handle_info({{:DATA_DOWN, grant, data_grant}, ref, :process, actor, _}, s) do
     case s.data_monitors[{grant, data_grant}] do
       {^ref, ^actor} ->
-        {:noreply, data_phase(%{s | data_monitors: Map.delete(s.data_monitors, {grant, data_grant})}, grant, data_grant, :down)}
-      _ -> {:noreply, s}
+        {:noreply,
+         data_phase(
+           %{s | data_monitors: Map.delete(s.data_monitors, {grant, data_grant})},
+           grant,
+           data_grant,
+           :down
+         )}
+
+      _ ->
+        {:noreply, s}
     end
   end
+
   def handle_info({{:DOWN, grant}, ref, :process, actor, _}, s) do
     case s.monitors do
       %{^grant => {^ref, ^actor}} ->
@@ -309,7 +410,9 @@ defmodule Sub.Runtime.Ledger do
          incarnation: <<_::128>>,
          scope: scope
        }),
-       do: is_binary(host) and byte_size(host) in 1..256 and mode in [:local_direct, :remote_direct] and scope in [:root, :group, :strong]
+       do:
+         is_binary(host) and byte_size(host) in 1..256 and mode in [:local_direct, :remote_direct] and
+           scope in [:root, :group, :strong]
 
   defp valid_identity?(_), do: false
 
@@ -348,11 +451,14 @@ defmodule Sub.Runtime.Ledger do
   end
 
   defp ended(s, grant) do
-    unopened = case s.records[grant] do
-      %{data: data} -> for {id, %{phase: :reserved}} <- data, do: id
-      _ -> []
-    end
+    unopened =
+      case s.records[grant] do
+        %{data: data} -> for {id, %{phase: :reserved}} <- data, do: id
+        _ -> []
+      end
+
     s = Enum.reduce(unopened, s, &data_phase(&2, grant, &1, :disposed))
+
     case s.records[grant] do
       %{phase: phase, data: data} when phase in [:reserved, :inactive] and map_size(data) == 0 ->
         retire(s, grant)
@@ -369,26 +475,36 @@ defmodule Sub.Runtime.Ledger do
     ref = :erlang.monitor(:process, actor, [{:tag, {:DATA_DOWN, grant, data_grant}}])
     %{s | data_monitors: Map.put(s.data_monitors, {grant, data_grant}, {ref, actor})}
   end
+
   defp data_phase(s, grant, data_grant, phase) do
     case s.records[grant] do
       %{data: %{^data_grant => entry} = data} = row ->
-        dispose = (phase == :disposed and (is_nil(entry.actor) or Map.get(entry, :down?, false))) or
-          (phase == :down and entry.phase in [:reserved, :disposed])
+        dispose =
+          (phase == :disposed and (is_nil(entry.actor) or Map.get(entry, :down?, false))) or
+            (phase == :down and entry.phase in [:reserved, :disposed])
+
         if dispose do
           {monitor, keep} = Map.pop(s.data_monitors, {grant, data_grant})
           if monitor, do: Process.demonitor(elem(monitor, 0), [:flush])
-          next = put(%{s | data_monitors: keep}, grant, %{row | data: Map.delete(data, data_grant)})
-          if row.phase in [:reserved, :inactive] and not Process.alive?(row.actor) and map_size(next.records[grant].data) == 0,
-            do: retire(next, grant), else: next
+
+          next =
+            put(%{s | data_monitors: keep}, grant, %{row | data: Map.delete(data, data_grant)})
+
+          if row.phase in [:reserved, :inactive] and not Process.alive?(row.actor) and
+               map_size(next.records[grant].data) == 0, do: retire(next, grant), else: next
         else
-          entry = cond do
-            phase == :down -> entry |> Map.put(:phase, :unresolved) |> Map.put(:down?, true)
-            entry.phase == :disposed -> entry
-            true -> %{entry | phase: phase}
-          end
+          entry =
+            cond do
+              phase == :down -> entry |> Map.put(:phase, :unresolved) |> Map.put(:down?, true)
+              entry.phase == :disposed -> entry
+              true -> %{entry | phase: phase}
+            end
+
           put(s, grant, %{row | data: Map.put(data, data_grant, entry)})
         end
-      _ -> s
+
+      _ ->
+        s
     end
   end
 
@@ -403,5 +519,6 @@ defmodule Sub.Runtime.Ledger do
 
   defp now, do: System.monotonic_time(:millisecond)
   @impl true
-  def format_status(status), do: status |> Map.put(:state, :redacted) |> Map.put(:message, :redacted)
+  def format_status(status),
+    do: status |> Map.put(:state, :redacted) |> Map.put(:message, :redacted)
 end

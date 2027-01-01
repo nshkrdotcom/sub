@@ -2,33 +2,62 @@
 //! original Root wait and original bootstrap writer/callback retirement.
 use super::*;
 use crate::{CommandInput, PreparedChildIo, PreparedLaunch};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use futures_util::FutureExt;
-use std::{collections::BTreeMap, future::poll_fn, io::Write, path::{Path, PathBuf}, sync::{Arc, Barrier}};
-#[path = "../../../examples/support/marker.rs"]
-mod marker;
+use std::{
+    collections::BTreeMap,
+    future::poll_fn,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Barrier},
+};
 #[path = "../../../examples/support/child.rs"]
 mod child;
+#[path = "../../../examples/support/marker.rs"]
+mod marker;
 const INPUT: &str = "SUB_FOUNDATION_BOOTSTRAP_INPUT";
 macro_rules! require {
-    ($condition:expr, $message:expr) => { if !$condition { return Err(error($message)); } };
+    ($condition:expr, $message:expr) => {
+        if !$condition {
+            return Err(error($message));
+        }
+    };
 }
 
-fn error(message: &str) -> io::Error { io::Error::other(message) }
-fn hash(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
+fn error(message: &str) -> io::Error {
+    io::Error::other(message)
+}
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 fn input() -> io::Result<Value> {
-    let path = PathBuf::from(std::env::var_os(INPUT).ok_or_else(|| error("missing pinned Q09 input"))?);
+    let path =
+        PathBuf::from(std::env::var_os(INPUT).ok_or_else(|| error("missing pinned Q09 input"))?);
     let bytes = std::fs::read(path)?;
-    if bytes.len() > 65_536 { return Err(error("Q09 input bound")); }
+    if bytes.len() > 65_536 {
+        return Err(error("Q09 input bound"));
+    }
     let value: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     let object = value.as_object().ok_or_else(|| error("Q09 input object"))?;
     assert_eq!(object.len(), 7);
-    for key in ["schema", "target", "source_identity", "seed", "fixture", "work", "output"] {
+    for key in [
+        "schema",
+        "target",
+        "source_identity",
+        "seed",
+        "fixture",
+        "work",
+        "output",
+    ] {
         assert!(object.contains_key(key));
     }
     assert_eq!(value["schema"], "sub.foundation.bootstrap-input/1");
-    let fixture = Path::new(value["fixture"]["path"].as_str().ok_or_else(|| error("fixture path"))?);
+    let fixture = Path::new(
+        value["fixture"]["path"]
+            .as_str()
+            .ok_or_else(|| error("fixture path"))?,
+    );
     assert!(fixture.is_absolute());
     let bytes = std::fs::read(fixture)?;
     assert_eq!(value["fixture"]["bytes"], bytes.len());
@@ -36,22 +65,35 @@ fn input() -> io::Result<Value> {
     Ok(value)
 }
 fn runtime() -> io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build()
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 fn write_json(path: &Path, value: &Value) -> io::Result<()> {
     let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     assert!(bytes.len() <= 1_048_576);
-    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
     file.write_all(&bytes)?;
     file.sync_all()
 }
 
 // `record` overrides belong only to this test module and inject malformed wire
 // bytes after preparation. Production prepare() still refuses >4096 payloads.
-async fn original_case(config: &Value, label: &str, payload: Vec<u8>, record: Option<Vec<u8>>,
-    mode: &str, launch_barrier: Option<Arc<Barrier>>) -> io::Result<Value> {
+async fn original_case(
+    config: &Value,
+    label: &str,
+    payload: Vec<u8>,
+    record: Option<Vec<u8>>,
+    mode: &str,
+    launch_barrier: Option<Arc<Barrier>>,
+) -> io::Result<Value> {
     let work = Path::new(config["work"].as_str().ok_or_else(|| error("work"))?);
-    let fixture = config["fixture"]["path"].as_str().ok_or_else(|| error("fixture"))?;
+    let fixture = config["fixture"]["path"]
+        .as_str()
+        .ok_or_else(|| error("fixture"))?;
     let report = work.join(format!("{label}.payload"));
     let ready = work.join(format!("{label}.ready"));
     let gate = work.join(format!("{label}.gate"));
@@ -70,25 +112,59 @@ async fn original_case(config: &Value, label: &str, payload: Vec<u8>, record: Op
         use std::os::windows::io::AsRawHandle;
         let raw = child.0.as_raw_handle();
         let mut flags = 0;
-        assert_ne!(unsafe { windows_sys::Win32::Foundation::GetHandleInformation(raw, &mut flags) }, 0);
-        assert_eq!(flags & windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT, 0);
+        assert_ne!(
+            unsafe { windows_sys::Win32::Foundation::GetHandleInformation(raw, &mut flags) },
+            0
+        );
+        assert_eq!(
+            flags & windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
+            0
+        );
         raw as usize as u64
     };
-    if let Some(record) = &record { writer.record = record.clone(); }
+    if let Some(record) = &record {
+        writer.record = record.clone();
+    }
     let record_size = writer.record.len();
     let first_prefix = writer.record[..2].to_vec();
     let mut environment = BTreeMap::new();
-    if let Ok(value) = std::env::var("SystemRoot") { environment.insert("SystemRoot".into(), value); }
-    let reader_mode = if mode == "close" { "close" } else if mode == "mid-close" { "mid-close" }
-        else if mode == "partial" || mode == "unread-expiry" { "gated" } else { "descendant" };
-    let mut args = vec![reader_mode.to_owned(), report.to_string_lossy().into_owned()];
-    if mode != "close" { args.push(ready.to_string_lossy().into_owned()); }
-    if mode == "partial" || mode == "unread-expiry" { args.push(gate.to_string_lossy().into_owned()); }
+    if let Ok(value) = std::env::var("SystemRoot") {
+        environment.insert("SystemRoot".into(), value);
+    }
+    let reader_mode = if mode == "close" {
+        "close"
+    } else if mode == "mid-close" {
+        "mid-close"
+    } else if mode == "partial" || mode == "unread-expiry" {
+        "gated"
+    } else {
+        "descendant"
+    };
+    let mut args = vec![
+        reader_mode.to_owned(),
+        report.to_string_lossy().into_owned(),
+    ];
+    if mode != "close" {
+        args.push(ready.to_string_lossy().into_owned());
+    }
+    if mode == "partial" || mode == "unread-expiry" {
+        args.push(gate.to_string_lossy().into_owned());
+    }
     let mut io = PreparedChildIo::null()?;
     io.bootstrap = Some(child);
-    let prepared = PreparedLaunch::new(CommandInput { executable: fixture, args: &args,
-        cwd: work.to_str().ok_or_else(|| error("cwd"))?, env: &environment, group: false }, io)?;
-    if let Some(barrier) = launch_barrier { barrier.wait(); }
+    let prepared = PreparedLaunch::new(
+        CommandInput {
+            executable: fixture,
+            args: &args,
+            cwd: work.to_str().ok_or_else(|| error("cwd"))?,
+            env: &environment,
+            group: false,
+        },
+        io,
+    )?;
+    if let Some(barrier) = launch_barrier {
+        barrier.wait();
+    }
     let mut root = prepared.launch()?;
     let pid = root.pid().unwrap_or(0);
     let outcome = std::panic::AssertUnwindSafe(async {
@@ -194,11 +270,23 @@ async fn original_case(config: &Value, label: &str, payload: Vec<u8>, record: Op
         writer.cancel();
         let _ = root.terminate();
         let waited = tokio::time::timeout(Duration::from_secs(5), root.wait()).await;
-        let disposed = tokio::time::timeout(Duration::from_secs(5), poll_fn(|cx| writer.poll_retired(cx))).await;
-        if !matches!(waited, Ok(Ok(_))) || !matches!(disposed, Ok(Ok(()))) ||
-            !matches!(root.population(), Ok(sub_core::lifecycle::Population::Empty)) {
-            let _ = write_json(&work.join(format!("{label}.unresolved.json")), &json!({
-                "original_pid":pid, "failure":failure.to_string(), "state":"original_cleanup_unresolved"}));
+        let disposed = tokio::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| writer.poll_retired(cx)),
+        )
+        .await;
+        if !matches!(waited, Ok(Ok(_)))
+            || !matches!(disposed, Ok(Ok(())))
+            || !matches!(
+                root.population(),
+                Ok(sub_core::lifecycle::Population::Empty)
+            )
+        {
+            let _ = write_json(
+                &work.join(format!("{label}.unresolved.json")),
+                &json!({
+                "original_pid":pid, "failure":failure.to_string(), "state":"original_cleanup_unresolved"}),
+            );
             // Keep the exact Root and callback storage. The outer command's
             // original timeout reports failure and fences admission; it cannot
             // turn this pending original scope into a new case or success.
@@ -216,7 +304,14 @@ fn bootstrap_histories() -> io::Result<()> {
     std::fs::create_dir(work)?;
     let mut rows = Vec::new();
     for length in [0, 1, MAX_PAYLOAD] {
-        rows.push(runtime()?.block_on(original_case(&config, &format!("valid-{length}"), vec![0x31; length], None, "valid", None))?);
+        rows.push(runtime()?.block_on(original_case(
+            &config,
+            &format!("valid-{length}"),
+            vec![0x31; length],
+            None,
+            "valid",
+            None,
+        ))?);
     }
     let barrier = Arc::new(Barrier::new(4));
     let concurrent: io::Result<Vec<Value>> = std::thread::scope(|scope| {
@@ -224,67 +319,178 @@ fn bootstrap_histories() -> io::Result<()> {
         for ordinal in 0..4 {
             let config = &config;
             let barrier = barrier.clone();
-            joins.push(scope.spawn(move || runtime()?.block_on(original_case(config,
-                &format!("concurrent-{ordinal}"), vec![0x41 + ordinal; MAX_PAYLOAD], None, "valid", Some(barrier)))));
+            joins.push(scope.spawn(move || {
+                runtime()?.block_on(original_case(
+                    config,
+                    &format!("concurrent-{ordinal}"),
+                    vec![0x41 + ordinal; MAX_PAYLOAD],
+                    None,
+                    "valid",
+                    Some(barrier),
+                ))
+            }));
         }
-        joins.into_iter().map(|join| join.join().map_err(|_| error("original bootstrap creator panicked"))?).collect()
+        joins
+            .into_iter()
+            .map(|join| {
+                join.join()
+                    .map_err(|_| error("original bootstrap creator panicked"))?
+            })
+            .collect()
     });
     rows.extend(concurrent?);
-    for (label, bytes) in [("oversize", [4097_u32.to_be_bytes().as_slice(), &[0; 4097]].concat()),
-        ("truncated", vec![0, 0, 0, 4, 1, 2]), ("trailing", vec![0, 0, 0, 1, 1, 2])] {
-        rows.push(runtime()?.block_on(original_case(&config, label, vec![1], Some(bytes), "malformed", None))?);
+    for (label, bytes) in [
+        (
+            "oversize",
+            [4097_u32.to_be_bytes().as_slice(), &[0; 4097]].concat(),
+        ),
+        ("truncated", vec![0, 0, 0, 4, 1, 2]),
+        ("trailing", vec![0, 0, 0, 1, 1, 2]),
+    ] {
+        rows.push(runtime()?.block_on(original_case(
+            &config,
+            label,
+            vec![1],
+            Some(bytes),
+            "malformed",
+            None,
+        ))?);
     }
-    rows.push(runtime()?.block_on(original_case(&config, "early-close", vec![0x33; MAX_PAYLOAD], None, "close", None))?);
-    rows.push(runtime()?.block_on(original_case(&config, "close-midrecord", vec![0x36; MAX_PAYLOAD], None, "mid-close", None))?);
-    rows.push(runtime()?.block_on(original_case(&config, "cancel-before-write", vec![0x34; MAX_PAYLOAD], None, "cancel", None))?);
-    rows.push(runtime()?.block_on(original_case(&config, "original-pending-operation", vec![0x35; MAX_PAYLOAD], None, "partial", None))?);
-    rows.push(runtime()?.block_on(original_case(&config, "original-deadline-held-reader", vec![0x37; MAX_PAYLOAD], None, "unread-expiry", None))?);
+    rows.push(runtime()?.block_on(original_case(
+        &config,
+        "early-close",
+        vec![0x33; MAX_PAYLOAD],
+        None,
+        "close",
+        None,
+    ))?);
+    rows.push(runtime()?.block_on(original_case(
+        &config,
+        "close-midrecord",
+        vec![0x36; MAX_PAYLOAD],
+        None,
+        "mid-close",
+        None,
+    ))?);
+    rows.push(runtime()?.block_on(original_case(
+        &config,
+        "cancel-before-write",
+        vec![0x34; MAX_PAYLOAD],
+        None,
+        "cancel",
+        None,
+    ))?);
+    rows.push(runtime()?.block_on(original_case(
+        &config,
+        "original-pending-operation",
+        vec![0x35; MAX_PAYLOAD],
+        None,
+        "partial",
+        None,
+    ))?);
+    rows.push(runtime()?.block_on(original_case(
+        &config,
+        "original-deadline-held-reader",
+        vec![0x37; MAX_PAYLOAD],
+        None,
+        "unread-expiry",
+        None,
+    ))?);
     let mut closed = Vec::new();
     for mask in 0..8 {
-        let output = child::run(std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "bootstrap::foundation::closed_standard_launch", "--ignored", "--nocapture"])
-            .env("SUB_FOUNDATION_CLOSED_MASK", mask.to_string()), Duration::from_secs(25))?;
-        assert!(output.status.success(), "closed-stdio mask {mask}: {}", String::from_utf8_lossy(&output.stderr));
-        let report: Value = serde_json::from_slice(&std::fs::read(work.join(format!("closed-{mask}.json")))?).map_err(io::Error::other)?;
+        let output = child::run(
+            std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "bootstrap::foundation::closed_standard_launch",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("SUB_FOUNDATION_CLOSED_MASK", mask.to_string()),
+            Duration::from_secs(25),
+        )?;
+        assert!(
+            output.status.success(),
+            "closed-stdio mask {mask}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value =
+            serde_json::from_slice(&std::fs::read(work.join(format!("closed-{mask}.json")))?)
+                .map_err(io::Error::other)?;
         assert_eq!(report["mask"], mask);
         closed.push(report);
     }
-    let refused = runtime()?.block_on(prepare(&vec![0; MAX_PAYLOAD + 1], Instant::now() + Duration::from_secs(1))).is_err();
+    let refused = runtime()?
+        .block_on(prepare(
+            &vec![0; MAX_PAYLOAD + 1],
+            Instant::now() + Duration::from_secs(1),
+        ))
+        .is_err();
     assert!(refused);
     let report = json!({"schema":"sub.foundation.bootstrap-native/1", "owner_pid":std::process::id(), "target":config["target"],
         "source_identity":config["source_identity"], "seed":config["seed"], "fixture":config["fixture"],
         "cases":rows, "closed_stdio":closed, "oversize_refused_before_prepare":refused,
         "concurrent_original_creators_joined":4, "cleanup":"complete"});
-    write_json(Path::new(config["output"].as_str().ok_or_else(|| error("output"))?), &report)
+    write_json(
+        Path::new(config["output"].as_str().ok_or_else(|| error("output"))?),
+        &report,
+    )
 }
 
 #[test]
 #[ignore = "invoked only by the Q09 owner in an isolated original native process"]
 fn closed_standard_launch() -> io::Result<()> {
     let config = input()?;
-    let mask = std::env::var("SUB_FOUNDATION_CLOSED_MASK").map_err(io::Error::other)?.parse::<u8>().map_err(io::Error::other)?;
+    let mask = std::env::var("SUB_FOUNDATION_CLOSED_MASK")
+        .map_err(io::Error::other)?
+        .parse::<u8>()
+        .map_err(io::Error::other)?;
     assert!(mask < 8);
     let runtime = runtime()?;
     #[cfg(target_os = "linux")]
     for descriptor in 0..3 {
-        if mask & (1 << descriptor) != 0 { unsafe { libc::close(descriptor); } }
+        if mask & (1 << descriptor) != 0 {
+            unsafe {
+                libc::close(descriptor);
+            }
+        }
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::{Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-            System::Console::{GetStdHandle, SetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE}};
-        for (index, kind) in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].into_iter().enumerate() {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+            System::Console::{
+                GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+            },
+        };
+        for (index, kind) in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .into_iter()
+            .enumerate()
+        {
             if mask & (1 << index) != 0 {
                 // Isolated child process only: never mutate the test runner's
                 // standard handles or any sibling creator's global state.
                 let original = unsafe { GetStdHandle(kind) };
                 assert_ne!(unsafe { SetStdHandle(kind, std::ptr::null_mut()) }, 0);
-                if !original.is_null() && original != INVALID_HANDLE_VALUE { unsafe { CloseHandle(original); } }
+                if !original.is_null() && original != INVALID_HANDLE_VALUE {
+                    unsafe {
+                        CloseHandle(original);
+                    }
+                }
             }
         }
     }
-    let original = runtime.block_on(original_case(&config, &format!("closed-{mask}"),
-        vec![0x60 + mask; MAX_PAYLOAD], None, "valid", None))?;
+    let original = runtime.block_on(original_case(
+        &config,
+        &format!("closed-{mask}"),
+        vec![0x60 + mask; MAX_PAYLOAD],
+        None,
+        "valid",
+        None,
+    ))?;
     let work = Path::new(config["work"].as_str().ok_or_else(|| error("work"))?);
-    write_json(&work.join(format!("closed-{mask}.json")), &json!({"mask":mask, "original":original}))
+    write_json(
+        &work.join(format!("closed-{mask}.json")),
+        &json!({"mask":mask, "original":original}),
+    )
 }

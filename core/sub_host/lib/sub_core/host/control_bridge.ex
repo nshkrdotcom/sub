@@ -11,12 +11,25 @@ defmodule SubCore.Host.ControlBridge do
          {:ok, owner, table} <- owner(deadline),
          true <- deadline > System.monotonic_time(:millisecond),
          ticket = make_ref(),
-         slot when is_integer(slot) <- Enum.find(0..31, &:ets.insert_new(table, {&1, ticket, self()})) do
+         slot when is_integer(slot) <-
+           Enum.find(0..31, &:ets.insert_new(table, {&1, ticket, self()})) do
       reply_to = :erlang.alias()
-      job = %{path: path, args: args, controller: controller, deadline: deadline,
-        ownership: ownership, caller: self(), reply_to: reply_to, ticket: ticket, slot: slot}
+
+      job = %{
+        path: path,
+        args: args,
+        controller: controller,
+        deadline: deadline,
+        ownership: ownership,
+        caller: self(),
+        reply_to: reply_to,
+        ticket: ticket,
+        slot: slot
+      }
+
       send(owner, {:admit, job})
       monitor = Process.monitor(owner)
+
       try do
         receive do
           {:control_bridge_result, ^ticket, result} ->
@@ -26,6 +39,7 @@ defmodule SubCore.Host.ControlBridge do
               abandon(owner, ticket)
               {:error, Error.new(:timeout, :attach, :reconcile, %{effect: :possible})}
             end
+
           {:DOWN, ^monitor, :process, ^owner, _} ->
             abandon(owner, ticket)
             {:error, Error.new(:guardian_lost, :attach, :reconcile, %{effect: :possible})}
@@ -50,11 +64,13 @@ defmodule SubCore.Host.ControlBridge do
     if System.monotonic_time(:millisecond) < deadline do
       reply = :erlang.alias()
       send(owner, {:bridge_send, self(), ticket, reply, bytes, deadline})
+
       try do
         receive do
           {:bridge_sent, ^ticket, result} ->
             if System.monotonic_time(:millisecond) < deadline,
-              do: result, else: {:error, :send_uncertain}
+              do: result,
+              else: {:error, :send_uncertain}
         after
           max(deadline - System.monotonic_time(:millisecond), 0) ->
             # The original owner may already have entered Port.command/3.
@@ -68,6 +84,7 @@ defmodule SubCore.Host.ControlBridge do
       {:error, :timeout}
     end
   end
+
   def retire(%{bridge_owner: owner, bridge_ref: ticket}) do
     send(owner, {:bridge_retire, self(), ticket})
     :ok
@@ -79,6 +96,7 @@ defmodule SubCore.Host.ControlBridge do
     left = deadline - System.monotonic_time(:millisecond)
     if left > 0, do: current_owner(deadline, left), else: unavailable()
   end
+
   defp current_owner(deadline, left) do
     case :persistent_term.get(@generation, nil) do
       nil ->
@@ -87,11 +105,14 @@ defmodule SubCore.Host.ControlBridge do
           {:error, {:already_started, _}} -> owner(deadline)
           _ -> unavailable()
         end
+
       %{owner: owner, table: table} ->
         if Process.alive?(owner), do: {:ok, owner, table}, else: unavailable()
     end
   end
-  defp unavailable, do: {:error, Error.new(:quota_exceeded, :attach, :safe, %{effect: :not_applied})}
+
+  defp unavailable,
+    do: {:error, Error.new(:quota_exceeded, :attach, :safe, %{effect: :not_applied})}
 
   @impl true
   def init(nil) do
@@ -108,12 +129,24 @@ defmodule SubCore.Host.ControlBridge do
   def handle_info({:admit, job}, state) do
     key = job.ownership.identity
     same = Enum.count(state.jobs, fn {_, original} -> original.ownership.identity == key end)
+
     if :ets.lookup(state.table, job.slot) == [{job.slot, job.ticket, job.caller}] and
          not Map.has_key?(state.jobs, job.ticket) do
       if same < 2 and System.monotonic_time(:millisecond) < job.deadline do
         registry = self()
-        {worker, monitor} = spawn_monitor(fn -> SubCore.Host.ControlBridge.Worker.run(registry, job) end)
-        job = Map.merge(job, %{worker: worker, monitor: monitor, retired: false, down: false, acquired: nil})
+
+        {worker, monitor} =
+          spawn_monitor(fn -> SubCore.Host.ControlBridge.Worker.run(registry, job) end)
+
+        job =
+          Map.merge(job, %{
+            worker: worker,
+            monitor: monitor,
+            retired: false,
+            down: false,
+            acquired: nil
+          })
+
         {:noreply, put_in(state.jobs[job.ticket], job)}
       else
         :ets.delete_object(state.table, {job.slot, job.ticket, job.caller})
@@ -124,39 +157,56 @@ defmodule SubCore.Host.ControlBridge do
       {:noreply, state}
     end
   end
+
   def handle_info({:bridge_acquired, ticket, worker, evidence}, state) do
     case state.jobs[ticket] do
-      %{worker: ^worker} = job -> {:noreply, put_in(state.jobs[ticket], %{job | acquired: evidence})}
-      _ -> {:noreply, state}
+      %{worker: ^worker} = job ->
+        {:noreply, put_in(state.jobs[ticket], %{job | acquired: evidence})}
+
+      _ ->
+        {:noreply, state}
     end
   end
+
   def handle_info({:abandon, caller, ticket}, state) do
     case state.jobs[ticket] do
       %{caller: ^caller, worker: worker} -> send(worker, {:bridge_retire, caller, ticket})
       _ -> :ok
     end
+
     {:noreply, state}
   end
+
   def handle_info({:bridge_retired, ticket, worker, evidence}, state) do
     case state.jobs[ticket] do
       %{worker: ^worker} = job ->
         {:noreply, release(put_in(state.jobs[ticket], %{job | retired: evidence}), ticket)}
-      _ -> {:noreply, state}
+
+      _ ->
+        {:noreply, state}
     end
   end
+
   def handle_info({:DOWN, ref, :process, worker, reason}, state) do
     case Enum.find(state.jobs, fn {_, job} -> job.monitor == ref and job.worker == worker end) do
-      {ticket, job} -> {:noreply, release(put_in(state.jobs[ticket], %{job | down: reason}), ticket)}
-      nil -> {:noreply, state}
+      {ticket, job} ->
+        {:noreply, release(put_in(state.jobs[ticket], %{job | down: reason}), ticket)}
+
+      nil ->
+        {:noreply, state}
     end
   end
+
   def handle_info(_, state), do: {:noreply, state}
+
   defp release(state, ticket) do
     case state.jobs[ticket] do
       %{retired: retired, down: down} = job when retired != false and down != false ->
         :ets.delete_object(state.table, {job.slot, ticket, job.caller})
         %{state | jobs: Map.delete(state.jobs, ticket)}
-      _ -> state
+
+      _ ->
+        state
     end
   end
 end

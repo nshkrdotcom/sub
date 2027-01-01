@@ -18,7 +18,8 @@ defmodule Sub.MixProject do
         licenses: ["MIT"],
         executables: bundle_executables(),
         files:
-          ~w(lib assets guides mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE build_support native scripts/sign.ps1 scripts/dev.ps1 scripts/installation.ps1 scripts/release-sign.ps1 scripts/native_bundle.exs scripts/native_bundle_merge.exs scripts/rustc-sign-wrapper.rs scripts/release.exs scripts/package_witness.exs) ++ bundle_files(),
+          ~w(lib assets guides mix.exs mix.lock .formatter.exs README.md CHANGELOG.md LICENSE NOTICE build_support native scripts/sign.ps1 scripts/dev.ps1 scripts/installation.ps1 scripts/release-sign.ps1 scripts/native_bundle.exs scripts/native_bundle_merge.exs scripts/rustc-sign-wrapper.rs scripts/release.exs scripts/package_witness.exs) ++
+            bundle_files(),
         links: %{"GitHub" => "https://github.com/nshkrdotcom/sub"}
       ],
       boundary: [default: [type: :strict, check: [apps: [{:mix, :runtime}]]]],
@@ -55,7 +56,8 @@ defmodule Sub.MixProject do
 
   defp source_root do
     if System.get_env("SUB_DEPENDENCIES") == "checkout",
-      do: Path.expand("../..", __DIR__), else: __DIR__
+      do: Path.expand("../..", __DIR__),
+      else: __DIR__
   end
 
   defp bundle_files do
@@ -68,7 +70,10 @@ defmodule Sub.MixProject do
     # cannot call dependencies which have not yet been resolved or compiled.
     Path.wildcard(Path.join(__DIR__, "priv/bundle/*"))
     |> Enum.filter(fn path ->
-      Regex.match?(~r/\Asubd(?:_ind)?-(?:x86_64|aarch64)-unknown-linux-gnu-(?:full|lean)-[0-9a-f]{64}\z/, Path.basename(path))
+      Regex.match?(
+        ~r/\Asubd(?:_ind)?-(?:x86_64|aarch64)-unknown-linux-gnu-(?:full|lean)-[0-9a-f]{64}\z/,
+        Path.basename(path)
+      )
     end)
     |> Enum.map(&Path.relative_to(&1, __DIR__))
     |> Enum.sort()

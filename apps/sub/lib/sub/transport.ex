@@ -88,6 +88,7 @@ defmodule Sub.Transport do
 
   defp send_frame(%{adapter: :tls, port: socket}, frame, deadline) do
     left = deadline - System.monotonic_time(:millisecond)
+
     with true <- left > 0,
          :ok <- SubAgent.TLS.timeout(socket, left),
          :ok <- SubAgent.TLS.send_bytes(socket, frame),

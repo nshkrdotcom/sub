@@ -5,6 +5,7 @@ mod application;
 mod child;
 #[cfg(windows)]
 use sub_custody::windows_create as creation;
+mod bootstrap;
 #[path = "support/marker.rs"]
 mod marker;
 #[path = "support/placement.rs"]
@@ -13,7 +14,6 @@ mod placement;
 mod private_root;
 #[path = "support/workload.rs"]
 mod workload;
-mod bootstrap;
 use std::{
     env,
     fs::OpenOptions,
@@ -24,16 +24,24 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [mode, port, token] if mode == "held-command" => {
-            let addr = (std::net::Ipv4Addr::LOCALHOST, port.parse::<u16>().map_err(io::Error::other)?);
+            let addr = (
+                std::net::Ipv4Addr::LOCALHOST,
+                port.parse::<u16>().map_err(io::Error::other)?,
+            );
             let mut control = std::net::TcpStream::connect(addr)?;
             control.set_read_timeout(Some(Duration::from_secs(10)))?;
             control.write_all(token.as_bytes())?;
             let mut byte = [0];
             control.read_exact(&mut byte)?;
-            if byte != *b"e" { return Err(io::ErrorKind::InvalidData.into()); }
+            if byte != *b"e" {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             // Close both writers while the process remains held on the independent socket.
             #[cfg(unix)]
-            unsafe { libc::close(1); libc::close(2); }
+            unsafe {
+                libc::close(1);
+                libc::close(2);
+            }
             #[cfg(windows)]
             {
                 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -41,23 +49,37 @@ fn main() -> io::Result<()> {
                 let err = io::stderr().as_raw_handle();
                 unsafe {
                     drop(std::fs::File::from_raw_handle(out));
-                    if err != out { drop(std::fs::File::from_raw_handle(err)); }
+                    if err != out {
+                        drop(std::fs::File::from_raw_handle(err));
+                    }
                 }
             }
             control.write_all(b"eof")?;
             control.read_exact(&mut byte)?;
-            return if byte == *b"x" { Ok(()) } else { Err(io::ErrorKind::InvalidData.into()) };
+            return if byte == *b"x" {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::InvalidData.into())
+            };
         }
-        [mode, path] if mode == "bootstrap-read" || mode == "bootstrap-descendant" =>
-            return bootstrap::consume(std::path::Path::new(path), mode == "bootstrap-descendant"),
-        [mode, path] if mode == "bootstrap-close" =>
-            return bootstrap::early_close(std::path::Path::new(path)),
-        [mode, path] if mode == "bootstrap-absent" =>
-            return bootstrap::absent(std::path::Path::new(path)),
-        [mode, path, ready] if mode == "bootstrap-mid-close" =>
-            return bootstrap::close_midrecord(std::path::Path::new(path),std::path::Path::new(ready)),
-        [mode, report] if mode == "bootstrap-descendant-probe" =>
-            return bootstrap::descendant_probe(std::path::Path::new(report)),
+        [mode, path] if mode == "bootstrap-read" || mode == "bootstrap-descendant" => {
+            return bootstrap::consume(std::path::Path::new(path), mode == "bootstrap-descendant");
+        }
+        [mode, path] if mode == "bootstrap-close" => {
+            return bootstrap::early_close(std::path::Path::new(path));
+        }
+        [mode, path] if mode == "bootstrap-absent" => {
+            return bootstrap::absent(std::path::Path::new(path));
+        }
+        [mode, path, ready] if mode == "bootstrap-mid-close" => {
+            return bootstrap::close_midrecord(
+                std::path::Path::new(path),
+                std::path::Path::new(ready),
+            );
+        }
+        [mode, report] if mode == "bootstrap-descendant-probe" => {
+            return bootstrap::descendant_probe(std::path::Path::new(report));
+        }
         [mode, marker, token] if mode == "application" => return application::serve(marker, token),
         [mode, path, bytes, ms] if mode == "wait-marker" => {
             let timeout = ms.parse::<u64>().map_err(io::Error::other)?;
@@ -129,8 +151,12 @@ fn main() -> io::Result<()> {
         [mode] if mode == "noop" => return Ok(()),
         [mode, path] if mode == "private-check" => {
             private_root::check_test_object(std::path::Path::new(path))?;
-            return writeln!(io::stdout(), "{}", serde_json::json!({"schema":"sub.fixture.private-object/1",
-                "path":path,"private_owner_and_access":true,"plain_object":true}));
+            return writeln!(
+                io::stdout(),
+                "{}",
+                serde_json::json!({"schema":"sub.fixture.private-object/1",
+                "path":path,"private_owner_and_access":true,"plain_object":true})
+            );
         }
         [mode, left, right, flag] if mode == "same-object" && flag == "--await-receipt" => {
             let same = same_object(left, right)?;
@@ -203,7 +229,9 @@ fn main() -> io::Result<()> {
             "placement" => return placement::run(helper, path),
             "placement-controller" => return placement::controller(helper, path),
             "composition-placement" => return placement::composition_refusal(helper, path),
-            "composition-placement-controller" => return placement::composition_refusal_controller(helper, path),
+            "composition-placement-controller" => {
+                return placement::composition_refusal_controller(helper, path);
+            }
             _ => (),
         }
     }
@@ -245,10 +273,14 @@ fn main() -> io::Result<()> {
         let pid = pid.parse::<u32>().map_err(io::Error::other)?;
         return watch(pid, mode == "kill");
     }
-    if let [mode, pid] = args.as_slice() && mode == "watch-retention" {
+    if let [mode, pid] = args.as_slice()
+        && mode == "watch-retention"
+    {
         return watch_limit(pid.parse::<u32>().map_err(io::Error::other)?, false, 90_000);
     }
-    if let [mode, pid] = args.as_slice() && mode == "watch-command" {
+    if let [mode, pid] = args.as_slice()
+        && mode == "watch-command"
+    {
         return watch_command(pid.parse::<u32>().map_err(io::Error::other)?);
     }
     if let [mode, fault] = args.as_slice()
@@ -609,17 +641,26 @@ fn watch(pid: u32, kill: bool) -> io::Result<()> {
 // non-inheritable pidfd/process handle stays here until actual original exit.
 #[cfg(target_os = "linux")]
 fn watch_command(pid: u32) -> io::Result<()> {
-    use rustix::{event::{PollFd, PollFlags, Timespec, poll}, process::{Pid, PidfdFlags, pidfd_open}};
-    let pid = i32::try_from(pid).ok().and_then(Pid::from_raw).ok_or(io::ErrorKind::InvalidInput)?;
-    let original = pidfd_open(pid,PidfdFlags::empty())?;
-    let zero = Timespec { tv_sec: 0,tv_nsec: 0 };
-    if poll(&mut [PollFd::new(&original,PollFlags::IN)],Some(&zero))? != 0 {
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        process::{Pid, PidfdFlags, pidfd_open},
+    };
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let original = pidfd_open(pid, PidfdFlags::empty())?;
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if poll(&mut [PollFd::new(&original, PollFlags::IN)], Some(&zero))? != 0 {
         return Err(io::Error::other("registered child already exited"));
     }
     witness_ready()?;
     loop {
-        let mut rows = [PollFd::new(&original,PollFlags::IN)];
-        match poll(&mut rows,None) {
+        let mut rows = [PollFd::new(&original, PollFlags::IN)];
+        match poll(&mut rows, None) {
             Ok(1) if rows[0].revents().contains(PollFlags::IN) => break,
             Err(rustix::io::Errno::INTR) => continue,
             _ => {
@@ -634,18 +675,26 @@ fn watch_command(pid: u32) -> io::Result<()> {
 
 #[cfg(windows)]
 fn watch_command(pid: u32) -> io::Result<()> {
-    use std::os::windows::io::{AsRawHandle,FromRawHandle,OwnedHandle};
-    use windows_sys::Win32::{Foundation::{WAIT_OBJECT_0,WAIT_TIMEOUT},
-        System::Threading::{OpenProcess,PROCESS_SYNCHRONIZE,WaitForSingleObject}};
-    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE,0,pid) };
-    if raw.is_null() { return Err(io::Error::last_os_error()); }
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
     let original = unsafe { OwnedHandle::from_raw_handle(raw) };
-    if unsafe { WaitForSingleObject(original.as_raw_handle(),0) } != WAIT_TIMEOUT {
-        return Err(io::Error::other("registered child already exited or wait failed"));
+    if unsafe { WaitForSingleObject(original.as_raw_handle(), 0) } != WAIT_TIMEOUT {
+        return Err(io::Error::other(
+            "registered child already exited or wait failed",
+        ));
     }
     witness_ready()?;
     loop {
-        if unsafe { WaitForSingleObject(original.as_raw_handle(),u32::MAX) } == WAIT_OBJECT_0 { break; }
+        if unsafe { WaitForSingleObject(original.as_raw_handle(), u32::MAX) } == WAIT_OBJECT_0 {
+            break;
+        }
         // Keep the original process handle after an observation error.
         std::thread::park_timeout(Duration::from_millis(25));
     }
@@ -860,17 +909,73 @@ fn transport(fault: &str) -> io::Result<()> {
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            packet(&Frame::encode_context(REPLY, request.request(), request.epoch(), request.subject, br#"{"status":"ok","result":{}}"#, request.context())?)?;
-            packet(&Frame::encode_context(REPLY, stop.request(), stop.epoch(), stop.subject, br#"{"status":"ok","result":{"control_request":"cancel"}}"#, stop.context())?)?;
+            packet(&Frame::encode_context(
+                REPLY,
+                request.request(),
+                request.epoch(),
+                request.subject,
+                br#"{"status":"ok","result":{}}"#,
+                request.context(),
+            )?)?;
+            packet(&Frame::encode_context(
+                REPLY,
+                stop.request(),
+                stop.epoch(),
+                stop.subject,
+                br#"{"status":"ok","result":{"control_request":"cancel"}}"#,
+                stop.context(),
+            )?)?;
         }
-        "valid" => packet(&Frame::encode_context(PONG, request.request(), request.epoch(), request.subject, b"{}", request.context())?)?,
-        "wrong_kind" => packet(&Frame::encode_context(SNAPSHOT_REPLY, request.request(), request.epoch(), request.subject, b"{}", request.context())?)?,
-        "wrong_epoch" => packet(&Frame::encode_context(PONG, request.request(), request.epoch() + 1, request.subject, b"{}", request.context())?)?,
-        "stale" => packet(&Frame::encode_context(PONG, request.request() - 1, request.epoch(), request.subject, b"{}", request.context())?)?,
+        "valid" => packet(&Frame::encode_context(
+            PONG,
+            request.request(),
+            request.epoch(),
+            request.subject,
+            b"{}",
+            request.context(),
+        )?)?,
+        "wrong_kind" => packet(&Frame::encode_context(
+            SNAPSHOT_REPLY,
+            request.request(),
+            request.epoch(),
+            request.subject,
+            b"{}",
+            request.context(),
+        )?)?,
+        "wrong_epoch" => packet(&Frame::encode_context(
+            PONG,
+            request.request(),
+            request.epoch() + 1,
+            request.subject,
+            b"{}",
+            request.context(),
+        )?)?,
+        "stale" => packet(&Frame::encode_context(
+            PONG,
+            request.request() - 1,
+            request.epoch(),
+            request.subject,
+            b"{}",
+            request.context(),
+        )?)?,
         "malformed" => packet(b"not native frame")?,
-        "bad_error" => packet(&Frame::encode_context(REPLY, request.request(), request.epoch(), request.subject, br#"{"status":"error","error":7}"#, request.context())?)?,
+        "bad_error" => packet(&Frame::encode_context(
+            REPLY,
+            request.request(),
+            request.epoch(),
+            request.subject,
+            br#"{"status":"error","error":7}"#,
+            request.context(),
+        )?)?,
         "double_event" => {
-            let event = Frame::encode_context(EVENT, 0, request.epoch(), request.subject, br#"{"event_seq":1}"#, request.context())?;
+            let event = Frame::encode_context(
+                EVENT,
+                0,
+                request.epoch(),
+                request.subject,
+                br#"{"event_seq":1}"#,
+                request.context(),
+            )?;
             packet(&event)?;
             packet(&event)?;
         }

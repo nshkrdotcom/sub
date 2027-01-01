@@ -95,7 +95,12 @@ defmodule SubIndRemote.Agent do
              true <- Integer.to_string(n) == epoch,
              {:ok, _} <- budget(progress, :attach_transfer, :reconcile),
              {:ok, adopted} <- TLS.adopt(socket, owner),
-             conn = Map.merge(adopted, %{request: 2, epoch: n, subject: SubCore.Wire.Frame.subject(anchor.handle)}),
+             conn =
+               Map.merge(adopted, %{
+                 request: 2,
+                 epoch: n,
+                 subject: SubCore.Wire.Frame.subject(anchor.handle)
+               }),
              {:ok, value, _, next} <-
                Transport.handshake_request(conn, :snapshot, %{}, progress, claim.trace) do
           {:ok, value, next}

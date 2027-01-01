@@ -1,3 +1,4 @@
+use crate::session::*;
 use crate::wire::Hello;
 use bytes::Bytes;
 use futures_util::{
@@ -16,7 +17,6 @@ use sub_custody::scopes;
 pub use sub_custody::windows::vm_identity;
 #[cfg(windows)]
 use sub_custody::windows::{VmWatch, vm_watch_available};
-use crate::session::*;
 use sub_wire::interaction::reply;
 use sub_wire::*;
 use tokio::time::timeout;
@@ -148,19 +148,28 @@ async fn serve(owner: &mut Session, vm: &VmWatch, vm_digest: &str) -> io::Result
             Step::Closed | Step::Expired => return Ok(()),
             Step::Acquire(f) => {
                 attachment.pending_start = None;
-                if !acquire_direct(owner, vm, &mut attachment, &f).await? { return Ok(()); }
+                if !acquire_direct(owner, vm, &mut attachment, &f).await? {
+                    return Ok(());
+                }
             }
             Step::Command(f) => {
                 if let Some(start) = dispatch(owner, &mut attachment, &f)? {
                     if owner.register(start) {
                         if !owner.select_direct_profile() {
-                            if !acquire_direct(owner, vm, &mut attachment, &f).await? { return Ok(()); }
+                            if !acquire_direct(owner, vm, &mut attachment, &f).await? {
+                                return Ok(());
+                            }
                         } else {
                             match owner.begin_data(&mut attachment, &f) {
-                                Ok(true) => {},
-                                Ok(false) => { if !acquire_direct(owner, vm, &mut attachment, &f).await? { return Ok(()); } },
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    if !acquire_direct(owner, vm, &mut attachment, &f).await? {
+                                        return Ok(());
+                                    }
+                                }
                                 Err(_) => {
-                                    owner.abort(); owner.failure = Some(("spawn_failed", "data_endpoint"));
+                                    owner.abort();
+                                    owner.failure = Some(("spawn_failed", "data_endpoint"));
                                     attachment.tx.push(start_reply(owner, &f)?, None)?;
                                 }
                             }

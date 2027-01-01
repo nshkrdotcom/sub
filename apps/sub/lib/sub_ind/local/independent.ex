@@ -322,7 +322,13 @@ defmodule SubInd.Local.Independent do
     if match?({:win32, _}, :os.type()) do
       with {:ok, _} <- remaining(deadline),
            {:ok, conn} <-
-             SubInd.Local.Transport.Port.open(path, ["independent-bridge" | ids], controller, deadline, claim.control_bridge) do
+             SubInd.Local.Transport.Port.open(
+               path,
+               ["independent-bridge" | ids],
+               controller,
+               deadline,
+               claim.control_bridge
+             ) do
         bridge_receipt(conn, deadline, anchor, ids)
       end
     else
@@ -422,9 +428,14 @@ defmodule SubInd.Local.Independent do
       {:ok, frame} ->
         with {:ok, decoded} <- Wire.decode(frame),
              true <- decoded.subject == conn.subject,
-             do: {:ok, decoded}, else: (_ -> {:error, Error.new(:protocol_mismatch, :attach, :reconcile)})
-      {:error, %Error{} = error} -> {:error, error}
-      {:error, _} -> {:error, Error.new(:unreachable, :attach, :reconcile)}
+             do: {:ok, decoded},
+             else: (_ -> {:error, Error.new(:protocol_mismatch, :attach, :reconcile)})
+
+      {:error, %Error{} = error} ->
+        {:error, error}
+
+      {:error, _} ->
+        {:error, Error.new(:unreachable, :attach, :reconcile)}
     end
   end
 

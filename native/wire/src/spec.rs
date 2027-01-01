@@ -227,38 +227,60 @@ impl Spec {
 
 pub fn reserved_locator(key: &str) -> bool {
     const KEYS: [&str; 2] = ["SUB_BOOTSTRAP_FD", "SUB_BOOTSTRAP_HANDLE"];
-    KEYS.iter().any(|reserved| if cfg!(windows) {
-        key.eq_ignore_ascii_case(reserved)
-    } else { key == *reserved })
+    KEYS.iter().any(|reserved| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case(reserved)
+        } else {
+            key == *reserved
+        }
+    })
 }
 
 #[derive(Clone)]
 pub struct Bootstrap(Vec<u8>);
 impl Bootstrap {
-    pub fn bytes(&self) -> &[u8] { &self.0 }
-    pub fn len(&self) -> usize { self.0.len() }
-    pub fn is_empty(&self) -> bool { self.0.is_empty() }
-    pub fn digest(&self) -> String { digest(&self.0) }
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn digest(&self) -> String {
+        digest(&self.0)
+    }
 }
 impl std::fmt::Debug for Bootstrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Bootstrap").field("bytes", &self.len())
-            .field("sha256", &self.digest()).finish()
+        f.debug_struct("Bootstrap")
+            .field("bytes", &self.len())
+            .field("sha256", &self.digest())
+            .finish()
     }
 }
 impl<'de> Deserialize<'de> for Bootstrap {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Encoded { bytes_hex: String }
+        struct Encoded {
+            bytes_hex: String,
+        }
         let encoded = Encoded::deserialize(d)?;
         let text = encoded.bytes_hex.as_bytes();
-        if text.len() > 8192 || text.len() % 2 != 0
-            || !text.iter().all(|&c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        if text.len() > 8192
+            || text.len() % 2 != 0
+            || !text.iter().all(|&c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return Err(serde::de::Error::custom("invalid bootstrap encoding"));
         }
         let digit = |c: u8| if c <= b'9' { c - b'0' } else { c - b'a' + 10 };
-        Ok(Self(text.chunks_exact(2).map(|p| digit(p[0]) * 16 + digit(p[1])).collect()))
+        Ok(Self(
+            text.chunks_exact(2)
+                .map(|p| digit(p[0]) * 16 + digit(p[1]))
+                .collect(),
+        ))
     }
 }
 

@@ -60,7 +60,21 @@ defmodule SubIndTest do
       "stdin_close_requested" => false,
       "control_request" => "none",
       "streams" => %{},
-      "interaction" => %{"selected" => false, "resources" => %{"engines" => 0, "readers" => 0, "writers" => 0, "retention_engines" => 0, "drain_timers" => 0, "scratch_bytes" => 0, "data_listeners" => 0, "data_live" => 0, "data_retiring" => 0, "data_candidates" => 0}},
+      "interaction" => %{
+        "selected" => false,
+        "resources" => %{
+          "engines" => 0,
+          "readers" => 0,
+          "writers" => 0,
+          "retention_engines" => 0,
+          "drain_timers" => 0,
+          "scratch_bytes" => 0,
+          "data_listeners" => 0,
+          "data_live" => 0,
+          "data_retiring" => 0,
+          "data_candidates" => 0
+        }
+      },
       "retained_bytes" => 0
     }
   end
@@ -150,7 +164,10 @@ defmodule SubIndTest do
     lossy = Keyword.put(capture, :output, %{opts[:output] | overflow: :drop_oldest})
     assert {:ok, _, _} = validate.(lossy)
     assert {:ok, _, _} = validate.(Keyword.put(lossy, :stdout, :capture))
-    assert {:ok, _, _} = validate.(Keyword.put(capture, :output, %{opts[:output] | overflow: :terminate}))
+
+    assert {:ok, _, _} =
+             validate.(Keyword.put(capture, :output, %{opts[:output] | overflow: :terminate}))
+
     assert {:error, _} = validate.(Keyword.put(lossy, :output, %{lossy[:output] | bytes: 0}))
   end
 
@@ -322,37 +339,48 @@ defmodule SubIndTest do
     assert s.connection == nil
     assert {:close, gen} in effects
   end
+
   test "protected renewal completes while the original ordinary snapshot is held" do
     s = connected(:recover, 2)
     {s, [{:io, status, {:request, generation, :snapshot, _}, 100}]} = cmd(s, :status, :observer)
     {s, [{:io, renewal, {:request, ^generation, :ping, _}, 100}]} = cmd(s, {:renew, 1}, :renewer)
     assert s.flight.token == status
     value = %{"renewal_seq" => "1", "lease_state" => "active", "remaining_ms" => 500}
+
     {s, [{:finish, :renewer, {:ok, ^value}}]} =
       step(s, {:completed, renewal, {:ok, value, []}, :connected})
+
     assert s.progress_flight == nil
     assert s.flight.token == status
+
     {s, [{:finish, :observer, {:ok, _}}]} =
       step(s, {:completed, status, {:ok, snapshot(2), []}, :connected})
+
     assert s.connection.generation == generation
   end
 
   test "managed recovery reconciles the original START before issuing a fresh data binding" do
     s = connected(:recover, 2)
+
     {s, [{:io, original, {:request, generation, :op_status, %{op_id: operation}}, 100}]} =
       cmd(s, :reconcile_start, :recoverer)
+
     assert operation == hex(@op)
     running = snapshot(2, "running") |> put_in(["interaction", "selected"], true)
     {s, effects} = step(s, {:completed, original, {:ok, running, []}, :connected})
-    assert [{:io, binding, {:request, ^generation, :bind_data, %{remaining_ms: 100}}, 100}] = effects
+
+    assert [{:io, binding, {:request, ^generation, :bind_data, %{remaining_ms: 100}}, 100}] =
+             effects
+
     assert s.start_state == :resolved
     refute Enum.any?(effects, &match?({:io, _, {:request, _, :start, _}, _}, &1))
+
     {s, [{:finish, :recoverer, {:ok, observed}}]} =
       step(s, {:completed, binding, {:ok, %{"data_ready" => true}, []}, :connected})
+
     assert observed.pid == 42
     assert s.start_state == :resolved
   end
-
 end
 
 # A separate real-process predicate, not another pure-client model test.

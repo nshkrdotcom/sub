@@ -16,10 +16,11 @@ defmodule Sub.Runtime.Run do
 
   def run_remote(client, namespace, profile, args, opts) do
     start = now()
+
     with {:ok, spec, input, cap, timeout} <- Core.run_options(opts),
          {:ok, at} <- original_end(timeout, start, 60_000) do
-      coordinate({:remote, client, namespace, profile}, args, spec, input, cap,
-        at, :capture) |> await()
+      coordinate({:remote, client, namespace, profile}, args, spec, input, cap, at, :capture)
+      |> await()
     end
   end
 
@@ -210,6 +211,7 @@ defmodule Sub.Runtime.Run do
 
   defp acquire({:remote, client, namespace, profile}, args, opts, deadline),
     do: Runtime.remote_spawn_until(client, namespace, profile, args, opts, deadline)
+
   defp acquire(exe, args, opts, deadline), do: Runtime.spawn_until(exe, args, opts, deadline)
 
   defp readers(owner, h, deadline, sink) do

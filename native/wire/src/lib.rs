@@ -6,12 +6,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 pub mod local;
 pub const MAX_PACKET: usize = 262_144;
-mod protocol;
-pub mod spec;
-pub mod interaction;
-pub mod outbox;
 #[cfg(test)]
 mod delivery_tests;
+pub mod interaction;
+pub mod outbox;
+mod protocol;
+pub mod spec;
 pub use protocol::*;
 pub use spec::{digest, verified_start};
 

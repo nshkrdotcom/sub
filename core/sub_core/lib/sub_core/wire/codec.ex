@@ -17,13 +17,17 @@ defmodule SubCore.Wire.Codec do
 
   def parse(binary, max_depth) do
     decoders = [
-      object_start: fn old -> {depth(old) + 1, increment(count(old)), %{}} |> limit_depth(max_depth) end,
+      object_start: fn old ->
+        {depth(old) + 1, increment(count(old)), %{}} |> limit_depth(max_depth)
+      end,
       object_push: fn k, v, {d, n, map} ->
         if map_size(map) >= 128 or Map.has_key?(map, k), do: throw(:invalid_json)
         {d, scalar_count(v, n), Map.put(map, k, v)}
       end,
       object_finish: fn {_d, n, map}, old -> {map, counted(old, n)} end,
-      array_start: fn old -> {depth(old) + 1, increment(count(old)), 0, []} |> limit_depth(max_depth) end,
+      array_start: fn old ->
+        {depth(old) + 1, increment(count(old)), 0, []} |> limit_depth(max_depth)
+      end,
       array_push: fn v, {d, nodes, size, list} ->
         if size >= 4096, do: throw(:invalid_json)
         {d, scalar_count(v, nodes), size + 1, [v | list]}
@@ -68,49 +72,72 @@ defmodule SubCore.Wire.Codec do
   # instead have the same 128-per-object bound and consume encoded bytes.
   defp preflight(value, depth, nodes, bytes) when depth <= 16 do
     nodes = increment(nodes)
+
     case value do
       map when is_map(map) and not is_struct(map) and map_size(map) <= 128 and depth < 16 ->
-        {nodes, bytes, _} = Enum.reduce(map, {nodes, add(bytes, 2), MapSet.new()}, fn {key, item}, {n, b, seen} ->
-          key = key_text(key)
-          if MapSet.member?(seen, key), do: throw(:invalid_json)
-          b = add(b, string_bytes(key) + 1 + if(MapSet.size(seen) == 0, do: 0, else: 1))
-          {n, b} = preflight(item, depth + 1, n, b)
-          {n, b, MapSet.put(seen, key)}
-        end)
+        {nodes, bytes, _} =
+          Enum.reduce(map, {nodes, add(bytes, 2), MapSet.new()}, fn {key, item}, {n, b, seen} ->
+            key = key_text(key)
+            if MapSet.member?(seen, key), do: throw(:invalid_json)
+            b = add(b, string_bytes(key) + 1 + if(MapSet.size(seen) == 0, do: 0, else: 1))
+            {n, b} = preflight(item, depth + 1, n, b)
+            {n, b, MapSet.put(seen, key)}
+          end)
+
         {nodes, bytes}
 
       list when is_list(list) and depth < 16 ->
-        {nodes, bytes, _} = Enum.reduce(list, {nodes, add(bytes, 2), 0}, fn item, {n, b, size} ->
-          if size >= 4096, do: throw(:invalid_json)
-          {n, b} = preflight(item, depth + 1, n, add(b, if(size == 0, do: 0, else: 1)))
-          {n, b, size + 1}
-        end)
+        {nodes, bytes, _} =
+          Enum.reduce(list, {nodes, add(bytes, 2), 0}, fn item, {n, b, size} ->
+            if size >= 4096, do: throw(:invalid_json)
+            {n, b} = preflight(item, depth + 1, n, add(b, if(size == 0, do: 0, else: 1)))
+            {n, b, size + 1}
+          end)
+
         {nodes, bytes}
 
-      text when is_binary(text) -> {nodes, add(bytes, string_bytes(text))}
-      true -> {nodes, add(bytes, 4)}
-      false -> {nodes, add(bytes, 5)}
-      nil -> {nodes, add(bytes, 4)}
+      text when is_binary(text) ->
+        {nodes, add(bytes, string_bytes(text))}
+
+      true ->
+        {nodes, add(bytes, 4)}
+
+      false ->
+        {nodes, add(bytes, 5)}
+
+      nil ->
+        {nodes, add(bytes, 4)}
+
       n when is_integer(n) and n in -9_223_372_036_854_775_808..18_446_744_073_709_551_615 ->
         {nodes, add(bytes, byte_size(Integer.to_string(n)))}
-      atom when is_atom(atom) -> {nodes, add(bytes, string_bytes(Atom.to_string(atom)))}
-      _ -> throw(:invalid_json)
+
+      atom when is_atom(atom) ->
+        {nodes, add(bytes, string_bytes(Atom.to_string(atom)))}
+
+      _ ->
+        throw(:invalid_json)
     end
   end
+
   defp preflight(_, _, _, _), do: throw(:invalid_json)
   defp key_text(key) when is_binary(key), do: key
   defp key_text(key) when is_atom(key), do: Atom.to_string(key)
   defp key_text(_), do: throw(:invalid_json)
   defp add(n, increment) when increment <= @max - n, do: n + increment
   defp add(_, _), do: throw(:invalid_json)
+
   defp string_bytes(text) do
     unless String.valid?(text), do: throw(:invalid_json)
     escaped_bytes(text, 2)
   end
+
   defp escaped_bytes(<<>>, n), do: n
+
   defp escaped_bytes(<<c, rest::binary>>, n) when c in [34, 92, 8, 9, 10, 12, 13],
     do: escaped_bytes(rest, add(n, 2))
+
   defp escaped_bytes(<<c, rest::binary>>, n) when c < 32,
     do: escaped_bytes(rest, add(n, 6))
+
   defp escaped_bytes(<<_, rest::binary>>, n), do: escaped_bytes(rest, add(n, 1))
 end

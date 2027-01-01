@@ -28,9 +28,10 @@ defmodule SubInd.Core.Plan do
            stdout: String.to_existing_atom(m["stdout"]),
            stderr: String.to_existing_atom(m["stderr"]),
            bootstrap: bootstrap,
-           required_capabilities: Enum.map(m["required_capabilities"], fn [key, value] ->
-             {String.to_existing_atom(key), value}
-           end),
+           required_capabilities:
+             Enum.map(m["required_capabilities"], fn [key, value] ->
+               {String.to_existing_atom(key), value}
+             end),
            containment: String.to_existing_atom(m["containment"]),
            deadline_ms: m["deadline_ms"] || :infinity,
            idle_timeout_ms: m["idle_timeout_ms"] || :infinity,
@@ -56,8 +57,11 @@ defmodule SubInd.Core.Plan do
   end
 
   defp bootstrap(nil), do: {:ok, nil}
-  defp bootstrap(%{"bytes_hex" => hex} = value) when map_size(value) == 1 and is_binary(hex) and byte_size(hex) <= 8192,
-    do: Base.decode16(hex, case: :lower)
+
+  defp bootstrap(%{"bytes_hex" => hex} = value)
+       when map_size(value) == 1 and is_binary(hex) and byte_size(hex) <= 8192,
+       do: Base.decode16(hex, case: :lower)
+
   defp bootstrap(_), do: :error
 
   # The native approved profile stores environment pairs in their declared

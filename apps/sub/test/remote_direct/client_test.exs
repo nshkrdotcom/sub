@@ -5,9 +5,9 @@ defmodule SubRemoteTest do
     refute File.read!(Path.expand("../../lib/sub_remote.ex", __DIR__)) =~ "SubInd"
 
     route = %{
-      address: "localhost",
+      address: "127.0.0.1",
       port: 1,
-      data_address: "localhost",
+      data_address: "127.0.0.1",
       data_port: 2,
       server_name: "host",
       certfile: Path.expand("certificate"),

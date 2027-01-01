@@ -352,7 +352,9 @@ pub(super) fn composition_refusal(helper: &str, root: &str) -> io::Result<()> {
     super::private_root::create_test_root(&ns, true)?;
     let mut cmd = command(std::env::current_exe()?);
     cmd.args(["composition-placement-controller", helper, text(root)?])
-        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::inherit());
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
     #[cfg(windows)]
     let mut original = win::spawn_controller(&mut cmd, "restrictive")?;
     #[cfg(target_os = "linux")]
@@ -362,10 +364,17 @@ pub(super) fn composition_refusal(helper: &str, root: &str) -> io::Result<()> {
     #[cfg(windows)]
     jobs.expect_member(Some(original.0.id()), "before-composition-admission")?;
     let original_pid = original.0.id();
-    original.0.stdin.take().expect("original composition gate").write_all(&[1])?;
+    original
+        .0
+        .stdin
+        .take()
+        .expect("original composition gate")
+        .write_all(&[1])?;
     let status = child::wait(&mut original.0, Duration::from_secs(20))?;
     if !status.success() {
-        return Err(io::Error::other(format!("composition controller failed: {status}")));
+        return Err(io::Error::other(format!(
+            "composition controller failed: {status}"
+        )));
     }
     #[cfg(windows)]
     jobs.expect_member(None, "after-composition-original-exit")?;
@@ -375,7 +384,10 @@ pub(super) fn composition_refusal(helper: &str, root: &str) -> io::Result<()> {
     assert!(!ns.join(SID).exists());
     report["controller_exit"] = json!(status.code());
     report["original_controller_wait"] = json!(true);
-    println!("{}", serde_json::to_string(&report).map_err(io::Error::other)?);
+    println!(
+        "{}",
+        serde_json::to_string(&report).map_err(io::Error::other)?
+    );
     Ok(())
 }
 
@@ -387,25 +399,56 @@ pub(super) fn composition_refusal_controller(helper: &str, root: &str) -> io::Re
     let ns_path = namespace(root);
     let ns = text(&ns_path)?;
     let generation = checked(invoke(helper, &["independent-generation", ns, NS])?)?;
-    let incarnation = generation["incarnation"].as_str().expect("native generation");
+    let incarnation = generation["incarnation"]
+        .as_str()
+        .expect("native generation");
     let operation = "11".repeat(16);
     let digest = "22".repeat(32);
-    let original = invoke(helper, &["independent-owner", ns, NS, SID, incarnation,
-        &operation, &digest, "65536", CLAIM_MS, "local", "local", &digest, "local", "retain"])?;
+    let original = invoke(
+        helper,
+        &[
+            "independent-owner",
+            ns,
+            NS,
+            SID,
+            incarnation,
+            &operation,
+            &digest,
+            "65536",
+            CLAIM_MS,
+            "local",
+            "local",
+            &digest,
+            "local",
+            "retain",
+        ],
+    )?;
     let denied = String::from_utf8_lossy(&original.stderr);
-    assert!(!original.status.success(), "invalid placement reached an owner");
+    assert!(
+        !original.status.success(),
+        "invalid placement reached an owner"
+    );
     #[cfg(windows)]
     let refusal = "residual_job";
     #[cfg(target_os = "linux")]
     let refusal = "not a detached session leader";
-    assert!(denied.contains(refusal), "wrong placement refusal: {denied}");
-    assert!(!ns_path.join(SID).exists(), "invalid placement created a session record");
+    assert!(
+        denied.contains(refusal),
+        "wrong placement refusal: {denied}"
+    );
+    assert!(
+        !ns_path.join(SID).exists(),
+        "invalid placement created a session record"
+    );
     let report = json!({"schema":"sub.foundation.composition-placement/1",
         "controller_pid":std::process::id(), "generation":generation,
         "owner_exit":original.status.code(), "refusal":refusal,
         "stderr":denied, "stdout_bytes":original.stdout.len(),
         "session_record_absent":true, "original_helper_exit_and_pipe_joins":true});
-    fs::write(root.join("composition.json"), serde_json::to_vec(&report).map_err(io::Error::other)?)
+    fs::write(
+        root.join("composition.json"),
+        serde_json::to_vec(&report).map_err(io::Error::other)?,
+    )
 }
 
 pub(super) fn controller(helper: &str, root: &str) -> io::Result<()> {

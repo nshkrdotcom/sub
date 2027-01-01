@@ -75,6 +75,7 @@ defmodule SubTest.Peer do
       if manifests == [], do: raise("no installed-*.json manifests found in #{source_priv}")
       store = Path.join(root, "original-native-store-copy")
       File.mkdir!(store)
+
       versions =
         for manifest_path <- manifests do
           receipt = JSON.decode!(File.read!(manifest_path))
@@ -82,7 +83,16 @@ defmodule SubTest.Peer do
           version = receipt["family_version"]
           {:ok, selected} = SubCore.Host.Artifact.verify(source_priv, version, receipt["product"])
           true = selected.sha256 == receipt["sha256"]
-          destination = Path.join([store, version, receipt["target"], selected.sha256, selected.entry["name"]])
+
+          destination =
+            Path.join([
+              store,
+              version,
+              receipt["target"],
+              selected.sha256,
+              selected.entry["name"]
+            ])
+
           File.mkdir_p!(Path.dirname(destination))
           copy_plain!(selected.path, destination)
           copied = %{receipt | "store_kind" => "absolute", "store_root" => store}
@@ -91,6 +101,7 @@ defmodule SubTest.Peer do
           true = verified.path == destination and verified.sha256 == selected.sha256
           version
         end
+
       [version] = Enum.uniq(versions)
 
       if installation != :private do
@@ -109,11 +120,16 @@ defmodule SubTest.Peer do
       case File.lstat!(source) do
         %File.Stat{type: :directory} ->
           File.mkdir_p!(destination)
-          for name <- File.ls!(source), do: copy_plain!(Path.join(source,name),Path.join(destination,name))
-        %File.Stat{type: :regular,mode: mode} ->
-          File.cp!(source,destination)
-          File.chmod!(destination,Bitwise.band(mode,0o777))
-        _ -> raise "private installed fixture refuses linked/nonregular source"
+
+          for name <- File.ls!(source),
+              do: copy_plain!(Path.join(source, name), Path.join(destination, name))
+
+        %File.Stat{type: :regular, mode: mode} ->
+          File.cp!(source, destination)
+          File.chmod!(destination, Bitwise.band(mode, 0o777))
+
+        _ ->
+          raise "private installed fixture refuses linked/nonregular source"
       end
     end
   else

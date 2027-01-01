@@ -1,12 +1,11 @@
 use super::*;
-use sub_guardian::workload::{self as custody, Next};
 use serde_json::json;
 use std::{cell::Cell, io, time::Duration};
 use sub_core::{
     lifecycle::CleanupState,
     owner::{Acquisition, Termination},
 };
-use sub_interaction::Resources;
+use sub_guardian::workload::{self as custody, Next};
 use sub_wire::spec::Start;
 
 #[test]
@@ -153,8 +152,9 @@ fn fatal_managed_loss_preserves_incomplete_evidence_and_exact_custody() -> io::R
         let original = owner.pid;
         finish_owner(&mut owner, Termination::SpoolFailure).await;
         assert_eq!(owner.pid, original);
-        assert!(matches!(owner.interaction().unwrap(), Resources::Failed(_)));
-        assert!(!owner.interaction().unwrap().output_complete());
+        assert!(owner.interaction().is_none());
+        assert!(owner.interaction_facts.failed);
+        assert!(!owner.interaction_facts.output_complete);
         assert_eq!(owner.cleanup_state(), CleanupState::Confirmed);
         assert!(owner.status.is_some());
         owner.finalize();
@@ -218,13 +218,17 @@ fn natural_exit_and_managed_fault_preserve_the_first_execution_decision() -> io:
             )?;
             if natural_first {
                 let status = owner.root_mut().unwrap().wait().await?;
-                custody::apply_next(&mut owner.custody, Some(&mut attachment), Next::Root(Ok(status)))
-                    .map_err(io::Error::from)?;
+                custody::apply_next(
+                    &mut owner.custody,
+                    Some(&mut attachment),
+                    Next::Root(Ok(status)),
+                )
+                .map_err(io::Error::from)?;
                 owner.synchronize()?;
             }
             owner.interaction_mut().unwrap().withdraw()?;
             apply_interaction(&mut owner, Ok(sub_interaction::Progress::Failed))
-            .map_err(io::Error::from)?;
+                .map_err(io::Error::from)?;
             // A diagnosed managed stream failure alone never requests custody
             // termination. Explicit fixture cleanup is a separate decision.
             assert!(owner.policy.reason().is_none());

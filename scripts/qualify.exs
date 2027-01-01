@@ -2,7 +2,11 @@ Code.require_file("qualification.exs", __DIR__)
 
 case System.argv() do
   ["all" | args] when args != ["--routine"] ->
-    {opts, [], []} = OptionParser.parse(args, strict: [package_artifacts: [:string, :keep], package_results: [:string, :keep]])
+    {opts, [], []} =
+      OptionParser.parse(args,
+        strict: [package_artifacts: [:string, :keep], package_results: [:string, :keep]]
+      )
+
     true = Enum.sort(Keyword.keys(opts)) == [:package_artifacts, :package_results]
     for key <- [:package_artifacts, :package_results], do: Keyword.fetch!(opts, key)
     SubBuild.Qualification.run(:full, opts)

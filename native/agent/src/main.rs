@@ -1,16 +1,16 @@
 //! A host gateway has no workload state. The guardian authenticates and
 //! commits every attachment even after the service has restarted.
+mod admission;
 #[cfg(feature = "independent")]
 mod control;
 #[cfg(feature = "direct")]
 mod direct;
-mod profile;
-mod admission;
-mod pair;
-mod relay;
 #[cfg(feature = "direct")]
 mod helper;
-#[cfg(feature="independent")]
+mod pair;
+mod profile;
+mod relay;
+#[cfg(feature = "independent")]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{SinkExt, TryStreamExt};
@@ -130,33 +130,69 @@ struct Agent {
 type Tls = TlsStream<TcpStream>;
 fn main() -> io::Result<()> {
     let arguments: Vec<_> = env::args().skip(1).collect();
-    if arguments.as_slice() == ["version"] || arguments.as_slice() == ["version", "--await-receipt"] {
+    if arguments.as_slice() == ["version"] || arguments.as_slice() == ["version", "--await-receipt"]
+    {
         use std::io::{Read, Write};
-        writeln!(io::stdout(), "sub-agent {} agent 2.0 protocol {}.{}",
-            env!("CARGO_PKG_VERSION"), PROTOCOL_MAJOR, PROTOCOL_MINOR)?;
+        writeln!(
+            io::stdout(),
+            "sub-agent {} agent 2.0 protocol {}.{}",
+            env!("CARGO_PKG_VERSION"),
+            PROTOCOL_MAJOR,
+            PROTOCOL_MINOR
+        )?;
         io::stdout().flush()?;
-        if arguments.len() == 2 { io::stdin().read_exact(&mut [0])?; }
+        if arguments.len() == 2 {
+            io::stdin().read_exact(&mut [0])?;
+        }
         return Ok(());
     }
     let path = env::args_os().nth(1).ok_or_else(invalid)?;
-    let mut bytes=Vec::new();
-    io::Read::read_to_end(&mut bounded_file(&PathBuf::from(path),LIMIT as u64)?,&mut bytes)?;
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(
+        &mut bounded_file(&PathBuf::from(path), LIMIT as u64)?,
+        &mut bytes,
+    )?;
     let host: Host = serde_json::from_value(parse_control(&bytes, LIMIT, 32)?)?;
-    let control_address=host.control_listen.parse::<std::net::SocketAddr>().map_err(|_|invalid())?;
-    let data_address=host.data_listen.parse::<std::net::SocketAddr>().map_err(|_|invalid())?;
-    let advertised=host.data_endpoint.strip_prefix("tls://").ok_or_else(invalid)?
-        .parse::<std::net::SocketAddr>().map_err(|_|invalid())?;
-    if control_address==data_address || advertised.port()==0 || advertised.ip().is_unspecified()
-        || host.data_endpoint!=format!("tls://{advertised}")
-        || host.clients.is_empty() || host.clients.len()>256 || host.profiles.len()>256 || host.namespaces.len()>64 {
+    let control_address = host
+        .control_listen
+        .parse::<std::net::SocketAddr>()
+        .map_err(|_| invalid())?;
+    let data_address = host
+        .data_listen
+        .parse::<std::net::SocketAddr>()
+        .map_err(|_| invalid())?;
+    let advertised = host
+        .data_endpoint
+        .strip_prefix("tls://")
+        .ok_or_else(invalid)?
+        .parse::<std::net::SocketAddr>()
+        .map_err(|_| invalid())?;
+    if control_address == data_address
+        || advertised.port() == 0
+        || advertised.ip().is_unspecified()
+        || host.data_endpoint != format!("tls://{advertised}")
+        || host.clients.is_empty()
+        || host.clients.len() > 256
+        || host.profiles.len() > 256
+        || host.namespaces.len() > 64
+    {
         return Err(invalid());
     }
-    if let Some(guardian)=&host.direct_guardian { verified(&guardian.path,&guardian.sha256)?; }
-    #[cfg(not(feature="direct"))]
-    if host.direct_guardian.is_some() { return Err(denied()); }
-    for (pin,access) in &host.clients {
-        if !fixed_hex(pin,32) || access.principal.is_empty() || access.principal.len()>256
-            || access.rights.len()>32 || access.profiles.len()>256 || access.namespaces.len()>64 {
+    if let Some(guardian) = &host.direct_guardian {
+        verified(&guardian.path, &guardian.sha256)?;
+    }
+    #[cfg(not(feature = "direct"))]
+    if host.direct_guardian.is_some() {
+        return Err(denied());
+    }
+    for (pin, access) in &host.clients {
+        if !fixed_hex(pin, 32)
+            || access.principal.is_empty()
+            || access.principal.len() > 256
+            || access.rights.len() > 32
+            || access.profiles.len() > 256
+            || access.namespaces.len() > 64
+        {
             return Err(invalid());
         }
     }
@@ -233,23 +269,36 @@ fn main() -> io::Result<()> {
     let control_accept = TlsAcceptor::from(Arc::new(config.clone()));
     config.alpn_protocols = vec![DATA_ALPN.to_vec()];
     let data_accept = TlsAcceptor::from(Arc::new(config));
-    let budgets=admission::Budgets::new(&host.clients);
+    let budgets = admission::Budgets::new(&host.clients);
     let agent = Arc::new(Agent {
         host,
         #[cfg(feature = "independent")]
         id: hex::encode(&sub_custody::random()?[..16]),
-        ordinary: Arc::new(Semaphore::new(24)), control: Arc::new(Semaphore::new(8)),
-        budgets, pairs: Arc::new(pair::Table::default()),
+        ordinary: Arc::new(Semaphore::new(24)),
+        control: Arc::new(Semaphore::new(8)),
+        budgets,
+        pairs: Arc::new(pair::Table::default()),
     });
-    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async move {
-        let control=TcpListener::bind(control_address).await?;
-        let data=TcpListener::bind(data_address).await?;
-        println!("sub-agent ready {} {}",control.local_addr()?,data.local_addr()?);
-        // Separate acceptors and pre-TLS count/byte admissions. A saturated
-        // data pool cannot consume any control/progress resource.
-        tokio::try_join!(agent.clone().listen(control,control_accept,false),agent.listen(data,data_accept,true))?;
-        Ok(())
-    })
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let control = TcpListener::bind(control_address).await?;
+            let data = TcpListener::bind(data_address).await?;
+            println!(
+                "sub-agent ready {} {}",
+                control.local_addr()?,
+                data.local_addr()?
+            );
+            // Separate acceptors and pre-TLS count/byte admissions. A saturated
+            // data pool cannot consume any control/progress resource.
+            tokio::try_join!(
+                agent.clone().listen(control, control_accept, false),
+                agent.listen(data, data_accept, true)
+            )?;
+            Ok(())
+        })
 }
 
 #[derive(Deserialize)]
@@ -310,123 +359,281 @@ fn management_budget(ms: u64) -> bool {
 }
 
 impl Agent {
-    async fn listen(self:Arc<Self>,listener:TcpListener,accept:TlsAcceptor,data:bool)->io::Result<()> {
+    async fn listen(
+        self: Arc<Self>,
+        listener: TcpListener,
+        accept: TlsAcceptor,
+        data: bool,
+    ) -> io::Result<()> {
         loop {
-            let (socket,_)=listener.accept().await?;
-            let pool=if data { &self.budgets.data } else { &self.budgets.control };
-            let Ok(active)=pool.clone().try_acquire_owned() else { continue; };
-            let admission=if data {
-                self.budgets.data_handshakes.clone().try_acquire_owned().ok().and_then(|handshake|
-                    self.budgets.data_bytes.clone().try_acquire_many_owned(admission::CONNECTION_BYTES).ok()
-                        .map(|bytes|(handshake,bytes,false)))
+            let (socket, _) = listener.accept().await?;
+            let pool = if data {
+                &self.budgets.data
             } else {
-                self.budgets.control_handshakes.clone().try_acquire_owned().ok().and_then(|handshake|
-                    self.budgets.control_bytes.clone().try_acquire_many_owned(admission::CONNECTION_BYTES).ok()
-                        .map(|bytes|(handshake,bytes,false))).or_else(||
-                    self.budgets.progress_handshakes.clone().try_acquire_owned().ok().and_then(|handshake|
-                        self.budgets.progress_bytes.clone().try_acquire_many_owned(admission::CONNECTION_BYTES).ok()
-                            .map(|bytes|(handshake,bytes,true))))
+                &self.budgets.control
             };
-            let Some((handshake,bytes,reserved))=admission else { continue; };
-            let this=self.clone(); let accept=accept.clone();
+            let Ok(active) = pool.clone().try_acquire_owned() else {
+                continue;
+            };
+            let admission = if data {
+                self.budgets
+                    .data_handshakes
+                    .clone()
+                    .try_acquire_owned()
+                    .ok()
+                    .and_then(|handshake| {
+                        self.budgets
+                            .data_bytes
+                            .clone()
+                            .try_acquire_many_owned(admission::CONNECTION_BYTES)
+                            .ok()
+                            .map(|bytes| (handshake, bytes, false))
+                    })
+            } else {
+                self.budgets
+                    .control_handshakes
+                    .clone()
+                    .try_acquire_owned()
+                    .ok()
+                    .and_then(|handshake| {
+                        self.budgets
+                            .control_bytes
+                            .clone()
+                            .try_acquire_many_owned(admission::CONNECTION_BYTES)
+                            .ok()
+                            .map(|bytes| (handshake, bytes, false))
+                    })
+                    .or_else(|| {
+                        self.budgets
+                            .progress_handshakes
+                            .clone()
+                            .try_acquire_owned()
+                            .ok()
+                            .and_then(|handshake| {
+                                self.budgets
+                                    .progress_bytes
+                                    .clone()
+                                    .try_acquire_many_owned(admission::CONNECTION_BYTES)
+                                    .ok()
+                                    .map(|bytes| (handshake, bytes, true))
+                            })
+                    })
+            };
+            let Some((handshake, bytes, reserved)) = admission else {
+                continue;
+            };
+            let this = self.clone();
+            let accept = accept.clone();
             tokio::spawn(async move {
-                let _physical=(active,bytes);
-                let result=timeout(IO,accept.accept(socket)).await;
+                let _physical = (active, bytes);
+                let result = timeout(IO, accept.accept(socket)).await;
                 drop(handshake);
-                if let Ok(Ok(tls))=result { let _=this.serve(tls,reserved,data).await; }
+                if let Ok(Ok(tls)) = result {
+                    let _ = this.serve(tls, reserved, data).await;
+                }
             });
         }
     }
-    async fn serve(self:Arc<Self>,mut tls:Tls,reserved:bool,data:bool)->io::Result<()> {
-        let alpn=if data { DATA_ALPN } else { CONTROL_ALPN };
-        if tls.get_ref().1.alpn_protocol()!=Some(alpn) {return Err(denied());}
-        let pin=hash(tls.get_ref().1.peer_certificates().and_then(|c|c.first()).ok_or_else(denied)?.as_ref());
-        let access=self.host.clients.get(&pin).ok_or_else(denied)?.clone();
-        let setup_end=Instant::now()+IO;
-        let length=timeout_at(setup_end,tls.read_u32()).await?? as usize;
-        let received=Instant::now();
-        if length==0 || length>if data {MAX_METADATA} else {LIMIT} {return Err(invalid());}
-        let mut bytes=vec![0;length]; timeout_at(setup_end,tls.read_exact(&mut bytes)).await??;
-        let value=parse_control(&bytes,if data {MAX_METADATA} else {LIMIT},32)?;
-        if count(&value)>16384 {return Err(invalid());}
-        let request:Request=serde_json::from_value(value)?;
-        let trace=&request.trace;
-        keys(trace,"trace_id span_id parent_span_id")?; id(&trace["trace_id"])?;
-        for key in ["span_id","parent_span_id"] {
-            if key=="parent_span_id" && trace[key].is_null() {continue;}
-            let value=text(&trace[key])?;
-            if !fixed_hex(value,8) || value=="0000000000000000" {return Err(invalid());}
+    async fn serve(self: Arc<Self>, mut tls: Tls, reserved: bool, data: bool) -> io::Result<()> {
+        let alpn = if data { DATA_ALPN } else { CONTROL_ALPN };
+        if tls.get_ref().1.alpn_protocol() != Some(alpn) {
+            return Err(denied());
         }
-        if request.v!=2 || request.kind!="request" || id(&json!(request.call_id)).is_err()
-            || !management_budget(request.budget_ms) {return Err(invalid());}
-        let deadline=received+Duration::from_millis(request.budget_ms);
-        let mut response=json!({"v":2,"kind":"reply","trace":trace,"method":request.method,"call_id":request.call_id});
-        if data {return self.serve_data(tls,pin,access,request,response,deadline).await;}
-        let progress=matches!(request.method.as_str(),"inspect"|"reclaim"|"admission"|"resume_maintenance");
-        if reserved && !progress {return Err(denied());}
-        #[cfg(feature="direct")]
-        if request.method=="direct" {
-            return self.direct(tls,pin,access,request.body,response,deadline).await;
+        let pin = hash(
+            tls.get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .ok_or_else(denied)?
+                .as_ref(),
+        );
+        let access = self.host.clients.get(&pin).ok_or_else(denied)?.clone();
+        let setup_end = Instant::now() + IO;
+        let length = timeout_at(setup_end, tls.read_u32()).await?? as usize;
+        let received = Instant::now();
+        if length == 0 || length > if data { MAX_METADATA } else { LIMIT } {
+            return Err(invalid());
         }
-        #[cfg(feature="direct")]
-        if request.method=="plan_direct" {
-            let result=self.plan_direct(&access,&request.body).await;
-            return complete_management(&mut tls,response,result,deadline).await;
+        let mut bytes = vec![0; length];
+        timeout_at(setup_end, tls.read_exact(&mut bytes)).await??;
+        let value = parse_control(&bytes, if data { MAX_METADATA } else { LIMIT }, 32)?;
+        if count(&value) > 16384 {
+            return Err(invalid());
         }
-        #[cfg(not(feature="independent"))]
-        { Err(denied()) }
-        #[cfg(feature="independent")]
+        let request: Request = serde_json::from_value(value)?;
+        let trace = &request.trace;
+        keys(trace, "trace_id span_id parent_span_id")?;
+        id(&trace["trace_id"])?;
+        for key in ["span_id", "parent_span_id"] {
+            if key == "parent_span_id" && trace[key].is_null() {
+                continue;
+            }
+            let value = text(&trace[key])?;
+            if !fixed_hex(value, 8) || value == "0000000000000000" {
+                return Err(invalid());
+            }
+        }
+        if request.v != 2
+            || request.kind != "request"
+            || id(&json!(request.call_id)).is_err()
+            || !management_budget(request.budget_ms)
         {
-            let pool=if progress {&self.control} else {&self.ordinary};
-            let slot=Arc::new(pool.clone().try_acquire_owned().map_err(|_|denied())?);
-            let route=if request.method=="attach" {Some(self.budgets.route(&access.principal,false)?)} else {None};
+            return Err(invalid());
+        }
+        let deadline = received + Duration::from_millis(request.budget_ms);
+        let mut response = json!({"v":2,"kind":"reply","trace":trace,"method":request.method,"call_id":request.call_id});
+        if data {
+            return self
+                .serve_data(tls, pin, access, request, response, deadline)
+                .await;
+        }
+        let progress = matches!(
+            request.method.as_str(),
+            "inspect" | "reclaim" | "admission" | "resume_maintenance"
+        );
+        if reserved && !progress {
+            return Err(denied());
+        }
+        #[cfg(feature = "direct")]
+        if request.method == "direct" {
+            return self
+                .direct(tls, pin, access, request.body, response, deadline)
+                .await;
+        }
+        #[cfg(feature = "direct")]
+        if request.method == "plan_direct" {
+            let result = self.plan_direct(&access, &request.body).await;
+            return complete_management(&mut tls, response, result, deadline).await;
+        }
+        #[cfg(not(feature = "independent"))]
+        {
+            Err(denied())
+        }
+        #[cfg(feature = "independent")]
+        {
+            let pool = if progress {
+                &self.control
+            } else {
+                &self.ordinary
+            };
+            let slot = Arc::new(pool.clone().try_acquire_owned().map_err(|_| denied())?);
+            let route = if request.method == "attach" {
+                Some(self.budgets.route(&access.principal, false)?)
+            } else {
+                None
+            };
             // This scope retains byte/transport/job charges through the actual
             // control helper completion. Client expiry does not detach the job.
-            let result=self.control(&access,&request.method,&request.body,deadline,slot.clone()).await;
+            let result = self
+                .control(
+                    &access,
+                    &request.method,
+                    &request.body,
+                    deadline,
+                    slot.clone(),
+                )
+                .await;
             match result {
-                Ok((body,None))=>{drop(slot);complete_management(&mut tls,response,Ok(body),deadline).await},
-                Ok((mut body,Some((endpoint,authority))))=>{
-                    let charge=route.ok_or_else(invalid)?;
-                    let b=&request.body;
-                    let expected=b["expected_epoch"].as_str().map(str::to_owned);
-                    let profile=self.profile_async(&access,&b["anchor"]).await?;
+                Ok((body, None)) => {
                     drop(slot);
-                    let (input,output,attached)=timeout_at(deadline,handshake_owned(&endpoint,&authority,text(&b["mode"])?,expected,
-                        Some(id(&b["attach_id"])?.into()),charge.clone())).await??;
-                    let epoch=text(&attached["attachment_epoch"])?.parse::<u64>().map_err(|_|invalid())?;
-                    body["attachment_epoch"]=json!(epoch.to_string());
-                    response["status"]=json!("ok");response["body"]=body;
-                    timeout_at(deadline,send(&mut tls,&response)).await??;
-                    let anchor=&b["anchor"];
-                    let subject=Subject::control([id(&anchor["namespace_id"])?,id(&anchor["session_id"])?,id(&anchor["generation"]) ?])?;
-                    self.relay(tls,input,output,relay::Route {charge,subject,epoch,next:3,startup_end:deadline,fingerprint:pin,
-                        profile:text(&anchor["profile_id"])?.into(),access,policy:relay::Policy::Independent {claim:b.clone(),profile}}).await.map(|_|())
-                },
-                Err(error)=>{drop(slot);complete_management(&mut tls,response,Err(error),deadline).await},
+                    complete_management(&mut tls, response, Ok(body), deadline).await
+                }
+                Ok((mut body, Some((endpoint, authority)))) => {
+                    let charge = route.ok_or_else(invalid)?;
+                    let b = &request.body;
+                    let expected = b["expected_epoch"].as_str().map(str::to_owned);
+                    let profile = self.profile_async(&access, &b["anchor"]).await?;
+                    drop(slot);
+                    let (input, output, attached) = timeout_at(
+                        deadline,
+                        handshake_owned(
+                            &endpoint,
+                            &authority,
+                            text(&b["mode"])?,
+                            expected,
+                            Some(id(&b["attach_id"])?.into()),
+                            charge.clone(),
+                        ),
+                    )
+                    .await??;
+                    let epoch = text(&attached["attachment_epoch"])?
+                        .parse::<u64>()
+                        .map_err(|_| invalid())?;
+                    body["attachment_epoch"] = json!(epoch.to_string());
+                    response["status"] = json!("ok");
+                    response["body"] = body;
+                    timeout_at(deadline, send(&mut tls, &response)).await??;
+                    let anchor = &b["anchor"];
+                    let subject = Subject::control([
+                        id(&anchor["namespace_id"])?,
+                        id(&anchor["session_id"])?,
+                        id(&anchor["generation"])?,
+                    ])?;
+                    self.relay(
+                        tls,
+                        input,
+                        output,
+                        relay::Route {
+                            charge,
+                            subject,
+                            epoch,
+                            next: 3,
+                            startup_end: deadline,
+                            fingerprint: pin,
+                            profile: text(&anchor["profile_id"])?.into(),
+                            access,
+                            policy: relay::Policy::Independent {
+                                claim: b.clone(),
+                                profile,
+                            },
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                }
+                Err(error) => {
+                    drop(slot);
+                    complete_management(&mut tls, response, Err(error), deadline).await
+                }
             }
         }
     }
 }
-async fn complete_management(tls:&mut Tls,mut response:Value,result:io::Result<Value>,deadline:Instant)->io::Result<()> {
+async fn complete_management(
+    tls: &mut Tls,
+    mut response: Value,
+    result: io::Result<Value>,
+    deadline: Instant,
+) -> io::Result<()> {
     match result {
-        Ok(body)=>{response["status"]=json!("ok");response["body"]=body;},
-        Err(error)=>{
-            let (status,code,retry)=match error.kind() {
-                io::ErrorKind::PermissionDenied=>("rejected","unauthorized","never"),
-                io::ErrorKind::WouldBlock=>("rejected","busy","safe"),
-                io::ErrorKind::QuotaExceeded=>("rejected","quota_exceeded","safe"),
-                io::ErrorKind::InvalidInput|io::ErrorKind::InvalidData=>("rejected","invalid_spec","never"),
-                _=>("unknown","outcome_unknown","reconcile"),
+        Ok(body) => {
+            response["status"] = json!("ok");
+            response["body"] = body;
+        }
+        Err(error) => {
+            let (status, code, retry) = match error.kind() {
+                io::ErrorKind::PermissionDenied => ("rejected", "unauthorized", "never"),
+                io::ErrorKind::WouldBlock => ("rejected", "busy", "safe"),
+                io::ErrorKind::QuotaExceeded => ("rejected", "quota_exceeded", "safe"),
+                io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
+                    ("rejected", "invalid_spec", "never")
+                }
+                _ => ("unknown", "outcome_unknown", "reconcile"),
             };
-            response["status"]=json!(status);
-            response["error"]=json!({"code":code,"stage":response["method"],"retry":retry,"detail":{}});
-            #[cfg(feature="independent")]
-            if error.get_ref().is_some_and(|cause|cause.is::<control::EndpointRefused>()) {
-                response["error"]["detail"]=json!({"effect":"not_reserved_by_attempt","reason":"invalid_endpoint"});
+            response["status"] = json!(status);
+            response["error"] =
+                json!({"code":code,"stage":response["method"],"retry":retry,"detail":{}});
+            #[cfg(feature = "independent")]
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<control::EndpointRefused>())
+            {
+                response["error"]["detail"] =
+                    json!({"effect":"not_reserved_by_attempt","reason":"invalid_endpoint"});
             }
         }
     }
-    timeout_at(deadline,send(tls,&response)).await?
+    timeout_at(deadline, send(tls, &response)).await?
 }
 
 #[cfg(test)]
@@ -468,5 +675,5 @@ fn growth_after_open_fails_even_with_matching_prefix_digest() -> io::Result<()> 
     Ok(())
 }
 
-#[cfg(all(test,feature="independent"))]
+#[cfg(all(test, feature = "independent"))]
 mod relay_tests;

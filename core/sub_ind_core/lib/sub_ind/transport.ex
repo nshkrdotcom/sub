@@ -49,7 +49,8 @@ defmodule SubInd.Transport do
 
   def send_frame(%{transport: adapter} = conn, frame, deadline) do
     # The port path obeys the same pre-send absolute deadline as TLS/TCP.
-    with {:ok, left} <- remaining(deadline), do: adapter.send_frame(Map.put(conn, :send_deadline, deadline), frame, left)
+    with {:ok, left} <- remaining(deadline),
+         do: adapter.send_frame(Map.put(conn, :send_deadline, deadline), frame, left)
   end
 
   # Handshake receives only this endpoint and its controller. Other queued

@@ -367,9 +367,6 @@ defmodule Sub.IsolatedArtifacts do
   alias Sub.Transport.Artifacts
   alias SubCore.Contract.Error
 
-  @windows match?({:win32, _}, :os.type())
-  @suffix if(@windows, do: ".exe", else: "")
-
   def direct_probe(fixture) do
     caller = self()
     handler = make_ref()
@@ -423,7 +420,10 @@ defmodule Sub.IsolatedArtifacts do
       # Windows can still hold the image after forget. Exercise the same
       # helper size mismatch through the isolated manifest.
       entry = SubTest.NativeInstallation.entry(priv(), decoded)
-      changed = SubTest.NativeInstallation.replace_entry(priv(), decoded, %{"size" => entry["size"] + 1})
+
+      changed =
+        SubTest.NativeInstallation.replace_entry(priv(), decoded, %{"size" => entry["size"] + 1})
+
       File.write!(manifest, JSON.encode!(changed))
 
       assert {:error, %Error{code: :artifact_integrity, detail: %{reason: :helper_size}}} =
@@ -496,7 +496,11 @@ defmodule Sub.IsolatedArtifacts do
 
       try do
         File.write!(manifest, JSON.encode!(fake))
-        File.write!(alternate, :binary.copy(<<0>>, SubTest.NativeInstallation.entry(priv(), fake)["size"]))
+
+        File.write!(
+          alternate,
+          :binary.copy(<<0>>, SubTest.NativeInstallation.entry(priv(), fake)["size"])
+        )
 
         assert {:error, %Error{code: :artifact_integrity, detail: %{reason: :helper_digest}}} =
                  Artifacts.verified()
@@ -518,8 +522,6 @@ defmodule Sub.IsolatedArtifacts do
 
   defp priv, do: to_string(:code.priv_dir(:sub))
   defp helper(receipt), do: SubTest.NativeInstallation.helper(priv(), receipt)
-  defp fresh, do: :crypto.strong_rand_bytes(16)
-  defp hex(bytes), do: Base.encode16(bytes, case: :lower)
 
   defp inert_artifact(current) do
     {path, fake} = SubTest.NativeInstallation.inert(priv(), current)

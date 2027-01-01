@@ -10,7 +10,18 @@ defmodule Sub.NativeInstallTest do
     assert {:ok, %{path: source}} = Artifacts.verified()
     bytes = File.read!(source)
     {:ok, target} = SubCore.Host.Artifact.target()
-    args = [bytes, target, "source", Native.development_signing!(), dir, Mix.Project.config()[:version], "subd", store]
+
+    args = [
+      bytes,
+      target,
+      "source",
+      Native.development_signing!(),
+      dir,
+      Mix.Project.config()[:version],
+      "subd",
+      store
+    ]
+
     assert :ok = apply(Native, :install!, args)
     manifest = Path.join(dir, "installed-subd.json")
     fields = [:size, :mtime, :ctime, :mode, :inode]

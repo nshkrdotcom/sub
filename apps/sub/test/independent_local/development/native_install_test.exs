@@ -10,13 +10,29 @@ defmodule SubInd.Local.NativeInstallTest do
     assert {:ok, %{path: source}} = Artifacts.verified()
     bytes = File.read!(source)
     {:ok, target} = SubCore.Host.Artifact.target()
-    args = [bytes, target, "source", Native.development_signing!(), dir, Mix.Project.config()[:version], "subd_ind", store]
+
+    args = [
+      bytes,
+      target,
+      "source",
+      Native.development_signing!(),
+      dir,
+      Mix.Project.config()[:version],
+      "subd_ind",
+      store
+    ]
+
     assert :ok = apply(Native, :install!, args)
     manifest = Path.join(dir, "installed-subd_ind.json")
     fields = [:size, :mtime, :ctime, :mode, :inode]
     first = File.stat!(manifest, time: :posix) |> Map.take(fields)
 
-    %{"sha256" => hash, "variant" => _variant, "product" => "subd_ind", "family_version" => version} =
+    %{
+      "sha256" => hash,
+      "variant" => _variant,
+      "product" => "subd_ind",
+      "family_version" => version
+    } =
       JSON.decode!(File.read!(manifest))
 
     assert version == Mix.Project.config()[:version]

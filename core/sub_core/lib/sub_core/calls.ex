@@ -77,7 +77,7 @@ defmodule SubCore.Calls do
         {s, [{:finish, id, error(:timeout, :request, :safe)}]}
 
       length(s.queue) + map_size(s.waiting) + active_count +
-          if(s.stop_flight, do: 1, else: 0) + if(s.progress_flight, do: 1, else: 0) >= 64 ->
+        if(s.stop_flight, do: 1, else: 0) + if(s.progress_flight, do: 1, else: 0) >= 64 ->
         {s, [{:finish, id, error(:busy, :request, :safe)}]}
 
       true ->

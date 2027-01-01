@@ -30,6 +30,7 @@ defmodule SubCore.BootstrapTest do
       ctx = context(windows)
       assert {:error, _} = native([env: %{name => "7"}], ctx)
       assert {:error, _} = native([], %{ctx | env: %{name => "7"}})
+
       if windows do
         assert {:error, _} = native([env: %{String.downcase(name) => "7"}], ctx)
       end
@@ -37,6 +38,10 @@ defmodule SubCore.BootstrapTest do
   end
 
   test "aggregate START bound includes expanded hex and rejects before admission" do
-    assert {:error, _} = native(env: %{"LARGE" => String.duplicate("x", 245_504)}, bootstrap: :binary.copy(<<1>>, 4096))
+    assert {:error, _} =
+             native(
+               env: %{"LARGE" => String.duplicate("x", 245_504)},
+               bootstrap: :binary.copy(<<1>>, 4096)
+             )
   end
 end

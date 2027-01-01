@@ -4,10 +4,18 @@ defmodule SubCore.DirectLeaseHistoryTest do
 
   test "duplicates cannot extend a challenge and only a submitted matching pong proves renewal" do
     identity = %{subject: "worker", epoch: 4}
-    body = %{"challenge_seq" => 1, "nonce" => String.duplicate("ab", 32),
-      "response_remaining_ms" => 20}
+
+    body = %{
+      "challenge_seq" => 1,
+      "nonce" => String.duplicate("ab", 32),
+      "response_remaining_ms" => 20
+    }
+
     frame = Map.merge(identity, %{kind: :challenge, request: 0, payload: body})
-    assert :error = DirectLease.challenge(DirectLease.new(), identity, %{frame | epoch: 3}, 0, 100)
+
+    assert :error =
+             DirectLease.challenge(DirectLease.new(), identity, %{frame | epoch: 3}, 0, 100)
+
     {:ok, first} = DirectLease.challenge(DirectLease.new(), identity, frame, 10, 100)
     {:ok, repeated} = DirectLease.challenge(first, identity, frame, 15, 100)
     assert {:ok, %{deadline: 30}} = DirectLease.due(repeated)

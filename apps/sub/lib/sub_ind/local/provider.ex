@@ -109,8 +109,14 @@ defmodule SubInd.Local.Provider do
   def open_data(anchor, offer, owner, grant, deadline) do
     with {:ok, artifact} <- Artifacts.for_namespace(anchor.handle.namespace, :recover),
          true <- artifact.sha256 == anchor.artifact and offer.deadline == deadline do
-      SubCore.Host.DataLane.start_link(%{owner: owner, grant: grant.id, binding: offer,
-        observer: grant.observer, trace: grant.trace, artifact: artifact})
+      SubCore.Host.DataLane.start_link(%{
+        owner: owner,
+        grant: grant.id,
+        binding: offer,
+        observer: grant.observer,
+        trace: grant.trace,
+        artifact: artifact
+      })
     else
       {:error, _} = error -> error
       _ -> {:error, Error.new(:artifact_integrity, :data)}

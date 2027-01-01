@@ -15,7 +15,7 @@ defmodule SubRemote do
   control connection does not reconnect, recreate or transfer the workload.
   `lookup/3` only finds the original actor in this VM.
   """
-  use Boundary, type: :strict, deps: [SubAgent, SubCore, Sub, Sub.Runtime, Sub.Contract]
+  use Boundary, type: :strict, deps: [SubAgent, SubCore, Sub]
   alias SubCore.Contract.Error
   alias Sub.Contract.Handle
 
@@ -25,22 +25,24 @@ defmodule SubRemote do
 
   @doc "Admit a remote launch asynchronously under the caller's original finite budget."
   def spawn_async(client, namespace, profile, args, opts \\ []),
-    do: Sub.Runtime.remote_spawn_async(client, namespace, profile, args, opts)
+    do: Sub.remote_spawn_async(client, namespace, profile, args, opts)
 
   @doc "Wait for the one admitted remote launch; a lost reply never permits a new acquisition."
   def spawn(client, namespace, profile, args, opts \\ []),
-    do: Sub.Runtime.remote_spawn_until(client, namespace, profile, args, opts)
+    do: Sub.remote_spawn_until(client, namespace, profile, args, opts)
 
   @doc "Collect a remote session through Sub's bounded common run collector."
   def run(client, namespace, profile, args, opts \\ []),
-    do: Sub.Runtime.run_remote(client, namespace, profile, args, opts)
+    do: Sub.run_remote(client, namespace, profile, args, opts)
 
   @doc "Find the original Remote Direct actor in this VM without connecting or launching."
   def lookup(%SubAgent{host: host} = client, <<_::128>> = namespace, <<_::128>> = session) do
-    if SubAgent.host?(host) and SubAgent.route?(client.route) and namespace != <<0::128>> and session != <<0::128>>,
-      do: Sub.Runtime.lookup_remote(host, namespace, session),
-      else: {:error, Error.new(:invalid_spec, :route)}
+    if SubAgent.host?(host) and SubAgent.route?(client.route) and namespace != <<0::128>> and
+         session != <<0::128>>,
+       do: Sub.lookup_remote(host, namespace, session),
+       else: {:error, Error.new(:invalid_spec, :route)}
   end
+
   def lookup(_, _, _), do: {:error, Error.new(:invalid_spec, :route)}
 
   for operation <- [:bind, :status, :observation, :os_pid, :detach, :monitor, :forget] do
@@ -50,12 +52,24 @@ defmodule SubRemote do
   end
 
   def attach(handle, opts \\ []), do: checked(handle, fn -> Sub.attach(handle, opts) end)
-  def write(handle, bytes, opts \\ []), do: checked(handle, fn -> Sub.write(handle, bytes, opts) end)
+
+  def write(handle, bytes, opts \\ []),
+    do: checked(handle, fn -> Sub.write(handle, bytes, opts) end)
+
   def write_status(handle, id), do: checked(handle, fn -> Sub.write_status(handle, id) end)
-  def await_write(handle, id, timeout), do: checked(handle, fn -> Sub.await_write(handle, id, timeout) end)
-  def close_stdin(handle, opts \\ []), do: checked(handle, fn -> Sub.close_stdin(handle, opts) end)
-  def read(handle, channel, cursor, opts \\ []), do: checked(handle, fn -> Sub.read(handle, channel, cursor, opts) end)
-  def ack(handle, channel, cursor), do: checked(handle, fn -> Sub.ack(handle, channel, cursor) end)
+
+  def await_write(handle, id, timeout),
+    do: checked(handle, fn -> Sub.await_write(handle, id, timeout) end)
+
+  def close_stdin(handle, opts \\ []),
+    do: checked(handle, fn -> Sub.close_stdin(handle, opts) end)
+
+  def read(handle, channel, cursor, opts \\ []),
+    do: checked(handle, fn -> Sub.read(handle, channel, cursor, opts) end)
+
+  def ack(handle, channel, cursor),
+    do: checked(handle, fn -> Sub.ack(handle, channel, cursor) end)
+
   def wait(handle, opts \\ []), do: checked(handle, fn -> Sub.wait(handle, opts) end)
   def interrupt(handle, opts \\ []), do: checked(handle, fn -> Sub.interrupt(handle, opts) end)
   def kill(handle, opts \\ []), do: checked(handle, fn -> Sub.kill(handle, opts) end)
@@ -79,9 +93,17 @@ defmodule SubRemote do
   defp checked(handle, invoke) do
     with :ok <- remote(handle), do: invoke.()
   end
-  defp remote(%Handle{mode: :remote_direct, host: host, namespace: <<n::128>>, id: <<id::128>>, incarnation: <<i::128>>})
+
+  defp remote(%Handle{
+         mode: :remote_direct,
+         host: host,
+         namespace: <<n::128>>,
+         id: <<id::128>>,
+         incarnation: <<i::128>>
+       })
        when n > 0 and id > 0 and i > 0 do
     if SubAgent.host?(host), do: :ok, else: {:error, Error.new(:invalid_spec, :route)}
   end
+
   defp remote(_), do: {:error, Error.new(:invalid_spec, :route)}
 end

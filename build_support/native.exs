@@ -15,16 +15,23 @@ quote do
     project = project!()
     destination = Path.join(Mix.Project.app_path(), "priv") |> Path.expand()
     source = Path.join(Keyword.fetch!(project, :sub_source_root), "priv") |> Path.expand()
-    if destination == source, do: Mix.raise("native assets require a separate build-owned priv projection")
+
+    if destination == source,
+      do: Mix.raise("native assets require a separate build-owned priv projection")
 
     case File.lstat(destination) do
       {:ok, %File.Stat{type: :symlink}} ->
         # Mix may project a dependency's priv using a symlink. Detach only the
         # verified source projection before installing or removing build assets.
         {:ok, link} = File.read_link(destination)
+
         unless Path.expand(link, Path.dirname(destination)) == source,
           do: Mix.raise("unexpected priv projection at #{destination}")
-        temporary = destination <> ".sub-projection-" <> Integer.to_string(System.unique_integer([:positive]))
+
+        temporary =
+          destination <>
+            ".sub-projection-" <> Integer.to_string(System.unique_integer([:positive]))
+
         try do
           copy_projection!(source, temporary)
           :ok = File.rm(destination)
@@ -32,10 +39,17 @@ quote do
         after
           File.rm_rf!(temporary)
         end
-      {:ok, %File.Stat{type: :directory}} -> :ok
-      {:error, :enoent} -> copy_projection!(source, destination)
-      _ -> Mix.raise("expected a build-owned priv directory at #{destination}")
+
+      {:ok, %File.Stat{type: :directory}} ->
+        :ok
+
+      {:error, :enoent} ->
+        copy_projection!(source, destination)
+
+      _ ->
+        Mix.raise("expected a build-owned priv directory at #{destination}")
     end
+
     destination
   end
 
@@ -43,12 +57,19 @@ quote do
     case File.lstat(source) do
       {:ok, %File.Stat{type: :directory}} ->
         File.mkdir_p!(destination)
-        for name <- File.ls!(source), do: copy_projection!(Path.join(source, name), Path.join(destination, name))
+
+        for name <- File.ls!(source),
+            do: copy_projection!(Path.join(source, name), Path.join(destination, name))
+
       {:ok, %File.Stat{type: :regular, mode: mode}} ->
         File.cp!(source, destination)
         File.chmod!(destination, Bitwise.band(mode, 0o777))
-      {:error, :enoent} -> File.mkdir_p!(destination)
-      _ -> Mix.raise("native priv projection contains a non-regular source: #{source}")
+
+      {:error, :enoent} ->
+        File.mkdir_p!(destination)
+
+      _ ->
+        Mix.raise("native priv projection contains a non-regular source: #{source}")
     end
   end
 
@@ -64,18 +85,36 @@ quote do
   end
 
   def mode do
-    selected = case Application.fetch_env(:sub, :native) do
-      {:ok, value} -> value
-      :error -> case System.get_env("SUB_NATIVE_MODE") do
-        nil -> :prebuilt
-        "prebuilt" -> :prebuilt
-        "source" -> :source
-        "none" -> :none
-        value -> Mix.raise("SUB_NATIVE_MODE must be prebuilt, source or none; got #{inspect(value)}")
+    selected =
+      case Application.fetch_env(:sub, :native) do
+        {:ok, value} ->
+          value
+
+        :error ->
+          case System.get_env("SUB_NATIVE_MODE") do
+            nil ->
+              :prebuilt
+
+            "prebuilt" ->
+              :prebuilt
+
+            "source" ->
+              :source
+
+            "none" ->
+              :none
+
+            value ->
+              Mix.raise("SUB_NATIVE_MODE must be prebuilt, source or none; got #{inspect(value)}")
+          end
       end
-    end
-    if selected in [:prebuilt, :source, :none], do: selected,
-      else: Mix.raise("config :sub, :native must be :prebuilt, :source or :none; got #{inspect(selected)}")
+
+    if selected in [:prebuilt, :source, :none],
+      do: selected,
+      else:
+        Mix.raise(
+          "config :sub, :native must be :prebuilt, :source or :none; got #{inspect(selected)}"
+        )
   end
 
   def native_enabled?, do: mode() != :none
@@ -89,8 +128,12 @@ quote do
 
   def compile do
     case mode() do
-      :source -> {source!(), []}
-      :prebuilt -> {prebuilt!(), []}
+      :source ->
+        {source!(), []}
+
+      :prebuilt ->
+        {prebuilt!(), []}
+
       :none ->
         clean()
         {:noop, []}
@@ -98,10 +141,13 @@ quote do
   end
 
   def manifests do
-    if native_enabled?(), do: Enum.map(@products, &Path.join(priv(), "installed-#{&1.binary}.json")), else: []
+    if native_enabled?(),
+      do: Enum.map(@products, &Path.join(priv(), "installed-#{&1.binary}.json")),
+      else: []
   end
 
   def clean, do: clean(priv())
+
   def clean(dir) do
     # This directory is a mutable consumer stage, never the operational
     # installation store. Original helper bytes and receipts remain pinned in
@@ -109,38 +155,69 @@ quote do
     case File.lstat(dir) do
       {:ok, %File.Stat{type: :directory}} ->
         for p <- @products, do: File.rm(Path.join(dir, "installed-#{p.binary}.json"))
-        for name <- ["native", "manifests", "test-fixtures"], do: File.rm_rf!(Path.join(dir, name))
-      {:error, :enoent} -> :ok
-      _ -> Mix.raise("expected a private build directory at #{dir}")
+
+        for name <- ["native", "manifests", "test-fixtures"],
+            do: File.rm_rf!(Path.join(dir, name))
+
+      {:error, :enoent} ->
+        :ok
+
+      _ ->
+        Mix.raise("expected a private build directory at #{dir}")
     end
+
     :ok
   end
 
   def prebuilt! do
     root = Keyword.fetch!(project!(), :sub_source_root)
-    bundle = Application.get_env(:sub, :native_bundle,
-      %{directory: Path.join(root, "priv/bundle"), manifest: "native-manifest.json", trust: :package})
+
+    bundle =
+      Application.get_env(:sub, :native_bundle, %{
+        directory: Path.join(root, "priv/bundle"),
+        manifest: "native-manifest.json",
+        trust: :package
+      })
+
     %{directory: dir, manifest: name} = bundle
+
     unless Path.type(dir) == :absolute and name == "native-manifest.json",
       do: Mix.raise("native bundle must select an absolute directory and native-manifest.json")
+
     %File.Stat{type: :directory} = File.lstat!(dir)
     %File.Stat{type: :regular, size: size} = File.lstat!(Path.join(dir, name))
     unless size in 1..65_536, do: Mix.raise("native manifest size")
     raw = File.read!(Path.join(dir, name))
     pin = digest(raw)
     package_directory = Path.join(root, "priv/bundle")
+
     case bundle do
       %{trust: :package, directory: ^package_directory} -> :ok
       %{sha256: ^pin} -> :ok
       _ -> Mix.raise("standalone native bundle requires its separately approved manifest SHA-256")
     end
+
     {:ok, target} = SubCore.Host.Artifact.target()
-    results = for defn <- @products do
-      case SubCore.Host.Artifact.verify_bundle(dir, raw, pin, version(), defn.binary, target, variant()) do
-        {:ok, verified} -> stage_entry!(File.read!(verified.path), raw, verified.entry, priv(), version())
-        {:error, reason} -> Mix.raise("prebuilt #{defn.binary} verification failed: #{inspect(reason)}")
+
+    results =
+      for defn <- @products do
+        case SubCore.Host.Artifact.verify_bundle(
+               dir,
+               raw,
+               pin,
+               version(),
+               defn.binary,
+               target,
+               variant()
+             ) do
+          {:ok, verified} ->
+            stage_entry!(File.read!(verified.path), raw, verified.entry, priv(), version())
+
+          {:error, reason} ->
+            Mix.raise("prebuilt #{defn.binary} verification failed: #{inspect(reason)}")
+        end
       end
-    end
+
     status(results)
   end
 
@@ -214,18 +291,32 @@ quote do
     cargo = fn args -> cargo!(report, args) end
 
     source_root = Keyword.fetch!(project!(), :sub_source_root) |> Path.expand()
-    cache_root = if match?({:win32, _}, :os.type()),
-      do: Path.join(System.get_env("LOCALAPPDATA") || System.user_home!(), "Sub/build"),
-      else: Path.join(System.user_home!(), ".cache/sub/build")
+
+    cache_root =
+      if match?({:win32, _}, :os.type()),
+        do: Path.join(System.get_env("LOCALAPPDATA") || System.user_home!(), "Sub/build"),
+        else: Path.join(System.user_home!(), ".cache/sub/build")
+
     requested_target = System.get_env("CARGO_TARGET_DIR")
-    target_dir = cond do
-      signing && requested_target && Path.expand(requested_target) != Path.expand(signing.target_dir) ->
-        Mix.raise("CARGO_TARGET_DIR must equal the approved signing target directory")
-      signing -> Path.expand(signing.target_dir)
-      requested_target -> Path.expand(requested_target)
-      true -> Path.join(cache_root, digest(source_root))
-    end
+
+    target_dir =
+      cond do
+        signing && requested_target &&
+            Path.expand(requested_target) != Path.expand(signing.target_dir) ->
+          Mix.raise("CARGO_TARGET_DIR must equal the approved signing target directory")
+
+        signing ->
+          Path.expand(signing.target_dir)
+
+        requested_target ->
+          Path.expand(requested_target)
+
+        true ->
+          Path.join(cache_root, digest(source_root))
+      end
+
     relative = Path.relative_to(target_dir, source_root)
+
     if relative != target_dir and relative != ".." and not String.starts_with?(relative, "../"),
       do: Mix.raise("native Cargo outputs must be outside the immutable package source tree")
 
@@ -346,11 +437,16 @@ quote do
     [command | rest] = args
     rest = if Mix.env() == :test and command == "build", do: ["--quiet" | rest], else: rest
 
-    result = @command.scope!(report.rustup,
-      ["run", report.toolchain, "cargo", command] ++ offline ++ rest,
-      cd: report.workspace,
-      timeout: 1_800_000, max_output: 8_388_608,
-      env: [{"RUSTUP_AUTO_INSTALL", "0"}, {"SUB_TEST_PEER_VERSION", label}])
+    result =
+      @command.scope!(
+        report.rustup,
+        ["run", report.toolchain, "cargo", command] ++ offline ++ rest,
+        cd: report.workspace,
+        timeout: 1_800_000,
+        max_output: 8_388_608,
+        env: [{"RUSTUP_AUTO_INSTALL", "0"}, {"SUB_TEST_PEER_VERSION", label}]
+      )
+
     IO.binwrite(result.output)
   end
 
@@ -378,34 +474,70 @@ quote do
       when byte_size(binary) in 1..@max_bytes and binary_name in ["subd", "subd_ind"] do
     hash = digest(binary)
     selected_variant = variant()
-    signature = if String.ends_with?(target, "-windows-msvc") do
-      unless signing, do: Mix.raise("Windows source installation requires the approved development signing wrapper")
-      %{"policy_id" => "sub-development", "trust" => "development",
-        "publisher_thumbprint" => signing.thumbprint, "timestamp_required" => false}
-    end
+
+    signature =
+      if String.ends_with?(target, "-windows-msvc") do
+        unless signing,
+          do:
+            Mix.raise(
+              "Windows source installation requires the approved development signing wrapper"
+            )
+
+        %{
+          "policy_id" => "sub-development",
+          "trust" => "development",
+          "publisher_thumbprint" => signing.thumbprint,
+          "timestamp_required" => false
+        }
+      end
+
     entry = %{
-      "product" => binary_name, "target" => target, "variant" => selected_variant,
-      "name" => SubCore.Host.NativeManifest.asset_name(binary_name, target, selected_variant, hash),
+      "product" => binary_name,
+      "target" => target,
+      "variant" => selected_variant,
+      "name" =>
+        SubCore.Host.NativeManifest.asset_name(binary_name, target, selected_variant, hash),
       "features" => if(selected_variant == "full", do: ["managed"], else: []),
-      "capabilities" => if(selected_variant == "full", do: ["bootstrap", "managed_data"], else: ["bootstrap"]),
-      "size" => byte_size(binary), "sha256" => hash,
-      "provenance" => source_provenance!(provenance), "signature_policy" => signature
+      "capabilities" =>
+        if(selected_variant == "full", do: ["bootstrap", "managed_data"], else: ["bootstrap"]),
+      "size" => byte_size(binary),
+      "sha256" => hash,
+      "provenance" => source_provenance!(provenance),
+      "signature_policy" => signature
     }
-    manifest = %{"schema" => "sub.native/2", "family_version" => label,
-                 "protocol" => %{"major" => 3, "minor" => 0}, "products" => [entry]}
+
+    manifest = %{
+      "schema" => "sub.native/2",
+      "family_version" => label,
+      "protocol" => %{"major" => 3, "minor" => 0},
+      "products" => [entry]
+    }
+
     :ok = SubCore.Host.NativeManifest.validate(manifest)
     raw = JSON.encode!(manifest)
     unless byte_size(raw) <= 65_536, do: Mix.raise("native manifest exceeds limit")
-    stage_entry!(binary, raw, entry, destination, label, fn installed ->
-      verify_development_artifact!(signing, installed)
-      deadline = System.monotonic_time(:millisecond) + 5000
-      case SubCore.Host.NativeCommand.run(installed, ["version"], deadline) do
-        {:ok, output} ->
-          unless String.trim(output) == "#{binary_name} #{label} protocol 3.0",
-            do: Mix.raise("native executable version mismatch")
-        {:error, detail} -> Mix.raise("native executable version probe failed: #{inspect(detail)}")
-      end
-    end, installation_root)
+
+    stage_entry!(
+      binary,
+      raw,
+      entry,
+      destination,
+      label,
+      fn installed ->
+        verify_development_artifact!(signing, installed)
+        deadline = System.monotonic_time(:millisecond) + 5000
+
+        case SubCore.Host.NativeCommand.run(installed, ["version"], deadline) do
+          {:ok, output} ->
+            unless String.trim(output) == "#{binary_name} #{label} protocol 3.0",
+              do: Mix.raise("native executable version mismatch")
+
+          {:error, detail} ->
+            Mix.raise("native executable version probe failed: #{inspect(detail)}")
+        end
+      end,
+      installation_root
+    )
   end
 
   def development_signing! do
@@ -415,9 +547,18 @@ quote do
     end
   end
 
-  defp stage_entry!(binary, raw, entry, destination, label, validate \\ fn _ -> :ok end, installation_root \\ nil) do
+  defp stage_entry!(
+         binary,
+         raw,
+         entry,
+         destination,
+         label,
+         validate \\ fn _ -> :ok end,
+         installation_root \\ nil
+       ) do
     unless byte_size(binary) == entry["size"] and digest(binary) == entry["sha256"],
       do: Mix.raise("native final bytes differ from sealed manifest")
+
     dir = Path.join([destination, "native", label, entry["target"], entry["sha256"]])
     immutable_directory!(dir)
     path = Path.join(dir, entry["name"])
@@ -429,39 +570,76 @@ quote do
     manifests = Path.join(destination, "manifests")
     immutable_directory!(manifests)
     immutable_file!(Path.join(manifests, pin <> ".json"), raw)
-    store = operational_store!(installation_root)
+    # Identical binaries may belong to different immutable provenance manifests.
+    store = Path.join(operational_store!(installation_root), pin)
     operational = Path.join([store, label, entry["target"], entry["sha256"]])
     immutable_directory!(operational)
     operational_copy = immutable_file!(Path.join(operational, entry["name"]), binary)
     operational_mode = executable!(Path.join(operational, entry["name"]))
     immutable_directory!(Path.join(operational, "manifests"))
     immutable_file!(Path.join([operational, "manifests", pin <> ".json"]), raw)
-    receipt = %{"schema" => "sub.native-installed/2", "family_version" => label,
-      "target" => entry["target"], "product" => entry["product"], "variant" => entry["variant"],
-      "manifest_sha256" => pin, "sha256" => entry["sha256"],
-      "store_kind" => "absolute", "store_root" => store}
+
+    receipt = %{
+      "schema" => "sub.native-installed/2",
+      "family_version" => label,
+      "target" => entry["target"],
+      "product" => entry["product"],
+      "variant" => entry["variant"],
+      "manifest_sha256" => pin,
+      "sha256" => entry["sha256"],
+      "store_kind" => "absolute",
+      "store_root" => store
+    }
+
     encoded = JSON.encode!(receipt)
-    retained = receipt |> Map.put("store_kind", "self") |> Map.put("store_root", ".") |> JSON.encode!()
+
+    retained =
+      receipt |> Map.put("store_kind", "self") |> Map.put("store_root", ".") |> JSON.encode!()
+
     immutable_file!(Path.join(operational, "installed-#{entry["product"]}.json"), retained)
-    recorded = write_if_changed!(Path.join(destination, "installed-#{entry["product"]}.json"), encoded)
+
+    recorded =
+      write_if_changed!(Path.join(destination, "installed-#{entry["product"]}.json"), encoded)
+
     status([copied, mode, operational_copy, operational_mode, recorded])
   end
 
   defp operational_store!(selected) do
-    default = if match?({:win32, _}, :os.type()),
-      do: Path.join(System.get_env("LOCALAPPDATA") || System.user_home!(), "Sub/native"),
-      else: Path.join(System.user_home!(), ".cache/sub/native")
-    root = selected || Application.get_env(:sub, :native_install_root) || System.get_env("SUB_NATIVE_INSTALL_ROOT") || default
+    default =
+      if match?({:win32, _}, :os.type()),
+        do: Path.join(System.get_env("LOCALAPPDATA") || System.user_home!(), "Sub/native"),
+        else: Path.join(System.user_home!(), ".cache/sub/native")
+
+    root =
+      selected || Application.get_env(:sub, :native_install_root) ||
+        System.get_env("SUB_NATIVE_INSTALL_ROOT") || default
+
     unless is_binary(root) and Path.type(root) == :absolute and byte_size(root) <= 4096 and
-        not String.contains?(root, <<0>>), do: Mix.raise("native installation root must be an absolute private path")
+             not String.contains?(root, <<0>>),
+           do: Mix.raise("native installation root must be an absolute private path")
+
     root = Path.expand(root)
+
     if match?({:win32, _}, :os.type()) do
       script = Path.join(Keyword.fetch!(project!(), :sub_source_root), "scripts/installation.ps1")
-      powershell = Path.join(System.fetch_env!("SystemRoot"), "System32/WindowsPowerShell/v1.0/powershell.exe")
-      case SubCore.Host.NativeCommand.run_external(powershell, ["-NoProfile", "-NonInteractive", "-File", script, "-Root", root],
-             System.monotonic_time(:millisecond) + 10_000, max_bytes: 4096) do
-        {:ok, output} -> unless String.trim(output) == "verified", do: Mix.raise("native store ACL validation")
-        _ -> Mix.raise("native store ACL creation/validation failed")
+
+      powershell =
+        Path.join(
+          System.fetch_env!("SystemRoot"),
+          "System32/WindowsPowerShell/v1.0/powershell.exe"
+        )
+
+      case SubCore.Host.NativeCommand.run_external(
+             powershell,
+             ["-NoProfile", "-NonInteractive", "-File", script, "-Root", root],
+             System.monotonic_time(:millisecond) + 10_000,
+             max_bytes: 4096
+           ) do
+        {:ok, output} ->
+          unless String.trim(output) == "verified", do: Mix.raise("native store ACL validation")
+
+        _ ->
+          Mix.raise("native store ACL creation/validation failed")
       end
     else
       case File.lstat(root) do
@@ -469,38 +647,62 @@ quote do
           immutable_directory!(Path.dirname(root))
           File.mkdir!(root)
           File.chmod!(root, 0o700)
-        _ -> :ok
+
+        _ ->
+          :ok
       end
+
       %File.Stat{type: :directory, mode: mode} = File.lstat!(root)
-      unless Bitwise.band(mode, 0o077) == 0, do: Mix.raise("native store must be private to the current user")
+
+      unless Bitwise.band(mode, 0o077) == 0,
+        do: Mix.raise("native store must be private to the current user")
     end
+
     root
   end
 
   defp immutable_directory!(dir) do
     case File.lstat(dir) do
-      {:ok, %File.Stat{type: :directory}} -> :ok
+      {:ok, %File.Stat{type: :directory}} ->
+        :ok
+
       {:error, :enoent} ->
         immutable_directory!(Path.dirname(dir))
+
         case File.mkdir(dir) do
           :ok -> :ok
           {:error, :eexist} -> immutable_directory!(dir)
           {:error, reason} -> Mix.raise("native installation directory: #{inspect(reason)}")
         end
-      _ -> Mix.raise("native installation path is not a plain directory")
+
+      _ ->
+        Mix.raise("native installation path is not a plain directory")
     end
   end
 
   defp immutable_file!(path, bytes) do
     case File.lstat(path) do
       {:error, :enoent} ->
-        # Content-addressed names are never replaced. An interrupted creation
-        # is detected by the complete digest before any receipt can publish.
-        File.write!(path, bytes, [:binary, :exclusive, :sync])
-        :ok
+        # Parallel consumers publish only complete, synced bytes, without replacement.
+        tmp = path <> "." <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+
+        try do
+          File.write!(tmp, bytes, [:binary, :exclusive, :sync])
+
+          case File.ln(tmp, path) do
+            :ok -> :ok
+            {:error, :eexist} -> immutable_file!(path, bytes)
+            {:error, reason} -> Mix.raise("native asset publication: #{inspect(reason)}")
+          end
+        after
+          File.rm(tmp)
+        end
+
       {:ok, %File.Stat{type: :regular}} ->
         if File.read!(path) == bytes, do: :noop, else: Mix.raise("immutable native asset changed")
-      _ -> Mix.raise("native asset is not a regular file")
+
+      _ ->
+        Mix.raise("native asset is not a regular file")
     end
   end
 
@@ -508,18 +710,36 @@ quote do
     unless kind in ["source", "source-development-signed"], do: Mix.raise("source provenance")
     root = Path.join(Keyword.fetch!(project!(), :sub_source_root), "native")
     files = source_files!(root, "") |> Enum.sort()
-    digest = Enum.reduce(files, :crypto.hash_init(:sha256), fn relative, context ->
-      bytes = File.read!(Path.join(root, relative))
-      :crypto.hash_update(context, [relative, <<0>>, Integer.to_string(byte_size(bytes)), <<0>>, bytes])
-    end) |> :crypto.hash_final() |> Base.encode16(case: :lower)
-    %{"kind" => "source", "source_sha256" => digest,
-      "toolchain" => File.read!(Path.join(root, "rust-toolchain")) |> String.trim(), "build_id" => "cargo-release"}
+
+    digest =
+      Enum.reduce(files, :crypto.hash_init(:sha256), fn relative, context ->
+        bytes = File.read!(Path.join(root, relative))
+
+        :crypto.hash_update(context, [
+          relative,
+          <<0>>,
+          Integer.to_string(byte_size(bytes)),
+          <<0>>,
+          bytes
+        ])
+      end)
+      |> :crypto.hash_final()
+      |> Base.encode16(case: :lower)
+
+    %{
+      "kind" => "source",
+      "source_sha256" => digest,
+      "toolchain" => File.read!(Path.join(root, "rust-toolchain")) |> String.trim(),
+      "build_id" => "cargo-release"
+    }
   end
 
   defp source_files!(root, relative) do
     dir = Path.join(root, relative)
+
     Enum.flat_map(File.ls!(dir), fn name ->
       path = Path.join(relative, name)
+
       case {name, File.lstat!(Path.join(root, path))} do
         {name, %File.Stat{type: :directory}} when name in ["target", ".git"] -> []
         {_, %File.Stat{type: :directory}} -> source_files!(root, path)

@@ -32,7 +32,11 @@ fn shared_frame_vectors() {
             assert_eq!(widths[0], payload.len());
         }
         assert!(encode(id, request, 1, &payload).is_ok(), "{name}");
-        assert_eq!(encode(id, 1 - request, 1, &payload).is_ok(), id == sub_wire::CHALLENGE, "{name}");
+        assert_eq!(
+            encode(id, 1 - request, 1, &payload).is_ok(),
+            id == sub_wire::CHALLENGE,
+            "{name}"
+        );
     }
     let decode = |hex: &str| {
         (0..hex.len())
@@ -83,6 +87,24 @@ fn encode(kind: u8, request: u64, epoch: u64, payload: &[u8]) -> std::io::Result
 }
 
 fn test_subject(kind: u8) -> sub_wire::Subject {
-    let subject = sub_wire::Subject::control(["01".repeat(16).as_str(), "02".repeat(16).as_str(), "03".repeat(16).as_str()]).unwrap();
-    if matches!(kind, sub_wire::WRITE | sub_wire::CLOSE_STDIN | sub_wire::CREDIT | sub_wire::OUTPUT | sub_wire::ACK | sub_wire::GAP | sub_wire::STREAM_END) { subject.data(1).unwrap() } else { subject }
+    let subject = sub_wire::Subject::control([
+        "01".repeat(16).as_str(),
+        "02".repeat(16).as_str(),
+        "03".repeat(16).as_str(),
+    ])
+    .unwrap();
+    if matches!(
+        kind,
+        sub_wire::WRITE
+            | sub_wire::CLOSE_STDIN
+            | sub_wire::CREDIT
+            | sub_wire::OUTPUT
+            | sub_wire::ACK
+            | sub_wire::GAP
+            | sub_wire::STREAM_END
+    ) {
+        subject.data(1).unwrap()
+    } else {
+        subject
+    }
 }

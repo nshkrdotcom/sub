@@ -3,7 +3,7 @@ defmodule SubAgent.TLS do
 
   def open(address, port, options, timeout) do
     with {:ok, numeric} <- :inet.parse_strict_address(String.to_charlist(address)),
-      do: :ssl.connect(numeric, port, options, timeout)
+         do: :ssl.connect(numeric, port, options, timeout)
   end
 
   def protocol(socket), do: :ssl.negotiated_protocol(socket)

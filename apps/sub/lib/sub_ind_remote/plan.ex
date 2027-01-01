@@ -24,7 +24,9 @@ defmodule SubIndRemote.Plan do
          true <-
            value["detach_policy"] == Atom.to_string(Keyword.get(opts, :detach_policy, :retain)),
          true <- is_nil(value["idle_timeout_ms"]) and value["cancel_plan"] == [["kill", 0]],
-         true <- value["required_capabilities"] == required(Keyword.get(opts, :required_capabilities, [])),
+         true <-
+           value["required_capabilities"] ==
+             required(Keyword.get(opts, :required_capabilities, [])),
          context = %{
            lifetime: :independent,
            id: nil,
@@ -65,8 +67,20 @@ defmodule SubIndRemote.Plan do
   defp finite(value), do: value
   defp bootstrap(nil), do: nil
   defp bootstrap(bytes), do: %{"bytes_hex" => Base.encode16(bytes, case: :lower)}
-  defp required(entries), do: Enum.map(entries, fn
-    {key, value} -> [Atom.to_string(key), if(is_atom(value) and value not in [true, false, nil], do: Atom.to_string(value), else: value)]
-    key -> [Atom.to_string(key), true]
-  end)
+
+  defp required(entries),
+    do:
+      Enum.map(entries, fn
+        {key, value} ->
+          [
+            Atom.to_string(key),
+            if(is_atom(value) and value not in [true, false, nil],
+              do: Atom.to_string(value),
+              else: value
+            )
+          ]
+
+        key ->
+          [Atom.to_string(key), true]
+      end)
 end

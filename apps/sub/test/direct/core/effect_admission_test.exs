@@ -76,5 +76,4 @@ defmodule Sub.EffectAdmissionTest do
   end
 
   def unbind({_, _, _, {_, mon}}), do: Process.demonitor(mon, [:flush])
-
 end

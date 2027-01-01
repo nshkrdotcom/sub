@@ -50,7 +50,7 @@ defmodule SubInd.Route do
 
   def open_data(anchor, offer, owner, grant, deadline) do
     with {:ok, _} <- validate(grant.client),
-      do: grant.client.provider.open_data(anchor, offer, owner, grant, deadline)
+         do: grant.client.provider.open_data(anchor, offer, owner, grant, deadline)
   end
 
   def close_data(binding) do

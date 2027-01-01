@@ -9,22 +9,42 @@ defmodule Sub.TestLedger do
     grant = make_ref()
     data = make_ref()
     token = :crypto.strong_rand_bytes(16)
-    identity = %{namespace: <<1::128>>, id: <<2::128>>, incarnation: <<3::128>>,
-      host: "local", mode: :local_direct, scope: :root}
+
+    identity = %{
+      namespace: <<1::128>>,
+      id: <<2::128>>,
+      incarnation: <<3::128>>,
+      host: "local",
+      mode: :local_direct,
+      scope: :root
+    }
+
     assert :ok = Ledger.reserve(self(), grant, identity, 2)
     assert :ok = Ledger.data_reserve(self(), grant, data, token)
     assert :ok = GenServer.call(Ledger, {:data_starting, self(), grant, data, token})
     starter = self()
     actor = spawn(fn -> receipt_actor() end)
-    assert :ok = receipt_call(actor, fn -> GenServer.call(Ledger,
-      {:data_claim, starter, grant, data, self(), token}) end)
+
+    assert :ok =
+             receipt_call(actor, fn ->
+               GenServer.call(
+                 Ledger,
+                 {:data_claim, starter, grant, data, self(), token}
+               )
+             end)
+
     assert :ok = Ledger.data_register(self(), grant, data, actor)
-    assert :ok = receipt_call(actor, fn ->
-      GenServer.call(Ledger, {:data_activate, grant, data, self(), token})
-    end)
-    assert :ok = receipt_call(actor, fn ->
-      GenServer.call(Ledger, {:data_observation, grant, data, self(), token, :disposed})
-    end)
+
+    assert :ok =
+             receipt_call(actor, fn ->
+               GenServer.call(Ledger, {:data_activate, grant, data, self(), token})
+             end)
+
+    assert :ok =
+             receipt_call(actor, fn ->
+               GenServer.call(Ledger, {:data_observation, grant, data, self(), token, :disposed})
+             end)
+
     assert Process.alive?(actor)
     assert %{actor: ^actor, phase: :disposed} = :sys.get_state(Ledger).records[grant].data[data]
     restart(Process.whereis(Ledger))
@@ -32,9 +52,15 @@ defmodule Sub.TestLedger do
     monitor = Process.monitor(actor)
     send(actor, :finish)
     assert_receive {:DOWN, ^monitor, :process, ^actor, :normal}, 5_000
-    SubTest.Signals.await(Process.whereis(Ledger), fn ->
-      if :sys.get_state(Ledger).records[grant].data == %{}, do: {:ok, :retired}, else: false
-    end, now() + 5_000)
+
+    SubTest.Signals.await(
+      Process.whereis(Ledger),
+      fn ->
+        if :sys.get_state(Ledger).records[grant].data == %{}, do: {:ok, :retired}, else: false
+      end,
+      now() + 5_000
+    )
+
     assert :ok = Ledger.release_unstarted(self(), grant)
     :ok
   end
@@ -45,38 +71,91 @@ defmodule Sub.TestLedger do
     grant = make_ref()
     data = make_ref()
     token = :crypto.strong_rand_bytes(16)
-    identity = %{namespace: <<11::128>>, id: <<12::128>>, incarnation: <<13::128>>,
-      host: "local", mode: :local_direct, scope: :root}
+
+    identity = %{
+      namespace: <<11::128>>,
+      id: <<12::128>>,
+      incarnation: <<13::128>>,
+      host: "local",
+      mode: :local_direct,
+      scope: :root
+    }
+
     starter = spawn(fn -> receipt_actor() end)
     assert :ok = receipt_call(starter, fn -> Ledger.reserve(self(), grant, identity, 2) end)
     assert :ok = receipt_call(starter, fn -> Ledger.data_reserve(self(), grant, data, token) end)
-    assert :ok = receipt_call(starter, fn -> GenServer.call(Ledger,
-      {:data_starting, self(), grant, data, token}) end)
+
+    assert :ok =
+             receipt_call(starter, fn ->
+               GenServer.call(
+                 Ledger,
+                 {:data_starting, self(), grant, data, token}
+               )
+             end)
+
     actor = spawn(fn -> receipt_actor() end)
     parent_down = Process.monitor(starter)
     send(starter, :finish)
     assert_receive {:DOWN, ^parent_down, :process, ^starter, :normal}, 5_000
-    SubTest.Signals.await(Process.whereis(Ledger), fn ->
-      state = :sys.get_state(Ledger)
-      if not Map.has_key?(state.monitors, grant), do: {:ok, :parent_down}, else: false
-    end, now() + 5_000)
-    assert %{actor: nil, starter: ^starter, phase: :starting} = :sys.get_state(Ledger).records[grant].data[data]
+
+    SubTest.Signals.await(
+      Process.whereis(Ledger),
+      fn ->
+        state = :sys.get_state(Ledger)
+        if not Map.has_key?(state.monitors, grant), do: {:ok, :parent_down}, else: false
+      end,
+      now() + 5_000
+    )
+
+    assert %{actor: nil, starter: ^starter, phase: :starting} =
+             :sys.get_state(Ledger).records[grant].data[data]
+
     restart(Process.whereis(Ledger))
-    assert %{actor: nil, starter: ^starter, phase: :unresolved_start} = :sys.get_state(Ledger).records[grant].data[data]
+
+    assert %{actor: nil, starter: ^starter, phase: :unresolved_start} =
+             :sys.get_state(Ledger).records[grant].data[data]
+
     assert Process.alive?(actor)
-    assert :ok = receipt_call(actor, fn -> GenServer.call(Ledger,
-      {:data_claim, starter, grant, data, self(), token}) end)
-    assert {:error, %Error{}} = receipt_call(actor, fn -> GenServer.call(Ledger,
-      {:data_activate, grant, data, self(), token}) end)
-    assert :ok = receipt_call(actor, fn -> GenServer.call(Ledger,
-      {:data_observation, grant, data, self(), token, :disposed}) end)
+
+    assert :ok =
+             receipt_call(actor, fn ->
+               GenServer.call(
+                 Ledger,
+                 {:data_claim, starter, grant, data, self(), token}
+               )
+             end)
+
+    assert {:error, %Error{}} =
+             receipt_call(actor, fn ->
+               GenServer.call(
+                 Ledger,
+                 {:data_activate, grant, data, self(), token}
+               )
+             end)
+
+    assert :ok =
+             receipt_call(actor, fn ->
+               GenServer.call(
+                 Ledger,
+                 {:data_observation, grant, data, self(), token, :disposed}
+               )
+             end)
+
     assert %{actor: ^actor, phase: :disposed} = :sys.get_state(Ledger).records[grant].data[data]
     monitor = Process.monitor(actor)
     send(actor, :finish)
     assert_receive {:DOWN, ^monitor, :process, ^actor, :normal}, 5_000
-    SubTest.Signals.await(Process.whereis(Ledger), fn ->
-      if not Map.has_key?(:sys.get_state(Ledger).records, grant), do: {:ok, :retired}, else: false
-    end, now() + 5_000)
+
+    SubTest.Signals.await(
+      Process.whereis(Ledger),
+      fn ->
+        if not Map.has_key?(:sys.get_state(Ledger).records, grant),
+          do: {:ok, :retired},
+          else: false
+      end,
+      now() + 5_000
+    )
+
     :ok
   end
 
@@ -89,22 +168,45 @@ defmodule Sub.TestLedger do
       data = make_ref()
       token = :crypto.strong_rand_bytes(16)
       observer = self()
-      identity = %{namespace: <<21::128>>, id: <<22::128>>, incarnation: <<23::128>>,
-        host: "local", mode: :local_direct, scope: :root}
+
+      identity = %{
+        namespace: <<21::128>>,
+        id: <<22::128>>,
+        incarnation: <<23::128>>,
+        host: "local",
+        mode: :local_direct,
+        scope: :root
+      }
+
       :persistent_term.put({Ledger, :cut}, fn rows ->
         case get_in(rows, [grant, :data, data]) do
           %{actor: actor, phase: :reserved} when is_pid(actor) ->
             send(observer, {:actual_data_claim_persisted, self(), actor})
-            receive do :continue -> :ok after 10_000 -> raise "data claim barrier not released" end
-          _ -> :ok
+
+            receive do
+              :continue -> :ok
+            after
+              10_000 -> raise "data claim barrier not released"
+            end
+
+          _ ->
+            :ok
         end
       end)
-      parent = spawn(fn ->
-        :ok = Ledger.reserve(self(), grant, identity, 2)
-        :ok = Ledger.data_reserve(self(), grant, data, token)
-        module.start_link(%{owner: self(), grant: data,
-          binding: %{token: token, deadline: now() + 10_000}, observer: {Ledger, grant}})
-      end)
+
+      parent =
+        spawn(fn ->
+          :ok = Ledger.reserve(self(), grant, identity, 2)
+          :ok = Ledger.data_reserve(self(), grant, data, token)
+
+          module.start_link(%{
+            owner: self(),
+            grant: data,
+            binding: %{token: token, deadline: now() + 10_000},
+            observer: {Ledger, grant}
+          })
+        end)
+
       try do
         assert_receive {:actual_data_claim_persisted, ledger, actor}, 5_000
         true = :erlang.suspend_process(actor)
@@ -115,31 +217,52 @@ defmodule Sub.TestLedger do
         :persistent_term.erase({Ledger, :cut})
         restart(ledger)
         assert Process.alive?(actor)
-        assert %{actor: ^actor, phase: :disposed} = :sys.get_state(Ledger).records[grant].data[data]
+
+        assert %{actor: ^actor, phase: :disposed} =
+                 :sys.get_state(Ledger).records[grant].data[data]
+
         {:links, links} = Process.info(actor, :links)
         refute Enum.any?(links, &is_port/1)
         true = :erlang.resume_process(actor)
         assert_receive {:DOWN, ^ended, :process, ^actor, _}, 5_000
-        SubTest.Signals.await(Process.whereis(Ledger), fn ->
-          if not Map.has_key?(:sys.get_state(Ledger).records, grant), do: {:ok, :retired}, else: false
-        end, now() + 5_000)
+
+        SubTest.Signals.await(
+          Process.whereis(Ledger),
+          fn ->
+            if not Map.has_key?(:sys.get_state(Ledger).records, grant),
+              do: {:ok, :retired},
+              else: false
+          end,
+          now() + 5_000
+        )
       after
         :persistent_term.erase({Ledger, :cut})
       end
     end
+
     :ok
   end
 
   defp receipt_actor do
     receive do
-      {:receipt_call, from, ref, fun} -> send(from, {ref, fun.()}); receipt_actor()
-      :finish -> :ok
+      {:receipt_call, from, ref, fun} ->
+        send(from, {ref, fun.()})
+        receipt_actor()
+
+      :finish ->
+        :ok
     end
   end
+
   defp receipt_call(actor, fun) do
     ref = make_ref()
     send(actor, {:receipt_call, self(), ref, fun})
-    receive do {^ref, result} -> result after 5_000 -> flunk("receipt actor did not answer") end
+
+    receive do
+      {^ref, result} -> result
+    after
+      5_000 -> flunk("receipt actor did not answer")
+    end
   end
 
   def live(fixture, directory) do

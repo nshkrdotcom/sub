@@ -352,12 +352,12 @@ fn physical(dir: &Path, value: &Record) -> io::Result<()> {
     let mut entries = 0;
     for item in fs::read_dir(dir)? {
         entries += 1;
-        if entries > 3 {
+        if entries > 4 {
             return Err(invalid("reservation metadata entry limit"));
         }
         let item = item?;
         let name = item.file_name();
-        if name == "socket" && cfg!(target_os = "linux") {
+        if (name == "socket" || name == "data") && cfg!(target_os = "linux") {
             if let Err(e) = platform::check_socket(&item.path())
                 && e.kind() != io::ErrorKind::NotFound
             {
@@ -1137,7 +1137,9 @@ pub(crate) struct Reservation {
     _life: File,
 }
 impl Reservation {
-    pub(crate) fn data_directory(&self) -> &Path { &self.dir }
+    pub(crate) fn data_directory(&self) -> &Path {
+        &self.dir
+    }
     pub(crate) fn anchor(&self) -> &Anchor {
         &self.record.anchor
     }

@@ -6,137 +6,267 @@ use sub_core::control_flights::{Class, Flight, Flights};
 use sub_wire::outbox::Outbox;
 
 pub(crate) enum Policy {
-    #[cfg(feature="direct")]
-    Direct { spec:Value, agent_identity:String },
-    #[cfg(feature="independent")]
-    Independent { claim:Value, profile:profile::Profile },
+    #[cfg(feature = "direct")]
+    Direct { spec: Value, agent_identity: String },
+    #[cfg(feature = "independent")]
+    Independent {
+        claim: Value,
+        profile: profile::Profile,
+    },
 }
 pub(crate) struct Route {
     pub charge: admission::RouteCharge,
-    pub subject:Subject, pub epoch:u64, pub next:u64, pub startup_end:Instant,
-    pub fingerprint:String, pub access:Access, pub profile:String, pub policy:Policy,
+    pub subject: Subject,
+    pub epoch: u64,
+    pub next: u64,
+    pub startup_end: Instant,
+    pub fingerprint: String,
+    pub access: Access,
+    pub profile: String,
+    pub policy: Policy,
 }
-#[derive(Clone,Copy)]
-struct Pending { client:Option<u64>, kind:u8, end:Instant, operation:Option<[u8;16]> }
-struct Authorization { job:tokio::task::JoinHandle<io::Result<()>>, frame:Frame, pending:Pending }
-fn class(kind:u8)->Class {
-    match kind { CANCEL|KILL=>Class::Stop,PING|UNBIND_DATA=>Class::Progress,_=>Class::Ordinary }
+#[derive(Clone, Copy)]
+struct Pending {
+    client: Option<u64>,
+    kind: u8,
+    end: Instant,
+    operation: Option<[u8; 16]>,
 }
-fn rewrite(frame:&Frame,request:u64)->io::Result<Bytes> {
-    Frame::encode_context(frame.kind,request,frame.epoch,frame.subject,frame.payload(),frame.context())
+struct Authorization {
+    job: tokio::task::JoinHandle<io::Result<()>>,
+    frame: Frame,
+    pending: Pending,
 }
-fn queue(queue:&mut Outbox,bytes:Bytes,protected:bool,ordered:bool)->io::Result<()> {
-    if !protected { queue.push(bytes,None) }
-    else if ordered { queue.protected_ordered(bytes) }
-    else { queue.protected(bytes) }
+fn class(kind: u8) -> Class {
+    match kind {
+        CANCEL | KILL => Class::Stop,
+        PING | UNBIND_DATA => Class::Progress,
+        _ => Class::Ordinary,
+    }
 }
-fn clean(frame:&Frame)->bool {
-    let Ok(body)=frame.value() else { return false; };
-    let snapshot=if frame.kind==EVENT { &body["snapshot"] }
-        else if frame.kind==REPLY { &body["result"] } else { body };
-    snapshot["namespace_id"]==hex::encode(frame.subject.namespace)
-        && snapshot["session_id"]==hex::encode(frame.subject.session)
-        && snapshot["incarnation"]==hex::encode(frame.subject.incarnation)
-        && snapshot["attachment_epoch"]==frame.epoch.to_string()
-        && snapshot["freshness"]=="authoritative"
-        && snapshot["cleanup"][0]=="confirmed" && !snapshot["root_exit"].is_null()
+fn rewrite(frame: &Frame, request: u64) -> io::Result<Bytes> {
+    Frame::encode_context(
+        frame.kind,
+        request,
+        frame.epoch,
+        frame.subject,
+        frame.payload(),
+        frame.context(),
+    )
 }
-fn negative(frame:&Frame,pending:Pending)->bool {
-    let Some(operation)=pending.operation else {return false;};
-    let Ok(body)=frame.value() else {return false;};
-    pending.kind==START && frame.kind==REPLY && body["status"]=="error"
-        && matches!(body["error"]["detail"]["outcome"].as_str(),Some("refused"|"no_execution"))
-        && body["error"]["detail"]["operation"]==hex::encode(operation)
+fn queue(queue: &mut Outbox, bytes: Bytes, protected: bool, ordered: bool) -> io::Result<()> {
+    if !protected {
+        queue.push(bytes, None)
+    } else if ordered {
+        queue.protected_ordered(bytes)
+    } else {
+        queue.protected(bytes)
+    }
 }
-fn expected_reply(request:u8,frame:&Frame)->bool {
-    if frame.kind==REPLY && frame.value().is_ok_and(|body|body["status"]=="error") { return true; }
+fn clean(frame: &Frame) -> bool {
+    let Ok(body) = frame.value() else {
+        return false;
+    };
+    let snapshot = if frame.kind == EVENT {
+        &body["snapshot"]
+    } else if frame.kind == REPLY {
+        &body["result"]
+    } else {
+        body
+    };
+    snapshot["namespace_id"] == hex::encode(frame.subject.namespace)
+        && snapshot["session_id"] == hex::encode(frame.subject.session)
+        && snapshot["incarnation"] == hex::encode(frame.subject.incarnation)
+        && snapshot["attachment_epoch"] == frame.epoch.to_string()
+        && snapshot["freshness"] == "authoritative"
+        && snapshot["cleanup"][0] == "confirmed"
+        && !snapshot["root_exit"].is_null()
+}
+fn negative(frame: &Frame, pending: Pending) -> bool {
+    let Some(operation) = pending.operation else {
+        return false;
+    };
+    let Ok(body) = frame.value() else {
+        return false;
+    };
+    pending.kind == START
+        && frame.kind == REPLY
+        && body["status"] == "error"
+        && matches!(
+            body["error"]["detail"]["outcome"].as_str(),
+            Some("refused" | "no_execution")
+        )
+        && body["error"]["detail"]["operation"] == hex::encode(operation)
+}
+fn expected_reply(request: u8, frame: &Frame) -> bool {
+    if frame.kind == REPLY && frame.value().is_ok_and(|body| body["status"] == "error") {
+        return true;
+    }
     match request {
-        HELLO=>frame.kind==ATTACHED,
-        START=>matches!(frame.kind,DATA_OFFER|REPLY),
-        SNAPSHOT=>frame.kind==SNAPSHOT_REPLY,
-        PING=>frame.kind==PONG,
-        BIND_DATA=>frame.kind==DATA_OFFER,
-        _=>frame.kind==REPLY,
+        HELLO => frame.kind == ATTACHED,
+        START => matches!(frame.kind, DATA_OFFER | REPLY),
+        SNAPSHOT => frame.kind == SNAPSHOT_REPLY,
+        PING => frame.kind == PONG,
+        BIND_DATA => frame.kind == DATA_OFFER,
+        _ => frame.kind == REPLY,
     }
 }
 impl Route {
-    fn authorize(&self,frame:&Frame)->io::Result<()> {
-        if frame.subject!=self.subject { return Err(denied()); }
-        match (&self.policy,frame.kind) {
-            #[cfg(feature="direct")]
-            (Policy::Direct { agent_identity,.. },HELLO) => {
-                let value=frame.value()?;
-                keys(value,"host_id namespace_id session_id incarnation agent_identity minor")?;
-                if frame.epoch!=0 || frame.request!=1 || value["agent_identity"]!=*agent_identity { return Err(denied()); }
-            },
-            #[cfg(feature="direct")]
-            (Policy::Direct { spec,.. },START)=>{
-                let _=verified_start(frame)?;
-                if &frame.value()?["spec"]!=spec { return Err(denied()); }
-            },
-            #[cfg(feature="independent")]
-            (Policy::Independent { claim,profile },START)=>{
-                if claim["mode"]!="connect" || !self.access.rights.iter().any(|r|r=="launch") { return Err(denied()); }
-                let start=verified_start(frame)?;
-                if claim["anchor"]["operation_id"]!=start.op_id.as_str()
-                    || claim["anchor"]["intent_sha256"]!=start.spec_digest.as_str() { return Err(denied()); }
-                control::check_spec(profile,&frame.value()?["spec"])?;
-            },
-            (_,SNAPSHOT|OP_STATUS|EVENT_ACK|PING|UNBIND_DATA|BIND_DATA|RELEASE|KILL|CANCEL|INTERRUPT)=>{},
-            _=>return Err(denied()),
+    fn authorize(&self, frame: &Frame) -> io::Result<()> {
+        if frame.subject != self.subject {
+            return Err(denied());
         }
-        if frame.kind!=HELLO && frame.epoch!=self.epoch { return Err(denied()); }
+        match (&self.policy, frame.kind) {
+            #[cfg(feature = "direct")]
+            (Policy::Direct { agent_identity, .. }, HELLO) => {
+                let value = frame.value()?;
+                keys(
+                    value,
+                    "host_id namespace_id session_id incarnation agent_identity minor",
+                )?;
+                if frame.epoch != 0
+                    || frame.request != 1
+                    || value["agent_identity"] != *agent_identity
+                {
+                    return Err(denied());
+                }
+            }
+            #[cfg(feature = "direct")]
+            (Policy::Direct { spec, .. }, START) => {
+                let _ = verified_start(frame)?;
+                if &frame.value()?["spec"] != spec {
+                    return Err(denied());
+                }
+            }
+            #[cfg(feature = "independent")]
+            (Policy::Independent { claim, profile }, START) => {
+                if claim["mode"] != "connect" || !self.access.rights.iter().any(|r| r == "launch") {
+                    return Err(denied());
+                }
+                let start = verified_start(frame)?;
+                if claim["anchor"]["operation_id"] != start.op_id.as_str()
+                    || claim["anchor"]["intent_sha256"] != start.spec_digest.as_str()
+                {
+                    return Err(denied());
+                }
+                control::check_spec(profile, &frame.value()?["spec"])?;
+            }
+            (
+                _,
+                SNAPSHOT | OP_STATUS | EVENT_ACK | PING | UNBIND_DATA | BIND_DATA | RELEASE | KILL
+                | CANCEL | INTERRUPT,
+            ) => {}
+            _ => return Err(denied()),
+        }
+        if frame.kind != HELLO && frame.epoch != self.epoch {
+            return Err(denied());
+        }
         Ok(())
     }
 }
 impl Agent {
-    fn authorize_start(self:&Arc<Self>,route:&Route,frame:&Frame)->io::Result<tokio::task::JoinHandle<io::Result<()>>> {
-        let slot=self.ordinary.clone().try_acquire_owned().map_err(|_|denied())?;
-        let this=self.clone();let access=route.access.clone();let charge=route.charge.clone();
-        let pin=&self.host.profiles.get(&route.profile).ok_or_else(denied)?.sha256;
-        let claim=json!({"profile_id":route.profile,"profile_sha256":pin});
-        #[cfg(feature="independent")]
-        let independent=matches!(&route.policy,Policy::Independent {..});
-        #[cfg(feature="independent")]
-        let spec=frame.value()?["spec"].clone();
-        #[cfg(not(feature="independent"))]
-        let _=frame;
+    fn authorize_start(
+        self: &Arc<Self>,
+        route: &Route,
+        frame: &Frame,
+    ) -> io::Result<tokio::task::JoinHandle<io::Result<()>>> {
+        let slot = self
+            .ordinary
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| denied())?;
+        let this = self.clone();
+        let access = route.access.clone();
+        let charge = route.charge.clone();
+        let pin = &self
+            .host
+            .profiles
+            .get(&route.profile)
+            .ok_or_else(denied)?
+            .sha256;
+        let claim = json!({"profile_id":route.profile,"profile_sha256":pin});
+        #[cfg(feature = "independent")]
+        let independent = matches!(&route.policy, Policy::Independent { .. });
+        #[cfg(feature = "independent")]
+        let spec = frame.value()?["spec"].clone();
+        #[cfg(not(feature = "independent"))]
+        let _ = frame;
         Ok(tokio::task::spawn_blocking(move || {
-            let _slot=slot;let _route=charge;
-            let profile=this.profile(&access,&claim)?;
-            #[cfg(feature="independent")]
-            if independent {control::check_spec(&profile,&spec)?;}
-            #[cfg(not(feature="independent"))]
-            let _=profile;
+            let _slot = slot;
+            let _route = charge;
+            let profile = this.profile(&access, &claim)?;
+            #[cfg(feature = "independent")]
+            if independent {
+                control::check_spec(&profile, &spec)?;
+            }
+            #[cfg(not(feature = "independent"))]
+            let _ = profile;
             Ok(())
         }))
     }
-    pub(crate) async fn relay<I,O>(self:&Arc<Self>,peer:impl tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin,
-        mut input:I,mut output:O,route:Route)->io::Result<bool>
-    where I:futures_util::Stream<Item=io::Result<Bytes>>+Unpin,
-          O:futures_util::Sink<Bytes,Error=io::Error>+Unpin {
-        let scope=pair::Scope::new(self.pairs.clone(),route.charge.clone())?;
-        let (rd,wr)=tokio::io::split(peer);
-        let mut read=sub_wire::packets(rd); let mut write=sub_wire::writer(wr);
-        let mut upstream=Outbox::new(); let mut downstream=Outbox::new();
-        let mut flights:Flights<Pending>=Flights::default();
-        let mut peer_next=route.next; let mut native_next=route.next;
-        let mut retirement=None;
-        let mut authorization:Option<Authorization>=None;
-        let mut native_ceased=false;
+    pub(crate) async fn relay<I, O>(
+        self: &Arc<Self>,
+        peer: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        mut input: I,
+        mut output: O,
+        route: Route,
+    ) -> io::Result<bool>
+    where
+        I: futures_util::Stream<Item = io::Result<Bytes>> + Unpin,
+        O: futures_util::Sink<Bytes, Error = io::Error> + Unpin,
+    {
+        let scope = pair::Scope::new(self.pairs.clone(), route.charge.clone())?;
+        let (rd, wr) = tokio::io::split(peer);
+        let mut read = sub_wire::packets(rd);
+        let mut write = sub_wire::writer(wr);
+        let mut upstream = Outbox::new();
+        let mut downstream = Outbox::new();
+        let mut flights: Flights<Pending> = Flights::default();
+        let mut peer_next = route.next;
+        let mut native_next = route.next;
+        let mut retirement = None;
+        let mut authorization: Option<Authorization> = None;
+        let mut native_ceased = false;
         loop {
-            if let Some(body)=scope.control.take_retirement()? { retirement=Some(body); }
+            if let Some(body) = scope.control.take_retirement()? {
+                retirement = Some(body);
+            }
             if retirement.is_some() && flights.available(Class::Progress) {
-                let body=retirement.take().unwrap();
-                let context=[1;48];
-                let request=native_next; native_next=native_next.checked_add(1).ok_or_else(invalid)?;
-                let frame=Frame::encode_context(UNBIND_DATA,request,route.epoch,route.subject,&encode_json(&body)?,&context)?;
-                flights.insert(Class::Progress,Flight { request,context,value:Pending { client:None,kind:UNBIND_DATA,end:Instant::now()+IO,operation:None } })
-                    .map_err(|_|invalid())?;
+                let body = retirement.take().unwrap();
+                let context = [1; 48];
+                let request = native_next;
+                native_next = native_next.checked_add(1).ok_or_else(invalid)?;
+                let frame = Frame::encode_context(
+                    UNBIND_DATA,
+                    request,
+                    route.epoch,
+                    route.subject,
+                    &encode_json(&body)?,
+                    &context,
+                )?;
+                flights
+                    .insert(
+                        Class::Progress,
+                        Flight {
+                            request,
+                            context,
+                            value: Pending {
+                                client: None,
+                                kind: UNBIND_DATA,
+                                end: Instant::now() + IO,
+                                operation: None,
+                            },
+                        },
+                    )
+                    .map_err(|_| invalid())?;
                 upstream.protected_ordered(frame)?;
             }
-            let until=flights.iter().map(|f|f.value.end).chain(authorization.iter().map(|a|a.pending.end))
-                .min().unwrap_or_else(||Instant::now()+Duration::from_secs(3600));
+            let until = flights
+                .iter()
+                .map(|f| f.value.end)
+                .chain(authorization.iter().map(|a| a.pending.end))
+                .min()
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
             tokio::select! {
                 biased;
                 _=tokio::time::sleep_until(until)=>return Err(io::ErrorKind::TimedOut.into()),
@@ -240,11 +370,29 @@ mod tests {
     use super::*;
     #[test]
     fn wrong_context_and_later_reply_do_not_complete_start() {
-        let mut flights=Flights::default();
-        flights.insert(Class::Ordinary,Flight { request:3,context:[3;48],value:START }).unwrap();
-        flights.insert(Class::Progress,Flight { request:4,context:[4;48],value:PING }).unwrap();
-        assert_eq!(flights.complete(4,&[4;48]).unwrap().value,PING);
-        assert!(flights.complete(3,&[4;48]).is_none());
-        assert_eq!(flights.get(3,&[3;48]).unwrap().value,START);
+        let mut flights = Flights::default();
+        flights
+            .insert(
+                Class::Ordinary,
+                Flight {
+                    request: 3,
+                    context: [3; 48],
+                    value: START,
+                },
+            )
+            .unwrap();
+        flights
+            .insert(
+                Class::Progress,
+                Flight {
+                    request: 4,
+                    context: [4; 48],
+                    value: PING,
+                },
+            )
+            .unwrap();
+        assert_eq!(flights.complete(4, &[4; 48]).unwrap().value, PING);
+        assert!(flights.complete(3, &[4; 48]).is_none());
+        assert_eq!(flights.get(3, &[3; 48]).unwrap().value, START);
     }
 }

@@ -23,7 +23,11 @@ struct Queued {
     protected: bool,
     priority: bool,
 }
-struct Flight { size: usize, ticket: Option<Delivery>, protected: bool }
+struct Flight {
+    size: usize,
+    ticket: Option<Delivery>,
+    protected: bool,
+}
 #[derive(Debug)]
 pub struct OutboxFull;
 impl std::fmt::Display for OutboxFull {
@@ -45,36 +49,73 @@ pub struct Outbox {
     ordinary_frames: usize,
     protected_frames: usize,
 }
-impl Default for Outbox { fn default() -> Self { Self::new() } }
+impl Default for Outbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Outbox {
     pub fn new() -> Self {
-        Self { queue: VecDeque::new(), flight: None, bytes: 0, timer: None,
-            data: false, ordinary_bytes: 0, ordinary_frames: 0, protected_frames: 0,
-            #[cfg(any(test, feature = "test-probes"))] stalled_since: None }
+        Self {
+            queue: VecDeque::new(),
+            flight: None,
+            bytes: 0,
+            timer: None,
+            data: false,
+            ordinary_bytes: 0,
+            ordinary_frames: 0,
+            protected_frames: 0,
+            #[cfg(any(test, feature = "test-probes"))]
+            stalled_since: None,
+        }
     }
-    pub fn data() -> Self { Self { data: true, ..Self::new() } }
-    pub fn is_empty(&self) -> bool { self.queue.is_empty() && self.flight.is_none() }
+    pub fn data() -> Self {
+        Self {
+            data: true,
+            ..Self::new()
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty() && self.flight.is_none()
+    }
     pub fn push(&mut self, bytes: Bytes, ticket: Option<Delivery>) -> io::Result<()> {
         self.enqueue(bytes, ticket, false, false)
     }
-    pub fn protected(&mut self, bytes: Bytes) -> io::Result<()> { self.enqueue(bytes, None, true, true) }
+    pub fn protected(&mut self, bytes: Bytes) -> io::Result<()> {
+        self.enqueue(bytes, None, true, true)
+    }
     /// Request sequence is assigned before queuing on a relayed native input.
     /// Reserve protected capacity without reordering already numbered requests.
-    pub fn protected_ordered(&mut self, bytes: Bytes) -> io::Result<()> { self.enqueue(bytes, None, true, false) }
-    fn enqueue(&mut self, bytes: Bytes, ticket: Option<Delivery>, protected: bool, priority: bool) -> io::Result<()> {
+    pub fn protected_ordered(&mut self, bytes: Bytes) -> io::Result<()> {
+        self.enqueue(bytes, None, true, false)
+    }
+    fn enqueue(
+        &mut self,
+        bytes: Bytes,
+        ticket: Option<Delivery>,
+        protected: bool,
+        priority: bool,
+    ) -> io::Result<()> {
         if (!self.data && ticket.is_some()) || (protected && (self.data || bytes.len() > 4096)) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         if self.bytes + bytes.len() > OUT_LIMIT
             || self.queue.len() + self.flight.is_some() as usize >= OUT_FRAMES
-            || (!self.data && !protected && (self.ordinary_bytes + bytes.len() > OUT_LIMIT - 16 * 1024 || self.ordinary_frames >= OUT_FRAMES - 4))
+            || (!self.data
+                && !protected
+                && (self.ordinary_bytes + bytes.len() > OUT_LIMIT - 16 * 1024
+                    || self.ordinary_frames >= OUT_FRAMES - 4))
             || (protected && self.protected_frames >= 4)
         {
             return Err(io::Error::other(OutboxFull));
         }
         self.bytes += bytes.len();
-        if protected { self.protected_frames += 1; }
-        else { self.ordinary_bytes += bytes.len(); self.ordinary_frames += 1; }
+        if protected {
+            self.protected_frames += 1;
+        } else {
+            self.ordinary_bytes += bytes.len();
+            self.ordinary_frames += 1;
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         self.queue.push_back(Queued {
             bytes,
@@ -108,11 +149,19 @@ impl Outbox {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(result) => result?,
             }
-            let position = self.queue.iter().position(|item| item.priority).unwrap_or(0);
+            let position = self
+                .queue
+                .iter()
+                .position(|item| item.priority)
+                .unwrap_or(0);
             let q = self.queue.remove(position).unwrap();
             let n = q.bytes.len();
             Pin::new(&mut *out).start_send(q.bytes)?;
-            self.flight = Some(Flight { size: n, ticket: q.ticket, protected: q.protected });
+            self.flight = Some(Flight {
+                size: n,
+                ticket: q.ticket,
+                protected: q.protected,
+            });
         }
         match Pin::new(out).poll_flush(cx) {
             Poll::Pending => {
@@ -129,8 +178,12 @@ impl Outbox {
                 result?;
                 let flight = self.flight.take().unwrap();
                 self.bytes -= flight.size;
-                if flight.protected { self.protected_frames -= 1; }
-                else { self.ordinary_bytes -= flight.size; self.ordinary_frames -= 1; }
+                if flight.protected {
+                    self.protected_frames -= 1;
+                } else {
+                    self.ordinary_bytes -= flight.size;
+                    self.ordinary_frames -= 1;
+                }
                 // Flushing earlier frames never extends an accepted obligation.
                 if let Some(end) = self.queue.iter().map(|item| item.deadline).min() {
                     self.timer.as_mut().unwrap().as_mut().reset(end);
@@ -168,20 +221,27 @@ mod tests {
     }
     #[test]
     fn protected_numbered_requests_keep_sequence_and_reserved_capacity() -> io::Result<()> {
-        tokio::runtime::Builder::new_current_thread().enable_time().build()?.block_on(async {
-            let mut outbox=Outbox::new();
-            for _ in 0..28 {outbox.push(Bytes::from_static(b"ordinary"),None)?;}
-            assert!(outbox.push(Bytes::from_static(b"overflow"),None).is_err());
-            outbox.protected_ordered(Bytes::from_static(b"numbered-ping"))?;
-            assert!(!outbox.queue.back().unwrap().priority);
-            assert!(outbox.queue.back().unwrap().protected);
-            assert!(outbox.queue.iter().take(28).all(|queued|!queued.protected));
-            outbox.protected(Bytes::from_static(b"challenge"))?;
-            assert_eq!(outbox.queue.iter().position(|queued|queued.priority),Some(29));
-            assert_eq!(outbox.ordinary_frames,28);
-            assert_eq!(outbox.protected_frames,2);
-            Ok(())
-        })
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(async {
+                let mut outbox = Outbox::new();
+                for _ in 0..28 {
+                    outbox.push(Bytes::from_static(b"ordinary"), None)?;
+                }
+                assert!(outbox.push(Bytes::from_static(b"overflow"), None).is_err());
+                outbox.protected_ordered(Bytes::from_static(b"numbered-ping"))?;
+                assert!(!outbox.queue.back().unwrap().priority);
+                assert!(outbox.queue.back().unwrap().protected);
+                assert!(outbox.queue.iter().take(28).all(|queued| !queued.protected));
+                outbox.protected(Bytes::from_static(b"challenge"))?;
+                assert_eq!(
+                    outbox.queue.iter().position(|queued| queued.priority),
+                    Some(29)
+                );
+                assert_eq!(outbox.ordinary_frames, 28);
+                assert_eq!(outbox.protected_frames, 2);
+                Ok(())
+            })
     }
-
 }

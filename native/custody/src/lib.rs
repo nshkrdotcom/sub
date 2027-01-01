@@ -1,17 +1,19 @@
 //! Exact native process identity, creation, containment and host observations.
 use std::{collections::BTreeMap, fs::File, io};
+pub mod bootstrap;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod local_channel;
 #[cfg(windows)]
 pub mod windows;
 #[cfg(windows)]
 pub mod windows_create;
 #[cfg(windows)]
 pub mod windows_io;
-pub mod bootstrap;
-pub mod local_channel;
 #[cfg(target_os = "linux")]
-pub fn effective_uid() -> u32 { unsafe { libc::geteuid() } }
+pub fn effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
 #[cfg(target_os = "linux")]
 pub use linux::{Root, vm_identity};
 #[cfg(windows)]
@@ -31,8 +33,11 @@ impl PreparedChildIo {
     pub fn null() -> io::Result<Self> {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         Ok(Self {
-            stdio: [File::open(null)?, File::options().write(true).open(null)?,
-                File::options().write(true).open(null)?],
+            stdio: [
+                File::open(null)?,
+                File::options().write(true).open(null)?,
+                File::options().write(true).open(null)?,
+            ],
             bootstrap: None,
         })
     }
@@ -57,8 +62,15 @@ type NativePrepared = windows::Prepared;
 pub struct PreparedLaunch(NativePrepared);
 impl PreparedLaunch {
     pub fn new(input: CommandInput<'_>, child: PreparedChildIo) -> io::Result<Self> {
-        if input.env.keys().any(|key| bootstrap::reserved_environment(key)) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "reserved bootstrap locator"));
+        if input
+            .env
+            .keys()
+            .any(|key| bootstrap::reserved_environment(key))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reserved bootstrap locator",
+            ));
         }
         #[cfg(target_os = "linux")]
         if input.group {
@@ -81,7 +93,11 @@ impl PreparedLaunch {
         }
         #[cfg(windows)]
         {
-            Ok(Self(NativePrepared::new(command, child.stdio, child.bootstrap)?))
+            Ok(Self(NativePrepared::new(
+                command,
+                child.stdio,
+                child.bootstrap,
+            )?))
         }
     }
     /// Synchronous creation stays on the long-lived guardian creator thread.
@@ -122,7 +138,10 @@ mod tests {
     #[test]
     fn null_bindings_have_no_managed_resources() -> io::Result<()> {
         use std::io::{Read, Write};
-        let PreparedChildIo { stdio: [mut input, mut output, mut error], bootstrap } = PreparedChildIo::null()?;
+        let PreparedChildIo {
+            stdio: [mut input, mut output, mut error],
+            bootstrap,
+        } = PreparedChildIo::null()?;
         assert!(bootstrap.is_none());
         assert_eq!(input.read(&mut [0])?, 0);
         output.write_all(b"discarded")?;

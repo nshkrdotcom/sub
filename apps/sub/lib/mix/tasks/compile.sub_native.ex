@@ -11,7 +11,11 @@ defmodule Mix.Tasks.Compile.SubNative do
   defmodule Command do
     @moduledoc false
     use Boundary, classify_to: Sub.Mix
-    @source Path.join(Keyword.fetch!(Mix.Project.config(), :sub_source_root), "build_support/command.exs")
+
+    @source Path.join(
+              Keyword.fetch!(Mix.Project.config(), :sub_source_root),
+              "build_support/command.exs"
+            )
     @external_resource @source
     {body, _binding} = Code.eval_file(@source)
     Code.eval_quoted(body, [], __ENV__)

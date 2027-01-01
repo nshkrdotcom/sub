@@ -61,7 +61,6 @@ defmodule SubCore.Effects.Tickets do
           # Keep this row charged until the actual worker has exited. A result
           # message or caller timeout cannot make a live worker reusable.
           # The next reservation observes Process.alive?(original_owner) false.
-
         end)
 
       {:ok, {:sub_ticket, caller, pid, token, at}}
@@ -72,7 +71,10 @@ defmodule SubCore.Effects.Tickets do
     table = :ets.whereis(name)
     token = make_ref()
     caller = self()
-    reserve = fn -> Enum.find(SubCore.Tickets.start_slots(), &:ets.insert_new(table, {&1, token, caller, nil})) end
+
+    reserve = fn ->
+      Enum.find(SubCore.Tickets.start_slots(), &:ets.insert_new(table, {&1, token, caller, nil}))
+    end
 
     slot = reserve.() || reclaim_start(table, reserve)
 

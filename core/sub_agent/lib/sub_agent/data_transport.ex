@@ -10,22 +10,45 @@ defmodule SubAgent.DataTransport do
     with true <- SubAgent.route?(client.route),
          true <- binding.offer["endpoint"] == SubAgent.data_endpoint(client.route),
          {:ok, namespace} <- Base.decode16(binding.offer["namespace_id"], case: :lower) do
-      fields = DataBinding.hello(binding) |> Map.drop(["host_id", "namespace_id"])
+      fields =
+        DataBinding.hello(binding)
+        |> Map.drop(["host_id", "namespace_id"])
         |> Map.put("pair_id", binding.offer["pair_id"])
-      expected = Map.take(binding.offer,
-        ~w(host_id namespace_id pair_id control_attachment_epoch data_generation))
-      Exchange.exchange(client, :data, namespace, fields, options[:trace], binding.deadline, binding.deadline,
+
+      expected =
+        Map.take(
+          binding.offer,
+          ~w(host_id namespace_id pair_id control_attachment_epoch data_generation)
+        )
+
+      Exchange.exchange(
+        client,
+        :data,
+        namespace,
+        fields,
+        options[:trace],
+        binding.deadline,
+        binding.deadline,
         fn socket, value, _at, _call ->
           with true <- value == expected,
                :ok <- :ssl.controlling_process(socket, self()),
                :ok <- :ssl.setopts(socket, packet_size: 4096, active: false) do
-            {:ok, value, %{port: socket, adapter: :tls, controller: controller,
-              request: 0, epoch: binding.offer["control_attachment_epoch"],
-              subject: binding.subject, event_pending: nil}}
+            {:ok, value,
+             %{
+               port: socket,
+               adapter: :tls,
+               controller: controller,
+               request: 0,
+               epoch: binding.offer["control_attachment_epoch"],
+               subject: binding.subject,
+               event_pending: nil
+             }}
           else
             _ -> {:error, Error.new(:protocol_mismatch, :data, :reconcile)}
           end
-        end, :data)
+        end,
+        :data
+      )
       |> case do
         {:ok, _, conn} -> {:ok, conn}
         {:error, _} = error -> error
@@ -39,11 +62,13 @@ defmodule SubAgent.DataTransport do
   def send_frame(%{port: socket}, bytes, left) do
     with :ok <- TLS.timeout(socket, left), do: TLS.send_bytes(socket, bytes)
   end
+
   @impl true
   def rearm(%{port: socket}), do: :ssl.setopts(socket, active: :once)
   @impl true
   def ready(%{port: socket}),
     do: :ssl.setopts(socket, packet_size: SubCore.Wire.Frame.packet_limit(:data))
+
   @impl true
   def normalize(%{port: socket}, {:ssl, socket, bytes}), do: {:data, bytes}
   def normalize(%{port: socket}, {:ssl_closed, socket}), do: {:closed, :closed}

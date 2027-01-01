@@ -201,8 +201,14 @@ quote do
   end
 
   def command(exe, args, timeout) do
-    result = @command.scope!(exe, args, cd: File.cwd!(),
-      timeout: timeout, max_output: @max_output, env: [{"RUSTUP_AUTO_INSTALL", "0"}])
+    result =
+      @command.scope!(exe, args,
+        cd: File.cwd!(),
+        timeout: timeout,
+        max_output: @max_output,
+        env: [{"RUSTUP_AUTO_INSTALL", "0"}]
+      )
+
     {:ok, String.replace(result.output, "\r\n", "\n")}
   rescue
     _ -> {:error, "could not execute #{Path.basename(exe)}"}

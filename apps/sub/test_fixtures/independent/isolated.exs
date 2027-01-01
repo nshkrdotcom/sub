@@ -4,9 +4,6 @@ defmodule SubInd.Local.IsolatedArtifacts do
   alias SubInd.Runtime
   alias SubInd.Local.{Artifacts, Independent}
 
-  @windows match?({:win32, _}, :os.type())
-  @suffix if(@windows, do: ".exe", else: "")
-
   def start_resident(ns, fixture, gate, ready, deadline) do
     entry = SubInd.Local.TestFixture.bind!(ns)
 
@@ -216,7 +213,6 @@ defmodule SubInd.Local.IsolatedArtifacts do
   end
 
   defp priv, do: to_string(:code.priv_dir(:sub))
-  defp helper(receipt), do: SubTest.NativeInstallation.helper(priv(), receipt)
   defp fresh, do: :crypto.strong_rand_bytes(16)
   defp hex(bytes), do: Base.encode16(bytes, case: :lower)
 

@@ -84,15 +84,31 @@ defmodule RemoteWitness do
   defp start_data(conn, client, handle, context) do
     original_end = System.monotonic_time(:millisecond) + 10_000
     offer = start_offer(conn.port, conn.subject, context, 4, original_end)
-    {:ok, binding} = SubCore.Wire.DataBinding.offer(handle, 1, offer,
-      System.monotonic_time(:millisecond), original_end)
+
+    {:ok, binding} =
+      SubCore.Wire.DataBinding.offer(
+        handle,
+        1,
+        offer,
+        System.monotonic_time(:millisecond),
+        original_end
+      )
+
     {:ok, data} = SubAgent.DataTransport.open(%{binding: binding, client: client}, self())
-    {:ok, hello, sent} = SubCore.Wire.propose(data, :hello,
-      SubCore.Wire.DataBinding.hello(binding), context)
-    :ok = SubAgent.DataTransport.send_frame(data, hello,
-      max(binding.deadline - System.monotonic_time(:millisecond), 1))
-    {:ok, packet} = :ssl.recv(data.port, 0,
-      max(binding.deadline - System.monotonic_time(:millisecond), 1))
+
+    {:ok, hello, sent} =
+      SubCore.Wire.propose(data, :hello, SubCore.Wire.DataBinding.hello(binding), context)
+
+    :ok =
+      SubAgent.DataTransport.send_frame(
+        data,
+        hello,
+        max(binding.deadline - System.monotonic_time(:millisecond), 1)
+      )
+
+    {:ok, packet} =
+      :ssl.recv(data.port, 0, max(binding.deadline - System.monotonic_time(:millisecond), 1))
+
     {:ok, response} = SubCore.Wire.decode(packet)
     {:ok, ready, _, _} = SubCore.Wire.response(sent, :hello, response)
     true = SubCore.Wire.DataBinding.ready?(binding, ready)
@@ -104,9 +120,19 @@ defmodule RemoteWitness do
     {:ok, <<size::32>>} = :ssl.recv(socket, 4, left_ms(end_at))
     true = size in 128..262_144
     {:ok, bytes} = :ssl.recv(socket, size, left_ms(end_at))
+
     case SubCore.Wire.decode(bytes) do
-      {:ok, %{kind: :data_offer, request: 4, epoch: 1, subject: ^subject,
-          context: ^context, payload: offer}} -> offer
+      {:ok,
+       %{
+         kind: :data_offer,
+         request: 4,
+         epoch: 1,
+         subject: ^subject,
+         context: ^context,
+         payload: offer
+       }} ->
+        offer
+
       {:ok, %{kind: :event, request: 0, subject: ^subject}} ->
         start_offer(socket, subject, context, left - 1, end_at)
     end
@@ -117,15 +143,20 @@ defmodule RemoteWitness do
     true = size in 129..262_144
     {:ok, header} = :ssl.recv(socket, 128, left_ms(end_at))
     %{namespace: ns, id: sid, incarnation: inc} = subject
+
     case header do
-      <<3, 0x32, 0, 0, 4::64, 1::64, 0::64, ^ns::binary-size(16),
-          ^sid::binary-size(16), ^inc::binary-size(16), 0::32, ^context::binary-size(48)>> ->
+      <<3, 0x32, 0, 0, 4::64, 1::64, 0::64, ^ns::binary-size(16), ^sid::binary-size(16),
+        ^inc::binary-size(16), 0::32, ^context::binary-size(48)>> ->
         # The actual correlated START header has arrived, but no result-body
         # byte has been consumed. Inspect/reconcile must recover that operation.
         :ok = :ssl.close(socket, 0)
+
       _ ->
         {:ok, body} = :ssl.recv(socket, size - 128, left_ms(end_at))
-        {:ok, %{kind: :event, request: 0, subject: ^subject}} = SubCore.Wire.decode(header <> body)
+
+        {:ok, %{kind: :event, request: 0, subject: ^subject}} =
+          SubCore.Wire.decode(header <> body)
+
         drop_start_reply(socket, subject, context, left - 1, end_at)
     end
   end
@@ -296,14 +327,30 @@ defmodule RemoteWitness do
     IO.puts("transfer expiry reconciled without START")
   end
 
-  def run(["closed", dir, address, port, data_address, data_port, server_name, ns, closed_pin, pipe_pin, scope, marker, token]) do
+  def run([
+        "closed",
+        dir,
+        address,
+        port,
+        data_address,
+        data_port,
+        server_name,
+        ns,
+        closed_pin,
+        pipe_pin,
+        scope,
+        marker,
+        token
+      ]) do
     {:ok, _} = Application.ensure_all_started(:sub)
     host = "exec.test"
 
     route = %{
       address: address,
       port: String.to_integer(port),
-      data_address: data_address, data_port: String.to_integer(data_port), server_name: server_name,
+      data_address: data_address,
+      data_port: String.to_integer(data_port),
+      server_name: server_name,
       profiles: %{"closed-worker" => closed_pin, "pipe-worker" => pipe_pin},
       cacertfile: Path.join(dir, "peer.pem"),
       keyfile: Path.join(dir, "client.key"),
@@ -315,14 +362,28 @@ defmodule RemoteWitness do
     namespace = Base.decode16!(ns, case: :lower)
     nil = Process.whereis(SubInd.Runtime.Root)
 
-    selected = [stdin: :closed, stdout: :discard, stderr: :discard,
+    selected = [
+      stdin: :closed,
+      stdout: :discard,
+      stderr: :discard,
       output: %{bytes: 0, overflow: :block, retention_ms: 1000},
-      containment: case scope do "root" -> :root; "group" -> :group; "strong" -> :strong end]
+      containment:
+        case scope do
+          "root" -> :root
+          "group" -> :group
+          "strong" -> :strong
+        end
+    ]
+
     {:error, %{code: :unauthorized, retry: :never}} =
       SubRemote.spawn(direct, namespace, "pipe-worker", ["run-eof"], selected)
-    {:ok, direct_handle} = SubRemote.spawn(direct, namespace, "closed-worker", ["run-eof"], selected)
+
+    {:ok, direct_handle} =
+      SubRemote.spawn(direct, namespace, "closed-worker", ["run-eof"], selected)
+
     {:ok, %{cleanup: {:confirmed, _}, root_exit: {_, 0}, output_complete?: true}} =
       SubRemote.wait(direct_handle, timeout: 10_000)
+
     :ok = SubRemote.forget(direct_handle)
 
     nil = Process.whereis(SubInd.Runtime.Root)
@@ -435,7 +496,9 @@ defmodule RemoteWitness do
     route = %{
       address: address,
       port: String.to_integer(port),
-      data_address: data_address, data_port: String.to_integer(data_port), server_name: server_name,
+      data_address: data_address,
+      data_port: String.to_integer(data_port),
+      server_name: server_name,
       profiles: %{"worker" => digest},
       cacertfile: Path.join(dir, "peer.pem"),
       keyfile: Path.join(dir, "client.key"),
@@ -533,13 +596,29 @@ defmodule RemoteWitness do
       "{\"op_id\":\"" <>
         hex(a.operation_id) <> ~s(","spec_digest":") <> a.digest <> "\",\"spec\":" <> raw <> "}"
 
-    {:ok, frame} = SubCore.Wire.encode(:start, 4, 1, {:encoded, payload}, :binary.copy(<<1>>, 48), conn.subject)
+    {:ok, frame} =
+      SubCore.Wire.encode(
+        :start,
+        4,
+        1,
+        {:encoded, payload},
+        :binary.copy(<<1>>, 48),
+        conn.subject
+      )
+
     send_packet(conn.port, frame)
     # DATA_OFFER is startup progress, not the START result being lost. Complete
     # the actual second mTLS association before cutting the correlated receipt.
     data = start_data(conn, c, a.handle, :binary.copy(<<1>>, 48))
+
     try do
-      drop_start_reply(conn.port, conn.subject, :binary.copy(<<1>>, 48), 4, System.monotonic_time(:millisecond) + 10_000)
+      drop_start_reply(
+        conn.port,
+        conn.subject,
+        :binary.copy(<<1>>, 48),
+        4,
+        System.monotonic_time(:millisecond) + 10_000
+      )
     after
       SubAgent.DataTransport.retire(data)
     end

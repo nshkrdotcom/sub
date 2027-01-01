@@ -13,8 +13,14 @@ defmodule SubIndRemote do
   @impl true
   def open_data(_anchor, offer, owner, grant, deadline) do
     if offer.deadline == deadline do
-      SubAgent.DataLane.start_link(%{owner: owner, grant: grant.id, binding: offer,
-        observer: grant.observer, trace: grant.trace, client: grant.client})
+      SubAgent.DataLane.start_link(%{
+        owner: owner,
+        grant: grant.id,
+        binding: offer,
+        observer: grant.observer,
+        trace: grant.trace,
+        client: grant.client
+      })
     else
       {:error, Error.new(:invalid_spec, :data)}
     end
@@ -31,7 +37,8 @@ defmodule SubIndRemote do
 
   @impl true
   def valid_plan?(client, launch, args, opts, common) do
-    keys = ~w(session_id deadline_ms drain_timeout_ms stdin stdout stderr output containment bootstrap required_capabilities)a
+    keys =
+      ~w(session_id deadline_ms drain_timeout_ms stdin stdout stderr output containment bootstrap required_capabilities)a
 
     SubAgent.valid_launch?(client, launch, args) and remote_options?(opts) and
       Keyword.keys(opts) -- (common ++ keys) == []
@@ -46,8 +53,10 @@ defmodule SubIndRemote do
       Keyword.get(opts, :stdin, :pipe) in [:pipe, :closed] and
       Keyword.get(opts, :stdout, :capture) in [:capture, :discard] and
       Keyword.get(opts, :stderr, :capture) in [:capture, :discard, :merge] and
-      (Keyword.get(opts, :stderr, :capture) != :merge or Keyword.get(opts, :stdout, :capture) == :capture) and
-      (is_nil(opts[:bootstrap]) or (is_binary(opts[:bootstrap]) and byte_size(opts[:bootstrap]) <= 4096)) and
+      (Keyword.get(opts, :stderr, :capture) != :merge or
+         Keyword.get(opts, :stdout, :capture) == :capture) and
+      (is_nil(opts[:bootstrap]) or
+         (is_binary(opts[:bootstrap]) and byte_size(opts[:bootstrap]) <= 4096)) and
       required?(Keyword.get(opts, :required_capabilities, [])) and
       remote_output?(out)
   end
@@ -56,11 +65,14 @@ defmodule SubIndRemote do
     is_map(out) and map_size(out) == 3 and out[:bytes] in 0..67_108_864 and
       out[:overflow] in [:drop_oldest, :block, :terminate] and out[:retention_ms] in 1..60_000
   end
+
   defp required?(items) when is_list(items) and length(items) <= 32,
-    do: Enum.all?(items, fn
-      {key, value} -> is_atom(key) and (is_atom(value) or is_binary(value) or is_integer(value))
-      key -> is_atom(key)
-    end)
+    do:
+      Enum.all?(items, fn
+        {key, value} -> is_atom(key) and (is_atom(value) or is_binary(value) or is_integer(value))
+        key -> is_atom(key)
+      end)
+
   defp required?(_), do: false
 
   @spec client(keyword()) :: {:ok, SubInd.Client.t()} | {:error, SubCore.Contract.Error.t()}

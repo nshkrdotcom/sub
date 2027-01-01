@@ -56,7 +56,10 @@ defmodule SubCore.ProtocolTest do
           {:ack, 7, <<2, 44::64>>}
         ] do
       expected = Map.fetch!(cases["golden"], Atom.to_string(kind))
-      assert {:ok, wire} = Frame.encode(kind, request, 9, payload, :binary.copy(<<1>>, 48), subject(kind))
+
+      assert {:ok, wire} =
+               Frame.encode(kind, request, 9, payload, :binary.copy(<<1>>, 48), subject(kind))
+
       assert Base.encode16(wire, case: :lower) == expected
       assert {:ok, %{kind: ^kind, request: ^request, payload: ^payload}} = Frame.decode(wire)
     end
@@ -79,7 +82,10 @@ defmodule SubCore.ProtocolTest do
       assert {:ok, <<3, ^id, _::binary>>} =
                Frame.encode(kind, request, 1, payload, :binary.copy(<<1>>, 48), subject(kind))
 
-      assert match?({:ok, _}, Frame.encode(kind, 1 - request, 1, payload, :binary.copy(<<1>>, 48), subject(kind))) == (kind == :challenge)
+      assert match?(
+               {:ok, _},
+               Frame.encode(kind, 1 - request, 1, payload, :binary.copy(<<1>>, 48), subject(kind))
+             ) == (kind == :challenge)
     end
 
     conn = %{epoch: 7, request: 9, context: :binary.copy(<<1>>, 48), subject: subject(:ping)}
@@ -89,7 +95,8 @@ defmodule SubCore.ProtocolTest do
       kind = String.to_existing_atom(name)
 
       frame = %{
-        subject: conn.subject, context: conn.context,
+        subject: conn.subject,
+        context: conn.context,
         request: 9,
         epoch: 7,
         kind: String.to_existing_atom(reply),
@@ -186,7 +193,10 @@ defmodule SubCore.ProtocolTest do
           ) do
       id = <<0::128>>
       p = <<id::binary, offset::64, payload::binary>>
-      assert {:ok, wire} = Frame.encode(:write, 1, epoch, p, :binary.copy(<<1>>, 48), subject(:write))
+
+      assert {:ok, wire} =
+               Frame.encode(:write, 1, epoch, p, :binary.copy(<<1>>, 48), subject(:write))
+
       assert {:ok, %{kind: :write, epoch: ^epoch, request: 1, payload: ^p}} = Frame.decode(wire)
     end
   end
@@ -227,7 +237,9 @@ defmodule SubCore.ProtocolTest do
           :binary.copy(<<1>>, 48)::binary, payload::binary>>
 
       if valid do
-        assert {:ok, ^wire} = Frame.encode(kind, request, 9, payload, :binary.copy(<<1>>, 48), subject(kind))
+        assert {:ok, ^wire} =
+                 Frame.encode(kind, request, 9, payload, :binary.copy(<<1>>, 48), subject(kind))
+
         assert {:ok, %{kind: ^kind, payload: ^payload}} = Frame.decode(wire)
       else
         assert {:error, :invalid_frame} =
@@ -237,10 +249,16 @@ defmodule SubCore.ProtocolTest do
       end
     end
   end
-  defp subject(kind) do
-    handle = %{namespace: :binary.copy(<<1>>, 16), id: :binary.copy(<<2>>, 16), incarnation: :binary.copy(<<3>>, 16)}
-    if kind in [:write, :close_stdin, :credit, :output, :ack, :gap, :stream_end],
-      do: Frame.subject(handle, :data, 1), else: Frame.subject(handle)
-  end
 
+  defp subject(kind) do
+    handle = %{
+      namespace: :binary.copy(<<1>>, 16),
+      id: :binary.copy(<<2>>, 16),
+      incarnation: :binary.copy(<<3>>, 16)
+    }
+
+    if kind in [:write, :close_stdin, :credit, :output, :ack, :gap, :stream_end],
+      do: Frame.subject(handle, :data, 1),
+      else: Frame.subject(handle)
+  end
 end

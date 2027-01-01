@@ -10,6 +10,7 @@ defmodule SubBuild.Qualification do
     {body, _binding} = Code.eval_file(@source)
     Code.eval_quoted(body, [], __ENV__)
   end
+
   @workspace_projects ~w(
     core/sub_core
     core/sub_host
@@ -65,8 +66,8 @@ defmodule SubBuild.Qualification do
           ~w(fmt --all --check),
           ~w(clippy --workspace --locked --all-targets -- -D warnings),
           ~w(test --workspace --locked),
-      ~w(test --locked -p sub-native --no-default-features --lib),
-      ~w(test --locked -p sub-independent --no-default-features --lib)
+          ~w(test --locked -p sub-native --no-default-features --lib),
+          ~w(test --locked -p sub-independent --no-default-features --lib)
         ] do
       run!("cargo", args, native)
     end
@@ -177,10 +178,12 @@ defmodule SubBuild.Qualification do
     for {product, binary, sibling, watch} <- [
           {"sub-native", "subd", "sub-independent", ["direct-watch"]},
           {"sub-independent", "subd_ind", "sub-native", []}
-        ], variant <- [:full, :lean] do
+        ],
+        variant <- [:full, :lean] do
       args =
         ~w(build --locked --offline --release --message-format=json-render-diagnostics -p) ++
-          [product, "--bin", binary] ++ if(variant == :lean, do: ["--no-default-features"], else: [])
+          [product, "--bin", binary] ++
+          if(variant == :lean, do: ["--no-default-features"], else: [])
 
       artifacts =
         for line <- String.split(cmd!("cargo", args, native), "\n", trim: true),
@@ -189,8 +192,10 @@ defmodule SubBuild.Qualification do
             ],
             do: {Map.fetch!(names, id), features}
 
-      forbidden = [sibling | ~w(sub-agent tokio-rustls rustls ring)] ++
-        if(variant == :lean, do: ["sub-interaction"], else: [])
+      forbidden =
+        [sibling | ~w(sub-agent tokio-rustls rustls ring)] ++
+          if(variant == :lean, do: ["sub-interaction"], else: [])
+
       unexpected = for {name, _} <- artifacts, name in forbidden, do: name
       custody = for {"sub-custody", features} <- artifacts, do: Enum.sort(features)
 
@@ -200,15 +205,26 @@ defmodule SubBuild.Qualification do
             do: name
 
       managed = List.keymember?(artifacts, "sub-interaction", 0)
+
       unless List.keymember?(artifacts, product, 0) and custody == [watch] and
                managed == (variant == :full) and unexpected == [] and test_features == [] do
         raise "#{product} production graph rejected: forbidden=#{inspect(unexpected)} custody=#{inspect(custody)} test_features=#{inspect(test_features)}"
       end
 
       IO.puts("#{product} #{variant} production compiler-artifact closure passed")
-      %{product: product, variant: to_string(variant), binary: binary,
-        compiled: Enum.map(artifacts, fn {name, features} -> %{package: name, features: Enum.sort(features)} end),
-        forbidden: forbidden, custody_features: custody, interaction_present: managed}
+
+      %{
+        product: product,
+        variant: to_string(variant),
+        binary: binary,
+        compiled:
+          Enum.map(artifacts, fn {name, features} ->
+            %{package: name, features: Enum.sort(features)}
+          end),
+        forbidden: forbidden,
+        custody_features: custody,
+        interaction_present: managed
+      }
     end
   end
 
@@ -221,23 +237,72 @@ defmodule SubBuild.Qualification do
     repositories = Path.dirname(@root)
     coordinator = Path.join([repositories, "snakepit", "integration", "contracts"])
     unless File.regular?(inputs), do: raise("missing reviewed package input: #{inputs}")
+
     unless Enum.all?([inputs, output, capsule], &(Path.type(&1) == :absolute)),
       do: raise("package input, preparation and capsule paths must be absolute")
+
     env = [{"SUB_DEPENDENCIES", "packages"}]
-    run!("mix", ["snakepit.packages", "prepare", "--repositories", repositories,
-      "--inputs", Path.expand(inputs), "--output", output], coordinator, env)
-    run!("mix", ["snakepit.packages", "export", "--artifacts", Path.join(output, "artifacts.json"),
-      "--output", capsule], coordinator, env)
-    IO.puts("Package capsule exported. Run its coordinator on a source-inaccessible artifact worker; preparation is not qualification.")
+
+    run!(
+      "mix",
+      [
+        "snakepit.packages",
+        "prepare",
+        "--repositories",
+        repositories,
+        "--inputs",
+        Path.expand(inputs),
+        "--output",
+        output
+      ],
+      coordinator,
+      env
+    )
+
+    run!(
+      "mix",
+      [
+        "snakepit.packages",
+        "export",
+        "--artifacts",
+        Path.join(output, "artifacts.json"),
+        "--output",
+        capsule
+      ],
+      coordinator,
+      env
+    )
+
+    IO.puts(
+      "Package capsule exported. Run its coordinator on a source-inaccessible artifact worker; preparation is not qualification."
+    )
   end
 
   defp packages!(artifacts, results) do
     repositories = Path.dirname(@root)
     coordinator = Path.join([repositories, "snakepit", "integration", "contracts"])
+
     unless Enum.all?([artifacts, results], &(Path.type(&1) == :absolute and File.regular?(&1))),
-      do: raise("full qualification requires actual artifact-worker artifacts.json and results.json")
-    run!("mix", ["snakepit.packages", "check-result", "--artifacts", artifacts,
-      "--results", results, "--repositories", repositories], coordinator, [{"SUB_DEPENDENCIES", "packages"}])
+      do:
+        raise(
+          "full qualification requires actual artifact-worker artifacts.json and results.json"
+        )
+
+    run!(
+      "mix",
+      [
+        "snakepit.packages",
+        "check-result",
+        "--artifacts",
+        artifacts,
+        "--results",
+        results,
+        "--repositories",
+        repositories
+      ],
+      coordinator,
+      [{"SUB_DEPENDENCIES", "packages"}]
+    )
   end
 
   def releases(fixture \\ nil) do
@@ -324,8 +389,12 @@ defmodule SubBuild.Qualification do
 
       eval_path = Path.join(build, "release-check.exs")
       File.write!(eval_path, eval <> "\n", [:exclusive, :sync])
-      out = cmd!(rel_bin, ["eval", "Code.eval_file(System.get_env(~s(SUB_QUAL_SCRIPT)))"], dir,
-        [{"SUB_QUAL_SCRIPT", eval_path} | release_environment()])
+
+      out =
+        cmd!(rel_bin, ["eval", "Code.eval_file(System.get_env(~s(SUB_QUAL_SCRIPT)))"], dir, [
+          {"SUB_QUAL_SCRIPT", eval_path} | release_environment()
+        ])
+
       unless out =~ "LOCAL_CONSUMER_RELEASE_OK", do: raise("local release check failed: #{out}")
 
       if placement == :supported do
@@ -398,7 +467,14 @@ defmodule SubBuild.Qualification do
   defp verify_remote_only_release!(dir) do
     build = fresh_output!("remote-release-build")
     no_rust_path = strip_rust_from_path()
-    env = [{"MIX_ENV", "prod"}, {"HEX_OFFLINE", "1"}, {"PATH", no_rust_path}, {"MIX_BUILD_PATH", build}]
+
+    env = [
+      {"MIX_ENV", "prod"},
+      {"HEX_OFFLINE", "1"},
+      {"PATH", no_rust_path},
+      {"MIX_BUILD_PATH", build}
+    ]
+
     run!("mix", ~w(deps.get --check-locked), dir, env)
     run!("mix", ~w(release --overwrite), dir, env)
 
@@ -439,22 +515,45 @@ defmodule SubBuild.Qualification do
     expected = Path.join([target, triple, "release/examples/startup_fixture" <> suffix()])
     # Always ask the selected Cargo to establish this source's current artifact;
     # an old executable in a default or alternate-target directory is not input.
-    output = cmd!("cargo", ~w(build --locked --offline --release --message-format=json-render-diagnostics -p sub-native --example startup_fixture), native)
-    [actual] = for line <- String.split(output, "\n", trim: true),
-      %{"reason" => "compiler-artifact", "target" => %{"name" => "startup_fixture", "kind" => kinds}, "executable" => path} <- [JSON.decode!(line)],
-      "example" in kinds and is_binary(path), do: Path.expand(path)
-    unless actual == expected and File.regular?(actual), do: raise("startup fixture compiler-artifact route differs from selected native target")
+    output =
+      cmd!(
+        "cargo",
+        ~w(build --locked --offline --release --message-format=json-render-diagnostics -p sub-native --example startup_fixture),
+        native
+      )
+
+    [actual] =
+      for line <- String.split(output, "\n", trim: true),
+          %{
+            "reason" => "compiler-artifact",
+            "target" => %{"name" => "startup_fixture", "kind" => kinds},
+            "executable" => path
+          } <- [JSON.decode!(line)],
+          "example" in kinds and is_binary(path),
+          do: Path.expand(path)
+
+    unless actual == expected and File.regular?(actual),
+      do: raise("startup fixture compiler-artifact route differs from selected native target")
+
     actual
   end
 
   defp qualification_target!(native) do
     version = cmd!("rustc", ["--version", "--verbose"], native)
-    unless Regex.match?(~r/\Arustc 1\.98\.0(?:\s|\z)/, version), do: raise("qualification requires actual Rust1.98.0")
+
+    unless Regex.match?(~r/\Arustc 1\.98\.0(?:\s|\z)/, version),
+      do: raise("qualification requires actual Rust1.98.0")
+
     [_, host] = Regex.run(~r/^host: ([^\s]+)$/m, version)
+
     unless host in ~w(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-pc-windows-msvc),
       do: raise("unsupported qualification native target")
+
     selected = System.get_env("CARGO_BUILD_TARGET", host)
-    unless selected == host, do: raise("qualification cannot substitute a cross target for its actual Rust host")
+
+    unless selected == host,
+      do: raise("qualification cannot substitute a cross target for its actual Rust host")
+
     System.put_env("CARGO_BUILD_TARGET", selected)
     selected
   end
@@ -595,51 +694,79 @@ defmodule SubBuild.Qualification do
 
   defp cmd!(command, args, cwd, env \\ []) do
     {exe, resolved_args} = resolve_command(command, args)
-    Command.scope!(exe, resolved_args, cd: cwd, env: env,
-      timeout: 1_800_000, max_output: 8_388_608).output
+
+    Command.scope!(exe, resolved_args,
+      cd: cwd,
+      env: env,
+      timeout: 1_800_000,
+      max_output: 8_388_608
+    ).output
   end
 
   defp resolve_command(command, args) do
-    command = case command do
-      "cargo" -> System.get_env("SUB_QUALIFICATION_CARGO") || command
-      "rustc" -> System.get_env("RUSTC") || command
-      name -> name
-    end
-    executable = System.find_executable(command) ||
-      (if windows?(), do: System.find_executable(command <> ".bat")) ||
-      raise("required qualification tool unavailable: #{command}")
+    command =
+      case command do
+        "cargo" -> System.get_env("SUB_QUALIFICATION_CARGO") || command
+        "rustc" -> System.get_env("RUSTC") || command
+        name -> name
+      end
+
+    executable =
+      System.find_executable(command) ||
+        if(windows?(), do: System.find_executable(command <> ".bat")) ||
+        raise("required qualification tool unavailable: #{command}")
+
     if windows?() and String.downcase(Path.extname(executable)) in [".bat", ".cmd"] do
       for argument <- [executable | args] do
         if String.contains?(argument, ["\"", "%", "!", "^", "&", "|", "<", ">", "\r", "\n"]),
           do: raise("Windows command arguments require metacharacter-free paths and file inputs")
       end
+
       script = "\"" <> Enum.map_join([executable | args], " ", &("\"" <> &1 <> "\"")) <> "\""
       if byte_size(script) > 8191, do: raise("Windows command-script input exceeds its bound")
-      {System.find_executable("cmd.exe") || raise("Windows command processor unavailable"), ["/D", "/S", "/C", script]}
+
+      {System.find_executable("cmd.exe") || raise("Windows command processor unavailable"),
+       ["/D", "/S", "/C", script]}
     else
       {executable, args}
     end
   end
 
   defp fresh_output!(label) do
-    path = Path.join(output_root!(), label <> "-" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower))
+    path =
+      Path.join(
+        output_root!(),
+        label <> "-" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+      )
+
     File.mkdir!(path)
     path
   end
+
   defp output_root! do
     case Process.get({__MODULE__, :output}) do
       nil ->
-        path = System.get_env("SUB_QUALIFICATION_OUTPUT") ||
-          Path.join(System.tmp_dir!(), "sub-qual-" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower))
-        unless Path.type(path) == :absolute, do: raise("qualification output must be a fresh absolute directory")
+        path =
+          System.get_env("SUB_QUALIFICATION_OUTPUT") ||
+            Path.join(
+              System.tmp_dir!(),
+              "sub-qual-" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+            )
+
+        unless Path.type(path) == :absolute,
+          do: raise("qualification output must be a fresh absolute directory")
+
         if path == @root or String.starts_with?(Path.expand(path), @root <> "/"),
           do: raise("qualification evidence must be outside governed source")
+
         File.mkdir_p!(Path.dirname(path))
         File.mkdir!(path)
         Process.put({__MODULE__, :output}, path)
         IO.puts("Retaining Sub qualification evidence at #{path}")
         path
-      path -> path
+
+      path ->
+        path
     end
   end
 end

@@ -9,7 +9,8 @@ defmodule SubCore.Wire do
     with true <-
            kind != :event_ack or
              (is_integer(conn.event_pending) and payload[:event_seq] == conn.event_pending),
-         {:ok, frame} <- encode(kind, conn.request + 1, conn.epoch, payload, context, conn.subject) do
+         {:ok, frame} <-
+           encode(kind, conn.request + 1, conn.epoch, payload, context, conn.subject) do
       sent = Map.merge(conn, %{request: conn.request + 1, context: context})
       {:ok, frame, if(kind == :event_ack, do: %{sent | event_pending: nil}, else: sent)}
     else
@@ -23,7 +24,13 @@ defmodule SubCore.Wire do
 
   def event(
         %{event_pending: nil, epoch: epoch, subject: subject} = conn,
-        %{kind: :event, request: 0, epoch: epoch, subject: subject, payload: %{"event_seq" => seq} = value}
+        %{
+          kind: :event,
+          request: 0,
+          epoch: epoch,
+          subject: subject,
+          payload: %{"event_seq" => seq} = value
+        }
       )
       when epoch > 0 and is_integer(seq) and seq >= 0,
       do: {:ok, value, %{conn | event_pending: seq}}
@@ -32,18 +39,27 @@ defmodule SubCore.Wire do
 
   # A response authenticates the whole immutable lane identity. Missing
   # correlation fields cannot bypass comparison by matching a later clause.
-  def response(%{subject: subject, context: context, request: request} = conn, kind,
-        %{subject: subject, context: context, request: request, epoch: epoch} = frame),
-    do: decode_response(conn, kind, frame, epoch)
+  def response(
+        %{subject: subject, context: context, request: request} = conn,
+        kind,
+        %{subject: subject, context: context, request: request, epoch: epoch} = frame
+      ),
+      do: decode_response(conn, kind, frame, epoch)
+
   def response(conn, _, _), do: mismatch(conn)
 
   defp decode_response(conn, :hello, %{kind: :attached, payload: value} = f, 1)
        when is_map(value),
        do: {:ok, value, [f], conn}
 
-  defp decode_response(%{epoch: epoch, subject: %{role: :data}} = conn, :hello,
-        %{kind: :attached, payload: value} = f, epoch) when is_map(value),
-    do: {:ok, value, [f], conn}
+  defp decode_response(
+         %{epoch: epoch, subject: %{role: :data}} = conn,
+         :hello,
+         %{kind: :attached, payload: value} = f,
+         epoch
+       )
+       when is_map(value),
+       do: {:ok, value, [f], conn}
 
   defp decode_response(%{epoch: epoch} = conn, kind, f, epoch) do
     case {kind, f.kind, f.payload} do
@@ -52,6 +68,7 @@ defmodule SubCore.Wire do
 
       {:bind_data, :data_offer, value} when is_map(value) ->
         {:ok, value, [f], conn}
+
       {:snapshot, :snapshot_reply, value} when is_map(value) ->
         {:ok, value, [f], conn}
 
@@ -67,7 +84,7 @@ defmodule SubCore.Wire do
         {:error, Error.from_wire(error), conn}
 
       {kind, :reply, %{"status" => "ok", "result" => value}}
-      when kind not in [:hello, :snapshot, :ping, :credit] and
+      when kind not in [:hello, :snapshot, :ping, :credit, :bind_data] and
              is_map(value) ->
         {:ok, value, [f], conn}
 

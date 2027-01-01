@@ -15,14 +15,19 @@ fn canonical_bootstrap_is_bounded_and_debug_is_redacted() -> io::Result<()> {
         assert_eq!(parsed.bytes(), bytes);
         assert_eq!(parsed.digest(), crate::spec::digest(&bytes));
     }
-    for bad in [serde_json::json!({"bytes_hex":"0"}), serde_json::json!({"bytes_hex":"AF"}),
-        serde_json::json!({"bytes_hex":"gg"}), serde_json::json!({"bytes_hex":"00 "}),
+    for bad in [
+        serde_json::json!({"bytes_hex":"0"}),
+        serde_json::json!({"bytes_hex":"AF"}),
+        serde_json::json!({"bytes_hex":"gg"}),
+        serde_json::json!({"bytes_hex":"00 "}),
         serde_json::json!({"bytes_hex":"00".repeat(4097)}),
-        serde_json::json!({"bytes_hex":"", "length":0})] {
+        serde_json::json!({"bytes_hex":"", "length":0}),
+    ] {
         assert!(serde_json::from_value::<Bootstrap>(bad).is_err());
     }
     assert!(serde_json::from_str::<Bootstrap>(r#"{"bytes_hex":"00","bytes_hex":"01"}"#).is_err());
-    let secret: Bootstrap = serde_json::from_value(serde_json::json!({"bytes_hex":"736563726574"}))?;
+    let secret: Bootstrap =
+        serde_json::from_value(serde_json::json!({"bytes_hex":"736563726574"}))?;
     let debug = format!("{secret:?}");
     assert!(!debug.contains("secret") && !debug.contains("736563726574"));
     Ok(())
@@ -98,7 +103,10 @@ fn stalled_write_retains_exact_progress() -> io::Result<()> {
 #[test]
 fn cumulative_json_node_budget_is_shared_by_all_siblings() {
     let value = serde_json::json!([
-        vec![0u8; 4096], vec![0u8; 4096], vec![0u8; 4096], vec![0u8; 4091]
+        vec![0u8; 4096],
+        vec![0u8; 4096],
+        vec![0u8; 4096],
+        vec![0u8; 4091]
     ]);
     let encoded = encode_json(&value).unwrap();
     assert_eq!(parse_json(&encoded).unwrap(), value);

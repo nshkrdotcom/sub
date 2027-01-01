@@ -1,4 +1,5 @@
 use crate::bootstrap::{NEGATIVE_TTL, Reservation, SealOutcome};
+use crate::session::*;
 use bytes::Bytes;
 use futures_util::{
     Sink, SinkExt, Stream,
@@ -20,7 +21,6 @@ pub use sub_custody::linux::vm_identity;
 use sub_custody::scopes;
 #[cfg(windows)]
 pub use sub_custody::windows::vm_identity;
-use crate::session::*;
 use sub_wire::{
     spec::{Spec, Start},
     *,
@@ -57,13 +57,18 @@ pub fn capabilities() -> Value {
 pub fn independent_policy(spec: &Spec) -> bool {
     let mut offered = capabilities();
     offered["containment_actual"] = spec.containment.as_str().into();
-    (cfg!(feature = "managed") || (spec.stdin == sub_wire::spec::Stdin::Closed && spec.stdout == sub_wire::spec::Stdout::Discard && spec.stderr == sub_wire::spec::Route::Discard))
+    (cfg!(feature = "managed")
+        || (spec.stdin == sub_wire::spec::Stdin::Closed
+            && spec.stdout == sub_wire::spec::Stdout::Discard
+            && spec.stderr == sub_wire::spec::Route::Discard))
         && spec.terminal.is_none()
         && spec.deadline_ms.is_none_or(|ms| ms <= 86_400_000)
         && spec.retention_ms <= 60_000
-        && spec.required_capabilities.iter().all(|(key, want)|
-            offered.get(key).is_some_and(|got| got == want
-                || got.as_array().is_some_and(|items| items.contains(want))))
+        && spec.required_capabilities.iter().all(|(key, want)| {
+            offered.get(key).is_some_and(|got| {
+                got == want || got.as_array().is_some_and(|items| items.contains(want))
+            })
+        })
 }
 
 type Published = (Box<Reservation>, io::Result<bool>);
@@ -392,7 +397,11 @@ async fn dispatch<I, O>(
         } else {
             f.reply_error("stale_attachment", "request", "authority_expired")?
         };
-        if renew { attachment.tx.protected(reply)?; } else { attachment.tx.push(reply, None)?; }
+        if renew {
+            attachment.tx.protected(reply)?;
+        } else {
+            attachment.tx.push(reply, None)?;
+        }
         return Ok(None);
     }
     let unstarted = owner.acquired.is_none() && owner.failure.is_none();
@@ -455,15 +464,11 @@ where
 
     // Never detach the lifetime guard when the peer race cancels this turn.
     if let Some(job) = owner.publishing.as_mut() {
-        let joined = match select(
-            job,
-            pin!(crate::session::step(&mut owner.work, attachment)),
-        )
-        .await
-        {
-            Either::Left((joined, _)) => joined,
-            Either::Right((result, _)) => return result,
-        };
+        let joined =
+            match select(job, pin!(crate::session::step(&mut owner.work, attachment))).await {
+                Either::Left((joined, _)) => joined,
+                Either::Right((result, _)) => return result,
+            };
         owner.finish_publication(joined)?;
         return Ok(Step::Progress);
     }
@@ -584,11 +589,16 @@ async fn independent(
                                             Ok(true) => Ok(Step::Progress),
                                             Ok(false) => {
                                                 owner.acquire().await?;
-                                                publish_start(owner, a, &f).map(|()| Step::Progress).map_err(DriveError::from)
+                                                publish_start(owner, a, &f)
+                                                    .map(|()| Step::Progress)
+                                                    .map_err(DriveError::from)
                                             }
                                             Err(_) => {
-                                                owner.abort(); owner.independent_acquisition_failed()?;
-                                                publish_start(owner, a, &f).map(|()| Step::Progress).map_err(DriveError::from)
+                                                owner.abort();
+                                                owner.independent_acquisition_failed()?;
+                                                publish_start(owner, a, &f)
+                                                    .map(|()| Step::Progress)
+                                                    .map_err(DriveError::from)
                                             }
                                         }
                                     }
@@ -601,10 +611,17 @@ async fn independent(
                                 a.pending_start = None;
                                 if let Some(stop) = a.queued(owner).await? {
                                     owner.abort();
-                                    owner.policy.request(if stop.kind == KILL { sub_core::owner::Control::Kill } else { sub_core::owner::Control::Cancel });
+                                    owner.policy.request(if stop.kind == KILL {
+                                        sub_core::owner::Control::Kill
+                                    } else {
+                                        sub_core::owner::Control::Cancel
+                                    });
                                     owner.independent_acquisition_failed()?;
                                     a.tx.push(start_reply(owner, &f)?, None)?;
-                                    a.tx.protected(sub_wire::interaction::reply(&stop, owner.snapshot())?)?;
+                                    a.tx.protected(sub_wire::interaction::reply(
+                                        &stop,
+                                        owner.snapshot(),
+                                    )?)?;
                                 } else {
                                     owner.acquire().await?;
                                     publish_start(owner, a, &f)?;

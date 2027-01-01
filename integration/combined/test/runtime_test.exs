@@ -4,15 +4,17 @@ defmodule CombinedConsumer.RuntimeTest do
 
   test "a superseded timer cannot consume its successor in either session" do
     input = :deadline
-    for {effects, session} <- [{SubCore.Effects.SessionEffects, Sub.Runtime.Session},
-                               {SubCore.Effects.SessionEffects, SubInd.Runtime.Session}] do
+
+    for {effects, session} <- [
+          {SubCore.Effects.SessionEffects, Sub.Runtime.Session},
+          {SubCore.Effects.SessionEffects, SubInd.Runtime.Session}
+        ] do
       first = effects.interpret({:schedule, input, 60_000}, %{timers: %{}})
       state = effects.interpret({:schedule, input, 60_000}, first)
       stale = {:timeout, first.timers[input], {:client_timer, input}}
       assert {:noreply, ^state} = session.handle_info(stale, state)
       assert is_integer(Process.cancel_timer(state.timers[input]))
     end
-
   end
 
   test "unresolved Direct custody preserves exact debt and unrelated capacity" do
@@ -25,7 +27,12 @@ defmodule CombinedConsumer.RuntimeTest do
       unresolved_at: System.monotonic_time(:millisecond)
     }
 
-    state = %{capacity: capacity, records: %{make_ref() => row}, monitors: %{}}
+    state = %{
+      domain: :test,
+      capacity: capacity,
+      records: %{make_ref() => Map.put(row, :data, %{})},
+      monitors: %{}
+    }
 
     assert {:reply,
             %{

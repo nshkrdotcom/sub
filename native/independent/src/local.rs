@@ -129,8 +129,16 @@ impl Authority {
                 .await?
                 .ok_or(io::ErrorKind::UnexpectedEof)?,
         )?;
-        if h.kind != HELLO || h.epoch != 0 || h.request != 1
-            || h.subject != Subject::control([&self.anchor.ids[0], &self.anchor.ids[1], &self.anchor.ids[2]])? {
+        if h.kind != HELLO
+            || h.epoch != 0
+            || h.request != 1
+            || h.subject
+                != Subject::control([
+                    &self.anchor.ids[0],
+                    &self.anchor.ids[1],
+                    &self.anchor.ids[2],
+                ])?
+        {
             return Err(invalid());
         }
         let hello = LocalHello::deserialize(h.value()?).map_err(|_| invalid())?;
@@ -189,10 +197,10 @@ type Peer = tokio::net::UnixStream;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::Peer;
-#[cfg(windows)]
 pub(crate) use windows::Listener;
-#[cfg(all(test,windows))]
+#[cfg(windows)]
+use windows::Peer;
+#[cfg(all(test, windows))]
 use windows::pipe;
 
 #[cfg(target_os = "linux")]
@@ -234,11 +242,12 @@ impl Drop for Listener {
     }
 }
 
-
-#[cfg(target_os="linux")]
+#[cfg(target_os = "linux")]
 impl Listener {
     pub(crate) fn begin_retirement(&mut self) {}
-    pub(crate) async fn retire(&mut self)->io::Result<()> {Ok(())}
+    pub(crate) async fn retire(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Listener {
@@ -278,54 +287,77 @@ impl Listener {
 
 #[cfg(windows)]
 pub(crate) async fn bridge(endpoint: &str, report: Vec<u8>) -> io::Result<()> {
-    use futures_util::future::{Either,select};
+    use futures_util::future::{Either, select};
     use std::pin::pin;
     use sub_custody::windows_io::Pipe;
-    let (mut input,mut output)=sub_guardian::inherited()?;
-    let pid=std::process::id();
-    let report=serde_json::to_vec(&json!({"schema":"sub.bridge-owner/1","pid":pid,
+    let (mut input, mut output) = sub_guardian::inherited()?;
+    let pid = std::process::id();
+    let report = serde_json::to_vec(&json!({"schema":"sub.bridge-owner/1","pid":pid,
         "identity":sub_custody::windows::vm_identity(pid)?,"body":serde_json::from_slice::<Value>(&report)?}))?;
-    sub_wire::writer(&mut output).send(Bytes::from(report)).await?;
-    let mut peer=Pipe::new(Pipe::client_file(endpoint,true,true)?,false,true)?;
-    let result=async {
-        let (mut from_peer,mut to_peer)=tokio::io::split(&mut peer);
-        match select(pin!(tokio::io::copy(&mut input,&mut to_peer)),
-            pin!(tokio::io::copy(&mut from_peer,&mut output))).await {
-            Either::Left((result,_))|Either::Right((result,_))=>result.map(|_|()),
+    sub_wire::writer(&mut output)
+        .send(Bytes::from(report))
+        .await?;
+    let mut peer = Pipe::new(Pipe::client_file(endpoint, true, true)?, false, true)?;
+    let result = async {
+        let (mut from_peer, mut to_peer) = tokio::io::split(&mut peer);
+        match select(
+            pin!(tokio::io::copy(&mut input, &mut to_peer)),
+            pin!(tokio::io::copy(&mut from_peer, &mut output)),
+        )
+        .await
+        {
+            Either::Left((result, _)) | Either::Right((result, _)) => result.map(|_| ()),
         }
-    }.await;
+    }
+    .await;
     // Dropping copy futures requests no physical discharge. The exact native
     // bridge process remains live until all three original callbacks drain.
-    for original in [&mut peer,&mut input,&mut output] {original.begin_retirement();}
+    for original in [&mut peer, &mut input, &mut output] {
+        original.begin_retirement();
+    }
     std::future::poll_fn(|cx| {
-        let mut pending=false;
-        for original in [&mut peer,&mut input,&mut output] {
+        let mut pending = false;
+        for original in [&mut peer, &mut input, &mut output] {
             match original.poll_retired(cx) {
-                std::task::Poll::Ready(Ok(()))=>{},
-                _=>pending=true,
+                std::task::Poll::Ready(Ok(())) => {}
+                _ => pending = true,
             }
         }
-        if pending {std::task::Poll::Pending} else {std::task::Poll::Ready(())}
-    }).await;
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
     result
 }
 
 // Local command processes have a separately waited process owner. Agent callers
 // use handshake_owned with the original route/progress guard across retirement.
-pub async fn handshake(endpoint:&str,auth:&Authority,mode:&str,expected_epoch:Option<String>,attach_id:Option<String>)
-    ->io::Result<(impl Stream<Item=io::Result<Bytes>>+Unpin+use<>,impl Sink<Bytes,Error=io::Error>+Unpin+use<>,Value)> {
-    handshake_owned(endpoint,auth,mode,expected_epoch,attach_id,()).await
-}
-
-// The management client uses the same authenticated takeover and scoped CANCEL
-// as a replacement controller. It never learns a PID from an untrusted caller.
-pub async fn handshake_owned<G:Send+'static>(
+pub async fn handshake(
     endpoint: &str,
     auth: &Authority,
     mode: &str,
     expected_epoch: Option<String>,
     attach_id: Option<String>,
-    guard:G,
+) -> io::Result<(
+    impl Stream<Item = io::Result<Bytes>> + Unpin + use<>,
+    impl Sink<Bytes, Error = io::Error> + Unpin + use<>,
+    Value,
+)> {
+    handshake_owned(endpoint, auth, mode, expected_epoch, attach_id, ()).await
+}
+
+// The management client uses the same authenticated takeover and scoped CANCEL
+// as a replacement controller. It never learns a PID from an untrusted caller.
+pub async fn handshake_owned<G: Send + 'static>(
+    endpoint: &str,
+    auth: &Authority,
+    mode: &str,
+    expected_epoch: Option<String>,
+    attach_id: Option<String>,
+    guard: G,
 ) -> io::Result<(
     impl Stream<Item = io::Result<Bytes>> + Unpin + use<G>,
     impl Sink<Bytes, Error = io::Error> + Unpin + use<G>,
@@ -333,9 +365,12 @@ pub async fn handshake_owned<G:Send+'static>(
 )> {
     use sub_guardian::control::packet;
     #[cfg(windows)]
-    let peer = windows::client(endpoint,guard).await?;
+    let peer = windows::client(endpoint, guard).await?;
     #[cfg(target_os = "linux")]
-    let peer = {let _guard=guard;tokio::net::UnixStream::connect(endpoint).await?};
+    let peer = {
+        let _guard = guard;
+        tokio::net::UnixStream::connect(endpoint).await?
+    };
     let (read, write) = tokio::io::split(peer);
     let mut input = sub_wire::packets(read);
     let mut out = sub_wire::writer(write);
@@ -351,7 +386,11 @@ pub async fn handshake_owned<G:Send+'static>(
         expected_epoch,
         attach_id,
     };
-    let subject = Subject::control([&auth.anchor.ids[0], &auth.anchor.ids[1], &auth.anchor.ids[2]])?;
+    let subject = Subject::control([
+        &auth.anchor.ids[0],
+        &auth.anchor.ids[1],
+        &auth.anchor.ids[2],
+    ])?;
     let request = Frame::decode(packet(HELLO, 1, 0, subject, json!(hello))?)?;
     let context = *request.context();
     out.send(request.into_packet()).await?;
@@ -432,7 +471,11 @@ fn ready_for_settlement(state: &Value) -> bool {
 
 pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()> {
     use sub_guardian::control::packet;
-    let subject = Subject::control([&auth.anchor.ids[0], &auth.anchor.ids[1], &auth.anchor.ids[2]])?;
+    let subject = Subject::control([
+        &auth.anchor.ids[0],
+        &auth.anchor.ids[1],
+        &auth.anchor.ids[2],
+    ])?;
     let (_, _, observed) = handshake(endpoint, &auth, "inspect", None, None).await?;
     let epoch = observed["attachment_epoch"].as_str().map(str::to_owned);
     let mode = if epoch.is_some() {
@@ -912,8 +955,8 @@ pub(crate) mod tests {
                 drop(next);
                 drop(other_client);
                 drop(other_peer);
-                timeout(AUTH_LIMIT,other.retire()).await??;
-                timeout(AUTH_LIMIT,listener.retire()).await??;
+                timeout(AUTH_LIMIT, other.retire()).await??;
+                timeout(AUTH_LIMIT, listener.retire()).await??;
                 drop(other);
                 Ok(())
             })

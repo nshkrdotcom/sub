@@ -7,75 +7,134 @@ defmodule SubInd.Runtime.Connection do
   alias SubInd.Runtime.Ledger
   alias SubInd.{Route, Transport}
 
-  def start_link(owner, grant, config), do: GenServer.start_link(__MODULE__, {owner, grant, config})
+  def start_link(owner, grant, config),
+    do: GenServer.start_link(__MODULE__, {owner, grant, config})
+
   def activate(pid, grant), do: GenServer.call(pid, {:activate, grant})
 
   @impl true
   def init({owner, grant, config}) do
     Process.flag(:trap_exit, true)
-    {:ok, %{owner: owner, monitor: Process.monitor(owner), grant: grant, config: config,
-      active?: false, conn: nil, generation: nil, claim: nil, pending: [], deadlines: %{},
-      data: nil, data_retiring: %{}, data_watchers: %{}, data_pending: nil,
-      data_waiter: nil, data_retirement: nil}}
+
+    {:ok,
+     %{
+       owner: owner,
+       monitor: Process.monitor(owner),
+       grant: grant,
+       config: config,
+       active?: false,
+       conn: nil,
+       generation: nil,
+       claim: nil,
+       pending: [],
+       deadlines: %{},
+       data: nil,
+       data_retiring: %{},
+       data_watchers: %{},
+       data_pending: nil,
+       data_waiter: nil,
+       data_retirement: nil
+     }}
   end
 
   @impl true
   def handle_call({:activate, grant}, {owner, _}, %{owner: owner, grant: grant} = s) do
     if Process.alive?(owner) and Ledger.activated?(owner, grant, self()) == true,
-      do: {:reply, :ok, %{s | active?: true}}, else: {:reply, {:error, :invalid_activation}, s}
+      do: {:reply, :ok, %{s | active?: true}},
+      else: {:reply, {:error, :invalid_activation}, s}
   end
+
   def handle_call(_, _, s), do: {:reply, {:error, :invalid_activation}, s}
 
   @impl true
-  def handle_info({:owner_retire, owner}, %{owner: owner} = s), do: {:stop, :normal, disconnect(s, :guardian_lost)}
+  def handle_info({:owner_retire, owner}, %{owner: owner} = s),
+    do: {:stop, :normal, disconnect(s, :guardian_lost)}
+
   def handle_info({:DOWN, ref, :process, owner, _}, %{monitor: ref, owner: owner} = s),
     do: {:stop, :normal, disconnect(s, :guardian_lost)}
-  def handle_info({:EXIT, owner, _}, %{owner: owner} = s), do: {:stop, :normal, disconnect(s, :guardian_lost)}
+
+  def handle_info({:EXIT, owner, _}, %{owner: owner} = s),
+    do: {:stop, :normal, disconnect(s, :guardian_lost)}
 
   def handle_info({:run, token, {:connect, generation, claim}, at, _}, %{active?: true} = s) do
-    case {Process.alive?(s.owner) and Process.alive?(claim.endpoint), Deadline.watchdog(at, now())} do
+    case {Process.alive?(s.owner) and Process.alive?(claim.endpoint),
+          Deadline.watchdog(at, now())} do
       {true, {:ok, progress}} ->
         s = %{disconnect(s, :guardian_lost) | claim: claim}
         connected(s, token, generation, open_control(s, claim, at, progress))
+
       _ ->
         complete(s, token, {:error, local_timeout()}, :disconnected)
         {:noreply, s}
     end
   end
 
-  def handle_info({:run, token, {:request, generation, kind, payload}, at, trace},
-        %{active?: true, generation: generation, conn: conn} = s) when not is_nil(conn) do
+  def handle_info(
+        {:run, token, {:request, generation, kind, payload}, at, trace},
+        %{active?: true, generation: generation, conn: conn} = s
+      )
+      when not is_nil(conn) do
     cond do
-      not Process.alive?(s.owner) -> {:stop, :normal, disconnect(s, :guardian_lost)}
-      at <= now() -> complete(s, token, {:error, local_timeout()}, :connected); {:noreply, s}
-      data_request?(s, kind, payload) -> data_request(s, token, kind, payload, at, trace)
+      not Process.alive?(s.owner) ->
+        {:stop, :normal, disconnect(s, :guardian_lost)}
+
+      at <= now() ->
+        complete(s, token, {:error, local_timeout()}, :connected)
+        {:noreply, s}
+
+      data_request?(s, kind, payload) ->
+        data_request(s, token, kind, payload, at, trace)
+
       kind == :bind_data and match?(%{ready?: true}, s.data) ->
         complete(s, token, {:ok, %{"data_ready" => true}, []}, :connected)
         {:noreply, s}
+
       not Correlation.available?(s.pending, kind) ->
-        complete(s, token, {:error, Error.new(:busy, :transport, :safe, %{effect: :not_applied})}, :connected)
+        complete(
+          s,
+          token,
+          {:error, Error.new(:busy, :transport, :safe, %{effect: :not_applied})},
+          :connected
+        )
+
         {:noreply, s}
+
       true ->
         case Deadline.watchdog(at, now()) do
-          :expired -> complete(s, token, {:error, local_timeout()}, :connected); {:noreply, s}
-          {:ok, progress} -> enqueue(s, token, {kind, payload}, at, trace, progress)
+          :expired ->
+            complete(s, token, {:error, local_timeout()}, :connected)
+            {:noreply, s}
+
+          {:ok, progress} ->
+            enqueue(s, token, {kind, payload}, at, trace, progress)
         end
     end
   end
+
   def handle_info({:run, token, _, _, _}, s) do
     complete(s, token, {:error, Error.new(:guardian_lost, :transport, :reconcile)}, :disconnected)
     {:noreply, s}
   end
-  def handle_info({:close, generation}, %{generation: generation} = s), do: {:noreply, disconnect(s, :guardian_lost)}
+
+  def handle_info({:close, generation}, %{generation: generation} = s),
+    do: {:noreply, disconnect(s, :guardian_lost)}
+
   def handle_info({:close, _}, s), do: {:noreply, s}
+
   def handle_info({:wire_expired, token}, s) do
-    if List.keymember?(s.pending, token, 0), do: {:noreply, disconnect(s, :timeout)}, else: {:noreply, s}
+    if List.keymember?(s.pending, token, 0),
+      do: {:noreply, disconnect(s, :timeout)},
+      else: {:noreply, s}
   end
 
-  def handle_info({:data_ready, grant, token, actor}, %{data: %{grant: grant, actor: actor, binding: %{token: token}} = data} = s) do
+  def handle_info(
+        {:data_ready, grant, token, actor},
+        %{data: %{grant: grant, actor: actor, binding: %{token: token}} = data} = s
+      ) do
     next = %{s | data: %{data | ready?: true}}
     {:noreply, finish_data_waiter(next, {:ok, %{"data_ready" => true}, []})}
   end
+
   def handle_info({:data_completed, grant, binding, token, result}, s) do
     if s.data_pending == {grant, binding, token} do
       complete(s, token, result, if(s.conn, do: :connected, else: :disconnected))
@@ -84,56 +143,94 @@ defmodule SubInd.Runtime.Connection do
       {:noreply, s}
     end
   end
-  def handle_info({:data_lost, grant, token, actor, error}, %{data: %{grant: grant, actor: actor, binding: %{token: token}} = data} = s) do
+
+  def handle_info(
+        {:data_lost, grant, token, actor, error},
+        %{data: %{grant: grant, actor: actor, binding: %{token: token}} = data} = s
+      ) do
     next = fail_data_request(s, error) |> finish_data_waiter({:error, error})
-    next = %{next | data: nil, data_retiring: Map.put(next.data_retiring, grant, data),
-      data_retirement: retirement(data.binding)}
+
+    next = %{
+      next
+      | data: nil,
+        data_retiring: Map.put(next.data_retiring, grant, data),
+        data_retirement: retirement(data.binding)
+    }
+
     {:noreply, retire_data_control(next)}
   end
+
   def handle_info({:data_disposed, grant, token, actor}, s) do
     data = if s.data && s.data.grant == grant, do: s.data, else: s.data_retiring[grant]
+
     if data && data.actor == actor && data.binding.token == token do
       if Map.get(data, :down?, false) do
         {:noreply, forget_data(s, data)}
       else
         data = Map.put(data, :disposed?, true)
-        {:noreply, %{s | data: if(s.data && s.data.grant == grant, do: nil, else: s.data),
-          data_retiring: Map.put(s.data_retiring, grant, data),
-          data_watchers: Map.put(s.data_watchers, data.monitor, data)}}
+
+        {:noreply,
+         %{
+           s
+           | data: if(s.data && s.data.grant == grant, do: nil, else: s.data),
+             data_retiring: Map.put(s.data_retiring, grant, data),
+             data_watchers: Map.put(s.data_watchers, data.monitor, data)
+         }}
       end
     else
       {:noreply, s}
     end
   end
+
   def handle_info({:data_unresolved, _, _, _}, s), do: {:noreply, s}
+
   def handle_info({:timeout, timer, :data_ready_timeout}, %{data_waiter: %{timer: timer}} = s) do
     error = Error.new(:timeout, :data, :reconcile, %{effect: :possible})
     next = finish_data_waiter(s, {:error, error})
     if s.data, do: Route.close_data(s.data)
     {:noreply, next}
   end
-  def handle_info({:retirement_failed, token}, %{data_retirement: %{binding: %{token: token}}} = s),
-    do: {:noreply, disconnect(s, :guardian_lost)}
+
+  def handle_info(
+        {:retirement_failed, token},
+        %{data_retirement: %{binding: %{token: token}}} = s
+      ),
+      do: {:noreply, disconnect(s, :guardian_lost)}
+
   def handle_info({:retirement_failed, _}, s), do: {:noreply, s}
+
   def handle_info({:DOWN, ref, :process, _actor, _}, s) do
     case Map.pop(s.data_watchers, ref) do
-      {nil, _} -> {:noreply, s}
+      {nil, _} ->
+        {:noreply, s}
+
       {data, watchers} ->
         next = %{s | data_watchers: watchers}
         data = Map.put(data, :down?, true)
+
         cond do
-        Map.get(data, :disposed?, false) -> {:noreply, forget_data(next, data)}
-        s.data && s.data.grant == data.grant ->
-          error = Error.new(:outcome_unknown, :data, :reconcile, %{effect: :possible})
-          next = fail_data_request(next, error) |> finish_data_waiter({:error, error})
-          next = %{next | data: nil, data_retiring: Map.put(next.data_retiring, data.grant, data),
-            data_retirement: retirement(data.binding)}
-          {:noreply, retire_data_control(next)}
-        true ->
-          {:noreply, %{next | data_retiring: Map.put(next.data_retiring, data.grant, data)}}
+          Map.get(data, :disposed?, false) ->
+            {:noreply, forget_data(next, data)}
+
+          s.data && s.data.grant == data.grant ->
+            error = Error.new(:outcome_unknown, :data, :reconcile, %{effect: :possible})
+            next = fail_data_request(next, error) |> finish_data_waiter({:error, error})
+
+            next = %{
+              next
+              | data: nil,
+                data_retiring: Map.put(next.data_retiring, data.grant, data),
+                data_retirement: retirement(data.binding)
+            }
+
+            {:noreply, retire_data_control(next)}
+
+          true ->
+            {:noreply, %{next | data_retiring: Map.put(next.data_retiring, data.grant, data)}}
         end
     end
   end
+
   def handle_info(message, %{conn: conn} = s) when not is_nil(conn) do
     case Transport.normalize(conn, message) do
       {:data, raw} -> packet(s, raw)
@@ -141,6 +238,7 @@ defmodule SubInd.Runtime.Connection do
       :ignore -> {:noreply, s}
     end
   end
+
   def handle_info(_, s), do: {:noreply, s}
 
   defp connected(s, token, generation, {:ok, snapshot, conn}) do
@@ -149,22 +247,40 @@ defmodule SubInd.Runtime.Connection do
     if initial, do: send(s.owner, {:io_event, self(), generation, conn.epoch, initial})
     {:noreply, %{s | conn: conn, generation: generation}}
   end
+
   defp connected(s, token, _, {:error, error}) do
     complete(s, token, {:error, error}, :disconnected)
     {:noreply, s}
   end
 
   defp data_request?(_, kind, _) when kind in [:write, :close_stdin, :credit, :ack], do: true
+
   defp data_request?(s, :op_status, payload),
     do: payload[:op_id] != Base.encode16(s.config.anchor.operation_id, case: :lower)
+
   defp data_request?(_, _, _), do: false
-  defp data_request(%{data: %{ready?: true} = data, data_pending: nil} = s, token, kind, payload, at, trace) do
+
+  defp data_request(
+         %{data: %{ready?: true} = data, data_pending: nil} = s,
+         token,
+         kind,
+         payload,
+         at,
+         trace
+       ) do
     send(data.actor, {:request, data.grant, token, kind, payload, at, trace})
     send(s.owner, {:io_submitted, self(), token})
     {:noreply, %{s | data_pending: {data.grant, data.binding.token, token}}}
   end
+
   defp data_request(s, token, _, _, _, _) do
-    complete(s, token, {:error, Error.new(:stale_attachment, :data, :safe, %{effect: :not_applied})}, :connected)
+    complete(
+      s,
+      token,
+      {:error, Error.new(:stale_attachment, :data, :safe, %{effect: :not_applied})},
+      :connected
+    )
+
     {:noreply, s}
   end
 
@@ -172,14 +288,22 @@ defmodule SubInd.Runtime.Connection do
     case Transport.enqueue(s.conn, kind, payload, at, trace) do
       {:ok, sent} ->
         timer = Process.send_after(self(), {:wire_expired, token}, max(0, progress - now()))
-        next = %{s | conn: sent, pending: s.pending ++ [{token, kind, sent, timer}],
-          deadlines: Map.put(s.deadlines, token, {at, trace})}
+
+        next = %{
+          s
+          | conn: sent,
+            pending: s.pending ++ [{token, kind, sent, timer}],
+            deadlines: Map.put(s.deadlines, token, {at, trace})
+        }
+
         send(s.owner, {:io_submitted, self(), token})
         Transport.before_receive(sent, kind, progress)
         {:noreply, next}
+
       {:error, %{detail: %{effect: :not_applied}} = error} ->
         complete(s, token, {:error, error}, :connected)
         {:noreply, s}
+
       {:error, error} ->
         send(s.owner, {:io_submitted, self(), token})
         complete(s, token, {:error, error}, :disconnected)
@@ -194,24 +318,30 @@ defmodule SubInd.Runtime.Connection do
       _ -> {:noreply, disconnect(s, :protocol_mismatch)}
     end
   end
+
   defp event(s, frame) do
     case Transport.event(s.conn, frame) do
       {:ok, value, conn} ->
         send(s.owner, {:io_event, self(), s.generation, conn.epoch, value})
         rearm(%{s | conn: conn})
-      _ -> {:noreply, disconnect(s, :protocol_mismatch)}
+
+      _ ->
+        {:noreply, disconnect(s, :protocol_mismatch)}
     end
   end
+
   defp reply(s, frame) do
     case Correlation.take(s.pending, frame) do
       {:ok, entry, rest} -> correlated_reply(s, frame, entry, rest)
       :error -> {:noreply, disconnect(s, :protocol_mismatch)}
     end
   end
+
   defp correlated_reply(s, frame, {token, kind, sent, timer}, rest) do
     case Wire.response(sent, kind, frame) do
       {:progress, offer, _} when kind == :start ->
         {at, trace} = Map.fetch!(s.deadlines, token)
+
         if is_nil(s.data) do
           case start_data(s, offer, at, trace) do
             {:ok, next} -> rearm(next)
@@ -220,31 +350,45 @@ defmodule SubInd.Runtime.Connection do
         else
           {:noreply, disconnect(s, :protocol_mismatch)}
         end
+
       {:ok, offer, _, _} when kind == :bind_data ->
         Process.cancel_timer(timer)
         {at, trace} = Map.fetch!(s.deadlines, token)
         next = %{s | pending: rest, deadlines: Map.delete(s.deadlines, token)}
+
         case start_data(next, offer, at, trace) do
           {:ok, next} ->
             wait = :erlang.start_timer(max(0, at - now()), self(), :data_ready_timeout)
             rearm(%{next | data_waiter: %{token: token, timer: wait}})
+
           {:error, error, failed} ->
             complete(failed, token, {:error, local_data_error(error)}, :connected)
             rearm(failed)
         end
+
       {:ok, %{"retired" => retired}, _, _} when kind == :unbind_data and is_boolean(retired) ->
         Process.cancel_timer(timer)
         rearm(retire_data_control(%{s | pending: rest}))
-      {:error, %{code: code}, _} when code in [:protocol_mismatch, :guardian_lost, :stale_attachment] ->
+
+      {:error, %{code: code}, _}
+      when code in [:protocol_mismatch, :guardian_lost, :stale_attachment] ->
         {:noreply, disconnect(s, code)}
-      {:error, _, _} when kind == :unbind_data -> {:noreply, disconnect(s, :protocol_mismatch)}
+
+      {:error, _, _} when kind == :unbind_data ->
+        {:noreply, disconnect(s, :protocol_mismatch)}
+
       result ->
         Process.cancel_timer(timer)
-        next = retire_data_control(%{s | pending: rest, deadlines: Map.delete(s.deadlines, token)})
-        value = case result do
-          {:ok, value, frames, _} -> {:ok, value, frames}
-          {:error, error, _} -> {:error, error}
-        end
+
+        next =
+          retire_data_control(%{s | pending: rest, deadlines: Map.delete(s.deadlines, token)})
+
+        value =
+          case result do
+            {:ok, value, frames, _} -> {:ok, value, frames}
+            {:error, error, _} -> {:error, error}
+          end
+
         complete(next, token, value, :connected)
         rearm(next)
     end
@@ -255,95 +399,168 @@ defmodule SubInd.Runtime.Connection do
       {:ok, binding} when is_nil(s.data_waiter) ->
         next = retire_current(s)
         grant = make_ref()
-        bridge? = s.config.anchor.handle.mode == :local_independent and match?({:win32, _}, :os.type())
+
+        bridge? =
+          s.config.anchor.handle.mode == :local_independent and match?({:win32, _}, :os.type())
+
         case Ledger.data_reserve(self(), next.grant, grant, binding.token, bridge?) do
           :ok -> create_data_owner(next, binding, grant, trace)
           {:error, error} -> {:error, error, next}
         end
-      _ -> {:error, Error.new(:protocol_mismatch, :data, :reconcile), s}
+
+      _ ->
+        {:error, Error.new(:protocol_mismatch, :data, :reconcile), s}
     end
   end
+
   defp create_data_owner(s, binding, grant, trace) do
-    authorization = %{id: grant, client: s.claim.client, observer: {Ledger, s.grant}, trace: trace}
+    authorization = %{
+      id: grant,
+      client: s.claim.client,
+      observer: {Ledger, s.grant},
+      trace: trace
+    }
+
     case Route.open_data(s.config.anchor, binding, self(), authorization, binding.deadline) do
       {:ok, actor} ->
         case Ledger.data_register(self(), s.grant, grant, actor) do
           :ok ->
             ref = Process.monitor(actor)
-            data = %{actor: actor, monitor: ref, grant: grant, binding: binding,
-              client: s.claim.client, ready?: false}
+
+            data = %{
+              actor: actor,
+              monitor: ref,
+              grant: grant,
+              binding: binding,
+              client: s.claim.client,
+              ready?: false
+            }
+
             GenServer.cast(actor, {:activate, grant})
             {:ok, %{s | data: data, data_watchers: Map.put(s.data_watchers, ref, data)}}
+
           {:error, error} ->
             Route.close_data(%{client: s.claim.client, actor: actor, grant: grant})
             Ledger.data_release_unopened(self(), s.grant, grant)
             {:error, error, s}
         end
+
       error ->
         Ledger.data_release_unopened(self(), s.grant, grant)
-        {:error, case error do {:error, reason} -> reason; _ -> :data_actor_start end, s}
+
+        {:error,
+         case error do
+           {:error, reason} -> reason
+           _ -> :data_actor_start
+         end, s}
     end
   end
+
   defp forget_data(s, data) do
-    %{s | data: if(s.data && s.data.grant == data.grant, do: nil, else: s.data),
-      data_retiring: Map.delete(s.data_retiring, data.grant),
-      data_watchers: Map.delete(s.data_watchers, data.monitor)}
+    %{
+      s
+      | data: if(s.data && s.data.grant == data.grant, do: nil, else: s.data),
+        data_retiring: Map.delete(s.data_retiring, data.grant),
+        data_watchers: Map.delete(s.data_watchers, data.monitor)
+    }
   end
+
   defp retire_current(%{data: nil} = s), do: s
+
   defp retire_current(s) do
     Route.close_data(s.data)
     %{s | data: nil, data_retiring: Map.put(s.data_retiring, s.data.grant, s.data)}
   end
+
   defp retirement(binding), do: %{binding: binding, deadline: now() + 5000}
   defp retire_data_control(%{data_retirement: nil} = s), do: s
   defp retire_data_control(%{conn: nil} = s), do: s
+
   defp retire_data_control(s) do
     if Correlation.available?(s.pending, :unbind_data) do
       %{binding: binding, deadline: at} = s.data_retirement
+
       case Transport.enqueue(s.conn, :unbind_data, DataBinding.unbind(binding), at, nil) do
         {:ok, sent} ->
           token = {:data_retirement, binding.token}
           timer = Process.send_after(self(), {:wire_expired, token}, max(0, at - now()))
-          %{s | conn: sent, data_retirement: nil, pending: s.pending ++ [{token, :unbind_data, sent, timer}]}
-        _ -> send(self(), {:retirement_failed, binding.token}); s
+
+          %{
+            s
+            | conn: sent,
+              data_retirement: nil,
+              pending: s.pending ++ [{token, :unbind_data, sent, timer}]
+          }
+
+        _ ->
+          send(self(), {:retirement_failed, binding.token})
+          s
       end
     else
       s
     end
   end
+
   defp finish_data_waiter(%{data_waiter: nil} = s, _), do: s
+
   defp finish_data_waiter(s, result) do
     Process.cancel_timer(s.data_waiter.timer)
     complete(s, s.data_waiter.token, result, if(s.conn, do: :connected, else: :disconnected))
     %{s | data_waiter: nil}
   end
+
   defp fail_data_request(%{data_pending: nil} = s, _), do: s
+
   defp fail_data_request(s, error) do
     {_, _, token} = s.data_pending
     complete(s, token, {:error, error}, if(s.conn, do: :connected, else: :disconnected))
     %{s | data_pending: nil}
   end
+
   defp local_data_error(%Error{} = error), do: error
   defp local_data_error(_), do: Error.new(:unreachable, :data, :reconcile, %{effect: :possible})
+
   defp rearm(s) do
     case Transport.rearm(s.conn) do
-      :ok -> before_reply(s); {:noreply, s}
-      _ -> {:noreply, disconnect(s, :guardian_lost)}
+      :ok ->
+        before_reply(s)
+        {:noreply, s}
+
+      _ ->
+        {:noreply, disconnect(s, :guardian_lost)}
     end
   end
+
   defp before_reply(%{pending: [{_, kind, sent, timer} | _]}),
     do: Transport.before_receive(sent, kind, now() + (Process.read_timer(timer) || 0))
+
   defp before_reply(_), do: :ok
-  defp complete(s, token, result, link), do: send(s.owner, {:io_completed, self(), token, result, link})
+
+  defp complete(s, token, result, link),
+    do: send(s.owner, {:io_completed, self(), token, result, link})
 
   defp open_control(s, claim, at, progress) do
     if s.config.anchor.handle.mode == :local_independent and match?({:win32, _}, :os.type()) do
       bridge = make_ref()
-      identity = Map.take(s.config.anchor.handle, [:provider, :mode, :host, :namespace, :id, :incarnation])
+
+      identity =
+        Map.take(s.config.anchor.handle, [:provider, :mode, :host, :namespace, :id, :incarnation])
+
       with :ok <- Ledger.control_reserve(self(), s.grant, bridge, identity) do
         ownership = %{ledger: Ledger, row: s.grant, grant: bridge, identity: identity}
-        result = Route.connect(s.config.anchor, Map.put(claim, :control_bridge, ownership), at, progress, s.owner)
-        if match?({:error, _}, result), do: Ledger.control_release_unopened(self(), s.grant, bridge)
+
+        result =
+          Route.connect(
+            s.config.anchor,
+            Map.put(claim, :control_bridge, ownership),
+            at,
+            progress,
+            s.owner
+          )
+
+        if match?({:error, _}, result),
+          do: Ledger.control_release_unopened(self(), s.grant, bridge)
+
         result
       end
     else
@@ -353,29 +570,47 @@ defmodule SubInd.Runtime.Connection do
 
   defp disconnect(s, code) do
     if s.conn do
-      :telemetry.execute([:sub_ind, :native, :failure], %{count: 1}, %{stage: :transport,
-        outcome: code, transport: s.conn.adapter,
-        operation: case s.pending do [{_, kind, _, _} | _] -> kind; [] -> :idle end,
-        lifetime: :independent})
+      :telemetry.execute([:sub_ind, :native, :failure], %{count: 1}, %{
+        stage: :transport,
+        outcome: code,
+        transport: s.conn.adapter,
+        operation:
+          case s.pending do
+            [{_, kind, _, _} | _] -> kind
+            [] -> :idle
+          end,
+        lifetime: :independent
+      })
     end
+
     Transport.close(s.conn)
     public = if code == :guardian_lost, do: :unreachable, else: code
     error = Error.new(public, :transport, :reconcile, %{effect: :possible})
+
     for {token, kind, _, timer} <- s.pending do
       Process.cancel_timer(timer)
       if kind != :unbind_data, do: complete(s, token, {:error, error}, :disconnected)
     end
+
     if s.conn && Enum.all?(s.pending, fn {_, kind, _, _} -> kind == :unbind_data end),
       do: send(s.owner, {:io_down, self(), s.generation})
-    next = %{s | conn: nil, generation: nil, pending: [], deadlines: %{}, data_retirement: nil}
-      |> fail_data_request(error) |> finish_data_waiter({:error, error}) |> retire_current()
+
+    next =
+      %{s | conn: nil, generation: nil, pending: [], deadlines: %{}, data_retirement: nil}
+      |> fail_data_request(error)
+      |> finish_data_waiter({:error, error})
+      |> retire_current()
+
     for {_, data} <- next.data_retiring, do: Route.close_data(data)
     next
   end
+
   defp local_timeout, do: Error.new(:timeout, :transport, :safe, %{effect: :not_applied})
   defp now, do: System.monotonic_time(:millisecond)
   @impl true
-  def format_status(status), do: status |> Map.put(:state, :redacted) |> Map.put(:message, :redacted)
+  def format_status(status),
+    do: status |> Map.put(:state, :redacted) |> Map.put(:message, :redacted)
+
   @impl true
   def terminate(_, s) do
     Transport.close(s.conn)

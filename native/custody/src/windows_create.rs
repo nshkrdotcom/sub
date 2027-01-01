@@ -48,9 +48,12 @@ pub fn token_user(buffer: &mut [usize; 128]) -> io::Result<PSID> {
 pub fn with_private_security<T>(
     create: impl FnOnce(&mut SECURITY_ATTRIBUTES) -> io::Result<T>,
 ) -> io::Result<T> {
-    use windows_sys::Win32::{Foundation::LocalFree, Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    }};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        },
+    };
     let mut buffer = [0usize; 128];
     let user = token_user(&mut buffer)?;
     unsafe {
@@ -59,15 +62,24 @@ pub fn with_private_security<T>(
             return Err(io::Error::last_os_error());
         }
         let mut len = 0;
-        while *sid_text.add(len) != 0 { len += 1; }
+        while *sid_text.add(len) != 0 {
+            len += 1;
+        }
         let sid = String::from_utf16(std::slice::from_raw_parts(sid_text, len));
         LocalFree(sid_text.cast());
         let sid = sid.map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         let sddl: Vec<u16> = format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)")
-            .encode_utf16().chain([0]).collect();
+            .encode_utf16()
+            .chain([0])
+            .collect();
         let mut descriptor = null_mut();
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(), 1, &mut descriptor, null_mut()) == 0 {
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
+        ) == 0
+        {
             return Err(io::Error::last_os_error());
         }
         let mut attributes = SECURITY_ATTRIBUTES {

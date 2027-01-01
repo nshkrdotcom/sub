@@ -72,8 +72,14 @@ pub(super) fn terminate_owned_child(child: &mut Child) -> io::Result<()> {
 }
 
 fn collect_bounded_output(child: &mut Child, deadline: Instant) -> io::Result<Output> {
-    let out = child.stdout.take().ok_or_else(|| io::Error::other("missing fixture stdout pipe"))?;
-    let err = child.stderr.take().ok_or_else(|| io::Error::other("missing fixture stderr pipe"))?;
+    let out = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing fixture stdout pipe"))?;
+    let err = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing fixture stderr pipe"))?;
     // A reader result is not its thread's termination. Scoped joins retain both
     // original pipe owners through every error and forbid a later fixture case
     // while a descendant still holds either original pipe open. The enclosing
@@ -102,8 +108,14 @@ fn collect_bounded_output(child: &mut Child, deadline: Instant) -> io::Result<Ou
                 streams[index] = bytes?;
             }
             let [stdout, stderr] = streams;
-            let remaining = deadline.checked_duration_since(Instant::now()).ok_or_else(child_timeout)?;
-            Ok(Output { status: wait(child, remaining)?, stdout, stderr })
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(child_timeout)?;
+            Ok(Output {
+                status: wait(child, remaining)?,
+                stdout,
+                stderr,
+            })
         })();
         match result {
             Ok(output) => Ok(output),

@@ -17,9 +17,18 @@ pub struct InteractionFacts {
 }
 impl Default for InteractionFacts {
     fn default() -> Self {
-        Self { selected: false, failed: false, drained: true, output_complete: true,
-            accepted_input: 0, written_input: 0, stdin_closed: true,
-            close_requested: false, retained_bytes: 0, streams: [None, None] }
+        Self {
+            selected: false,
+            failed: false,
+            drained: true,
+            output_complete: true,
+            accepted_input: 0,
+            written_input: 0,
+            stdin_closed: true,
+            close_requested: false,
+            retained_bytes: 0,
+            streams: [None, None],
+        }
     }
 }
 

@@ -65,11 +65,31 @@ fn main() -> io::Result<()> {
                 pid.parse().map_err(|_| invalid())?,
                 identity,
             )),
-        ["remote-owner", host, namespace, session, incarnation, agent_pid, agent_identity, lease_ms, startup_ms] =>
-            Builder::new_current_thread().enable_all().build()?.block_on(sub_native::remote::owner(
-                [namespace.to_string(), session.to_string(), incarnation.to_string()],
-                host.to_string(), agent_pid.parse().map_err(|_| invalid())?, agent_identity,
-                lease_ms.parse().map_err(|_| invalid())?, startup_ms.parse().map_err(|_| invalid())?)),
+        [
+            "remote-owner",
+            host,
+            namespace,
+            session,
+            incarnation,
+            agent_pid,
+            agent_identity,
+            lease_ms,
+            startup_ms,
+        ] => Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(sub_native::remote::owner(
+                [
+                    namespace.to_string(),
+                    session.to_string(),
+                    incarnation.to_string(),
+                ],
+                host.to_string(),
+                agent_pid.parse().map_err(|_| invalid())?,
+                agent_identity,
+                lease_ms.parse().map_err(|_| invalid())?,
+                startup_ms.parse().map_err(|_| invalid())?,
+            )),
         ["wire-check", count] => wire_check(
             count
                 .parse::<u16>()
@@ -78,8 +98,13 @@ fn main() -> io::Result<()> {
                 .ok_or_else(invalid)?,
         ),
         #[cfg(windows)]
-        ["data-bridge", endpoint, remaining] => Builder::new_current_thread().enable_all().build()?.block_on(
-            sub_custody::local_channel::data_bridge(endpoint, remaining.parse().map_err(|_| invalid())?)),
+        ["data-bridge", endpoint, remaining] => Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(sub_custody::local_channel::data_bridge(
+                endpoint,
+                remaining.parse().map_err(|_| invalid())?,
+            )),
         _ => Err(invalid()),
     }
 }
