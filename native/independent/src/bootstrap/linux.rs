@@ -112,15 +112,7 @@ pub(super) fn spawn(
         command.pre_exec(|| {
             process::setsid()?;
             process::set_parent_process_death_signal(None)?;
-            if libc::syscall(
-                libc::SYS_close_range,
-                3u32,
-                u32::MAX,
-                libc::CLOSE_RANGE_CLOEXEC,
-            ) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+            sub_custody::linux::close_unrelated_on_exec()?;
             Ok(())
         });
     }

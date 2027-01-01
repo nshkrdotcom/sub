@@ -76,6 +76,7 @@ select `config :sub, native: :none`. See [qualification](docs/maintenance.md#qua
 mix setup
 mix ci
 mix qualify --routine
+mix qualify --platform
 mix qualify --package-artifacts ABS_ARTIFACTS --package-results ABS_RESULTS
 ```
 

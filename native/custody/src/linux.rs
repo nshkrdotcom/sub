@@ -36,6 +36,26 @@ fn group_signal(fd: &OwnedFd, sig: i32) -> io::Result<()> {
     }
 }
 
+/// In the forked child, mark all inherited descriptors except stdio for
+/// closure on exec. Keep the exec-error pipe available until exec itself.
+///
+/// # Safety
+/// Call only between fork and exec, before allowing the bootstrap reader.
+pub unsafe fn close_unrelated_on_exec() -> io::Result<()> {
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn group_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
@@ -164,6 +184,7 @@ impl Prepared {
                 if let Some(socket) = &sender {
                     pin_group(socket)?;
                 }
+                close_unrelated_on_exec()?;
                 if let Some(reader) = &bootstrap {
                     // Only the child copy becomes inheritable. The owned fd
                     // was normalized >=3 before stdio installation and stays

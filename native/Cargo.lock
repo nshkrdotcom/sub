@@ -404,7 +404,6 @@ dependencies = [
  "libc",
  "rustix",
  "serde_json",
- "sha2",
  "sub-core",
  "tokio",
  "windows-spawn",

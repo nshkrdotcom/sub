@@ -13,7 +13,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/native/target
       SUB_TEST_PLACEMENT_POLICY: ${{ matrix.os == 'windows-2025' && 'allow-restricted' || 'require-independent' }}
     defaults:
       run:
@@ -43,7 +42,7 @@ jobs:
         if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
         working-directory: .
         run: mix qualify --routine
-      - name: Run full release qualification
+      - name: Run extended platform checks
         if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         working-directory: .
-        run: mix qualify
+        run: mix qualify --platform

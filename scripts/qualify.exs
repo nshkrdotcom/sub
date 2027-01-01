@@ -1,6 +1,9 @@
 Code.require_file("qualification.exs", __DIR__)
 
 case System.argv() do
+  ["all", "--platform"] ->
+    SubBuild.Qualification.run(:platform)
+
   ["all" | args] when args != ["--routine"] ->
     {opts, [], []} =
       OptionParser.parse(args,
@@ -30,5 +33,5 @@ case System.argv() do
     SubBuild.Qualification.packages_prepare(inputs, output, capsule)
 
   _ ->
-    raise "usage: elixir scripts/qualify.exs all --routine|all --package-artifacts ABS_ARTIFACTS --package-results ABS_RESULTS|packages prepare ABS_INPUTS ABS_OUTPUT ABS_CAPSULE|sources|releases|assemble DESTINATION|remote CONSUMER"
+    raise "usage: elixir scripts/qualify.exs all --routine|all --platform|all --package-artifacts ABS_ARTIFACTS --package-results ABS_RESULTS|packages prepare ABS_INPUTS ABS_OUTPUT ABS_CAPSULE|sources|releases|assemble DESTINATION|remote CONSUMER"
 end

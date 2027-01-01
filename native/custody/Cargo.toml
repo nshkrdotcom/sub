@@ -24,7 +24,6 @@ test-probes = []
 
 [dev-dependencies]
 serde_json = "=1.0.157"
-sha2 = "=0.10.9"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [[example]]

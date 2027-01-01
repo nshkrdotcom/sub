@@ -206,6 +206,8 @@ use windows::pipe;
 #[cfg(target_os = "linux")]
 pub(crate) struct Listener {
     socket: tokio::net::UnixListener,
+    #[cfg(test)]
+    pub(crate) send_buffer: Option<usize>,
     path: std::path::PathBuf,
 }
 #[cfg(target_os = "linux")]
@@ -215,6 +217,8 @@ impl Listener {
         let socket = tokio::net::UnixListener::bind(endpoint)?;
         let value = Self {
             socket,
+            #[cfg(test)]
+            send_buffer: None,
             path: endpoint.into(),
         };
         std::fs::set_permissions(&value.path, std::fs::Permissions::from_mode(0o600))?;
@@ -223,6 +227,10 @@ impl Listener {
     async fn accept(&mut self) -> io::Result<Peer> {
         loop {
             let (peer, _) = self.socket.accept().await?;
+            #[cfg(test)]
+            if let Some(size) = self.send_buffer {
+                rustix::net::sockopt::set_socket_send_buffer_size(&peer, size)?;
+            }
             if peer
                 .peer_cred()
                 .is_ok_and(|c| c.uid() == rustix::process::geteuid().as_raw())

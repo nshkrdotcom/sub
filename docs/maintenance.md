@@ -12,7 +12,8 @@ Run these commands from the workspace root on each supported host.
 | Command | Coverage | GitHub Actions |
 | --- | --- | --- |
 | `mix qualify --routine` | Production feature checks, rustfmt, Clippy, default Rust tests and `mix ci` | Branch pushes and pull requests |
-| `mix qualify --package-artifacts ABS_ARTIFACTS --package-results ABS_RESULTS` | Routine checks plus slow, network and measurement cases, custody, wire, startup, release, detached source and recorded artifact-worker source-identity checks | Tag pushes and manual runs |
+| `mix qualify --platform` | Native bootstraps, slow, network and measurement cases, custody, wire, startup, release and detached source | Tag pushes and manual runs |
+| `mix qualify --package-artifacts ABS_ARTIFACTS --package-results ABS_RESULTS` | Extended platform checks plus the independently built artifact-worker source and consumer results | Before release, with both paths supplied |
 
 Run the full workflow on the candidate revision before tagging a release.
 Qualification requires real regenerated locks and prepared offline Cargo/Hex

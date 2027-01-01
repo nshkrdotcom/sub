@@ -119,7 +119,11 @@ quote do
       "required" ->
         script = System.get_env("SUB_DEV_SIGN_SCRIPT")
         expected = Path.expand("../scripts/sign.ps1", root)
-        signed_root = System.get_env("SUB_DEV_CACHE_ROOT") || Path.join(root, "target/dev-signed")
+
+        signed_root =
+          System.get_env("SUB_DEV_CACHE_ROOT") ||
+            Path.join(System.fetch_env!("LOCALAPPDATA"), "Sub/dev-signed")
+
         target = System.get_env("CARGO_TARGET_DIR")
         wrapper = System.get_env("RUSTC_WRAPPER")
         thumb = System.get_env("SUB_DEV_SIGN_THUMBPRINT")

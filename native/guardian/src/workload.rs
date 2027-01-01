@@ -982,9 +982,9 @@ where
     }
     let was_final = owner.final_result.is_some();
     owner.finalize();
-    // Return the newly frozen observation even without a connection; the
-    // caller need not wait for the final-retention timer to observe it.
-    if attachment.is_none() && !was_final && owner.final_result.is_some() {
+    // A connected peer may be withholding its previous event ACK.
+    // Publish progress to the owner before waiting for more peer I/O.
+    if !was_final && owner.final_result.is_some() {
         return Ok(Step::Progress);
     }
     if let Some(a) = &mut attachment {

@@ -1040,9 +1040,15 @@ fn independent_authenticated_adverse_peers() -> io::Result<()> {
     isolated_namespace!();
     for wave in 0..2 {
         run(async {
+            // Saturate the control writer independently of managed application I/O.
             let mut value = spec("hold", Some(10_000))?;
+            value["stdin"] = json!("closed");
+            value["stdout"] = json!("discard");
+            value["stderr"] = json!("discard");
+            value["output_bytes"] = json!(0);
             value["retention_ms"] = json!(2000);
-            let f = independent_fixture(&value, 5000)?;
+            let mut f = independent_fixture(&value, 5000)?;
+            f.anchor.bytes = 0;
             let mut reservation = f.reserve_and_claim()?;
             eprintln!("adverse peer wave {wave}: binding private listener");
             let (mut listener, authority) = reservation.listen()?;
@@ -1050,7 +1056,11 @@ fn independent_authenticated_adverse_peers() -> io::Result<()> {
             let anchor = f.anchor.clone();
             let mut owner = Owner::independent(reservation)?;
             let (probe, pending) = std::sync::mpsc::channel();
-            owner.flush_probe = Some((6, probe));
+            #[cfg(target_os = "linux")]
+            {
+                listener.send_buffer = Some(1024);
+            }
+            owner.flush_probe = Some((LAST_PING, probe));
             let client = tokio::task::spawn_blocking(move || {
                 adverse_peer_trial(&endpoint, &anchor, &value, wave, pending)
             });
@@ -1086,6 +1096,10 @@ fn independent_authenticated_adverse_peers() -> io::Result<()> {
     Ok(())
 }
 
+// Each bounded reply occupies ~4 KiB. Fill the actual 64 KiB named pipe
+// or the deliberately small Unix socket, leaving at most two pending replies.
+const LAST_PING: u64 = if cfg!(windows) { 22 } else { 7 };
+
 fn adverse_peer_trial(
     endpoint: &str,
     anchor: &crate::bootstrap::Anchor,
@@ -1094,14 +1108,17 @@ fn adverse_peer_trial(
     pending: std::sync::mpsc::Receiver<()>,
 ) -> io::Result<(u32, Value)> {
     use crate::local::tests::RawPeer;
+    let subject = Subject::control([&anchor.ids[0], &anchor.ids[1], &anchor.ids[2]])?;
+    let control = |kind, req, epoch, body| Frame::decode(packet(kind, req, epoch, subject, body)?);
+    let cancel = |kind, req, epoch| control(kind, req, epoch, json!({"scope":"containment"}));
     let key = [2; 32];
     eprintln!("adverse peer wave {wave}: opening and authenticating original peer");
     let mut active = RawPeer::open(endpoint)?;
     active.attach(anchor, &key, false, 1)?;
     eprintln!("adverse peer wave {wave}: starting workload");
-    let started = active.call(start(3, 1, value, START_OP)?, REPLY)?;
+    let started = active.call(start_for(subject, 3, 1, value, START_OP)?, REPLY)?;
     let receipt = started.value()?;
-    assert_eq!(receipt["status"], "ok");
+    assert_eq!(receipt["status"], "ok", "{receipt}");
     let original = &receipt["result"];
     let pid = u32::try_from(original["pid"].as_u64().unwrap()).map_err(io::Error::other)?;
     let identity = vm_identity(pid)?;
@@ -1156,13 +1173,10 @@ fn adverse_peer_trial(
     let state = active.call(control(SNAPSHOT, 5, 1, json!({}))?, SNAPSHOT_REPLY)?;
     live(state.value()?);
 
-    // Two legal replies fit the bounded outbox but exceed the local transport
-    // buffer. Peek without draining. The owner independently witnesses Pending
-    // through takeover, including when the pipe accepted the first frame.
-    eprintln!("adverse peer wave {wave}: observing unread correlated reply");
-    let payload = json!({"data":"x".repeat(230_000)});
-    active.send(control(PING, 6, 1, payload.clone())?)?;
-    active.send(control(PING, 7, 1, payload.clone())?)?;
+    let payload = json!({"data":"x".repeat(3900)});
+    for sequence in 6..=LAST_PING {
+        active.send(control(PING, sequence, 1, payload.clone())?)?;
+    }
     // Demand a real challenge on a competing connection while the writer
     // is stalled. Withhold proof and observe the authority's auth deadline.
     pending
@@ -1178,7 +1192,7 @@ fn adverse_peer_trial(
     let last = active.unread_pong(&expected)?;
     let unread_ms = unread.elapsed().as_millis();
     assert!(unread_ms >= 150);
-    active.send_partial(cancel(CANCEL, 8, 1)?)?;
+    active.send_partial(cancel(CANCEL, LAST_PING + 1, 1)?)?;
 
     eprintln!("adverse peer wave {wave}: taking over with unread old reply");
     let mut replacement = RawPeer::open(endpoint)?;

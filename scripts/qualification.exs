@@ -43,11 +43,11 @@ defmodule SubBuild.Qualification do
     README.md
   )
 
-  def run(scope, opts \\ []) when scope in [:routine, :full] do
+  def run(scope, opts \\ []) when scope in [:routine, :platform, :full] do
     System.put_env("SUB_DEPENDENCIES", "checkout")
     System.put_env("SUB_NATIVE_MODE", "source")
     native = Path.join(@root, "native")
-    target = System.fetch_env!("CARGO_TARGET_DIR") |> Path.expand()
+    target = (System.get_env("CARGO_TARGET_DIR") || fresh_output!("target")) |> Path.expand()
     System.put_env("CARGO_TARGET_DIR", target)
     System.put_env("RUSTUP_AUTO_INSTALL", "0")
     triple = qualification_target!(native)
@@ -72,8 +72,17 @@ defmodule SubBuild.Qualification do
       run!("cargo", args, native)
     end
 
-    if scope == :full do
-      full!(native, bin, fixture, opts)
+    if scope != :routine do
+      platform!(native, bin, fixture)
+
+      if scope == :full do
+        packages!(
+          Keyword.fetch!(opts, :package_artifacts),
+          Keyword.fetch!(opts, :package_results)
+        )
+
+        IO.puts("Detached consumer package results verified.")
+      end
     else
       run!("mix", ~w(deps.get --check-locked), @root, [{"MIX_ENV", "test"}])
       run!("mix", ~w(ci), @root, [{"MIX_ENV", "test"}])
@@ -84,10 +93,11 @@ defmodule SubBuild.Qualification do
     end
   end
 
-  defp full!(native, bin, fixture, opts) do
+  defp platform!(native, bin, fixture) do
     for args <- [
           ~w(build --locked --release -p sub-native --bin subd --example startup_fixture --example beam),
           ~w(build --locked --release -p sub-independent --bin subd_ind),
+          ~w(build --locked --release -p sub-custody --example bootstrap_reader),
           ~w(build --locked --release -p sub-agent --bin sub-agent)
         ] do
       run!("cargo", args, native)
@@ -98,15 +108,23 @@ defmodule SubBuild.Qualification do
           bin.("subd_ind"),
           bin.("sub-agent"),
           fixture,
+          bin.("examples/bootstrap_reader"),
           bin.("examples/beam")
         ],
         do: verify_development!(binary)
 
-    run!(
-      "cargo",
-      ~w(test --locked -p sub-independent -- --ignored),
-      native
-    )
+    for args <- [
+          ~w(-p sub-custody --lib bootstrap_histories),
+          ~w(-p sub-native --lib product_histories),
+          ~w(-p sub-native --no-default-features --lib product_histories),
+          ~w(-p sub-independent --no-default-features --lib product_histories),
+          ~w(-p sub-independent --lib)
+        ] do
+      run!("cargo", ~w(test --locked) ++ args ++ ~w(-- --ignored), native, [
+        {"SUB_BOOTSTRAP_READER", bin.("examples/bootstrap_reader")},
+        {"SUB_BOOTSTRAP_WORK", Path.join(fresh_output!("bootstrap"), "work")}
+      ])
+    end
 
     run!(
       "cargo",
@@ -155,7 +173,6 @@ defmodule SubBuild.Qualification do
     run!("elixir", ["examples/beam.exs", bin.("examples/beam")], native)
     releases(fixture)
     sources(fixture)
-    packages!(Keyword.fetch!(opts, :package_artifacts), Keyword.fetch!(opts, :package_results))
 
     IO.puts(
       "Sub workspace qualification passed (apps/sub + core/*, no-Rust remote_only release, and detached sources)."
@@ -509,7 +526,7 @@ defmodule SubBuild.Qualification do
 
   defp qualification_fixture! do
     native = Path.join(@root, "native")
-    target = System.fetch_env!("CARGO_TARGET_DIR") |> Path.expand()
+    target = (System.get_env("CARGO_TARGET_DIR") || fresh_output!("target")) |> Path.expand()
     System.put_env("CARGO_TARGET_DIR", target)
     triple = qualification_target!(native)
     expected = Path.join([target, triple, "release/examples/startup_fixture" <> suffix()])
