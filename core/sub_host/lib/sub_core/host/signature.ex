@@ -2,22 +2,22 @@ defmodule SubCore.Host.Signature do
   @moduledoc false
   alias SubCore.Host.NativeCommand
 
-  @script """
-  & { param([string]$File,[string]$Thumb,[string]$Timestamp,[string]$Trust)
+  # Pass one complete command. PowerShell parses trailing -Command arguments
+  # as source, including any spaces and metacharacters in an installation path.
+  defp development_check(path, thumb) do
+    """
     $ErrorActionPreference='Stop'
-    $s=Get-AuthenticodeSignature -LiteralPath $File
+    $file=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('#{Base.encode64(path)}'))
+    $s=Get-AuthenticodeSignature -LiteralPath $file
     if ($s.SignatureType -ne 'Authenticode' -or -not $s.SignerCertificate -or
-        $s.SignerCertificate.Thumbprint -cne $Thumb) { throw 'publisher mismatch' }
-    if ($s.Status -ne 'Valid') {
-      if ($Trust -ne 'development' -or $s.Status -ne 'UnknownError' -or
-          $s.StatusMessage -notlike '*terminated in a root certificate which is not trusted by the trust provider*') {
-        throw 'signature verification failed'
-      }
+        $s.SignerCertificate.Thumbprint -cne '#{thumb}') { throw 'publisher mismatch' }
+    if ($s.Status -ne 'Valid' -and ($s.Status -ne 'UnknownError' -or
+        $s.StatusMessage -notlike '*terminated in a root certificate which is not trusted by the trust provider*')) {
+      throw 'signature verification failed'
     }
-    if ($Timestamp -eq 'true' -and -not $s.TimeStamperCertificate) { throw 'timestamp missing' }
     Write-Output 'verified'
-  }
-  """
+    """
+  end
 
   def verify(_path, nil, _target, _deadline), do: :ok
 
@@ -107,20 +107,12 @@ defmodule SubCore.Host.Signature do
 
     with %{trust: "development", publisher_thumbprint: ^thumb, powershell: powershell} <-
            Map.get_lazy(policies, id, fn -> development(id, "development", thumb) end),
+         true <- Regex.match?(~r/\A[0-9A-F]{40}\z/, thumb),
          true <- absolute_tool?(powershell),
          {:ok, text} <-
            NativeCommand.run_external(
              powershell,
-             [
-               "-NoProfile",
-               "-NonInteractive",
-               "-Command",
-               @script,
-               path,
-               thumb,
-               "false",
-               "development"
-             ],
+             ["-NoProfile", "-NonInteractive", "-Command", development_check(path, thumb)],
              deadline,
              max_bytes: 4096
            ),

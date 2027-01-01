@@ -905,7 +905,6 @@ mod listener_tests {
     #[test]
     fn local_windows_listener_survives_instance_exhaustion() -> io::Result<()> {
         use crate::bootstrap::tests::Fixture;
-        use std::pin::pin;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -943,7 +942,7 @@ mod listener_tests {
                     ),
                     Ok(_) => panic!("kernel instance cap was not enforced"),
                 }
-                let mut accept = pin!(listener.accept());
+                let mut accept = Box::pin(listener.accept());
                 assert!(
                     futures_util::FutureExt::now_or_never(accept.as_mut()).is_none(),
                     "instance exhaustion must wait rather than end the owner"
