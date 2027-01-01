@@ -264,6 +264,15 @@ quote do
     end
   end
 
+  def build_target!(source_root, output) do
+    target = Path.expand(output)
+
+    if Path.type(Path.relative_to(target, source_root)) != :absolute,
+      do: Mix.raise("native Cargo outputs must be outside the immutable package source tree")
+
+    target
+  end
+
   defp build!(report, defn, target, build_fixture?) do
     workspace = report.workspace
     signing = report.signing
@@ -276,28 +285,14 @@ quote do
         do: Path.join(System.get_env("LOCALAPPDATA") || System.user_home!(), "Sub/build"),
         else: Path.join(System.user_home!(), ".cache/sub/build")
 
-    requested_target = System.get_env("CARGO_TARGET_DIR")
+    output =
+      System.get_env("CARGO_TARGET_DIR") || (signing && signing.target_dir) ||
+        Path.join(cache_root, digest(source_root))
 
-    target_dir =
-      cond do
-        signing && requested_target &&
-            Path.expand(requested_target) != Path.expand(signing.target_dir) ->
-          Mix.raise("CARGO_TARGET_DIR must equal the approved signing target directory")
+    target_dir = build_target!(source_root, output)
 
-        signing ->
-          Path.expand(signing.target_dir)
-
-        requested_target ->
-          Path.expand(requested_target)
-
-        true ->
-          Path.join(cache_root, digest(source_root))
-      end
-
-    relative = Path.relative_to(target_dir, source_root)
-
-    if relative != target_dir and relative != ".." and not String.starts_with?(relative, "../"),
-      do: Mix.raise("native Cargo outputs must be outside the immutable package source tree")
+    if signing && target_dir != Path.expand(signing.target_dir),
+      do: Mix.raise("CARGO_TARGET_DIR must equal the approved signing target directory")
 
     build = [
       "build",

@@ -1,9 +1,21 @@
 defmodule Sub.NativeInstallTest do
   use ExUnit.Case, async: true
   alias Sub.Transport.Artifacts
-  @moduletag :slow
   alias Mix.Tasks.Compile.SubNative.Native
 
+  test "native cache accepts an external OS path and rejects the package and its descendants" do
+    source = Path.expand("source", System.tmp_dir!())
+    cache = Path.expand("source-cache", System.tmp_dir!())
+    assert Native.build_target!(source, :filename.nativename(cache)) == cache
+
+    for path <- [source, Path.join(source, "native/target"), Path.join(cache, "../source/target")] do
+      assert_raise Mix.Error, ~r/outside the immutable package/, fn ->
+        Native.build_target!(source, :filename.nativename(path))
+      end
+    end
+  end
+
+  @tag :slow
   test "unchanged verified install is noop but missing or corrupt evidence is observed" do
     dir = Sub.TestFixture.private_dir!(:installation)
     store = Sub.TestFixture.private_dir!(:installation)
@@ -56,6 +68,7 @@ defmodule Sub.NativeInstallTest do
     end
   end
 
+  @tag :slow
   test "clean removes only staged assets; operational store is outside its deletion authority" do
     dir = Sub.TestFixture.private_dir!(:installation)
 
