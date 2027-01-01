@@ -176,12 +176,6 @@ defmodule Sub.Runtime.Session do
 
   def handle_info({:failed, t, e, link}, s), do: transition(s, {:completed, t, {:error, e}, link})
 
-  def handle_info(
-        {:data_ready, grant, token, actor},
-        %{data: %{grant: grant, binding: %{token: token}, actor: actor} = data} = s
-      ),
-      do: {:noreply, %{s | data: %{data | ready?: true}}}
-
   def handle_info({:data_completed, grant, token, call, result} = msg, s) do
     if s.data_pending == {grant, token, call} and data_owned?(s, grant, token) and
          not hold_ack?(s.client.active, msg),
@@ -472,7 +466,7 @@ defmodule Sub.Runtime.Session do
   defp dispatch(s, token, kind, payload, deadline) do
     if data_request?(s, kind, payload) do
       case s.data do
-        %{ready?: true} = data when is_nil(s.data_pending) ->
+        %{actor: _} = data when is_nil(s.data_pending) ->
           DataLane.request(
             data.actor,
             data.grant,
@@ -616,8 +610,7 @@ defmodule Sub.Runtime.Session do
                 actor: actor,
                 monitor: monitor,
                 grant: data_grant,
-                binding: binding,
-                ready?: false
+                binding: binding
               }
 
               DataLane.activate(actor, data_grant)

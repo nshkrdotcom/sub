@@ -816,7 +816,7 @@ defmodule SubCore.Exchange do
     with %{"ack" => echo, "channel" => ^channel} <- value,
          true <- echo == Integer.to_string(cursor),
          {:ok, snap} <-
-           Observation.acknowledge(s.snapshot, channel, cursor, value["terminal_retained_bytes"]) do
+           Observation.acknowledge(s.snapshot, channel, cursor, value) do
       effects =
         if s.lifetime != :independent and snap.retained_bytes < s.snapshot.retained_bytes,
           do: [{:shrink, snap}],

@@ -350,12 +350,26 @@ defmodule SubCore.Observation do
     }
   end
 
-  def acknowledge(%{phase: :finalized, cleanup: {:confirmed, _}} = snap, ch, cursor, bytes) do
+  # The ACK travels independently of control events. Only its actual native
+  # revision can move the retention proof past an in-flight older snapshot.
+  def acknowledge(%{phase: :finalized, cleanup: {:confirmed, _}} = snap, ch, cursor, receipt) do
     streams = Map.update!(snap.streams, ch, &trim(&1, cursor))
 
-    if total(streams) === bytes,
-      do: {:ok, %{snap | streams: streams, retained_bytes: bytes}},
-      else: :error
+    case receipt do
+      %{"terminal_retained_bytes" => bytes, "event_seq" => seq} when map_size(receipt) == 4 ->
+        true = uint?(seq) and total(streams) === bytes
+        true = streams == snap.streams or seq > snap.event_seq
+
+        {:ok,
+         %{snap | streams: streams, retained_bytes: bytes, event_seq: max(seq, snap.event_seq)}}
+
+      _ when map_size(receipt) == 2 and streams == snap.streams ->
+        # Finalization already observed the live ACK before its reply arrived.
+        :defer
+
+      _ ->
+        :error
+    end
   rescue
     _ -> :error
   end

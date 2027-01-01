@@ -261,7 +261,7 @@ defmodule SubInd.Runtime.Connection do
   defp data_request?(_, _, _), do: false
 
   defp data_request(
-         %{data: %{ready?: true} = data, data_pending: nil} = s,
+         %{data: %{actor: _} = data, data_pending: nil} = s,
          token,
          kind,
          payload,

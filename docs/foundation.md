@@ -110,6 +110,9 @@ can have an unknown suffix. Kernel writes cannot prove application consumption.
    the next demand acknowledges it before reading more. A halt leaves the
    last item available. A gap or truncated end needs an explicit decision.
 4. An advancing ACK updates the channel and its observation sequence.
+   After confirmed finalization the receipt carries the resulting
+   `event_seq` and `terminal_retained_bytes`. A delayed control event from
+   before that revision cannot restore discarded bytes or revoke custody.
    Repeating the same ACK returns the current receipt. An invalid ACK
    returns an error. Neither creates another snapshot event.
 

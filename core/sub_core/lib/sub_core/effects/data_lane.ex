@@ -106,7 +106,15 @@ defmodule SubCore.Effects.DataLane do
 
   def handle_cast(_, s), do: {:noreply, s}
 
+  # START and the association receipt arrive on different connections. Keep
+  # the sole admitted demand here until authentication, with its original end.
   @impl true
+  def handle_info(
+        {:request, grant, _, _, _, _, _} = demand,
+        %{grant: grant, phase: :handshake} = s
+      ),
+      do: {:noreply, %{s | phase: {:handshake, demand}}}
+
   def handle_info(
         {:request, grant, token, kind, payload, deadline, trace},
         %{grant: grant, phase: :ready, pending: nil} = s
@@ -198,7 +206,12 @@ defmodule SubCore.Effects.DataLane do
             if DataBinding.ready?(s.binding, value) and s.transport.ready(s.conn) == :ok do
               send(s.owner, {:data_ready, s.grant, s.binding.token, self()})
               observe(s, :live)
-              {:noreply, %{next | phase: :ready}}
+              ready = %{next | phase: :ready}
+
+              case s.phase do
+                {:handshake, demand} -> handle_info(demand, ready)
+                :handshake -> {:noreply, ready}
+              end
             else
               lost(next, Error.new(:protocol_mismatch, :data, :reconcile))
             end

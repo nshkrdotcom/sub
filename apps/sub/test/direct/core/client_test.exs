@@ -607,7 +607,9 @@ defmodule Sub.ClientTest do
         ack = %{
           "ack" => to_string(4 - remaining),
           "channel" => "stdout",
-          "terminal_retained_bytes" => remaining
+          "terminal_retained_bytes" => remaining,
+          "event_seq" =>
+            s.snapshot.event_seq + if(remaining < s.snapshot.retained_bytes, do: 1, else: 0)
         }
 
         {next, effects} = reply(s, {:ack, :stdout, 4 - remaining}, ack)
@@ -677,10 +679,15 @@ defmodule Sub.ClientTest do
 
   test "acknowledged bytes come from the named interval exactly once" do
     {s, _} = reply(connected(), :status, final())
-    ack = %{"channel" => "stdout", "ack" => "2", "terminal_retained_bytes" => 2}
+    ack = %{"channel" => "stdout", "ack" => "2", "terminal_retained_bytes" => 2, "event_seq" => 4}
     op = {:ack, :stdout, 2}
 
-    for bad <- [%{ack | "channel" => "stderr"}, %{ack | "terminal_retained_bytes" => 0}] do
+    for bad <- [
+          %{ack | "channel" => "stderr"},
+          %{ack | "terminal_retained_bytes" => 0},
+          %{ack | "event_seq" => 2},
+          Map.delete(ack, "event_seq")
+        ] do
       {_, [{:close, 1}, {:finish, :call, {:error, %Error{code: :protocol_mismatch}}}]} =
         reply(s, op, bad)
     end
@@ -694,6 +701,24 @@ defmodule Sub.ClientTest do
     assert proof == s.snapshot
     assert s.snapshot.final.stream_summaries["stdout"]["ack"] == "0"
     {_, [{:finish, :call, :ok}]} = reply(s, op, ack)
+    {_, [{:finish, :call, :ok}]} = reply(s, op, Map.take(ack, ["channel", "ack"]))
+
+    {_, [{:close, 1}, {:finish, :call, {:error, %Error{code: :protocol_mismatch}}}]} =
+      reply(s, op, Map.delete(ack, "event_seq"))
+  end
+
+  test "a terminal data ACK can overtake an older control event without losing custody" do
+    {s, _} = reply(connected(), :status, final())
+    ack = %{"channel" => "stdout", "ack" => "2", "terminal_retained_bytes" => 2, "event_seq" => 4}
+    {s, _} = reply(s, {:ack, :stdout, 2}, ack)
+    old = %{"event_seq" => 3, "tag" => "snapshot", "snapshot" => %{final() | "event_seq" => 3}}
+
+    {next, [{:io, _, {:request, 1, :event_ack, %{event_seq: 3}}, _}]} =
+      step(s, {:event, 1, 1, old})
+
+    assert next.snapshot == s.snapshot
+    assert next.snapshot.event_seq == 4
+    assert next.snapshot.retained_bytes == 2
   end
 
   test "discard admission charges process slots alongside retained output debt" do

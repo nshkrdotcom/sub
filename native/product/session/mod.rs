@@ -679,11 +679,13 @@ pub(crate) fn data_reply(
                     Ok(advanced) => {
                         let mut value =
                             json!({"channel":wire::name(channel),"ack":through.to_string()});
-                        if terminal {
-                            value["terminal_retained_bytes"] = json!(pipes.retained());
-                        }
+                        let retained = terminal.then(|| pipes.retained());
                         if advanced {
                             owner.policy.changed();
+                        }
+                        if let Some(bytes) = retained {
+                            value["terminal_retained_bytes"] = json!(bytes);
+                            value["event_seq"] = json!(owner.policy.sequence());
                         }
                         wire::reply(frame, value)?
                     }

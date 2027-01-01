@@ -38,7 +38,7 @@ try {
     $subDevHost = Invoke-SubDevNative $subDevRustup @('run',$subDevToolchain,'rustc','--print','host-tuple')
     if ($subDevHost -cne $subDevTargetTriple) { throw 'Unexpected Rust compiler host.' }
     $subDevCompiler = Invoke-SubDevNative $subDevRustup @('which','--toolchain',$subDevToolchain,'rustc')
-    $subDevHashes = @($subDevThumb, $subDevToolchain)
+    $subDevHashes = @($subDevRoot, $subDevThumb, $subDevToolchain)
     foreach ($subDevFile in @($subDevCompiler, $subDevSource, $subDevSign, $PSCommandPath)) { $subDevHashes += (Get-FileHash -LiteralPath $subDevFile -Algorithm SHA256).Hash }
     $subDevSha = [Security.Cryptography.SHA256]::Create()
     try { $subDevKey = [BitConverter]::ToString($subDevSha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($subDevHashes -join "`n")))).Replace('-','').ToLowerInvariant() }
