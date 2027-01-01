@@ -8,35 +8,9 @@ no qualified release is delivered by this tree. Agent2 and the complete Remote
 Direct facade are now implemented in source; their native/BEAM integration has
 not compiled or executed in this environment.
 Rust, Elixir, native Windows, mTLS and installed-package execution have not been
-performed for the replacement. The source-level vector producer has run under
-Python 3.13; its output alone does not qualify either implementation.
-
-The following source gaps must close before a final host-only qualification
-session can be assigned:
-
-| Responsibility | Current source and required completion |
-| --- | --- |
-| Remote native service | Agent2 has physically separate mTLS control/data listeners, class-specific capacities, an exact one-use pair table, and a three-correlation relay. Actual adversarial mTLS, saturated data/handshake and late-old-EOF assertion producers remain incomplete. |
-| Remote Direct owner | The agent invokes configured, verified standalone `subd remote-owner` with inherited asynchronous Windows control pipes or owned Linux pipes. The original helper process, route charge and exact wait survive late acquisition. Full native first-proof, 1/5/60-second lease, late-create and loss receipt families remain incomplete. |
-| Remote Direct API | `SubRemote.spawn_async/5`, common Direct handles/facades and the common run/reduce collector are wired to the same Session. Real managed/custody-only/hybrid service consumers and all configuration matrix cells remain unqualified; missing causal producers still require source work. |
-| Physical cancellation | Windows pending I/O retains original handles/buffers through actual completion and callback retirement. Independent control bridges have a finite Host owner and exact PID/creation-identity stop/wait; data disposal receipts also wait for actual actor DOWN. Full platform failure-cut producers and native-to-BEAM joined receipts remain incomplete. A timeout, `Port.close`, or cancellation request alone releases no charge. |
-| Qualification and consumers | Known accepted SP2/agent1/inline-collector paths and route examples have been migrated. The canonical Foundation runner owns Q-02, the three explicit Q-05/Q-32 composition-refusal assertions, and Q-09 native factory, full/lean product, installed public/confidential intent and remote-profile producers. These new native/BEAM owners remain unexecuted here and require actual four-target qualification. Q-03/04/06/07/08, Q-25, complete native/foreign failure histories, and the full configuration matrix still require complete causal producer source. No missing capability may pass through an unsupported result or a legacy suite exit code. |
-| Release | Complete the source above, compile and correct every target branch, create real locks/artifacts/signatures, and verify extracted package consumers. The existing producers and signing fixtures have not executed here. |
-
-The source has been reviewed and corrected in several bounded passes, but those
-passes do not establish source closure. The remaining sections describe current
-implemented boundaries and retained operational contracts. Newly authored
-Rust/Elixir code remains uncompiled here. No runtime module depends on an
-external engineering report.
-
-Each workload has one native guardian. The Rust policy core decides from
-explicit inputs; the guardian supplies time and orchestrates effects. Custody
-owns exact OS identities and creation. Interaction owns selected endpoints
-and byte progress. Wire validates bounded frames and exact launch bytes.
-On the Elixir side, SubCore correlates requests and observations. Direct and
-Independent supply their own launch, attachment and retirement rules.
-
-For deployment and incident recovery, see [maintenance](maintenance.md).
+performed for the replacement. Regenerate SP3 vectors with `elixir scripts/generate_sp3_vectors.exs`.
+Native containment, saturated control, remote lease failure, package closure
+and Windows signatures require live qualification on the actual target.
 
 ## Products and native owners
 
@@ -191,5 +165,5 @@ still creates no engine for a null layout. `cargo build --locked -p sub-native
 lean helpers. Their product shells refuse a managed layout before native create.
 The actual compiler-artifact closure is checked for each variant; manifest
 inspection alone is not qualification. Acquisition/registration and stream-failure
-witnesses moved with their concrete engine owner into `native/direct/src/session`.
+witnesses moved with their concrete engine owner into `native/product/session`.
 The Rust pure core carries only fixed-size `InteractionFacts`/`InteractionEffects`.

@@ -1,32 +1,11 @@
 # Opt-in, process-scoped Windows development signing. No system policy changes.
 [CmdletBinding()]
-param([string]$Thumbprint, [Parameter(Mandatory)][Alias('Run')][scriptblock]$SubDevCommand,
-    [Parameter(Mandatory)][string]$NativePython,
-    [Parameter(Mandatory)][string]$NativePythonSha256,
-    [Parameter(Mandatory)][string]$NativeScopeSha256,
-    [Parameter(Mandatory)][string]$NativeScopeShellSha256,
-    [Parameter(Mandatory)][string]$NativeScopePowerShellSha256,
-    [Parameter(Mandatory)][string]$NativeEvidence)
+param([string]$Thumbprint, [Parameter(Mandatory)][Alias('Run')][scriptblock]$SubDevCommand)
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$subDevScopeScript = Join-Path $PSScriptRoot 'native-scope.ps1'
-if ($NativeScopePowerShellSha256 -cnotmatch '^[0-9a-f]{64}$' -or
-    (Get-FileHash -LiteralPath $subDevScopeScript -Algorithm SHA256).Hash.ToLowerInvariant() -cne $NativeScopePowerShellSha256) {
-    throw 'Pinned PowerShell native owner source differs.'
-}
-. $subDevScopeScript
-$subDevCallerDirectory = Get-SubNativeDirectory (Get-Location).ProviderPath
-$NativeEvidence = Get-SubNativeDirectory $NativeEvidence
-$subDevScopeOwner = Join-Path (Split-Path -Parent $PSScriptRoot) 'build_support\native_scope.py'
-$subDevScopeShell = Join-Path (Split-Path -Parent $PSScriptRoot) 'build_support\native_scope_shell.py'
-function Invoke-SubDevNative([string]$Executable,[string[]]$Arguments,[string]$Cwd=$PSScriptRoot) {
-    $result=Invoke-SubNativeScope -Executable $Executable -Arguments $Arguments -Cwd $Cwd `
-        -Python $NativePython -PythonSha256 $NativePythonSha256 -Owner $subDevScopeOwner `
-        -OwnerSha256 $NativeScopeSha256 -Shell $subDevScopeShell -ShellSha256 $NativeScopeShellSha256 `
-        -Evidence $NativeEvidence
-    if ($result.stderr) { Write-Host $result.stderr }
-    if ($result.exit_code -ne 0) { throw "Development tool exited $($result.exit_code); original scope receipt $($result.receipt)." }
-    return $result.stdout.TrimEnd([char[]]"`r`n")
+function Invoke-SubDevNative([string]$Executable,[string[]]$Arguments) {
+    $output = & $Executable @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Development command failed ($LASTEXITCODE)" }
+    return ($output -join [Environment]::NewLine).TrimEnd()
 }
 $subDevRoot = Split-Path -Parent $PSScriptRoot
 $subDevNative = Join-Path $subDevRoot 'native'
@@ -44,7 +23,7 @@ $subDevTargetTriple = switch ($subDevArchitecture) {
 }
 $subDevToolchain = "$subDevChannel-$subDevTargetTriple"
 $subDevNames = @('SUB_DEV_SIGNING','SUB_DEV_SIGN_THUMBPRINT','SUB_DEV_SIGN_SCRIPT','RUSTC_WRAPPER',
-    'CARGO_TARGET_DIR','CARGO_BUILD_TARGET_DIR','CARGO_BUILD_BUILD_DIR','RUSTUP_AUTO_INSTALL','SUB_QUALIFICATION_PYTHON')
+    'CARGO_TARGET_DIR','CARGO_BUILD_TARGET_DIR','CARGO_BUILD_BUILD_DIR','RUSTUP_AUTO_INSTALL')
 $subDevPrior = @{}
 foreach ($subDevName in $subDevNames) { $subDevPrior[$subDevName] = [Environment]::GetEnvironmentVariable($subDevName, 'Process') }
 try {
@@ -55,7 +34,6 @@ try {
         }
     }
     $env:RUSTUP_AUTO_INSTALL = '0'
-    $env:SUB_QUALIFICATION_PYTHON = $NativePython
     $subDevThumb = & $subDevSign -CheckCertificate -Thumbprint $Thumbprint
     if ($subDevThumb -isnot [string] -or $subDevThumb -cnotmatch '^[0-9A-F]{40}$') { throw 'Invalid certificate check response.' }
     $subDevHost = Invoke-SubDevNative $subDevRustup @('run',$subDevToolchain,'rustc','--print','host-tuple')
@@ -97,19 +75,7 @@ try {
     $env:CARGO_BUILD_BUILD_DIR = $subDevTarget
     $env:SUB_DEV_SIGNING = 'required'
     Write-Host "[sub development signing] Signed native cache: $subDevTarget"
-    # Freeze the explicitly supplied finite command before the original native
-    # scope is acquired. Its child PowerShell and all compiler descendants are
-    # inside that scope; no unbounded interactive shell bypasses this owner.
-    $subDevCommandPath = Join-Path $NativeEvidence ('development-command-' + [Guid]::NewGuid().ToString('N') + '.ps1')
-    $subDevCommandSource = "$" + "ErrorActionPreference='Stop'`n`$global:LASTEXITCODE=0`n" + $SubDevCommand.ToString() + "`nif (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }`n"
-    Write-SubNativeExclusive $subDevCommandPath ([Text.UTF8Encoding]::new($false).GetBytes($subDevCommandSource))
-    $subDevCommandPin = Get-SubNativePin $subDevCommandPath 65536
-    $subDevCommandOutput = Invoke-SubDevNative $subDevPs @('-NoProfile','-NonInteractive','-File',$subDevCommandPath) $subDevCallerDirectory
-    Assert-SubNativePin $subDevCommandPin
-    if ($subDevCommandOutput) { Write-Host $subDevCommandOutput }
-    if ((Get-FileHash -LiteralPath $subDevScopeScript -Algorithm SHA256).Hash.ToLowerInvariant() -cne $NativeScopePowerShellSha256) {
-        throw 'PowerShell native owner source changed during development.'
-    }
+    & $SubDevCommand
 }
 finally {
     foreach ($subDevName in $subDevNames) { [Environment]::SetEnvironmentVariable($subDevName, $subDevPrior[$subDevName], 'Process') }

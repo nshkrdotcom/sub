@@ -66,18 +66,11 @@ Or set `SUB_NATIVE_MODE=none` in the build environment.
 - [Windows networking](apps/sub/guides/windows-networking.md)
 - [Foundation boundaries](docs/foundation.md)
 - [Operator & maintenance guide](docs/maintenance.md)
-- [Finite foundation qualification](docs/foundation-qualification.md)
 
 ## Commands
 
-Native source builds, signing and qualification require the actual Python 3.13
-image selected by `SUB_QUALIFICATION_PYTHON`; qualification also selects the
-actual Cargo executable with `SUB_QUALIFICATION_CARGO`. Build commands retain
-their original Linux subreaper or Windows Job scope through actual retirement,
-with separately bounded stdout/stderr and pinned nested receipts. They retain
-fresh build/evidence directories; see the
-[qualification procedure](docs/maintenance.md#qualification) for the artifact
-worker inputs and original-resource cleanup requirements.
+Native builds require the pinned Rust toolchain. Remote-only installations
+select `config :sub, native: :none`. See [qualification](docs/maintenance.md#qualification).
 
 ```sh
 mix setup

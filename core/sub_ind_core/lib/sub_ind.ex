@@ -13,6 +13,7 @@ defmodule SubInd do
     type: :strict,
     deps: [
       SubCore,
+      SubCore.Effects,
       SubCore.Context
     ],
     exports: [

@@ -1,4 +1,4 @@
-defmodule SubInd.Runtime.Tickets do
+defmodule SubCore.Effects.Tickets do
   @moduledoc false
   alias SubCore.Contract.Error
   # Private engineering ceiling, not a native reservation or a deployment default.
@@ -10,7 +10,7 @@ defmodule SubInd.Runtime.Tickets do
 
     try do
       with {:ok, ticket} <- async(name, at, fun, target),
-           do: SubInd.Runtime.Slots.await(ticket, 86_400_000)
+           do: SubCore.Effects.Slots.await(ticket, 86_400_000)
     after
       :erlang.unalias(target)
     end

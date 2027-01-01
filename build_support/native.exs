@@ -348,7 +348,7 @@ quote do
 
     result = @command.scope!(report.rustup,
       ["run", report.toolchain, "cargo", command] ++ offline ++ rest,
-      cd: report.workspace, audit: Path.join(Mix.Project.build_path(), "sub-command-evidence"),
+      cd: report.workspace,
       timeout: 1_800_000, max_output: 8_388_608,
       env: [{"RUSTUP_AUTO_INSTALL", "0"}, {"SUB_TEST_PEER_VERSION", label}])
     IO.binwrite(result.output)

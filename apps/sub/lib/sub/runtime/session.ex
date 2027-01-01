@@ -5,12 +5,12 @@ defmodule Sub.Runtime.Session do
   alias Sub.Runtime.{Ledger, Namespace}
   alias SubCore.Contract.Error
   alias SubCore.Wire
-  alias Sub.Runtime.Slots
+  alias SubCore.Effects.Slots
   alias SubCore.Wire.Correlation
   alias SubCore.Wire.DataBinding
   alias SubCore.Wire.DirectLease
   alias SubCore.Host.DataLane
-  defdelegate submit(pid, table, op, timeout), to: Sub.Runtime.Slots
+  defdelegate submit(pid, table, op, timeout), to: SubCore.Effects.Slots
   @registry Sub.Runtime.Registry
 
   def start_link(config), do: GenServer.start_link(__MODULE__, config)
@@ -121,7 +121,7 @@ defmodule Sub.Runtime.Session do
   end
 
   defp admit_command(s, {caller, _} = from, slot, op, deadline) do
-    {s, id} = Sub.Runtime.SessionEffects.admit(s, from, slot, op, deadline)
+    {s, id} = SubCore.Effects.SessionEffects.admit(s, from, slot, op, deadline)
     transition(s, {:command, id, caller, op, deadline})
   end
 
@@ -726,7 +726,7 @@ defmodule Sub.Runtime.Session do
     %{s | stop?: true}
   end
 
-  defp interpret(effect, s), do: Sub.Runtime.SessionEffects.interpret(effect, s)
+  defp interpret(effect, s), do: SubCore.Effects.SessionEffects.interpret(effect, s)
 
   defp operation_id({:command, _, _, {:write, _, opts}, _}), do: opts[:op_id]
 

@@ -2,18 +2,14 @@ defmodule Sub.NativeCommandOwnershipTest do
   use ExUnit.Case, async: true
   alias SubCore.Host.NativeCommand
 
-  @fixture Path.expand("../../../test_fixtures/commands/held_process.py", __DIR__)
-
   test "caller timeout and original EOF retain the command until actual exit and worker DOWN" do
-    python = System.get_env("SUB_QUALIFICATION_PYTHON") || System.find_executable("python3.13") ||
-      flunk("SUB_QUALIFICATION_PYTHON must select actual Python 3.13")
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}, reuseaddr: true])
     {:ok, {_, port}} = :inet.sockname(listener)
     token = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
     observer = self()
     end_at = System.monotonic_time(:millisecond) + 2_000
-    result = Task.async(fn -> NativeCommand.run_external(python,
-      [@fixture, "127.0.0.1", Integer.to_string(port), token], end_at,
+    result = Task.async(fn -> NativeCommand.run_external(Sub.TestFixture.path(),
+      ["held-command", Integer.to_string(port), token], end_at,
       max_bytes: 1024, observer: observer) end)
 
     {:ok, control} = :gen_tcp.accept(listener, 5_000)

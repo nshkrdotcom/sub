@@ -33,7 +33,6 @@ defmodule SubBuild.Qualification do
     scripts/installation.ps1
     scripts/release-sign.ps1
     scripts/signature-fixtures.ps1
-    scripts/native-scope.ps1
     scripts/native_bundle.exs
     scripts/native_bundle_merge.exs
     scripts/package_witness.exs
@@ -597,7 +596,7 @@ defmodule SubBuild.Qualification do
   defp cmd!(command, args, cwd, env \\ []) do
     {exe, resolved_args} = resolve_command(command, args)
     Command.scope!(exe, resolved_args, cd: cwd, env: env,
-      audit: Path.join(output_root!(), "commands"), timeout: 1_800_000, max_output: 8_388_608).output
+      timeout: 1_800_000, max_output: 8_388_608).output
   end
 
   defp resolve_command(command, args) do

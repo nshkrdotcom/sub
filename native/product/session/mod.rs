@@ -455,7 +455,7 @@ pub async fn finish_owner(owner: &mut Session, reason: Termination) {
 }
 
 #[cfg(all(test, feature = "managed"))]
-#[path = "session/acquisition_tests.rs"]
+#[path = "acquisition_tests.rs"]
 mod acquisition_tests;
 
 #[cfg(test)]

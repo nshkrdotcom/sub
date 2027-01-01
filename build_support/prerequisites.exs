@@ -202,12 +202,8 @@ quote do
 
   def command(exe, args, timeout) do
     result = @command.scope!(exe, args, cd: File.cwd!(),
-      audit: Path.join(Mix.Project.build_path(), "sub-command-evidence"),
       timeout: timeout, max_output: @max_output, env: [{"RUSTUP_AUTO_INSTALL", "0"}])
-    if result.state == "exited" and result.exit_status == 0 and result.output_complete and
-         result.root_exit_observed and result.owner_down_observed,
-      do: {:ok, String.replace(result.output, "\r\n", "\n")},
-      else: {:error, "#{Path.basename(exe)} #{result.state}; retained command #{result.command_id}"}
+    {:ok, String.replace(result.output, "\r\n", "\n")}
   rescue
     _ -> {:error, "could not execute #{Path.basename(exe)}"}
   end

@@ -4,8 +4,8 @@ defmodule CombinedConsumer.RuntimeTest do
 
   test "a superseded timer cannot consume its successor in either session" do
     input = :deadline
-    for {effects, session} <- [{Sub.Runtime.SessionEffects, Sub.Runtime.Session},
-                               {SubInd.Runtime.SessionEffects, SubInd.Runtime.Session}] do
+    for {effects, session} <- [{SubCore.Effects.SessionEffects, Sub.Runtime.Session},
+                               {SubCore.Effects.SessionEffects, SubInd.Runtime.Session}] do
       first = effects.interpret({:schedule, input, 60_000}, %{timers: %{}})
       state = effects.interpret({:schedule, input, 60_000}, first)
       stale = {:timeout, first.timers[input], {:client_timer, input}}

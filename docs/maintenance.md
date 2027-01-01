@@ -19,48 +19,14 @@ Qualification requires real regenerated locks and prepared offline Cargo/Hex
 dependency caches. Populate those inputs through the approved preparation
 procedure before starting the gate. Detached checks use fresh consumer builds.
 
-Before qualification, select `SUB_QUALIFICATION_PYTHON` as the absolute path
-to the actual Python 3.13 executable and `SUB_QUALIFICATION_CARGO` as the actual
-Cargo binary in the approved Rust toolchain. The Cargo machine-channel owner
-rejects symlink/reparse executable routes. `SUB_QUALIFICATION_OUTPUT`, when set,
-must be a fresh absolute directory outside the governed source trees. Otherwise
-the driver creates and prints a fresh directory under the host temporary root.
-`RUSTC` may select the actual approved Rust executable. The driver observes its
-Rust1.98.0 host triple, fixes `CARGO_BUILD_TARGET` to that same native triple,
-and uses the matching `CARGO_TARGET_DIR/<triple>/release` route. It always builds
-the startup fixture and checks Cargo's actual compiler-artifact executable
-path, so an old executable in `CARGO_TARGET_DIR/release` cannot satisfy the run.
-The driver retains command intent/acquisition/output/exit/owner receipts, source
-projections and fresh release build directories on both success and failure.
-It never removes a previous consumer `_build` directory. A failed or timed-out
-command keeps its original ownership evidence; do not delete its files until
-the required actual cessation or enforced exclusion has been recorded.
+Use the pinned Rust toolchain and a fresh output directory. Set
+`SUB_QUALIFICATION_CARGO` or `RUSTC` only to select a specific executable.
+On Windows use `scripts/dev.ps1 -Run { ... }` for development signing.
+Keep release signing separate. See [signature fixtures](signature-fixtures.md).
 
-The [finite foundation procedure](foundation-qualification.md) owns Q-02's
-compiled native/BEAM closure and joins the recorded thirteen-graph detached
-package result. It does not replace the other native/causal foundation owners.
-
-Start the Windows run with the finite `scripts/dev.ps1 -Run { ... }` entrypoint
-and its actual Python/owner-source pins described in
-[signature fixtures](signature-fixtures.md). Its frozen command runs from the
-original caller's validated filesystem directory. Keep the configured signed Cargo target
-directory. Finish any separate experiments using those binaries before
-rebuilding, since a running Windows process can hold its executable open.
-
-Install rustfmt and Clippy for the toolchain pinned in `native/rust-toolchain`.
-The workflow reads that pin and the repository’s `.tool-versions`.
-Cargo metadata supplies package identities. Each helper builds separately
-so the check sees the features that actually ship. Cargo diagnostics are
-separately bounded and retained from its machine stdout. Compiler, generator,
-Mix and signing commands retain the original native scope through adopted
-descendant waits or actual Windows Job emptiness. Their strict nested receipts
-are checked inside the charged BEAM or PowerShell owner before release.
-The owning Python fixtures run with
-`python3.13 -B -m unittest discover -s build_support -p 'native_scope_*_test.py' -v`.
-The separately scoped direct-child capture fixture also runs with
-`python3.13 -I -B build_support/capture_command_test.py -v`; this does not run
-Cargo or qualify a native product. PowerShell/native signing and all native
-product targets still require their own actual execution.
+Build commands have an output limit and deadline. A closed Port cannot prove
+descendant exit. Run qualification inside an isolated host job, retain failed
+workspaces and confirm the job is empty before reuse or publication.
 
 The workspace driver runs the regular Mix projects with additional test
 selectors and uses the compiled SubCore project for both native protocol

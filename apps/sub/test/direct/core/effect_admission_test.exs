@@ -1,7 +1,7 @@
 defmodule Sub.EffectAdmissionTest do
   use ExUnit.Case, async: true
   alias Sub.Channel
-  alias Sub.Runtime.Slots
+  alias SubCore.Effects.Slots
   alias SubCore.Channel, as: ChannelPolicy
   alias SubCore.Contract.Error
 

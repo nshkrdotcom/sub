@@ -23,6 +23,31 @@ use std::{
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [mode, port, token] if mode == "held-command" => {
+            let addr = (std::net::Ipv4Addr::LOCALHOST, port.parse::<u16>().map_err(io::Error::other)?);
+            let mut control = std::net::TcpStream::connect(addr)?;
+            control.set_read_timeout(Some(Duration::from_secs(10)))?;
+            control.write_all(token.as_bytes())?;
+            let mut byte = [0];
+            control.read_exact(&mut byte)?;
+            if byte != *b"e" { return Err(io::ErrorKind::InvalidData.into()); }
+            // Close both writers while the process remains held on the independent socket.
+            #[cfg(unix)]
+            unsafe { libc::close(1); libc::close(2); }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::{AsRawHandle, FromRawHandle};
+                let out = io::stdout().as_raw_handle();
+                let err = io::stderr().as_raw_handle();
+                unsafe {
+                    drop(std::fs::File::from_raw_handle(out));
+                    if err != out { drop(std::fs::File::from_raw_handle(err)); }
+                }
+            }
+            control.write_all(b"eof")?;
+            control.read_exact(&mut byte)?;
+            return if byte == *b"x" { Ok(()) } else { Err(io::ErrorKind::InvalidData.into()) };
+        }
         [mode, path] if mode == "bootstrap-read" || mode == "bootstrap-descendant" =>
             return bootstrap::consume(std::path::Path::new(path), mode == "bootstrap-descendant"),
         [mode, path] if mode == "bootstrap-close" =>

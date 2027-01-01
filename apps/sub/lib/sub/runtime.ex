@@ -13,8 +13,8 @@ defmodule Sub.Runtime do
     ],
     exports: []
 
-  defdelegate await(ticket, timeout_ms), to: Sub.Runtime.Slots
-  defdelegate stream(options, read, ack), to: Sub.Runtime.SessionEffects
+  defdelegate await(ticket, timeout_ms), to: SubCore.Effects.Slots
+  defdelegate stream(options, read, ack), to: SubCore.Effects.SessionEffects
 
   alias Sub.Contract.Handle
   alias Sub.{Core, Transport}
@@ -82,8 +82,8 @@ defmodule Sub.Runtime do
   end
 
   def spawn_async(exe, args, opts) do
-    with {:ok, at} <- Sub.Runtime.Slots.deadline(opts),
-         {:ok, _} <- Sub.Runtime.Slots.trace(opts[:trace]) do
+    with {:ok, at} <- SubCore.Effects.Slots.deadline(opts),
+         {:ok, _} <- SubCore.Effects.Slots.trace(opts[:trace]) do
       Namespace.async(at, fn ticket, caller ->
         prepare_start(ticket, exe, args, Keyword.drop(opts, [:deadline]), at, caller)
       end)
@@ -94,8 +94,8 @@ defmodule Sub.Runtime do
 
   def remote_spawn_async(client, namespace, profile, args, opts) do
     with :ok <- remote_route(client, namespace, profile, args),
-         {:ok, at} <- Sub.Runtime.Slots.deadline(opts),
-         {:ok, _} <- Sub.Runtime.Slots.trace(opts[:trace]) do
+         {:ok, at} <- SubCore.Effects.Slots.deadline(opts),
+         {:ok, _} <- SubCore.Effects.Slots.trace(opts[:trace]) do
       Namespace.async(at, fn ticket, caller ->
         prepare_remote(ticket, client, namespace, profile, args, Keyword.drop(opts, [:deadline]), at, caller)
       end)
@@ -105,8 +105,8 @@ defmodule Sub.Runtime do
   def remote_spawn_until(client, namespace, profile, args, opts, absolute \\ nil) do
     with :ok <- remote_route(client, namespace, profile, args),
          {:ok, _} <- timeout(opts),
-         {:ok, at} <- Sub.Runtime.Slots.deadline(opts),
-         {:ok, _} <- Sub.Runtime.Slots.trace(opts[:trace]) do
+         {:ok, at} <- SubCore.Effects.Slots.deadline(opts),
+         {:ok, _} <- SubCore.Effects.Slots.trace(opts[:trace]) do
       deadline = if absolute, do: min(at, absolute), else: at
       Namespace.wait(deadline, fn ticket, caller ->
         prepare_remote(ticket, client, namespace, profile, args, Keyword.drop(opts, [:deadline]), deadline, caller)
@@ -122,7 +122,7 @@ defmodule Sub.Runtime do
   defp remote_route(_, _, _, _), do: {:error, Error.new(:invalid_spec, :route)}
 
   defp prepare_remote(ticket, client, namespace, profile, args, opts, deadline, caller) do
-    with {:ok, ctx} <- Sub.Runtime.Slots.trace(opts[:trace]),
+    with {:ok, ctx} <- SubCore.Effects.Slots.trace(opts[:trace]),
          {:ok, plan} <- SubAgent.Direct.plan(client, namespace, profile, args, opts, deadline),
          {:ok, spec, digest} <- Core.remote(plan.spec, args, opts, caller),
          handle = %Handle{host: client.host, mode: :remote_direct, namespace: namespace,
@@ -143,8 +143,8 @@ defmodule Sub.Runtime do
 
     result =
       with {:ok, _} <- timeout(opts),
-           {:ok, at} <- Sub.Runtime.Slots.deadline(opts),
-           {:ok, _} <- Sub.Runtime.Slots.trace(opts[:trace]) do
+           {:ok, at} <- SubCore.Effects.Slots.deadline(opts),
+           {:ok, _} <- SubCore.Effects.Slots.trace(opts[:trace]) do
         deadline = absolute || at
 
         Namespace.wait(
@@ -174,7 +174,7 @@ defmodule Sub.Runtime do
   defdelegate run_remote(client, namespace, profile, args, opts), to: Sub.Runtime.Run
 
   defp prepare_start(ticket, exe, args, opts, deadline, caller) do
-    with {:ok, ctx} <- Sub.Runtime.Slots.trace(opts[:trace]),
+    with {:ok, ctx} <- SubCore.Effects.Slots.trace(opts[:trace]),
          {:ok, spec, digest} <-
            Core.validate(exe, args, Keyword.delete(opts, :trace), %{context() | owner: caller}),
          {:ok, config} <- config(spec, digest, deadline),
@@ -259,8 +259,8 @@ defmodule Sub.Runtime do
 
   def submit({__MODULE__, pid, table, {owner, monitor}}, command, opts)
       when owner == self() and is_reference(monitor) do
-    with {:ok, op} <- Core.operation(Sub.Runtime.Slots.normalize(command)),
-         do: Sub.Runtime.Slots.async({pid, table}, op, opts)
+    with {:ok, op} <- Core.operation(SubCore.Effects.Slots.normalize(command)),
+         do: SubCore.Effects.Slots.async({pid, table}, op, opts)
   end
 
   def submit(_, _, _), do: {:error, Error.new(:invalid_spec, :request)}

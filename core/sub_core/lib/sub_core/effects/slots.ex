@@ -1,4 +1,4 @@
-defmodule Sub.Runtime.Slots do
+defmodule SubCore.Effects.Slots do
   @moduledoc false
   alias SubCore.Contract.Error
   # The alias accepts one wake for the lifetime of the cell. Replacement

@@ -18,6 +18,7 @@ defmodule Sub do
     deps: [
       SubCore,
       SubCore.Host,
+      SubCore.Effects,
       SubCore.Context
     ],
     exports: [

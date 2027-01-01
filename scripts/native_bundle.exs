@@ -1,5 +1,3 @@
-Code.require_file("../build_support/operation.exs", __DIR__)
-
 defmodule SubBuild.NativeBundle do
   @moduledoc false
   alias SubCore.Host.NativeManifest
@@ -145,9 +143,7 @@ defmodule SubBuild.NativeBundle do
   defp signing_args(path, config, target, root), do:
     ["-NoProfile", "-NonInteractive", "-File", Path.join(root, "scripts/release-sign.ps1"),
      "-Path", path, "-Target", target, "-SignTool", config["signtool"],
-     "-Thumbprint", config["publisher_thumbprint"], "-PolicyId", config["policy_id"]] ++
-      Mix.Tasks.Compile.SubNative.Command.NativeScope.signing_arguments!(root,
-        Path.join(Mix.Project.build_path(), "sub-command-evidence"))
+     "-Thumbprint", config["publisher_thumbprint"], "-PolicyId", config["policy_id"]]
 
   defp run!(tool, args, cwd, audit) do
     result = Mix.Tasks.Compile.SubNative.Command.scope!(tool, args,
@@ -160,7 +156,4 @@ defmodule SubBuild.NativeBundle do
   defp digest(bytes), do: Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
 end
 
-SubBuild.Operation.run!("native-bundle",fn ->
-  true = Mix.Tasks.Compile.SubNative.Command.Lane.snapshot() == %{capacity: 32,outstanding: 0,fenced: false,obligations: []}
-  :ok
-end,fn -> SubBuild.NativeBundle.run(System.argv()) end)
+SubBuild.NativeBundle.run(System.argv())

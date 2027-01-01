@@ -1,6 +1,6 @@
-defmodule SubInd.Runtime.SessionEffects do
+defmodule SubCore.Effects.SessionEffects do
   @moduledoc false
-  alias SubInd.Runtime.Slots
+  alias SubCore.Effects.Slots
 
   # Only the next demand may acknowledge a delivered cursor. A reader never
   # owns the session, so halting needs no teardown or implicit final ACK.

@@ -51,7 +51,7 @@ impl DataLane {
     pub fn new(subject: Subject, host: &str, runtime_root: Option<&Path>) -> io::Result<Self> {
         if subject.role != CONTROL_ROLE || host.is_empty() || host.len() > 255 { return Err(invalid()); }
         Ok(Self { origin: Instant::now(), host: host.to_owned(), subject,
-            listener: match runtime_root { Some(path) => Listener::bind_independent(path, &hex(&subject.incarnation))?, None => Listener::bind(&hex(&subject.incarnation), None)? }, state: Binding::default(),
+            listener: crate::data_listener(&hex(&subject.incarnation), runtime_root)?, state: Binding::default(),
             active: None, retiring: None, candidate: None, offer_timer: None })
     }
     pub fn begin_retirement(&mut self) {

@@ -1,5 +1,5 @@
 //! Q09 is compiled independently into each product's actual Session module,
-//! for full and lean feature closures. No production module is shared by path.
+//! for full and lean feature closures. Both products compile the same session assembly.
 //! The separate reader executable supplies the child-side observations.
 use super::*;
 use std::{future::poll_fn, io::Write, path::{Path, PathBuf}, pin::Pin,
