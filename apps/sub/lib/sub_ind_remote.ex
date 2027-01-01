@@ -45,25 +45,14 @@ defmodule SubIndRemote do
   end
 
   defp remote_options?(opts) do
-    out = opts[:output]
-
     (opts[:deadline_ms] in 1..86_400_000 or opts[:deadline_ms] == :infinity) and
       opts[:drain_timeout_ms] in 1..60_000 and
       opts[:containment] in [:strong, :root, :group] and
-      Keyword.get(opts, :stdin, :pipe) in [:pipe, :closed] and
-      Keyword.get(opts, :stdout, :capture) in [:capture, :discard] and
-      Keyword.get(opts, :stderr, :capture) in [:capture, :discard, :merge] and
-      (Keyword.get(opts, :stderr, :capture) != :merge or
-         Keyword.get(opts, :stdout, :capture) == :capture) and
       (is_nil(opts[:bootstrap]) or
          (is_binary(opts[:bootstrap]) and byte_size(opts[:bootstrap]) <= 4096)) and
       required?(Keyword.get(opts, :required_capabilities, [])) and
-      remote_output?(out)
-  end
-
-  defp remote_output?(out) do
-    is_map(out) and map_size(out) == 3 and out[:bytes] in 0..67_108_864 and
-      out[:overflow] in [:drop_oldest, :block, :terminate] and out[:retention_ms] in 1..60_000
+      match?(%{bytes: _, overflow: _, retention_ms: ms} when ms in 1..60_000, opts[:output]) and
+      match?({:ok, _}, SubCore.Parameters.pipe_output(opts))
   end
 
   defp required?(items) when is_list(items) and length(items) <= 32,

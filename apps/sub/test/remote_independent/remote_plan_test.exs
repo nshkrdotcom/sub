@@ -4,6 +4,16 @@ defmodule SubInd.RemotePlanTest do
   alias SubInd.Contract.{Handle, RecoveryAnchor}
   alias SubCore.Contract.Error
 
+  test "remote discard uses the same zero reservation for the request and returned intent" do
+    opts = Keyword.update!(options(), :output, &%{&1 | bytes: 524_288})
+    {anchor, raw} = anchored(spec(:pipe))
+    assert %{output: %{bytes: 0}} = Plan.remote_options(opts)
+    assert Plan.remote_matches?(anchor, raw, opts, ["serve"])
+
+    assert %{output: %{bytes: 524_288}} =
+             Plan.remote_options(Keyword.put(opts, :stdout, :capture))
+  end
+
   test "default and explicit pipe keep the legacy exact option keys; closed is explicit" do
     options = options()
     refute Map.has_key?(Plan.remote_options(options), :stdin)

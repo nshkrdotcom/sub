@@ -400,6 +400,11 @@ defmodule SubCore.Parameters do
 
   defp layout_match?({key, value}, opts), do: Keyword.get(opts, key, value) == value
 
+  @doc false
+  def pipe_output(opts) do
+    with {:ok, io} <- pipe_options(opts), do: output(opts[:output], io)
+  end
+
   defp pipe_options(opts) do
     with {:ok, stdin} <- choice(Keyword.get(opts, :stdin, :pipe), [:pipe, :closed]),
          {:ok, stdout} <- choice(Keyword.get(opts, :stdout, :capture), [:capture, :discard]),

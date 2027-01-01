@@ -1,5 +1,6 @@
 defmodule SubIndRemote.Plan do
   @moduledoc false
+  alias SubCore.Parameters
   alias SubCore.Wire.Codec
   alias SubInd.Contract.RecoveryAnchor
   # The exact raw intent remains authoritative. A matching peer-supplied
@@ -8,7 +9,7 @@ defmodule SubIndRemote.Plan do
     with true <- RecoveryAnchor.matches?(anchor, raw),
          {:ok, value} <- Codec.decode(raw),
          true <- map_size(value) == 19,
-         output = Keyword.fetch!(opts, :output),
+         {:ok, output} <- Parameters.pipe_output(opts),
          true <- value["stdin"] == Atom.to_string(Keyword.get(opts, :stdin, :pipe)),
          true <- value["stdout"] == Atom.to_string(Keyword.get(opts, :stdout, :capture)),
          true <- value["stderr"] == Atom.to_string(Keyword.get(opts, :stderr, :capture)),
@@ -47,10 +48,13 @@ defmodule SubIndRemote.Plan do
   end
 
   def remote_options(opts) do
+    {:ok, output} = Parameters.pipe_output(opts)
+
     options =
       opts
       |> Keyword.drop([:session_id, :operation_id, :trace, :claim_ms, :stdin])
       |> Map.new()
+      |> Map.put(:output, output)
       |> Map.put_new(:detach_policy, :retain)
       |> Map.put_new(:lease_ms, nil)
       |> Map.put_new(:stdout, :capture)

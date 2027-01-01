@@ -173,6 +173,7 @@ defmodule SubIndRemote.Agent do
   defp decode({:plan, ns, {:profile, name}, args}, c, b, opts) do
     m = b["anchor"]
     raw = Base.decode64!(b["raw_start_b64"])
+    {:ok, output} = SubCore.Parameters.pipe_output(opts)
 
     h = %Handle{
       host: c.host,
@@ -189,7 +190,7 @@ defmodule SubIndRemote.Agent do
       artifact: m["artifact_sha256"],
       profile_id: name,
       profile_sha256: c.route.profiles[name],
-      bytes: opts[:output].bytes,
+      bytes: output.bytes,
       claim_ms: Keyword.get(opts, :claim_ms, 10_000),
       lease_ms: opts[:lease_ms]
     }
