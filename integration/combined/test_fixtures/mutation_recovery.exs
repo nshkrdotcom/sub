@@ -5,6 +5,7 @@ defmodule SubInd.TestMutationRecovery do
   alias SubCore.Wire
   alias SubInd.Contract.Handle
   alias SubInd.{Runtime, Transport}
+  alias SubInd.Runtime.Connection
   alias SubInd.Runtime.Ledger, as: Namespace
   alias SubInd.Local.{Artifacts, Independent}
   import SubTest.Signals, only: [await: 3]
@@ -16,7 +17,6 @@ defmodule SubInd.TestMutationRecovery do
     Application.put_env(:sub_ind_core, :transport_reply_loss_test_hook, true, persistent: true)
     {:ok, _} = Application.ensure_all_started(:sub)
     :ok = Runtime.ensure_started()
-    {:ok, _} = Application.ensure_all_started(:sub)
     ^priv = Path.expand(to_string(:code.priv_dir(:sub)))
     entry = SubInd.Local.TestFixture.bind!(ns)
     {:ok, selected} = Artifacts.verified()
@@ -52,7 +52,7 @@ defmodule SubInd.TestMutationRecovery do
     save(dir, "anchor", anchor)
     assert {:ok, ^anchor} = SubInd.prepare(SubInd.Local.TestFixture.client(), anchor, raw)
     assert {:ok, h} = SubInd.Local.TestFixture.connect(anchor)
-    {reply, _} = lose_reply(h, anchor, :start, fn -> SubInd.start(h, raw, timeout: 10_000) end)
+    reply = lose_reply(h, anchor, :start, fn -> SubInd.start(h, raw, timeout: 10_000) end)
     %{"pid" => pid, "startup_operation" => op} = reply.payload["result"]
     assert op == hex(anchor.operation_id)
     await_marker(marker, "#{pid} #{hex(id)}\n")
@@ -125,7 +125,7 @@ defmodule SubInd.TestMutationRecovery do
     assert %Status{accepted_input: ^accepted, written_input: written} = status(h)
     assert written < accepted, "fixture did not establish pending input"
 
-    {frame, reply_hash} =
+    frame =
       lose_reply(h, anchor, :close_stdin, fn -> SubInd.close_stdin(h, timeout: 3000) end)
 
     request = frame.request
@@ -147,7 +147,6 @@ defmodule SubInd.TestMutationRecovery do
         Map.merge(facts(anchor, writes, vm, pid, root), %{
           request: request,
           epoch: 1,
-          reply_sha256: reply_hash,
           accepted_input: accepted,
           written_before_close: written,
           stdin_close_requested: true,
@@ -383,7 +382,7 @@ defmodule SubInd.TestMutationRecovery do
 
     before_cancel_ms = System.monotonic_time(:millisecond) - running_at
 
-    {frame, reply_hash} =
+    frame =
       lose_reply(h, anchor, :cancel, fn -> SubInd.cancel(h, timeout: 3000) end)
 
     reply = frame.payload["result"]
@@ -427,7 +426,6 @@ defmodule SubInd.TestMutationRecovery do
         Map.merge(facts(anchor, writes, vm, pid, root), %{
           request: frame.request,
           epoch: 1,
-          reply_sha256: reply_hash,
           control_request: :cancel,
           caller_retry: :reconcile,
           phase: cut.phase,
@@ -647,7 +645,7 @@ defmodule SubInd.TestMutationRecovery do
              )
 
     try do
-      {frame, reply_hash} =
+      frame =
         lose_reply(
           h,
           anchor,
@@ -691,7 +689,6 @@ defmodule SubInd.TestMutationRecovery do
       # Reconcile the original authority rather than re-launching. The live
       # dialogue and original receipt prove that neither caller timeout nor
       # a queued CLOSE destroyed the accepted bytes or closed input.
-      :persistent_term.erase({Transport, worker})
       assert {:ok, ^h} = SubInd.Local.TestFixture.recover(anchor)
       inc = h.incarnation
 
@@ -801,7 +798,6 @@ defmodule SubInd.TestMutationRecovery do
             request: request,
             cut_epoch: 1,
             recovered_epoch: 3,
-            reply_sha256: reply_hash,
             retry_cancel_ms: retry_ms,
             write_retry: :reconcile,
             queued_close_retry: :safe,
@@ -818,7 +814,6 @@ defmodule SubInd.TestMutationRecovery do
         )
       ])
     after
-      :persistent_term.erase({Transport, worker})
       :telemetry.detach(handler)
     end
   end
@@ -855,8 +850,8 @@ defmodule SubInd.TestMutationRecovery do
     old_supervisor = Process.whereis(SubInd.Runtime.SessionSupervisor)
     assert is_pid(old_namespace) and is_pid(old_registry) and is_pid(old_supervisor)
 
-    # Keep the real CLOSE reply unread until the controller exits.
-    {frame, reply_hash} =
+    # Lose the real CLOSE reply before it reaches the session.
+    frame =
       lose_reply(
         blocked.anchor.handle,
         blocked.anchor,
@@ -910,7 +905,7 @@ defmodule SubInd.TestMutationRecovery do
       records: Enum.map(records, &Map.drop(&1, [:actor, :worker]))
     })
 
-    report_restart(records, vm, class, frame, reply_hash)
+    report_restart(records, vm, class, frame)
   end
 
   def run("recover_ledger", _ns, dir, _fixture) do
@@ -1113,7 +1108,6 @@ defmodule SubInd.TestMutationRecovery do
 
       assert_receive {:DOWN, ^actor_down, :process, ^actor, _}, 10_000
       assert_receive {:DOWN, ^worker_down, :process, ^worker, _}, 10_000
-      :persistent_term.erase({Transport, worker})
       assert :ets.info(table) == :undefined
       await_local_empty()
       assert Registry.lookup(@registry, Handle.key(h)) == []
@@ -1544,10 +1538,10 @@ defmodule SubInd.TestMutationRecovery do
          subscriber,
          subscription
        ) do
-    # Use a real accepted CLOSE and its unread reply to lose only the
+    # Use a real accepted CLOSE and its lost reply to lose only the
     # connection. A live owner and subscriber cannot retain a stale
     # disconnected local actor forever.
-    {frame, _} =
+    frame =
       lose_reply(
         h,
         anchor,
@@ -1606,6 +1600,7 @@ defmodule SubInd.TestMutationRecovery do
     assert {:ok, ^h} = SubInd.Local.TestFixture.recover(anchor)
     close_requested = mode == :disconnected_monitor
     epoch = if close_requested, do: 3, else: 2
+    assert {:ok, %Status{pid: ^pid, attachment_epoch: ^epoch}} = SubInd.reconcile_start(h)
 
     assert %Status{
              phase: :running,
@@ -1662,7 +1657,7 @@ defmodule SubInd.TestMutationRecovery do
     ])
   end
 
-  defp report_restart(records, vm, class, frame, reply_hash) do
+  defp report_restart(records, vm, class, frame) do
     for record <- records do
       IO.puts([
         "local ledger restart and owner retirement: ",
@@ -1674,8 +1669,7 @@ defmodule SubInd.TestMutationRecovery do
             local_outstanding: 0,
             ledger_reconstructed?: class == "ledger",
             direct_admission: :ok,
-            blocked_request: if(record.mode == :blocked, do: frame.request),
-            blocked_reply_sha256: if(record.mode == :blocked, do: reply_hash)
+            blocked_request: if(record.mode == :blocked, do: frame.request)
           })
         )
       ])
@@ -1800,26 +1794,20 @@ defmodule SubInd.TestMutationRecovery do
   defp windows?, do: match?({:win32, _}, :os.type())
   defp dialogue_data(offset), do: :binary.copy(<<div(offset, 256) + 1, 255, 13, 10>>, 64)
 
-  # Shared receiver-side cut: only an actual correlated native success reply
-  # is parked; the normal transport still consumes any preceding event.
+  # Record the actual correlated success before dropping delivery to the caller.
   defp lose_reply(h, anchor, kind, command, hold \\ :vm_exit) do
     id = h.id
     [{actor, {^h, _, ^anchor}}] = Registry.lookup(@registry, Handle.key(h))
     worker = :sys.get_state(actor).worker
-    observer = self()
-
-    :persistent_term.put({Transport, worker}, fn conn, request_kind, deadline ->
-      if request_kind == kind do
-        park_reply(conn, observer, actor, deadline)
-      end
-    end)
-
+    :persistent_term.put({Connection, worker}, {kind, self()})
     caller = Task.async(command)
 
-    assert_receive {:mutation_reply, ^worker, port,
+    assert_receive {:mutation_reply, ^worker,
                     %{kind: :reply, request: request, epoch: 1, payload: %{"status" => "ok"}} =
-                      frame, reply_hash},
+                      frame},
                    3000
+
+    :persistent_term.erase({Connection, worker})
 
     assert request > 0
 
@@ -1840,8 +1828,6 @@ defmodule SubInd.TestMutationRecovery do
 
     assert Process.alive?(actor)
     assert Process.alive?(worker)
-    assert {^frame, bytes} = matching_reply(worker, request, 1, port)
-    assert hash(bytes) == reply_hash
 
     if operation do
       queued = Task.async(fn -> SubInd.close_stdin(h, timeout: 10_000) end)
@@ -1851,8 +1837,6 @@ defmodule SubInd.TestMutationRecovery do
     end
 
     if hold == :takeover or operation != nil do
-      :persistent_term.erase({Transport, worker})
-      send(worker, :discard_reply)
       previous = Process.flag(:trap_exit, true)
 
       try do
@@ -1871,30 +1855,7 @@ defmodule SubInd.TestMutationRecovery do
       end
     end
 
-    {frame, reply_hash}
-  end
-
-  defp park_reply(conn, observer, actor, deadline) do
-    case queued_reply(conn) do
-      :event ->
-        :ok
-
-      {frame, bytes} ->
-        send(observer, {:mutation_reply, self(), conn.port, frame, hash(bytes)})
-
-        receive do
-          {:EXIT, ^actor, _} ->
-            exit(:shutdown)
-
-          :discard_reply ->
-            # Consume the exact accepted frame, leaving normal transport
-            # code to observe loss of the socket or relay on takeover.
-            assert {:ok, ^bytes} = Transport.receive_frame(conn, deadline)
-            assert :ok = Transport.rearm(conn)
-        after
-          15_000 -> flunk("reply-loss barrier expired")
-        end
-    end
+    frame
   end
 
   defp fill(h, writes) do
@@ -1917,52 +1878,6 @@ defmodule SubInd.TestMutationRecovery do
 
       other ->
         flunk("unexpected write result: #{inspect(other)}")
-    end
-  end
-
-  defp queued_reply(conn) do
-    deadline = System.monotonic_time(:millisecond) + 2500
-
-    worker = self()
-    # Trace from a separate process so the data stays in the worker mailbox.
-    Task.async(fn ->
-      await(
-        worker,
-        fn ->
-          queued_frame(worker, conn)
-        end,
-        deadline
-      )
-    end)
-    |> Task.await()
-  end
-
-  defp queued_frame(worker, conn) do
-    case matching_reply(worker, conn.request, conn.epoch, conn.port) do
-      nil -> false
-      reply -> {:ok, reply}
-    end
-  end
-
-  defp matching_reply(worker, request, epoch, port) do
-    {:messages, messages} = Process.info(worker, :messages)
-
-    # Inspect the first queued data frame, without consuming or rearming it.
-    # In particular, do not wait for a reply behind an unsolicited event on
-    # an active-once socket, or skip a preceding frame on a relay port.
-    bytes =
-      Enum.find_value(messages, fn
-        {^port, {:data, bytes}} when is_port(port) -> bytes
-        {:tcp, ^port, bytes} -> bytes
-        _ -> nil
-      end)
-
-    if is_binary(bytes) do
-      case Wire.decode(bytes) do
-        {:ok, %{kind: :reply, request: ^request, epoch: ^epoch} = frame} -> {frame, bytes}
-        {:ok, %{kind: :event, request: 0, epoch: ^epoch}} -> :event
-        other -> flunk("unexpected frame before mutation reply: #{inspect(other)}")
-      end
     end
   end
 

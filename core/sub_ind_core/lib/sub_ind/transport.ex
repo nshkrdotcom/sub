@@ -83,19 +83,6 @@ defmodule SubInd.Transport do
     end
   end
 
-  # Qualification can hold the real owner before receiving a reply. Compiled
-  # out of normal builds; the callback remains scoped to that exact process.
-  if Application.compile_env(:sub_ind_core, :transport_reply_loss_test_hook, false) do
-    def before_receive(conn, kind, deadline) do
-      case :persistent_term.get({__MODULE__, self()}, nil) do
-        nil -> :ok
-        observer -> observer.(conn, kind, deadline)
-      end
-    end
-  else
-    def before_receive(_, _, _), do: :ok
-  end
-
   def handshake_request(conn, kind, payload, deadline, trace) do
     case enqueue(conn, kind, payload, deadline, trace) do
       {:ok, sent} -> handshake_response(sent, kind, deadline)

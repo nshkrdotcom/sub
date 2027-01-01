@@ -77,7 +77,7 @@ defmodule CombinedConsumer.ApplicationChannelTest do
                      attach_id: :crypto.strong_rand_bytes(16)
                    )
 
-          assert {:ok, %{pid: ^pid}} = SubInd.status(handle)
+          assert {:ok, %{pid: ^pid}} = SubInd.reconcile_start(handle)
       end
 
       # Application EOF is distinct from a broken execution-control route.

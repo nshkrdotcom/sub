@@ -135,14 +135,19 @@ defmodule SubInd.Runtime.Connection do
     {:noreply, finish_data_waiter(next, {:ok, %{"data_ready" => true}, []})}
   end
 
-  def handle_info({:data_completed, grant, binding, token, result}, s) do
-    if s.data_pending == {grant, binding, token} do
+  def handle_info(
+        {:data_completed, grant, binding, token, result},
+        %{data_pending: {grant, binding, token, kind}} = s
+      ) do
+    if hold_reply?(kind, result) do
+      {:noreply, s}
+    else
       complete(s, token, result, if(s.conn, do: :connected, else: :disconnected))
       {:noreply, %{s | data_pending: nil}}
-    else
-      {:noreply, s}
     end
   end
+
+  def handle_info({:data_completed, _, _, _, _}, s), do: {:noreply, s}
 
   def handle_info(
         {:data_lost, grant, token, actor, error},
@@ -270,7 +275,7 @@ defmodule SubInd.Runtime.Connection do
        ) do
     send(data.actor, {:request, data.grant, token, kind, payload, at, trace})
     send(s.owner, {:io_submitted, self(), token})
-    {:noreply, %{s | data_pending: {data.grant, data.binding.token, token}}}
+    {:noreply, %{s | data_pending: {data.grant, data.binding.token, token, kind}}}
   end
 
   defp data_request(s, token, _, _, _, _) do
@@ -297,7 +302,6 @@ defmodule SubInd.Runtime.Connection do
         }
 
         send(s.owner, {:io_submitted, self(), token})
-        Transport.before_receive(sent, kind, progress)
         {:noreply, next}
 
       {:error, %{detail: %{effect: :not_applied}} = error} ->
@@ -378,19 +382,23 @@ defmodule SubInd.Runtime.Connection do
         {:noreply, disconnect(s, :protocol_mismatch)}
 
       result ->
-        Process.cancel_timer(timer)
-
-        next =
-          retire_data_control(%{s | pending: rest, deadlines: Map.delete(s.deadlines, token)})
-
         value =
           case result do
             {:ok, value, frames, _} -> {:ok, value, frames}
             {:error, error, _} -> {:error, error}
           end
 
-        complete(next, token, value, :connected)
-        rearm(next)
+        if hold_reply?(kind, value) do
+          rearm(s)
+        else
+          Process.cancel_timer(timer)
+
+          next =
+            retire_data_control(%{s | pending: rest, deadlines: Map.delete(s.deadlines, token)})
+
+          complete(next, token, value, :connected)
+          rearm(next)
+        end
     end
   end
 
@@ -512,7 +520,7 @@ defmodule SubInd.Runtime.Connection do
   defp fail_data_request(%{data_pending: nil} = s, _), do: s
 
   defp fail_data_request(s, error) do
-    {_, _, token} = s.data_pending
+    {_, _, token, _} = s.data_pending
     complete(s, token, {:error, error}, if(s.conn, do: :connected, else: :disconnected))
     %{s | data_pending: nil}
   end
@@ -523,7 +531,6 @@ defmodule SubInd.Runtime.Connection do
   defp rearm(s) do
     case Transport.rearm(s.conn) do
       :ok ->
-        before_reply(s)
         {:noreply, s}
 
       _ ->
@@ -531,10 +538,22 @@ defmodule SubInd.Runtime.Connection do
     end
   end
 
-  defp before_reply(%{pending: [{_, kind, sent, timer} | _]}),
-    do: Transport.before_receive(sent, kind, now() + (Process.read_timer(timer) || 0))
+  # Both lanes have already checked the native reply against the exact request.
+  # In the isolated test VM, withhold one receipt before completing its flight.
+  if Application.compile_env(:sub_ind_core, :transport_reply_loss_test_hook, false) do
+    defp hold_reply?(kind, {:ok, _, [%{kind: :reply} = frame]}) do
+      case :persistent_term.get({__MODULE__, self()}, nil) do
+        {^kind, observer} ->
+          send(observer, {:mutation_reply, self(), frame})
+          true
 
-  defp before_reply(_), do: :ok
+        _ ->
+          false
+      end
+    end
+  end
+
+  defp hold_reply?(_, _), do: false
 
   defp complete(s, token, result, link),
     do: send(s.owner, {:io_completed, self(), token, result, link})
@@ -575,9 +594,10 @@ defmodule SubInd.Runtime.Connection do
         outcome: code,
         transport: s.conn.adapter,
         operation:
-          case s.pending do
-            [{_, kind, _, _} | _] -> kind
-            [] -> :idle
+          case {s.pending, s.data_pending} do
+            {[{_, kind, _, _} | _], _} -> kind
+            {[], {_, _, _, kind}} -> kind
+            _ -> :idle
           end,
         lifetime: :independent
       })
