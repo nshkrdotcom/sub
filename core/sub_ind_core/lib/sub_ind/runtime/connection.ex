@@ -61,7 +61,13 @@ defmodule SubInd.Runtime.Connection do
           Deadline.watchdog(at, now())} do
       {true, {:ok, progress}} ->
         s = %{disconnect(s, :guardian_lost) | claim: claim}
-        connected(s, token, generation, open_control(s, claim, at, progress))
+
+        connected(
+          s,
+          token,
+          generation,
+          open_control(s.config.anchor, claim, at, progress, s.owner, s.grant)
+        )
 
       _ ->
         complete(s, token, {:error, local_timeout()}, :disconnected)
@@ -139,12 +145,13 @@ defmodule SubInd.Runtime.Connection do
         {:data_completed, grant, binding, token, result},
         %{data_pending: {grant, binding, token, kind}} = s
       ) do
-    if hold_reply?(kind, result) do
-      {:noreply, s}
-    else
-      complete(s, token, result, if(s.conn, do: :connected, else: :disconnected))
-      {:noreply, %{s | data_pending: nil}}
-    end
+    next =
+      deliver(s, kind, result, fn ->
+        complete(s, token, result, if(s.conn, do: :connected, else: :disconnected))
+        %{s | data_pending: nil}
+      end)
+
+    {:noreply, next}
   end
 
   def handle_info({:data_completed, _, _, _, _}, s), do: {:noreply, s}
@@ -388,17 +395,18 @@ defmodule SubInd.Runtime.Connection do
             {:error, error, _} -> {:error, error}
           end
 
-        if hold_reply?(kind, value) do
-          rearm(s)
-        else
-          Process.cancel_timer(timer)
+        next =
+          deliver(s, kind, value, fn ->
+            Process.cancel_timer(timer)
 
-          next =
-            retire_data_control(%{s | pending: rest, deadlines: Map.delete(s.deadlines, token)})
+            next =
+              retire_data_control(%{s | pending: rest, deadlines: Map.delete(s.deadlines, token)})
 
-          complete(next, token, value, :connected)
-          rearm(next)
-        end
+            complete(next, token, value, :connected)
+            next
+          end)
+
+        rearm(next)
     end
   end
 
@@ -541,49 +549,49 @@ defmodule SubInd.Runtime.Connection do
   # Both lanes have already checked the native reply against the exact request.
   # In the isolated test VM, withhold one receipt before completing its flight.
   if Application.compile_env(:sub_ind_core, :transport_reply_loss_test_hook, false) do
-    defp hold_reply?(kind, {:ok, _, [%{kind: :reply} = frame]}) do
+    defp deliver(s, kind, {:ok, _, [%{kind: :reply} = frame]}, accept) do
       case :persistent_term.get({__MODULE__, self()}, nil) do
         {^kind, observer} ->
           send(observer, {:mutation_reply, self(), frame})
-          true
+          s
 
         _ ->
-          false
+          accept.()
       end
     end
   end
 
-  defp hold_reply?(_, _), do: false
+  defp deliver(_s, _kind, _result, accept), do: accept.()
 
   defp complete(s, token, result, link),
     do: send(s.owner, {:io_completed, self(), token, result, link})
 
-  defp open_control(s, claim, at, progress) do
-    if s.config.anchor.handle.mode == :local_independent and match?({:win32, _}, :os.type()) do
+  def open_control(anchor, claim, at, progress, owner, grant) do
+    if anchor.handle.mode == :local_independent and match?({:win32, _}, :os.type()) do
       bridge = make_ref()
 
       identity =
-        Map.take(s.config.anchor.handle, [:provider, :mode, :host, :namespace, :id, :incarnation])
+        Map.take(anchor.handle, [:provider, :mode, :host, :namespace, :id, :incarnation])
 
-      with :ok <- Ledger.control_reserve(self(), s.grant, bridge, identity) do
-        ownership = %{ledger: Ledger, row: s.grant, grant: bridge, identity: identity}
+      with :ok <- Ledger.control_reserve(self(), grant, bridge, identity) do
+        ownership = %{ledger: Ledger, row: grant, grant: bridge, identity: identity}
 
         result =
           Route.connect(
-            s.config.anchor,
+            anchor,
             Map.put(claim, :control_bridge, ownership),
             at,
             progress,
-            s.owner
+            owner
           )
 
         if match?({:error, _}, result),
-          do: Ledger.control_release_unopened(self(), s.grant, bridge)
+          do: Ledger.control_release_unopened(self(), grant, bridge)
 
         result
       end
     else
-      Route.connect(s.config.anchor, claim, at, progress, s.owner)
+      Route.connect(anchor, claim, at, progress, owner)
     end
   end
 

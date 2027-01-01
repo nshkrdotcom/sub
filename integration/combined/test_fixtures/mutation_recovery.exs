@@ -7,7 +7,7 @@ defmodule SubInd.TestMutationRecovery do
   alias SubInd.{Runtime, Transport}
   alias SubInd.Runtime.Connection
   alias SubInd.Runtime.Ledger, as: Namespace
-  alias SubInd.Local.{Artifacts, Independent}
+  alias SubInd.Local.Artifacts
   import SubTest.Signals, only: [await: 3]
 
   def main do
@@ -1266,44 +1266,27 @@ defmodule SubInd.TestMutationRecovery do
     # Authenticate at epoch two and submit a CANCEL bearing the old epoch.
     # The peer must be retired without applying it. Normal recovery then
     # binds epoch three and proves the original root is still running.
-    previous_flag = Process.flag(:trap_exit, true)
+    with_takeover(anchor, fn snapshot, conn ->
+      before = Status.from_wire(snapshot)
+      full_pressure!(before)
+      assert before.pid == pid and before.streams == cut.streams
+      assert before.control_request == :none and before.accepted_input == accepted
+      request = conn.request + 1
 
-    try do
-      assert {:ok, snapshot, %{epoch: 2} = conn} =
-               Independent.connect(
-                 anchor,
-                 SubInd.Local.TestFixture.claim(true),
-                 System.monotonic_time(:millisecond) + 10_000,
-                 System.monotonic_time(:millisecond) + 10_000,
-                 self()
+      assert {:ok, frame} =
+               Wire.encode(
+                 :cancel,
+                 request,
+                 1,
+                 %{scope: "containment"},
+                 :binary.copy(<<1>>, 48),
+                 conn.subject
                )
 
-      try do
-        before = Status.from_wire(snapshot)
-        full_pressure!(before)
-        assert before.pid == pid and before.streams == cut.streams
-        assert before.control_request == :none and before.accepted_input == accepted
-        request = conn.request + 1
-
-        assert {:ok, frame} =
-                 Wire.encode(
-                   :cancel,
-                   request,
-                   1,
-                   %{scope: "containment"},
-                   :binary.copy(<<1>>, 48),
-                   conn.subject
-                 )
-
-        deadline = System.monotonic_time(:millisecond) + 3000
-        assert :ok = Transport.send_frame(conn, frame, deadline)
-        stale_peer_retired!(conn, deadline)
-      after
-        Transport.close(conn)
-      end
-    after
-      Process.flag(:trap_exit, previous_flag)
-    end
+      deadline = System.monotonic_time(:millisecond) + 3000
+      assert :ok = Transport.send_frame(conn, frame, deadline)
+      stale_peer_retired!(conn, deadline)
+    end)
 
     assert {:ok, ^h} = SubInd.Local.TestFixture.recover(anchor)
 
@@ -1837,25 +1820,39 @@ defmodule SubInd.TestMutationRecovery do
     end
 
     if hold == :takeover or operation != nil do
-      previous = Process.flag(:trap_exit, true)
-
-      try do
-        assert {:ok, _, %{epoch: 2} = replacement} =
-                 Independent.connect(
-                   anchor,
-                   SubInd.Local.TestFixture.claim(true),
-                   System.monotonic_time(:millisecond) + 10_000,
-                   System.monotonic_time(:millisecond) + 10_000,
-                   self()
-                 )
-
-        Transport.close(replacement)
-      after
-        Process.flag(:trap_exit, previous)
-      end
+      with_takeover(anchor, fn _, _ -> :ok end)
     end
 
     frame
+  end
+
+  # A raw peer needs the same original grant as a normal connection, including
+  # the monitored control bridge on Windows. End the grant with the peer.
+  defp with_takeover(anchor, check) do
+    owner = self()
+
+    Task.async(fn ->
+      Process.flag(:trap_exit, true)
+      grant = make_ref()
+      :ok = Namespace.reserve(self(), grant)
+      :ok = Namespace.register(self(), grant, self())
+      :ok = Namespace.activate(self(), grant, self())
+
+      claim =
+        Map.put(SubInd.Local.TestFixture.claim(true), :client, SubInd.Local.TestFixture.client())
+
+      at = System.monotonic_time(:millisecond) + 10_000
+
+      assert {:ok, snapshot, %{epoch: 2} = conn} =
+               Connection.open_control(anchor, claim, at, at, owner, grant)
+
+      try do
+        check.(snapshot, conn)
+      after
+        Transport.close(conn)
+      end
+    end)
+    |> Task.await(15_000)
   end
 
   defp fill(h, writes) do
