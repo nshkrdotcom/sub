@@ -33,9 +33,9 @@ defmodule SubInd.TransportDeadlineTest do
         data_address: "127.0.0.1",
         data_port: 2,
         server_name: "localhost",
-        certfile: "/absent/client",
-        keyfile: "/absent/key",
-        cacertfile: "/absent/ca",
+        certfile: Path.expand("absent/client", __DIR__),
+        keyfile: Path.expand("absent/key", __DIR__),
+        cacertfile: Path.expand("absent/ca", __DIR__),
         profiles: %{}
       }
     }

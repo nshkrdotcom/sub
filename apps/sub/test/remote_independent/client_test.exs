@@ -60,9 +60,9 @@ defmodule SubInd.ClientTest do
       data_address: "127.0.0.1",
       data_port: 19_432,
       server_name: "worker",
-      certfile: "/private/client.pem",
-      keyfile: "/private/client.key",
-      cacertfile: "/private/ca.pem",
+      certfile: Path.expand("absent/client.pem", __DIR__),
+      keyfile: Path.expand("absent/client.key", __DIR__),
+      cacertfile: Path.expand("absent/ca.pem", __DIR__),
       profiles: %{"worker" => String.duplicate("a", 64)}
     }
   end

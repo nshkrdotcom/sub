@@ -44,9 +44,9 @@ defmodule SubInd.RemotePlanTest do
       data_address: "127.0.0.1",
       data_port: 19_432,
       server_name: "worker",
-      certfile: "/unread/client.pem",
-      keyfile: "/unread/client.key",
-      cacertfile: "/unread/ca.pem",
+      certfile: Path.expand("absent/client.pem", __DIR__),
+      keyfile: Path.expand("absent/client.key", __DIR__),
+      cacertfile: Path.expand("absent/ca.pem", __DIR__),
       profiles: %{"service" => String.duplicate("c", 64)}
     }
 

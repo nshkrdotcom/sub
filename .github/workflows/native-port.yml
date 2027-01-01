@@ -33,16 +33,23 @@ jobs:
         with:
           path: ~/.hex/packages
           key: hex-${{ runner.os }}-${{ hashFiles('**/mix.lock') }}
-      - name: Record hosted Windows evidence scope
-        if: runner.os == 'Windows'
+      - name: Run source platform checks
+        working-directory: .
         shell: pwsh
-        working-directory: .
-        run: Write-Output 'Hosted Windows uses unsigned source artifacts. Development-signed Windows qualification requires the operator provisioned scripts/dev.ps1 session; this job does not establish that gate.'
-      - name: Run routine platform checks
-        if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
-        working-directory: .
-        run: mix qualify --routine
-      - name: Run extended platform checks
-        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
-        working-directory: .
-        run: mix qualify --platform
+        run: |
+          $gate = "${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && '--platform' || '--routine' }}"
+          if (!$IsWindows) {
+            mix qualify $gate
+            exit $LASTEXITCODE
+          }
+          # Disposable hosted publisher. Never add it to a trust store or use
+          # the resulting binaries as release artifacts.
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Sub CI $env:GITHUB_RUN_ID" -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable
+          try {
+            & ./scripts/dev.ps1 -Thumbprint $cert.Thumbprint -Run {
+              & mix.bat qualify $gate
+              if ($LASTEXITCODE) { throw "Sub qualification failed ($LASTEXITCODE)" }
+            }
+          } finally {
+            Remove-Item -LiteralPath $cert.PSPath -DeleteKey
+          }

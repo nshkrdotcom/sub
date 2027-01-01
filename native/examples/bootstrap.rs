@@ -57,9 +57,8 @@ fn take_reader() -> io::Result<(File, serde_json::Value)> {
 }
 
 // Enumerate before opening the observation file, starting a child, or loading
-// any foreign runtime. The fixture permits exactly the three selected standard
-// objects and this launch's one bootstrap reader. An unexpected inherited
-// object is a failure, even if its descriptor/handle is not inheritable again.
+// any foreign runtime. Check the three selected standard objects and this
+// launch's one bootstrap reader before clearing its inheritance bit.
 #[cfg(target_os = "linux")]
 fn inherited(reader: usize) -> io::Result<serde_json::Value> {
     use std::collections::BTreeSet;
@@ -134,8 +133,8 @@ fn inherited(reader: usize) -> io::Result<serde_json::Value> {
 fn inherited(reader: usize) -> io::Result<serde_json::Value> {
     use std::collections::BTreeSet;
     use windows_sys::Win32::{
-        Foundation::GetHandleInformation,
-        Storage::FileSystem::GetFileType,
+        Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT},
+        Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
         System::{
             Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
             Threading::GetCurrentProcess,
@@ -199,13 +198,24 @@ fn inherited(reader: usize) -> io::Result<serde_json::Value> {
     let mut entries = Vec::with_capacity(count);
     for entry in records {
         let mut flags = 0;
-        if !actual.insert(entry.handle)
-            || unsafe { GetHandleInformation(entry.handle as *mut _, &mut flags) } == 0
+        if unsafe { GetHandleInformation(entry.handle as *mut _, &mut flags) } == 0 {
+            return Err(invalid());
+        }
+        // The loader and CRT also open private handles before main. The
+        // explicit launch list transfers inheritable duplicates. Check every
+        // such handle and every pipe, even if its inheritance bit was reset.
+        let kind = unsafe { GetFileType(entry.handle as *mut _) };
+        if flags & HANDLE_FLAG_INHERIT == 0
+            && kind != FILE_TYPE_PIPE
+            && !expected.contains(&entry.handle)
         {
+            continue;
+        }
+        if !actual.insert(entry.handle) {
             return Err(invalid());
         }
         entries.push(serde_json::json!({"locator":entry.handle,"flags":flags,
-            "kind":unsafe { GetFileType(entry.handle as *mut _) },"object_type":entry.object_type,
+            "kind":kind,"object_type":entry.object_type,
             "granted_access":entry.access}));
     }
     if actual != expected {
