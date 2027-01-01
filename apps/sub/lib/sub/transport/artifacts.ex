@@ -8,19 +8,8 @@ defmodule Sub.Transport.Artifacts do
     with {:ok, %{path: path}} <- verified(), do: {:ok, path}
   end
 
-  def verified, do: Artifact.installed(:sub, "subd")
-
-  def direct(controller, deadline) do
-    with {:ok, _} <- budget(controller, deadline),
-         {:ok, binding} <- verified(),
-         {:ok, id} <- identity(controller, deadline, binding.path),
-         {:ok, _} <- budget(controller, deadline) do
-      {:ok, binding, id}
-    end
-  end
-
-  def vm_identity(controller),
-    do: identity(controller, System.monotonic_time(:millisecond) + 5000, nil)
+  def verified(deadline \\ System.monotonic_time(:millisecond) + 10_000),
+    do: Artifact.installed(:sub, "subd", deadline)
 
   defp budget(controller, deadline) do
     if is_pid(controller) and not Process.alive?(controller), do: exit(:shutdown)
@@ -28,24 +17,23 @@ defmodule Sub.Transport.Artifacts do
     if left > 0, do: {:ok, left}, else: {:error, Error.new(:timeout, :transport, :reconcile)}
   end
 
-  defp executable(nil), do: executable()
-  defp executable(path), do: {:ok, path}
-
-  defp identity(controller, deadline, selected) do
+  def vm_identity(controller, deadline \\ System.monotonic_time(:millisecond) + 5000) do
     key = {__MODULE__, :vm_identity, System.pid()}
 
-    case :persistent_term.get(key, nil) do
-      nil ->
-        with {:ok, path} <- executable(selected),
-             {:ok, _} <- budget(controller, deadline),
-             {:ok, id} <- probe_identity(path, deadline, controller),
-             {:ok, _} <- budget(controller, deadline) do
-          :persistent_term.put(key, id)
-          {:ok, id}
-        end
+    with {:ok, _} <- budget(controller, deadline) do
+      case :persistent_term.get(key, nil) do
+        nil ->
+          with {:ok, %{path: path}} <- verified(deadline),
+               {:ok, _} <- budget(controller, deadline),
+               {:ok, id} <- probe_identity(path, deadline, controller),
+               {:ok, _} <- budget(controller, deadline) do
+            :persistent_term.put(key, id)
+            {:ok, id}
+          end
 
-      id ->
-        {:ok, id}
+        id ->
+          {:ok, id}
+      end
     end
   end
 

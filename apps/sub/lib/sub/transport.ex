@@ -14,12 +14,10 @@ defmodule Sub.Transport do
   defdelegate target(), to: Artifacts
   defdelegate channel(c), to: Wire
 
-  defdelegate direct(controller, deadline), to: Artifacts
-
-  def open(%{remote: _} = artifact, handle, deadline),
+  def open(%{remote: _} = artifact, handle, deadline, _controller),
     do: SubAgent.Direct.open(artifact, handle, deadline)
 
-  def open(%{binding: %{path: path} = binding, vm_identity: identity}, h, deadline) do
+  def open(nil, %{mode: :local_direct} = h, deadline, controller) do
     hello = %{
       namespace_id: hex(h.namespace),
       session_id: hex(h.id),
@@ -28,19 +26,22 @@ defmodule Sub.Transport do
       minor: 0
     }
 
-    args = [
-      "direct",
-      hello.namespace_id,
-      hello.session_id,
-      hello.incarnation,
-      System.pid(),
-      identity
-    ]
-
-    with :ok <- SubCore.Host.Artifact.recheck(binding, deadline),
-         true <- deadline > System.monotonic_time(:millisecond),
-         {:ok, conn} <- SubCore.Host.NativeCommand.open_port(path, args, self()),
-         do: {:ok, Map.put(conn, :subject, SubCore.Wire.Frame.subject(h)), hello}
+    # A queued ticket can expire without ever needing a native command.
+    # Pin the verified helper at launch and reuse that binding for the data lane.
+    with {:ok, identity} <- Artifacts.vm_identity(controller, deadline),
+         {:ok, binding} <- Artifacts.verified(deadline),
+         true <- Process.alive?(controller) and deadline > System.monotonic_time(:millisecond),
+         args = [
+           "direct",
+           hello.namespace_id,
+           hello.session_id,
+           hello.incarnation,
+           System.pid(),
+           identity
+         ],
+         {:ok, conn} <- SubCore.Host.NativeCommand.open_port(binding.path, args, self()) do
+      {:ok, Map.merge(conn, %{subject: SubCore.Wire.Frame.subject(h), binding: binding}), hello}
+    end
   end
 
   defp hex(b), do: Base.encode16(b, case: :lower)

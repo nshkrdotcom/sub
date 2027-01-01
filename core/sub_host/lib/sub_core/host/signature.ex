@@ -84,7 +84,7 @@ defmodule SubCore.Host.Signature do
          true <- release_receipt?(receipt, path, target, id, thumb, original) do
       :ok
     else
-      _ -> {:error, :signature_policy}
+      error -> verification_error(error)
     end
   rescue
     _ -> {:error, :signature_policy}
@@ -119,11 +119,19 @@ defmodule SubCore.Host.Signature do
          true <- String.trim(text) == "verified" do
       :ok
     else
-      _ -> {:error, :signature_policy}
+      error -> verification_error(error)
     end
   end
 
   def verify(_, _, _, _), do: {:error, :signature_policy}
+
+  defp verification_error({:error, %{reason: reason}})
+       when reason in [:probe_capacity, :probe_timeout] do
+    code = if reason == :probe_capacity, do: :busy, else: :timeout
+    {:error, SubCore.Contract.Error.new(code, :artifact, :safe, %{effect: :not_applied})}
+  end
+
+  defp verification_error(_), do: {:error, :signature_policy}
 
   defp release_receipt?(
          %{

@@ -221,8 +221,6 @@ defmodule Sub.IsolatedAdmission do
   end
 
   def saturation(fixture, dir) do
-    # Saturate START admission independently of the smaller cold-probe pool.
-    {:ok, _} = Sub.Transport.vm_identity(self())
     marker = Path.join(dir, "must-not-launch")
     parent = self()
     supervisor = Process.whereis(@supervisor)
@@ -310,9 +308,6 @@ defmodule Sub.IsolatedAdmission do
   end
 
   def expiry(fixture, dir) do
-    # This history starts at supervisor admission. Complete the one-time native
-    # VM identity probe before placing the short deadline on the queued START.
-    {:ok, _} = Sub.Transport.vm_identity(self())
     marker = Path.join(dir, "expired")
     parent = self()
     supervisor = Process.whereis(@supervisor)
@@ -381,9 +376,8 @@ defmodule Sub.IsolatedArtifacts do
     :ok = :telemetry.attach_many(handler, events, &__MODULE__.trace/4, caller)
 
     try do
-      assert {:error, _} = Artifacts.direct(self(), System.monotonic_time(:millisecond))
+      assert {:error, _} = Artifacts.vm_identity(self(), System.monotonic_time(:millisecond))
       {manifest, raw, decoded} = installed()
-      path = helper(decoded)
       File.write!(manifest, "{}")
       assert {:error, _} = Artifacts.vm_identity(self())
       File.write!(manifest, raw)
@@ -392,7 +386,7 @@ defmodule Sub.IsolatedArtifacts do
       {dead, ref} = spawn_monitor(fn -> :ok end)
       assert_receive {:DOWN, ^ref, :process, ^dead, :normal}, 5000
 
-      assert catch_exit(Artifacts.direct(dead, System.monotonic_time(:millisecond) + 5000)) ==
+      assert catch_exit(Artifacts.vm_identity(dead, System.monotonic_time(:millisecond) + 5000)) ==
                :shutdown
 
       # Both attempts must see the cold cache before either probe can finish.
@@ -400,7 +394,7 @@ defmodule Sub.IsolatedArtifacts do
         for _ <- 1..2,
             do:
               Task.async(fn ->
-                Artifacts.direct(self(), System.monotonic_time(:millisecond) + 10_000)
+                Artifacts.vm_identity(self(), System.monotonic_time(:millisecond) + 10_000)
               end)
 
       for _ <- probes do
@@ -410,7 +404,7 @@ defmodule Sub.IsolatedArtifacts do
 
       for task <- probes, do: send(task.pid, :probe_now)
 
-      assert [{:ok, %{path: ^path}, identity}, {:ok, %{path: ^path}, identity}] =
+      assert [{:ok, identity}, {:ok, identity}] =
                Task.await_many(probes, 10_000)
 
       for _ <- 1..2 do

@@ -598,7 +598,7 @@ defmodule Sub.Runtime.Session do
       {transport, options} =
         if s.client.handle.mode == :remote_direct,
           do: {SubAgent.DataTransport, Map.put(options, :client, s.artifact.remote)},
-          else: {SubCore.Host.DataTransport, Map.put(options, :artifact, s.artifact.binding)}
+          else: {SubCore.Host.DataTransport, Map.put(options, :artifact, s.conn.binding)}
 
       case DataLane.start(transport, options) do
         {:ok, actor} ->
@@ -830,7 +830,7 @@ defmodule Sub.Runtime.Session do
                deadline,
                System.monotonic_time(:millisecond)
              ),
-           {:ok, conn, hello} <- Transport.open(s.artifact, s.client.handle, deadline) do
+           {:ok, conn, hello} <- Transport.open(s.artifact, s.client.handle, deadline, s.endpoint) do
         {:ok, conn, hello, progress}
       else
         {:error, error} -> {:error, error}

@@ -214,16 +214,7 @@ defmodule Sub.Runtime do
          {:ok, spec, digest} <-
            Core.validate(exe, args, Keyword.delete(opts, :trace), %{context() | owner: caller}),
          {:ok, config} <- config(spec, digest, deadline),
-         {:ok, binding, identity} <- Transport.direct(self(), deadline),
-         :ok <-
-           Namespace.put_start(
-             ticket,
-             Map.merge(config, %{
-               artifact: %{binding: binding, vm_identity: identity},
-               endpoint: caller,
-               trace: ctx
-             })
-           ),
+         :ok <- Namespace.put_start(ticket, Map.merge(config, %{endpoint: caller, trace: ctx})),
          {:ok, _pid} <- start_session(ticket) do
       remaining = deadline - System.monotonic_time(:millisecond)
 

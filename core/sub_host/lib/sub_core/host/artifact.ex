@@ -5,11 +5,16 @@ defmodule SubCore.Host.Artifact do
   alias SubCore.Host.{NativeManifest, Signature}
   @max_bytes 64 * 1024 * 1024
 
-  def installed(app, product) do
+  def installed(app, product, deadline \\ System.monotonic_time(:millisecond) + 10_000) do
     started = System.monotonic_time()
 
     result =
-      verify(to_string(:code.priv_dir(app)), to_string(Application.spec(app, :vsn)), product)
+      verify(
+        to_string(:code.priv_dir(app)),
+        to_string(Application.spec(app, :vsn)),
+        product,
+        deadline
+      )
 
     outcome =
       case result do
@@ -66,7 +71,7 @@ defmodule SubCore.Host.Artifact do
   def manifest_name(product) when product in ["subd", "subd_ind", "sub-agent"],
     do: "installed-#{product}.json"
 
-  def verify(dir, version, product) do
+  def verify(dir, version, product, deadline \\ System.monotonic_time(:millisecond) + 10_000) do
     with {:ok, target} <- target(),
          {:ok, receipt} <- receipt(dir, version, product),
          pin = receipt["manifest_sha256"],
@@ -85,14 +90,7 @@ defmodule SubCore.Host.Artifact do
              entry["sha256"],
              NativeManifest.installed_name(entry)
            ]),
-         :ok <- verify_helper(path, entry["size"], entry["sha256"]),
-         :ok <-
-           Signature.verify(
-             path,
-             entry["signature_policy"],
-             target,
-             System.monotonic_time(:millisecond) + 10_000
-           ) do
+         :ok <- recheck(%{path: path, target: target, entry: entry}, deadline) do
       {:ok,
        %{
          path: path,
@@ -114,8 +112,12 @@ defmodule SubCore.Host.Artifact do
   # current package switch never substitutes a different helper for old work.
   def recheck(%{path: path, target: target, entry: entry}, deadline) do
     with :ok <- verify_helper(path, entry["size"], entry["sha256"]),
-         :ok <- Signature.verify(path, entry["signature_policy"], target, deadline),
-         do: :ok
+         :ok <- Signature.verify(path, entry["signature_policy"], target, deadline) do
+      :ok
+    else
+      {:error, :signature_policy} -> integrity(:signature_policy)
+      error -> error
+    end
   end
 
   def recheck(_, _), do: integrity(:pinned_helper_identity)

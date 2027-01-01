@@ -219,6 +219,7 @@ defmodule SubInd.Local.IsolatedArtifacts do
   defp inert_artifact(current) do
     {path, fake} = SubTest.NativeInstallation.inert(priv(), current)
     receipt = Path.join([priv(), "native", "verified-#{fake["sha256"]}.json"])
+    File.mkdir_p!(Path.dirname(receipt))
     {path, receipt, fake}
   end
 
