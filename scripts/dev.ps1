@@ -11,7 +11,6 @@ $subDevRoot = Split-Path -Parent $PSScriptRoot
 $subDevNative = Join-Path $subDevRoot 'native'
 $subDevSign = Join-Path $PSScriptRoot 'sign.ps1'
 $subDevSource = Join-Path $PSScriptRoot 'rustc-sign-wrapper.rs'
-$subDevPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $subDevRustup = (Get-Command rustup.exe -CommandType Application -ErrorAction Stop).Source
 $subDevChannel = (Get-Content -LiteralPath (Join-Path $subDevNative 'rust-toolchain') -Raw).Trim()
 if ($subDevChannel -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid native Rust pin.' }
@@ -23,7 +22,7 @@ $subDevTargetTriple = switch ($subDevArchitecture) {
 }
 $subDevToolchain = "$subDevChannel-$subDevTargetTriple"
 $subDevNames = @('SUB_DEV_SIGNING','SUB_DEV_SIGN_THUMBPRINT','SUB_DEV_SIGN_SCRIPT','RUSTC_WRAPPER',
-    'CARGO_TARGET_DIR','CARGO_BUILD_TARGET_DIR','CARGO_BUILD_BUILD_DIR','RUSTUP_AUTO_INSTALL')
+    'CARGO_TARGET_DIR','CARGO_BUILD_TARGET_DIR','CARGO_BUILD_BUILD_DIR','RUSTUP_AUTO_INSTALL','PSModulePath')
 $subDevPrior = @{}
 foreach ($subDevName in $subDevNames) { $subDevPrior[$subDevName] = [Environment]::GetEnvironmentVariable($subDevName, 'Process') }
 try {
@@ -75,6 +74,9 @@ try {
     $env:CARGO_BUILD_BUILD_DIR = $subDevTarget
     $env:SUB_DEV_SIGNING = 'required'
     Write-Host "[sub development signing] Signed native cache: $subDevTarget"
+    # Cargo and Mix start Windows PowerShell indirectly. Let it resolve its
+    # own inbox modules instead of loading the parent pwsh edition's modules.
+    if ($PSVersionTable.PSEdition -eq 'Core') { $env:PSModulePath = $null }
     & $SubDevCommand
 }
 finally {

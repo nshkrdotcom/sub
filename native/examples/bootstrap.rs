@@ -289,7 +289,27 @@ pub fn consume_ready(
 
 fn descendant_absent(path: &Path) -> io::Result<()> {
     let report = std::path::PathBuf::from(format!("{}.descendant", path.display()));
-    let mut original = std::process::Command::new(std::env::current_exe()?)
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::{
+            Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+            System::{
+                Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+                Threading::DETACHED_PROCESS,
+            },
+        };
+        // Command passes its own duplicates. Keep the originals out of the
+        // child so that the inherited handle census stays exact.
+        for kind in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            if unsafe { SetHandleInformation(GetStdHandle(kind), HANDLE_FLAG_INHERIT, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        command.creation_flags(DETACHED_PROCESS);
+    }
+    let mut original = command
         .arg("bootstrap-descendant-probe")
         .arg(&report)
         .spawn()?;
