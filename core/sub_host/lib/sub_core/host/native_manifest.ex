@@ -60,6 +60,12 @@ defmodule SubCore.Host.NativeManifest do
   def identifier?(text), do: is_binary(text) and Regex.match?(@identifier, text)
   def targets, do: @targets
 
+  # The immutable installation directory already binds target and digest.
+  # Keep the operational basename short enough for Windows signature checks.
+  def installed_name(%{"product" => product, "target" => target}) do
+    if String.ends_with?(target, "-windows-msvc"), do: product <> ".exe", else: product
+  end
+
   def asset_name(product, target, variant, hash) do
     suffix = if String.ends_with?(target, "-windows-msvc"), do: ".exe", else: ""
     "#{product}-#{target}-#{variant}-#{hash}#{suffix}"

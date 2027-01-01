@@ -87,6 +87,7 @@ async fn original_case(
     if let Some(record) = &record {
         writer.record = record.clone();
     }
+    #[cfg(target_os = "linux")]
     let record_size = writer.record.len();
     let first_prefix = writer.record[..2].to_vec();
     let mut environment = BTreeMap::new();

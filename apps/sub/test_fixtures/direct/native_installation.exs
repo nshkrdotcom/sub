@@ -21,7 +21,7 @@ defmodule SubTest.NativeInstallation do
       receipt["family_version"],
       receipt["target"],
       entry["sha256"],
-      entry["name"]
+      NativeManifest.installed_name(entry)
     ])
   end
 

@@ -199,10 +199,13 @@ impl Drop for Inner {
         }
     }
 }
+#[cfg(any(test, feature = "test-probes"))]
+type PipeEvidence = [(u64, u64, u64, u64, bool); 3];
+
 pub struct Pipe {
     inner: Option<Box<Inner>>,
     #[cfg(any(test, feature = "test-probes"))]
-    retired_evidence: Option<[(u64, u64, u64, u64, bool); 3]>,
+    retired_evidence: Option<PipeEvidence>,
 }
 #[cfg(any(test, feature = "test-probes"))]
 struct CompletionGate {
@@ -465,7 +468,7 @@ impl Pipe {
         std::future::poll_fn(|cx| self.poll_retired(cx)).await
     }
     #[cfg(any(test, feature = "test-probes"))]
-    pub fn evidence(&self) -> [(u64, u64, u64, u64, bool); 3] {
+    pub fn evidence(&self) -> PipeEvidence {
         let Some(state) = self.inner.as_ref() else {
             return self.retired_evidence.expect("observed original retirement");
         };

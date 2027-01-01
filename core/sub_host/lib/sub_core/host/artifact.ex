@@ -78,7 +78,13 @@ defmodule SubCore.Host.Artifact do
            NativeManifest.select(manifest, product, target, receipt["variant"], version),
          true <- entry["sha256"] == receipt["sha256"],
          {:ok, store} <- store_root(dir, receipt),
-         {:ok, path} <- plain_path(store, [version, target, entry["sha256"], entry["name"]]),
+         {:ok, path} <-
+           plain_path(store, [
+             version,
+             target,
+             entry["sha256"],
+             NativeManifest.installed_name(entry)
+           ]),
          :ok <- verify_helper(path, entry["size"], entry["sha256"]),
          :ok <-
            Signature.verify(

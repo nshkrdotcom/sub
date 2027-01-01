@@ -51,9 +51,11 @@ macro_rules! isolated_namespace {
         }
     };
 }
+#[cfg(feature = "managed")]
 pub(crate) use isolated_namespace;
 
 impl Reservation {
+    #[cfg(feature = "managed")]
     pub(crate) fn expire_claim_for_test(&mut self) -> Deadline {
         self.claim_at = Deadline::now();
         self.claim_at
@@ -129,6 +131,7 @@ impl Fixture {
     pub(crate) fn hold_admission(&self) -> io::Result<File> {
         self.namespace.guard()
     }
+    #[cfg(feature = "managed")]
     pub(crate) fn endpoint(&self) -> io::Result<String> {
         self.namespace
             .inspect(&self.anchor.ids[1])?
@@ -136,6 +139,7 @@ impl Fixture {
             .endpoint
             .ok_or_else(|| invalid("fixture listener not published"))
     }
+    #[cfg(feature = "managed")]
     pub(crate) fn assert_expired_debt(&self) -> io::Result<()> {
         self.assert_state("sealed", false)?;
         let dir = self.namespace.dir(&self.anchor.ids[1])?;
@@ -1251,6 +1255,7 @@ fn stop_args(root: &Path, inc: &str) -> [String; 6] {
     ]
 }
 impl Fixture {
+    #[cfg(feature = "managed")]
     pub(crate) fn interrupt_live_stop(&self) -> io::Result<()> {
         let audit = self.root.join("audit");
         platform::create_directory(&audit)?;
@@ -1284,6 +1289,7 @@ impl Fixture {
         Ok(())
     }
 
+    #[cfg(feature = "managed")]
     pub(crate) fn assert_vacant_record(&self) -> io::Result<()> {
         let c = self.namespace.capacity()?;
         assert_eq!((c.resident, c.records, c.tombstones), (0, 1, 1));

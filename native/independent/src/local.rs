@@ -560,7 +560,7 @@ pub(crate) async fn stop_owner(endpoint: &str, auth: Authority) -> io::Result<()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "managed"))]
 pub(crate) mod tests {
     use super::*;
 
@@ -896,7 +896,11 @@ pub(crate) mod tests {
             })
         }
     }
+}
 
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
     #[cfg(windows)]
     #[test]
     fn local_windows_listener_survives_instance_exhaustion() -> io::Result<()> {

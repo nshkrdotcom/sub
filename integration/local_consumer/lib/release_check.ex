@@ -5,7 +5,7 @@ defmodule LocalConsumer.ReleaseCheck do
     {:ok, _} = Application.ensure_all_started(:sub)
     priv = :code.priv_dir(:sub) |> to_string() |> Path.expand()
     entries = File.ls!(priv) |> Enum.sort()
-    true = entries == ["installed-subd.json", "installed-subd_ind.json", "native"]
+    true = entries == ["installed-subd.json", "installed-subd_ind.json", "manifests"]
 
     {:ok, %{path: subd_path, sha256: subd_sha}} = SubCore.Host.Artifact.installed(:sub, "subd")
     {:ok, %{path: ind_path, sha256: ind_sha}} = SubCore.Host.Artifact.installed(:sub, "subd_ind")

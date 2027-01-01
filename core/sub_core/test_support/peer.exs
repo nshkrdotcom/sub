@@ -93,7 +93,7 @@ defmodule SubTest.Peer do
               version,
               receipt["target"],
               selected.sha256,
-              selected.entry["name"]
+              Path.basename(selected.path)
             ])
 
           File.mkdir_p!(Path.dirname(destination))

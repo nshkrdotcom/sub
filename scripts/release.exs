@@ -58,7 +58,7 @@ defmodule SubBuild.Release do
         true = digest(bytes) == entry["sha256"] and byte_size(bytes) == entry["size"]
         operational = Path.join([root, @store, version, entry["target"], entry["sha256"]])
         File.mkdir_p!(Path.join(operational, "manifests"))
-        helper = Path.join(operational, entry["name"])
+        helper = Path.join(operational, Path.basename(selected.path))
         File.write!(helper, bytes, [:binary, :exclusive, :sync])
         unless match?({:win32, _}, :os.type()), do: File.chmod!(helper, 0o700)
         write_same!(Path.join([operational, "manifests", pin <> ".json"]), raw)

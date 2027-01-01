@@ -84,7 +84,7 @@ execution host separately installs verified `sub-agent` and `subd_ind`.
 | `core/sub_host` | None | None |
 | `core/sub_agent` | None | None |
 | `core/sub_ind_core` | None | None |
-| `apps/sub` (default `native: :prebuilt`) | `Mix.Tasks.Compile.SubNative` / `:sub_native` | `:sub`, products `subd` (`priv/installed-subd.json`) and `subd_ind` (`priv/installed-subd_ind.json`) |
+| `apps/sub` (`:source` in the checkout, `:prebuilt` in packages) | `Mix.Tasks.Compile.SubNative` / `:sub_native` | `:sub`, products `subd` (`priv/installed-subd.json`) and `subd_ind` (`priv/installed-subd_ind.json`) |
 | `apps/sub` (`config :sub, native: :none`) | No-op (`:sub_native` skipped) | None (pure BEAM remote-only controller) |
 
 Build from the checkout or assemble a source distribution into a new directory.

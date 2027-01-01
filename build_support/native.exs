@@ -535,13 +535,6 @@ quote do
     unless byte_size(binary) == entry["size"] and digest(binary) == entry["sha256"],
       do: Mix.raise("native final bytes differ from sealed manifest")
 
-    dir = Path.join([destination, "native", label, entry["target"], entry["sha256"]])
-    immutable_directory!(dir)
-    path = Path.join(dir, entry["name"])
-    copied = immutable_file!(path, binary)
-    verify!(path, entry)
-    mode = executable!(path)
-    validate.(path)
     pin = digest(raw)
     manifests = Path.join(destination, "manifests")
     immutable_directory!(manifests)
@@ -550,8 +543,11 @@ quote do
     store = Path.join(operational_store!(installation_root), pin)
     operational = Path.join([store, label, entry["target"], entry["sha256"]])
     immutable_directory!(operational)
-    operational_copy = immutable_file!(Path.join(operational, entry["name"]), binary)
-    operational_mode = executable!(Path.join(operational, entry["name"]))
+    path = Path.join(operational, SubCore.Host.NativeManifest.installed_name(entry))
+    copied = immutable_file!(path, binary)
+    verify!(path, entry)
+    mode = executable!(path)
+    validate.(path)
     immutable_directory!(Path.join(operational, "manifests"))
     immutable_file!(Path.join([operational, "manifests", pin <> ".json"]), raw)
 
@@ -577,7 +573,7 @@ quote do
     recorded =
       write_if_changed!(Path.join(destination, "installed-#{entry["product"]}.json"), encoded)
 
-    status([copied, mode, operational_copy, operational_mode, recorded])
+    status([copied, mode, recorded])
   end
 
   defp operational_store!(selected) do
