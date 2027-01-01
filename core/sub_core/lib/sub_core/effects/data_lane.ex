@@ -125,8 +125,12 @@ defmodule SubCore.Effects.DataLane do
         {:noreply, next}
 
       {:error, error, next} ->
-        send(s.owner, {:data_completed, s.grant, s.binding.token, token, {:error, error}})
-        if error.detail[:effect] == :not_applied, do: {:noreply, next}, else: lost(next, error)
+        if error.detail[:effect] == :not_applied do
+          send(s.owner, {:data_completed, s.grant, s.binding.token, token, {:error, error}})
+          {:noreply, next}
+        else
+          lost(next, error)
+        end
     end
   end
 
@@ -247,13 +251,7 @@ defmodule SubCore.Effects.DataLane do
   defp lost(s, error) do
     cancel_timer(s)
 
-    if s.pending && elem(s.pending, 0) != :association,
-      do:
-        send(
-          s.owner,
-          {:data_completed, s.grant, s.binding.token, elem(s.pending, 0), {:error, error}}
-        )
-
+    # The binding owner settles its outstanding call once, even during HELLO.
     send(s.owner, {:data_lost, s.grant, s.binding.token, self(), error})
     observe(s, :retiring)
 
@@ -271,13 +269,6 @@ defmodule SubCore.Effects.DataLane do
 
   defp bridge_terminal(%{bridge_exit: exit, bridge_eof: true} = s) when is_integer(exit) do
     error = Error.new(:unreachable, :data, :reconcile, %{effect: :possible})
-
-    if s.pending && elem(s.pending, 0) != :association,
-      do:
-        send(
-          s.owner,
-          {:data_completed, s.grant, s.binding.token, elem(s.pending, 0), {:error, error}}
-        )
 
     if s.phase != :retiring,
       do: send(s.owner, {:data_lost, s.grant, s.binding.token, self(), error})

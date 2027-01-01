@@ -13,7 +13,7 @@ defmodule SubCore.Host.ControlBridge do
          ticket = make_ref(),
          slot when is_integer(slot) <-
            Enum.find(0..31, &:ets.insert_new(table, {&1, ticket, self()})) do
-      reply_to = :erlang.alias()
+      reply_to = :erlang.monitor(:process, owner, alias: :demonitor)
 
       job = %{
         path: path,
@@ -28,7 +28,6 @@ defmodule SubCore.Host.ControlBridge do
       }
 
       send(owner, {:admit, job})
-      monitor = Process.monitor(owner)
 
       try do
         receive do
@@ -40,7 +39,7 @@ defmodule SubCore.Host.ControlBridge do
               {:error, Error.new(:timeout, :attach, :reconcile, %{effect: :possible})}
             end
 
-          {:DOWN, ^monitor, :process, ^owner, _} ->
+          {:DOWN, ^reply_to, :process, ^owner, _} ->
             abandon(owner, ticket)
             {:error, Error.new(:guardian_lost, :attach, :reconcile, %{effect: :possible})}
         after
@@ -49,8 +48,7 @@ defmodule SubCore.Host.ControlBridge do
             {:error, Error.new(:timeout, :attach, :reconcile, %{effect: :possible})}
         end
       after
-        :erlang.unalias(reply_to)
-        Process.demonitor(monitor, [:flush])
+        Process.demonitor(reply_to, [:flush])
       end
     else
       false -> {:error, Error.new(:timeout, :attach, :safe, %{effect: :not_applied})}
@@ -62,7 +60,7 @@ defmodule SubCore.Host.ControlBridge do
 
   def send_frame(%{bridge_owner: owner, bridge_ref: ticket}, bytes, deadline) do
     if System.monotonic_time(:millisecond) < deadline do
-      reply = :erlang.alias()
+      reply = :erlang.monitor(:process, owner, alias: :demonitor)
       send(owner, {:bridge_send, self(), ticket, reply, bytes, deadline})
 
       try do
@@ -71,14 +69,16 @@ defmodule SubCore.Host.ControlBridge do
             if System.monotonic_time(:millisecond) < deadline,
               do: result,
               else: {:error, :send_uncertain}
+
+          # The owner may have entered Port.command/3 before exiting.
+          {:DOWN, ^reply, :process, ^owner, _} ->
+            {:error, :send_uncertain}
         after
           max(deadline - System.monotonic_time(:millisecond), 0) ->
-            # The original owner may already have entered Port.command/3.
-            # An expired reply alias cannot prove that enqueue was refused.
             {:error, :send_uncertain}
         end
       after
-        :erlang.unalias(reply)
+        Process.demonitor(reply, [:flush])
       end
     else
       {:error, :timeout}

@@ -659,17 +659,31 @@ defmodule SubInd.TestMutationRecovery do
       assert {:ok, %WriteReceipt{op_id: ^op, input_offset: 0, accepted_bytes: 256}} =
                WriteReceipt.decode(frame.payload["result"], op)
 
+      # The old control and data endpoints close independently on takeover.
+      # Whichever fails the write must identify it before discarding the flight.
       assert_receive {:native_failure, %{count: 1},
-                      %{
-                        stage: :transport,
-                        outcome: :guardian_lost,
-                        transport: ^adapter,
-                        operation: :write,
-                        lifetime: :independent
-                      } = metadata, _},
+                      %{transport: ^adapter, operation: :write, lifetime: :independent} = metadata,
+                      _},
                      5000
 
       assert map_size(metadata) == 5
+
+      case metadata do
+        %{stage: :transport, outcome: :guardian_lost} ->
+          :ok
+
+        %{stage: :data, outcome: :unreachable} ->
+          assert_receive {:native_failure, %{count: 1},
+                          %{
+                            stage: :transport,
+                            outcome: :guardian_lost,
+                            transport: ^adapter,
+                            operation: op,
+                            lifetime: :independent
+                          }, _}
+                         when op in [:idle, :unbind_data],
+                         5000
+      end
 
       await(
         actor,

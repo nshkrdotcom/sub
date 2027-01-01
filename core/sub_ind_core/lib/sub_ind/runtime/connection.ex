@@ -160,16 +160,7 @@ defmodule SubInd.Runtime.Connection do
         {:data_lost, grant, token, actor, error},
         %{data: %{grant: grant, actor: actor, binding: %{token: token}} = data} = s
       ) do
-    next = fail_data_request(s, error) |> finish_data_waiter({:error, error})
-
-    next = %{
-      next
-      | data: nil,
-        data_retiring: Map.put(next.data_retiring, grant, data),
-        data_retirement: retirement(data.binding)
-    }
-
-    {:noreply, retire_data_control(next)}
+    {:noreply, lose_data(s, data, error)}
   end
 
   def handle_info({:data_disposed, grant, token, actor}, s) do
@@ -226,16 +217,7 @@ defmodule SubInd.Runtime.Connection do
 
           s.data && s.data.grant == data.grant ->
             error = Error.new(:outcome_unknown, :data, :reconcile, %{effect: :possible})
-            next = fail_data_request(next, error) |> finish_data_waiter({:error, error})
-
-            next = %{
-              next
-              | data: nil,
-                data_retiring: Map.put(next.data_retiring, data.grant, data),
-                data_retirement: retirement(data.binding)
-            }
-
-            {:noreply, retire_data_control(next)}
+            {:noreply, lose_data(next, data, error)}
 
           true ->
             {:noreply, %{next | data_retiring: Map.put(next.data_retiring, data.grant, data)}}
@@ -412,7 +394,7 @@ defmodule SubInd.Runtime.Connection do
 
   defp start_data(s, offer, at, trace) do
     case DataBinding.offer(s.config.anchor.handle, s.conn.epoch, offer, now(), at) do
-      {:ok, binding} when is_nil(s.data_waiter) ->
+      {:ok, binding} when is_nil(s.data_waiter) and is_nil(s.data_pending) ->
         next = retire_current(s)
         grant = make_ref()
 
@@ -486,6 +468,22 @@ defmodule SubInd.Runtime.Connection do
   defp retire_current(s) do
     Route.close_data(s.data)
     %{s | data: nil, data_retiring: Map.put(s.data_retiring, s.data.grant, s.data)}
+  end
+
+  defp lose_data(s, data, error) do
+    if s.conn && s.data_pending do
+      {_, _, _, kind} = s.data_pending
+      native_failure(s, :data, error.code, kind)
+    end
+
+    next = fail_data_request(s, error) |> finish_data_waiter({:error, error})
+
+    retire_data_control(%{
+      next
+      | data: nil,
+        data_retiring: Map.put(next.data_retiring, data.grant, data),
+        data_retirement: retirement(data.binding)
+    })
   end
 
   defp retirement(binding), do: %{binding: binding, deadline: now() + 5000}
@@ -595,20 +593,26 @@ defmodule SubInd.Runtime.Connection do
     end
   end
 
+  defp native_failure(s, stage, code, kind) do
+    :telemetry.execute([:sub_ind, :native, :failure], %{count: 1}, %{
+      stage: stage,
+      outcome: code,
+      transport: s.conn.adapter,
+      operation: kind,
+      lifetime: :independent
+    })
+  end
+
   defp disconnect(s, code) do
     if s.conn do
-      :telemetry.execute([:sub_ind, :native, :failure], %{count: 1}, %{
-        stage: :transport,
-        outcome: code,
-        transport: s.conn.adapter,
-        operation:
-          case {s.pending, s.data_pending} do
-            {[{_, kind, _, _} | _], _} -> kind
-            {[], {_, _, _, kind}} -> kind
-            _ -> :idle
-          end,
-        lifetime: :independent
-      })
+      kind =
+        case {s.pending, s.data_pending} do
+          {[{_, kind, _, _} | _], _} -> kind
+          {[], {_, _, _, kind}} -> kind
+          _ -> :idle
+        end
+
+      native_failure(s, :transport, code, kind)
     end
 
     Transport.close(s.conn)
