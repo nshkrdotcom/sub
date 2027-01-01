@@ -57,7 +57,7 @@ defmodule NativeWireTest do
           encode(:output, 7, 1, <<1, 0::64, :binary.copy(<<0>>, 65_536)::binary>>),
           encode(:event, 0, 1, %{event_seq: 2}),
           encode(:gap, 7, 1, %{}),
-          encode(:snapshot_reply, 4, 1, String.duplicate("z", 262_014))
+          encode(:snapshot_reply, 4, 1, String.duplicate("z", 245_760 - 2))
         ]
 
     responses = exchange(exe, packets)
@@ -113,9 +113,9 @@ defmodule NativeWireTest do
       raw_json("1.0"),
       raw_json(JSON.encode!(String.duplicate("z", 3967))),
       raw_json(String.duplicate("[", 17) <> "0" <> String.duplicate("]", 17)),
-      <<2, 32, 1::16, 1::64, 1::64, 0::32, :binary.copy(<<1>>, 48)::binary, 1, 0::64, 0::32>>,
-      <<2, 33, 1::16, 0::64, 1::64, 0::32, :binary.copy(<<1>>, 48)::binary, 1,
-        18_446_744_073_709_551_615::64, 1>>
+      raw(:credit, <<1, 0::64, 0::32>>),
+      raw(:output, <<1, 18_446_744_073_709_551_615::64, 1>>),
+      raw(:snapshot_reply, JSON.encode!(String.duplicate("z", 245_760 - 1)))
     ]
 
     for bad <- bad_frames do
@@ -204,11 +204,20 @@ defmodule NativeWireTest do
       else: read_line(port, data)
   end
 
-  defp raw_json(payload),
-    do:
-      <<3, 48, 0, 0, 1::64, 9::64, 0::64, :binary.copy(<<1>>, 16)::binary,
-        :binary.copy(<<2>>, 16)::binary, :binary.copy(<<3>>, 16)::binary, 0::32,
-        :binary.copy(<<1>>, 48)::binary, payload::binary>>
+  defp raw_json(payload), do: raw(:ping, payload)
+
+  # Use valid SP3 subjects so each negative case reaches the payload decoder.
+  defp raw(kind, payload) do
+    sample =
+      case kind do
+        :credit -> <<1, 0::64, 1::32>>
+        :output -> <<1, 0::64, 1>>
+        _ -> %{}
+      end
+
+    <<header::binary-size(128), _::binary>> = encode(kind, 1, 9, sample)
+    header <> payload
+  end
 
   defp encode(k, r, e, p) do
     {:ok, packet} = Frame.encode(k, r, e, p, :binary.copy(<<1>>, 48), subject(k))

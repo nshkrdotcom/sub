@@ -56,8 +56,18 @@ defmodule NativeStartupTest do
         remote_send(p, :start, 2, 1, start(selected))
         remote_send(p, :snapshot, 3, 1, %{})
 
-        %{kind: :snapshot_reply, request: 3, payload: %{"pid" => nil, "startup_operation" => @op}} =
-          remote_expect(p, :snapshot_reply, 3)
+        # START holds the ordinary slot until the first protected proof.
+        %{
+          payload: %{
+            "status" => "error",
+            "error" => %{
+              "code" => "busy",
+              "stage" => "startup",
+              "detail" => %{"reason" => "original_start_pending"}
+            }
+          }
+        } =
+          remote_expect(p, :reply, 3)
 
         false = File.exists?(marker)
         remote_send(p, :ping, 4, 1, Map.take(first, ["challenge_seq", "nonce"]))
@@ -67,7 +77,11 @@ defmodule NativeStartupTest do
 
         true = left in 1..1000
 
-        %{kind: :reply, request: 2, payload: %{"status" => "ok", "result" => %{"pid" => pid}}} =
+        %{
+          kind: :reply,
+          request: 2,
+          payload: %{"status" => "ok", "result" => %{"pid" => pid, "startup_operation" => @op}}
+        } =
           remote_expect(p, :reply, 2)
 
         expect_marker!(fixture, marker, pid)
@@ -712,16 +726,18 @@ defmodule NativeStartupTest do
       send_frame(p, :cancel, req, 1, @cancel)
 
       %{
-        "stdin_closed" => true,
+        "control_request" => "cancel",
         "stop_reason" => "cancelled",
         "retained_bytes" => retained
       } = ok(p, req)
 
       true = retained <= 1024
 
-      {%{"root_exit" => root}, next} =
+      # The CANCEL receipt confirms intent. Physical stdin closure can follow it.
+      {%{"root_exit" => root, "stdin_closed" => true, "cleanup" => cleanup}, next} =
         snapshots_until(p, req + 1, fn s -> s["phase"] == "finalized" end)
 
+      expected_cleanup(cleanup)
       true = is_list(root)
       gone(helper, pid, original)
       send_frame(p, :op_status, next, 1, %{op_id: Base.encode16(op, case: :lower)})

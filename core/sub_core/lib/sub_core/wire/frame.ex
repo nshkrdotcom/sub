@@ -185,6 +185,7 @@ defmodule SubCore.Wire.Frame do
     end
   end
 
+  defp payload(:close_stdin, data) when data != %{}, do: {:error, :invalid_frame}
   defp payload(kind, data) when kind in @raw, do: decode_payload(kind, data)
   defp payload(_, data), do: Codec.encode(data)
 
