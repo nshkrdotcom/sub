@@ -663,7 +663,7 @@ pub async fn data_bridge(endpoint: &str, connect_ms: u64) -> io::Result<()> {
         if pending {
             Poll::Pending
         } else {
-            Poll::Ready(Ok(()))
+            Poll::Ready(io::Result::Ok(()))
         }
     })
     .await?;

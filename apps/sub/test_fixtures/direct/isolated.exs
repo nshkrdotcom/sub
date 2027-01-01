@@ -402,7 +402,9 @@ defmodule Sub.IsolatedArtifacts do
       end
 
       for task <- probes, do: send(task.pid, :probe_now)
-      assert [{:ok, ^path, identity}, {:ok, ^path, identity}] = Task.await_many(probes, 10_000)
+
+      assert [{:ok, %{path: ^path}, identity}, {:ok, %{path: ^path}, identity}] =
+               Task.await_many(probes, 10_000)
 
       for _ <- 1..2 do
         assert {:ok, h} =

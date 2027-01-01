@@ -10,8 +10,11 @@ defmodule SubTest.Peer do
   @support SubTest.Isolated.fixtures(
              @app,
              case @app do
-               :sub -> ~w(direct/ledger.exs direct/isolated.exs independent/isolated.exs)
-               :sub_ind_core -> ~w(ledger.exs provider.exs)
+               :sub ->
+                 ~w(direct/native_installation.exs direct/ledger.exs direct/isolated.exs independent/isolated.exs)
+
+               :sub_ind_core ->
+                 ~w(ledger.exs provider.exs)
              end
            )
 
