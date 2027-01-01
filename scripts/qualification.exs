@@ -44,8 +44,6 @@ defmodule SubBuild.Qualification do
   )
 
   def run(scope, opts \\ []) when scope in [:routine, :platform, :full] do
-    System.put_env("SUB_DEPENDENCIES", "checkout")
-    System.put_env("SUB_NATIVE_MODE", "source")
     native = Path.join(@root, "native")
     target = (System.get_env("CARGO_TARGET_DIR") || fresh_output!("target")) |> Path.expand()
     System.put_env("CARGO_TARGET_DIR", target)
@@ -258,8 +256,6 @@ defmodule SubBuild.Qualification do
     unless Enum.all?([inputs, output, capsule], &(Path.type(&1) == :absolute)),
       do: raise("package input, preparation and capsule paths must be absolute")
 
-    env = [{"SUB_DEPENDENCIES", "packages"}]
-
     run!(
       "mix",
       [
@@ -272,8 +268,7 @@ defmodule SubBuild.Qualification do
         "--output",
         output
       ],
-      coordinator,
-      env
+      coordinator
     )
 
     run!(
@@ -286,8 +281,7 @@ defmodule SubBuild.Qualification do
         "--output",
         capsule
       ],
-      coordinator,
-      env
+      coordinator
     )
 
     IO.puts(
@@ -317,8 +311,7 @@ defmodule SubBuild.Qualification do
         "--repositories",
         repositories
       ],
-      coordinator,
-      [{"SUB_DEPENDENCIES", "packages"}]
+      coordinator
     )
   end
 
@@ -432,8 +425,10 @@ defmodule SubBuild.Qualification do
     IO.puts("PASS: local_consumer release verified (#{placement})")
 
     # Transition the same compiled dependency to remote mode without a clean build.
-    run!("mix", ~w(deps.compile sub --force), dir, [
-      {"SUB_NATIVE_MODE", "none"},
+    remote = Path.expand("../remote_only", dir)
+    run!("mix", ~w(deps.get --check-locked), remote, env)
+
+    run!("mix", ~w(deps.compile sub --force), remote, [
       {"PATH", strip_rust_from_path()} | env
     ])
 

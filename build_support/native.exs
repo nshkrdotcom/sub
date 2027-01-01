@@ -84,30 +84,9 @@ quote do
     project
   end
 
+  @default_mode Keyword.fetch!(Mix.Project.config(), :sub_native_default)
   def mode do
-    selected =
-      case Application.fetch_env(:sub, :native) do
-        {:ok, value} ->
-          value
-
-        :error ->
-          case System.get_env("SUB_NATIVE_MODE") do
-            nil ->
-              :prebuilt
-
-            "prebuilt" ->
-              :prebuilt
-
-            "source" ->
-              :source
-
-            "none" ->
-              :none
-
-            value ->
-              Mix.raise("SUB_NATIVE_MODE must be prebuilt, source or none; got #{inspect(value)}")
-          end
-      end
+    selected = Application.get_env(:sub, :native, @default_mode)
 
     if selected in [:prebuilt, :source, :none],
       do: selected,
@@ -229,7 +208,7 @@ quote do
     else
       case @prerequisites.check(%{}) do
         {:ok, report} ->
-          target = source_target!(report)
+          target = report.target
           signing = report.signing
           provenance = if signing, do: "source-development-signed", else: "source"
 
@@ -406,15 +385,6 @@ quote do
     end
   end
 
-  defp source_target!(report) do
-    target = report.target
-
-    if System.get_env("SUB_TARGET", target) != target,
-      do: Mix.raise("source target does not match running BEAM")
-
-    target
-  end
-
   defp require_inputs!(workspace, lock) do
     for path <- [
           lock,
@@ -440,18 +410,13 @@ quote do
   end
 
   def cargo!(report, args, label \\ nil) do
-    offline =
-      if System.get_env("SUB_OFFLINE") in ["1", "true"] and "--offline" not in args,
-        do: ["--offline"],
-        else: []
-
     [command | rest] = args
     rest = if Mix.env() == :test and command == "build", do: ["--quiet" | rest], else: rest
 
     result =
       @command.scope!(
         report.rustup,
-        ["run", report.toolchain, "cargo", command] ++ offline ++ rest,
+        ["run", report.toolchain, "cargo", command] ++ rest,
         cd: report.workspace,
         timeout: 1_800_000,
         max_output: 8_388_608,
@@ -621,9 +586,7 @@ quote do
         do: Path.join(System.get_env("LOCALAPPDATA") || System.user_home!(), "Sub/native"),
         else: Path.join(System.user_home!(), ".cache/sub/native")
 
-    root =
-      selected || Application.get_env(:sub, :native_install_root) ||
-        System.get_env("SUB_NATIVE_INSTALL_ROOT") || default
+    root = selected || Application.get_env(:sub, :native_install_root, default)
 
     unless is_binary(root) and Path.type(root) == :absolute and byte_size(root) <= 4096 and
              not String.contains?(root, <<0>>),

@@ -75,8 +75,7 @@ separately from those partial results.
 This workspace has one public application (`apps/sub`) and four supporting core Mix
 projects (`core/sub_core`, `core/sub_host`, `core/sub_agent`, `core/sub_ind_core`).
 Local Direct and Independent modes support native source builds on x86-64 Linux GNU
-and Windows MSVC. Remote-only controllers set `config :sub, native: :none` (or
-`SUB_NATIVE_MODE=none`) to start OTP TLS without Cargo or local helpers. The remote
+and Windows MSVC. Remote-only controllers set `config :sub, native: :none` to start OTP TLS without Cargo or local helpers. The remote
 execution host separately installs verified `sub-agent` and `subd_ind`.
 
 | Project | Native compiler | Installed native owner |

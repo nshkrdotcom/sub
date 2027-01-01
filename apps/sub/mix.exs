@@ -1,12 +1,19 @@
 defmodule Sub.MixProject do
   use Mix.Project
 
+  @checkout Mix.env() != :package and
+              Path.basename(Path.dirname(__DIR__)) == "apps" and
+              File.regular?(Path.expand("../../build_support/native.exs", __DIR__))
+
+  def cli, do: [preferred_envs: ["hex.build": :package, "hex.publish": :package]]
+
   def project do
     [
       app: :sub,
       version: "0.2.0",
       elixir: ">= 1.18.0",
-      sub_source_root: source_root(),
+      sub_source_root: if(@checkout, do: Path.expand("../..", __DIR__), else: __DIR__),
+      sub_native_default: if(@checkout, do: :source, else: :prebuilt),
       elixirc_paths: elixirc_paths(Mix.env()),
       compilers: [:boundary] ++ Mix.compilers() ++ [:sub_native],
       start_permanent: Mix.env() == :prod,
@@ -54,12 +61,6 @@ defmodule Sub.MixProject do
     ]
   end
 
-  defp source_root do
-    if System.get_env("SUB_DEPENDENCIES") == "checkout",
-      do: Path.expand("../..", __DIR__),
-      else: __DIR__
-  end
-
   defp bundle_files do
     if File.dir?(Path.join(__DIR__, "priv/bundle")), do: ["priv/bundle"], else: []
   end
@@ -89,11 +90,9 @@ defmodule Sub.MixProject do
       |> Enum.sort()
 
   defp family(name, path) do
-    case System.get_env("SUB_DEPENDENCIES") do
-      "checkout" -> {name, "== 0.2.0", path: path, env: Mix.env()}
-      mode when mode in [nil, "packages"] -> {name, "== 0.2.0"}
-      _ -> raise "SUB_DEPENDENCIES must be checkout or packages"
-    end
+    if @checkout,
+      do: {name, "== 0.2.0", path: path, env: Mix.env()},
+      else: {name, "== 0.2.0"}
   end
 
   defp deps do

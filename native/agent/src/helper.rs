@@ -198,7 +198,7 @@ impl Child {
             if pending {
                 std::task::Poll::Pending
             } else {
-                std::task::Poll::Ready(Ok(()))
+                std::task::Poll::Ready(io::Result::Ok(()))
             }
         })
         .await?;

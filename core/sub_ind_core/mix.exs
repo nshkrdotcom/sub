@@ -1,6 +1,12 @@
 defmodule SubInd.MixProject do
   use Mix.Project
 
+  @checkout Mix.env() != :package and
+              Path.basename(Path.dirname(__DIR__)) == "core" and
+              File.regular?(Path.expand("../../build_support/native.exs", __DIR__))
+
+  def cli, do: [preferred_envs: ["hex.build": :package, "hex.publish": :package]]
+
   def project do
     [
       app: :sub_ind_core,
@@ -57,11 +63,9 @@ defmodule SubInd.MixProject do
       |> Enum.sort()
 
   defp family(name, path) do
-    case System.get_env("SUB_DEPENDENCIES") do
-      "checkout" -> {name, "== 0.2.0", path: path, env: Mix.env()}
-      mode when mode in [nil, "packages"] -> {name, "== 0.2.0"}
-      _ -> raise "SUB_DEPENDENCIES must be checkout or packages"
-    end
+    if @checkout,
+      do: {name, "== 0.2.0", path: path, env: Mix.env()},
+      else: {name, "== 0.2.0"}
   end
 
   defp deps do

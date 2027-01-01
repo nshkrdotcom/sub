@@ -54,7 +54,7 @@ By default, `:sub` builds and installs verified `subd` and `subd_ind` native hel
 config :sub, native: :none
 ```
 
-Or set `SUB_NATIVE_MODE=none` in the build environment.
+Source checkouts build the native helpers by default. Packaged installs use the approved bundle. To build a package from source explicitly, set `config :sub, native: :source`.
 
 ## Guides & docs
 

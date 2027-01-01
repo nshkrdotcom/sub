@@ -33,7 +33,7 @@ from a second machine or a WSL guest.
 
 ## Configure the controller
 
-The `:sub` application starts OTP SSL as a runtime dependency. Remote-only controllers that never run local helpers can set `config :sub, native: :none` (or `SUB_NATIVE_MODE=none`) to skip Rust compilation and native artifact bundling. In the example,
+The `:sub` application starts OTP SSL as a runtime dependency. Remote-only controllers that never run local helpers can set `config :sub, native: :none` to skip Rust compilation and native artifact bundling. In the example,
 replace the reserved host and address with your service. Supply absolute
 paths to the client certificate, private key and CA file. The profile digest
 is the lowercase 64-character SHA-256 hex string of the pinned profile.

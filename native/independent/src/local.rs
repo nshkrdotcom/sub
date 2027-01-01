@@ -198,8 +198,6 @@ type Peer = tokio::net::UnixStream;
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::Listener;
-#[cfg(windows)]
-use windows::Peer;
 #[cfg(all(test, windows))]
 use windows::pipe;
 

@@ -16,7 +16,6 @@ defmodule Sub.PackageWitness do
     root = input_path |> File.read!() |> JSON.decode!()
     "snakebridge.artifact-inputs/1" = Map.fetch!(root, "schema")
     input = Map.fetch!(root, "sub")
-    false = System.get_env("SUB_DEPENDENCIES") == "checkout"
     Mix.Task.run("app.config")
     {:ok, _} = Application.ensure_all_started(:sub)
 

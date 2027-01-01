@@ -2,8 +2,6 @@ defmodule Sub.Workspace.MixProject do
   use Mix.Project
 
   def project do
-    System.put_env("SUB_DEPENDENCIES", "checkout")
-
     [
       app: :sub_workspace,
       version: "0.2.0",

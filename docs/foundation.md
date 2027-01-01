@@ -20,7 +20,7 @@ internal core packages (`core/sub_core`, `core/sub_host`, `core/sub_agent`, and
 `core/sub_ind_core`). When native helpers are enabled (default), `apps/sub` compiles
 and verifies both `subd` (`priv/installed-subd.json`) and `subd_ind`
 (`priv/installed-subd_ind.json`). Remote-only controllers opt out with
-`config :sub, native: :none` or `SUB_NATIVE_MODE=none` so no Rust toolchain or local
+`config :sub, native: :none` so no Rust toolchain or local
 helpers are required. Independent sessions start on demand.
 The new standalone Remote Direct shell uses the same guardian workload engine
 and a protected native controller lease. Its agent caller and BEAM public
