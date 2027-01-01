@@ -11,7 +11,7 @@ pub(crate) enum Policy {
     #[cfg(feature = "independent")]
     Independent {
         claim: Value,
-        profile: profile::Profile,
+        profile: Box<profile::Profile>,
     },
 }
 pub(crate) struct Route {
@@ -77,7 +77,7 @@ fn clean(frame: &Frame) -> bool {
     snapshot["namespace_id"] == hex::encode(frame.subject.namespace)
         && snapshot["session_id"] == hex::encode(frame.subject.session)
         && snapshot["incarnation"] == hex::encode(frame.subject.incarnation)
-        && snapshot["attachment_epoch"] == frame.epoch.to_string()
+        && snapshot["attachment_epoch"].as_str() == Some(frame.epoch.to_string().as_str())
         && snapshot["freshness"] == "authoritative"
         && snapshot["cleanup"][0] == "confirmed"
         && !snapshot["root_exit"].is_null()
@@ -306,7 +306,7 @@ impl Agent {
                         let body=frame.value()?;let anchor=&claim["anchor"];
                         if frame.kind!=SNAPSHOT_REPLY || body["namespace_id"]!=anchor["namespace_id"]
                             || body["session_id"]!=anchor["session_id"] || body["incarnation"]!=anchor["generation"]
-                            || body["attachment_epoch"]!=route.epoch.to_string() || body["attached"]!=true
+                            || body["attachment_epoch"].as_str()!=Some(route.epoch.to_string().as_str()) || body["attached"]!=true
                             || body["freshness"]!="authoritative"
                             || !(body["startup_operation"].is_null() || body["startup_operation"]==anchor["operation_id"]) {
                             return Err(invalid());

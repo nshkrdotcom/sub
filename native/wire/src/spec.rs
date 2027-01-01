@@ -277,7 +277,9 @@ impl<'de> Deserialize<'de> for Bootstrap {
         }
         let digit = |c: u8| if c <= b'9' { c - b'0' } else { c - b'a' + 10 };
         Ok(Self(
-            text.chunks_exact(2)
+            text.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| digit(p[0]) * 16 + digit(p[1]))
                 .collect(),
         ))

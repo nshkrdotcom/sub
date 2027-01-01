@@ -90,7 +90,7 @@ impl Fixture {
             profile: "worker".into(),
             policy: relay::Policy::Independent {
                 claim: self.claim.clone(),
-                profile,
+                profile: Box::new(profile),
             },
         };
         let job = tokio::spawn(async move {

@@ -9,13 +9,13 @@ impl Child {
     /// finite charged creator. The control runtime never executes those
     /// synchronous operations, and a caller deadline does not detach the job.
     pub async fn spawn(
-        path: &PathBuf,
+        path: &std::path::Path,
         args: &[String],
         end: Instant,
         permit: tokio::sync::OwnedSemaphorePermit,
         route: admission::RouteCharge,
     ) -> io::Result<(Self, Reader, Writer)> {
-        let path = path.clone();
+        let path = path.to_owned();
         let args = args.to_vec();
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
@@ -33,7 +33,7 @@ pub struct Child(tokio::process::Child);
 #[cfg(target_os = "linux")]
 impl Child {
     async fn spawn_owned(
-        path: &PathBuf,
+        path: &std::path::Path,
         args: &[String],
         end: Instant,
     ) -> io::Result<(Self, Reader, Writer)> {
@@ -111,7 +111,7 @@ pub struct Child {
 #[cfg(windows)]
 impl Child {
     async fn spawn_owned(
-        path: &PathBuf,
+        path: &std::path::Path,
         args: &[String],
         end: Instant,
     ) -> io::Result<(Self, Reader, Writer)> {

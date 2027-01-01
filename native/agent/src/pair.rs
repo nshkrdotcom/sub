@@ -64,10 +64,10 @@ impl Scope {
 impl Drop for Scope {
     fn drop(&mut self) {
         self.control.alive.send_replace(false);
-        if let Ok(mut table) = self.table.entries.lock() {
-            if let Some(pair) = table.remove(&self.control.id) {
-                pair.cancel.send_replace(true);
-            }
+        if let Ok(mut table) = self.table.entries.lock()
+            && let Some(pair) = table.remove(&self.control.id)
+        {
+            pair.cancel.send_replace(true);
         }
     }
 }
@@ -132,14 +132,13 @@ impl Table {
             if !table.contains_key(&control.id) && table.len() >= 64 {
                 return Err(denied());
             }
-            if let Some(old) = table.get(&control.id) {
-                if old.hello["control_attachment_epoch"] == f.epoch
-                    && old.hello["data_generation"]
-                        .as_u64()
-                        .is_some_and(|old| old >= generation)
-                {
-                    return Err(invalid());
-                }
+            if let Some(old) = table.get(&control.id)
+                && old.hello["control_attachment_epoch"] == f.epoch
+                && old.hello["data_generation"]
+                    .as_u64()
+                    .is_some_and(|old| old >= generation)
+            {
+                return Err(invalid());
             }
             if let Some(old) = table.insert(control.id.clone(), pair) {
                 old.cancel.send_replace(true);
@@ -197,17 +196,16 @@ impl Table {
         })
     }
     fn finished(&self, admitted: &Admitted) {
-        if let Ok(mut table) = self.entries.lock() {
-            if table
+        if let Ok(mut table) = self.entries.lock()
+            && table
                 .get(&admitted.control.id)
                 .is_some_and(|p| p.pair_id == admitted.pair_id)
-            {
-                table.remove(&admitted.control.id);
-                admitted
-                    .control
-                    .retire(json!({"data_generation":admitted.hello["data_generation"],
+        {
+            table.remove(&admitted.control.id);
+            admitted
+                .control
+                .retire(json!({"data_generation":admitted.hello["data_generation"],
                     "data_binding_id":admitted.hello["data_binding_id"]}));
-            }
         }
     }
     pub fn unbind(&self, control: &Control, body: &Value) -> io::Result<()> {
@@ -216,10 +214,9 @@ impl Table {
         if table.get(&control.id).is_some_and(|p| {
             p.hello["data_generation"] == body["data_generation"]
                 && p.hello["data_binding_id"] == body["data_binding_id"]
-        }) {
-            if let Some(pair) = table.remove(&control.id) {
-                pair.cancel.send_replace(true);
-            }
+        }) && let Some(pair) = table.remove(&control.id)
+        {
+            pair.cancel.send_replace(true);
         }
         Ok(())
     }

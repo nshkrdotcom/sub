@@ -114,18 +114,19 @@ impl Lease {
         if self.stopped {
             return Err(Error::Expired);
         }
-        if let Some((accepted, end)) = self.accepted {
-            if accepted.sequence == sequence && accepted.nonce == nonce {
-                if now >= end {
-                    self.stop();
-                    return Err(Error::Expired);
-                }
-                return Ok(Receipt {
-                    sequence,
-                    remaining_ms: end - now,
-                    extended: false,
-                });
+        if let Some((accepted, end)) = self.accepted
+            && accepted.sequence == sequence
+            && accepted.nonce == nonce
+        {
+            if now >= end {
+                self.stop();
+                return Err(Error::Expired);
             }
+            return Ok(Receipt {
+                sequence,
+                remaining_ms: end - now,
+                extended: false,
+            });
         }
         let pending = self.pending.ok_or(Error::Stale)?;
         if pending.sequence != sequence || pending.nonce != nonce {

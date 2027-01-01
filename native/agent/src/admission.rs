@@ -47,12 +47,12 @@ impl Budgets {
             .clone()
             .try_acquire_owned()
             .map_err(|_| denied())?;
-        Ok(RouteCharge(Arc::new(RouteInner {
+        Ok(Arc::new(RouteInner {
             all: Some(all),
             local: Some(local),
             direct,
             released: AtomicBool::new(false),
-        })))
+        }))
     }
 }
 
@@ -60,21 +60,20 @@ impl Budgets {
 /// scope evidence AND actual helper wait are observed. Forgetting these permits
 /// deliberately retains the finite charge in this agent generation; there is
 /// no unbounded uncharged list of old helpers and no cross-generation promise.
-#[derive(Clone)]
-pub(crate) struct RouteCharge(Arc<RouteInner>);
-struct RouteInner {
+pub(crate) type RouteCharge = Arc<RouteInner>;
+pub(crate) struct RouteInner {
     all: Option<OwnedSemaphorePermit>,
     local: Option<OwnedSemaphorePermit>,
     direct: bool,
     released: AtomicBool,
 }
-impl RouteCharge {
-    pub fn release_unstarted(&mut self) {
-        self.0.released.store(true, Ordering::Release);
+#[cfg(any(test, feature = "direct"))]
+impl RouteInner {
+    pub fn release_unstarted(&self) {
+        self.released.store(true, Ordering::Release);
     }
-    pub fn release_direct(&mut self, native_ceased: bool, helper_waited: bool) {
-        self.0
-            .released
+    pub fn release_direct(&self, native_ceased: bool, helper_waited: bool) {
+        self.released
             .store(native_ceased && helper_waited, Ordering::Release);
     }
 }
@@ -117,11 +116,11 @@ mod tests {
     #[test]
     fn helper_exit_without_original_scope_evidence_cannot_release() {
         let budgets = budgets();
-        let mut route = budgets.route("p", true).unwrap();
+        let route = budgets.route("p", true).unwrap();
         route.release_direct(false, true);
         drop(route);
         assert_eq!(budgets.principals["p"].available_permits(), 15);
-        let mut route = budgets.route("p", true).unwrap();
+        let route = budgets.route("p", true).unwrap();
         route.release_direct(true, true);
         drop(route);
         assert_eq!(budgets.principals["p"].available_permits(), 15);

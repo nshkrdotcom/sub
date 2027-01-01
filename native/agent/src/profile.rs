@@ -15,10 +15,24 @@ pub(crate) struct Profile {
     pub(super) allow_bootstrap: bool,
     /// Explicit authorization, independent of helper capability. An omitted
     /// Direct policy grants no Direct launch; Independent profiles stay valid.
+    #[cfg_attr(
+        not(feature = "direct"),
+        expect(
+            dead_code,
+            reason = "all agents parse the same pinned profile, only Direct consumes this policy"
+        )
+    )]
     pub(super) direct: Option<DirectPolicy>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(
+    not(feature = "direct"),
+    expect(
+        dead_code,
+        reason = "all agents parse the same pinned profile, only Direct consumes this policy"
+    )
+)]
 pub(super) struct DirectPolicy {
     pub lease_ms: u64,
     stdout: Vec<String>,
@@ -58,6 +72,7 @@ impl Agent {
         verified(&PathBuf::from(&p.executable), &p.executable_sha256)?;
         Ok(p)
     }
+    #[cfg(feature = "independent")]
     pub(crate) async fn profile_async(
         self: &Arc<Self>,
         access: &Access,

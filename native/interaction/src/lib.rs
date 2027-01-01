@@ -363,25 +363,23 @@ impl Pipes {
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Progress>> {
         if self.retiring_writer
             && let Some(writer) = &mut self.writer
+            && let Poll::Ready(result) = writer.poll_retired(cx)
         {
-            if let Poll::Ready(result) = writer.poll_retired(cx) {
-                result?;
-                self.writer = None;
-                self.write = None;
-                self.retiring_writer = false;
-                return Poll::Ready(Ok(Progress::Changed));
-            }
+            result?;
+            self.writer = None;
+            self.write = None;
+            self.retiring_writer = false;
+            return Poll::Ready(Ok(Progress::Changed));
         }
         for i in 0..2 {
             if self.retiring_readers[i]
                 && let Some(reader) = &mut self.readers[i]
+                && let Poll::Ready(result) = reader.poll_retired(cx)
             {
-                if let Poll::Ready(result) = reader.poll_retired(cx) {
-                    result?;
-                    self.readers[i] = None;
-                    self.retiring_readers[i] = false;
-                    return Poll::Ready(Ok(Progress::Changed));
-                }
+                result?;
+                self.readers[i] = None;
+                self.retiring_readers[i] = false;
+                return Poll::Ready(Ok(Progress::Changed));
             }
         }
         if self

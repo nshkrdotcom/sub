@@ -76,7 +76,7 @@ impl Agent {
             return Err(denied());
         }
         let guardian = self.host.direct_guardian.as_ref().ok_or_else(denied)?;
-        let mut charge = self.budgets.route(&access.principal, true)?;
+        let charge = self.budgets.route(&access.principal, true)?;
         let path = guardian.path.clone();
         let digest = guardian.sha256.clone();
         let slot = self

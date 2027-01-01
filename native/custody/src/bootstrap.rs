@@ -355,6 +355,17 @@ mod tests {
 
     #[test]
     fn closed_reader_reports_failed_delivery_without_a_second_write() -> io::Result<()> {
+        // While other tests fork, a CLOEXEC reader can be open in a child
+        // until exec. Create this pipe inside its own test process.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("SUB_TEST_CLOSED_READER").is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "bootstrap::tests::closed_reader_reports_failed_delivery_without_a_second_write"])
+                .env("SUB_TEST_CLOSED_READER","1")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?

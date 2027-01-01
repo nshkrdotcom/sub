@@ -248,7 +248,6 @@ impl CustodyOwner {
             tx: Outbox::new(),
             notified: 0,
             event_pending: None,
-            favor_pipe: false,
             input,
             out,
         })
@@ -402,15 +401,11 @@ impl CustodyOwner {
             })
             .transpose()?;
         let original_end = self.acquisition_at.unwrap_or(now + Duration::from_secs(10));
-        let prepare_end = Some(deadline.map_or(original_end, |end| end.min(original_end)));
-        let prepared = if let Some(at) = prepare_end {
-            if Instant::now() >= at {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            tokio::time::timeout_at(at, prepare(spec)).await??
-        } else {
-            prepare(spec).await?
-        };
+        let prepare_end = deadline.map_or(original_end, |end| end.min(original_end));
+        if Instant::now() >= prepare_end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let prepared = tokio::time::timeout_at(prepare_end, prepare(spec)).await??;
         let now = Instant::now();
         let idle_duration = spec.idle_timeout_ms.map(Duration::from_millis);
         let idle_at = idle_duration
@@ -421,7 +416,7 @@ impl CustodyOwner {
             return Err(err);
         }
         let prepared_bootstrap = match &spec.bootstrap {
-            Some(record) => Some(bootstrap::prepare(record.bytes(), prepare_end.unwrap()).await?),
+            Some(record) => Some(bootstrap::prepare(record.bytes(), prepare_end).await?),
             None => None,
         };
         let (bootstrap_reader, bootstrap_writer) = match prepared_bootstrap {
@@ -448,7 +443,7 @@ impl CustodyOwner {
             .bootstrap
             .as_ref()
             .map(|b| (b.len(), b.digest(), 0, BootstrapDelivery::Pending));
-        if Instant::now() >= prepare_end.expect("original acquisition end") {
+        if Instant::now() >= prepare_end {
             return Err(io::ErrorKind::TimedOut.into());
         }
         // Direct supplies its pinned VM check after potentially slow resource
@@ -456,7 +451,7 @@ impl CustodyOwner {
         before_launch()?;
         // The original VM/lease check can itself wait. A successful late check
         // is not a new budget and cannot authorize entering the create permit.
-        if Instant::now() >= prepare_end.expect("original acquisition end") {
+        if Instant::now() >= prepare_end {
             return Err(io::ErrorKind::TimedOut.into());
         }
         let permit = self.policy.enter_launch().ok_or_else(invalid)?;
@@ -500,7 +495,7 @@ impl CustodyOwner {
         // A synchronous OS create may return after its original deadline. Its
         // Root is still the acquired Root; stop that scope instead of calling
         // this a pre-create refusal or minting a new preparation budget.
-        if Instant::now() >= prepare_end.expect("original acquisition end") {
+        if Instant::now() >= prepare_end {
             self.failure = Some(("timeout", "acquisition"));
             self.stop(Termination::Deadline);
             return Err(io::ErrorKind::TimedOut.into());
@@ -799,7 +794,6 @@ pub struct Attachment<I, O> {
     pub tx: Outbox,
     pub notified: u64,
     pub event_pending: Option<u64>,
-    pub favor_pipe: bool,
     pub input: I,
     pub out: O,
 }
@@ -1082,7 +1076,6 @@ pub fn dispatch<I, O>(
 ) -> Result<Option<Start>, DriveError> {
     owner.check_order(attachment, f).map_err(DriveError::Peer)?;
     attachment.last = f.request;
-    attachment.favor_pipe = true;
     if attachment.pending_start.is_some() && !matches!(f.kind, CANCEL | KILL | PING | EVENT_ACK) {
         attachment.tx.push(
             f.reply_error("busy", "startup", "original_start_pending")?,

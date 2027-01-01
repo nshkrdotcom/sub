@@ -101,7 +101,7 @@ mod endpoint {
                 .to_owned();
             // Linux sockaddr_un includes a trailing NUL. Validate the offered
             // pathname before reserving the directory or creating a workload.
-            if endpoint.as_bytes().len() > 107 {
+            if endpoint.len() > 107 {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             let name = cstring(name_text.as_bytes())?;
@@ -249,13 +249,12 @@ mod endpoint {
     impl Drop for Listener {
         fn drop(&mut self) {
             self.listener = None;
-            if let Ok(data) = cstring(b"data") {
-                if stat_at(self.directory.as_raw_fd(), &data)
+            if let Ok(data) = cstring(b"data")
+                && stat_at(self.directory.as_raw_fd(), &data)
                     .is_ok_and(|now| same(&now, &self.socket_stat))
-                {
-                    unsafe {
-                        libc::unlinkat(self.directory.as_raw_fd(), data.as_ptr(), 0);
-                    }
+            {
+                unsafe {
+                    libc::unlinkat(self.directory.as_raw_fd(), data.as_ptr(), 0);
                 }
             }
             if self.remove_directory

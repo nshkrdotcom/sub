@@ -123,6 +123,7 @@ struct Agent {
     #[cfg(feature = "independent")]
     id: String,
     ordinary: Arc<Semaphore>,
+    #[cfg(feature = "independent")]
     control: Arc<Semaphore>,
     budgets: admission::Budgets,
     pairs: Arc<pair::Table>,
@@ -275,6 +276,7 @@ fn main() -> io::Result<()> {
         #[cfg(feature = "independent")]
         id: hex::encode(&sub_custody::random()?[..16]),
         ordinary: Arc::new(Semaphore::new(24)),
+        #[cfg(feature = "independent")]
         control: Arc::new(Semaphore::new(8)),
         budgets,
         pairs: Arc::new(pair::Table::default()),
@@ -481,7 +483,7 @@ impl Agent {
             return Err(invalid());
         }
         let deadline = received + Duration::from_millis(request.budget_ms);
-        let mut response = json!({"v":2,"kind":"reply","trace":trace,"method":request.method,"call_id":request.call_id});
+        let response = json!({"v":2,"kind":"reply","trace":trace,"method":request.method,"call_id":request.call_id});
         if data {
             return self
                 .serve_data(tls, pin, access, request, response, deadline)
@@ -511,6 +513,7 @@ impl Agent {
         }
         #[cfg(feature = "independent")]
         {
+            let mut response = response;
             let pool = if progress {
                 &self.control
             } else {
@@ -584,7 +587,7 @@ impl Agent {
                             access,
                             policy: relay::Policy::Independent {
                                 claim: b.clone(),
-                                profile,
+                                profile: Box::new(profile),
                             },
                         },
                     )

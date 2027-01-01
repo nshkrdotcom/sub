@@ -323,6 +323,8 @@ quote do
     build = [
       "build",
       "--release",
+      "--target",
+      target,
       "--locked",
       "-p",
       defn.package,
@@ -334,7 +336,7 @@ quote do
     # Cargo is the linker and freshness authority; keep dev features out of production helpers.
     cargo.(build ++ ["--bin", defn.binary])
     if build_fixture?, do: cargo.(build ++ ["--example", defn.fixture])
-    base = Path.join(target_dir, "release")
+    base = Path.join([target_dir, target, "release"])
     suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
     guardian = Path.join(base, defn.binary <> suffix)
     fixture_source = Path.join([base, "examples", defn.fixture <> suffix])
@@ -373,11 +375,20 @@ quote do
       for {dir, label} <- [{"sub-peer", nil}, {"sub-peer-alt", version() <> "-fixture"}] do
         cargo!(
           report,
-          ["build", "--locked", "--target-dir", target_dir, "--bin", defn.binary],
+          [
+            "build",
+            "--locked",
+            "--target",
+            target,
+            "--target-dir",
+            target_dir,
+            "--bin",
+            defn.binary
+          ],
           label
         )
 
-        peer = Path.join([target_dir, "debug", defn.binary <> suffix])
+        peer = Path.join([target_dir, target, "debug", defn.binary <> suffix])
         verify_development_artifact!(signing, peer)
 
         install!(

@@ -93,10 +93,8 @@ impl DataLane {
     pub fn begin_retirement(&mut self) {
         self.offer_timer = None;
         self.listener.begin_retirement();
-        for lane in [&mut self.active, &mut self.retiring] {
-            if let Some(lane) = lane {
-                lane.io.get_mut().begin_retirement();
-            }
+        for lane in [&mut self.active, &mut self.retiring].into_iter().flatten() {
+            lane.io.get_mut().begin_retirement();
         }
         if let Some(candidate) = &mut self.candidate {
             candidate.retiring = true;

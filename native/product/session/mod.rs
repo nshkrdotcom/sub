@@ -5,7 +5,9 @@ use crate::data_lane::{DataLane, Progress as DataProgress};
 use bytes::Bytes;
 use futures_util::future::{Either, select};
 use futures_util::{Sink, Stream};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(any(feature = "managed", test))]
+use serde_json::json;
 use std::pin::pin;
 use std::task::Poll;
 use std::{
@@ -26,9 +28,8 @@ pub use sub_guardian::workload::{
 #[cfg(feature = "managed")]
 use sub_interaction::{Pipes, Progress, Resources};
 #[cfg(feature = "managed")]
-use sub_wire::interaction::Request;
+use sub_wire::interaction::{self as wire, Request};
 use sub_wire::{
-    interaction::{self as wire},
     spec::{Spec, Start},
     *,
 };
@@ -450,7 +451,14 @@ where
         Either::Right(ProductProgress::Data(progress)) => {
             match progress? {
                 DataProgress::Ready => owner.policy.changed(),
-                DataProgress::Command(frame) => dispatch_data(owner, &frame)?,
+                DataProgress::Command(frame) => {
+                    let (bytes, delivery) = data_reply(owner, &frame)?;
+                    owner
+                        .data
+                        .as_mut()
+                        .ok_or_else(invalid)?
+                        .respond(bytes, delivery)?;
+                }
                 DataProgress::Delivered(ticket) => owner
                     .engine
                     .as_mut()
@@ -515,10 +523,8 @@ pub fn dispatch<I, O>(
                 match owner.data.as_mut() {
                     Some(data) => match data.unbind(frame) {
                         Ok(retired) => {
-                            if retired {
-                                if let Some(engine) = &mut owner.engine {
-                                    engine.retire_attachment();
-                                }
+                            if retired && let Some(engine) = &mut owner.engine {
+                                engine.retire_attachment();
                             }
                             wire::reply(frame, json!({"retired":retired}))?
                         }
@@ -578,43 +584,40 @@ pub fn dispatch<I, O>(
 }
 
 #[cfg(feature = "managed")]
-fn dispatch_data(owner: &mut Session, frame: &Frame) -> Result<(), DriveError> {
+pub(crate) fn data_reply(
+    owner: &mut Session,
+    frame: &Frame,
+) -> Result<(Bytes, Option<sub_core::retention::Delivery>), DriveError> {
     let start_operation = owner
         .intent
         .as_ref()
         .and_then(|(id, _)| u128::from_str_radix(id.as_str(), 16).ok());
     if owner.lease_state == "expired" && matches!(frame.kind, WRITE | CLOSE_STDIN) {
-        owner.data.as_mut().ok_or_else(invalid)?.respond(
+        return Ok((
             frame.reply_error("stale_attachment", "data", "lease_expired")?,
             None,
-        )?;
-        return Ok(());
+        ));
     }
     if owner.acquired.is_none() {
-        owner
-            .data
-            .as_mut()
-            .ok_or_else(invalid)?
-            .respond(frame.reply_error("busy", "startup", "not_started")?, None)?;
-        return Ok(());
+        return Ok((frame.reply_error("busy", "startup", "not_started")?, None));
     }
     let request = wire::decode(frame).map_err(DriveError::Peer)?;
     let response = match request {
         Request::Close => {
-            #[cfg(feature = "managed")]
-            if let Some(engine) = &mut owner.engine {
-                engine.close();
+            if !owner.interaction_facts.close_requested {
+                if let Some(engine) = &mut owner.engine {
+                    engine.close();
+                }
+                owner.interaction_facts.close_requested = true;
+                owner.synchronize()?;
+                owner.policy.changed();
             }
-            owner.interaction_facts.close_requested = true;
-            owner.synchronize()?;
-            owner.policy.changed();
             wire::reply(
                 frame,
                 json!({"stdin_close_requested":true,"stdin_closed":owner.interaction_facts.stdin_closed,
                 "accepted_input":owner.interaction_facts.accepted_input.to_string()}),
             )?
         }
-        #[cfg(feature = "managed")]
         request if owner.engine.is_some() => {
             let terminal = owner.final_result.is_some()
                 && owner.cleanup_state() == sub_core::lifecycle::CleanupState::Confirmed;
@@ -652,28 +655,25 @@ fn dispatch_data(owner: &mut Session, frame: &Frame) -> Result<(), DriveError> {
                     offset,
                     bytes,
                 } => {
-                    match pipes.prepare_delivery(channel, offset, bytes) {
-                        Ok(Some(prepared)) => owner.data.as_mut().ok_or_else(invalid)?.respond(
+                    return Ok(match pipes.prepare_delivery(channel, offset, bytes) {
+                        Ok(Some(prepared)) => (
                             wire::delivery(frame, prepared.ticket, prepared.bytes)?,
                             Some(prepared.ticket),
-                        )?,
-                        Ok(None) | Err(sub_core::retention::Error::Busy) => owner
-                            .data
-                            .as_mut()
-                            .ok_or_else(invalid)?
-                            .respond(wire::busy(frame, "read")?, None)?,
+                        ),
+                        Ok(None) | Err(sub_core::retention::Error::Busy) => {
+                            (wire::busy(frame, "read")?, None)
+                        }
                         Err(
                             sub_core::retention::Error::Invalid
                             | sub_core::retention::Error::Absent,
-                        ) => owner.data.as_mut().ok_or_else(invalid)?.respond(
+                        ) => (
                             frame.reply_error("invalid_spec", "read", "channel_or_cursor")?,
                             None,
-                        )?,
+                        ),
                         Err(error) => {
                             return Err(io::Error::other(format!("retention: {error:?}")).into());
                         }
-                    }
-                    return Ok(());
+                    });
                 }
                 Request::Ack { channel, through } => match pipes.acknowledge(channel, through) {
                     Ok(advanced) => {
@@ -703,13 +703,8 @@ fn dispatch_data(owner: &mut Session, frame: &Frame) -> Result<(), DriveError> {
         }
         _ => frame.reply_error("invalid_spec", "request", "no_managed_channel")?,
     };
-    owner
-        .data
-        .as_mut()
-        .ok_or_else(invalid)?
-        .respond(response, None)?;
     owner.synchronize()?;
-    Ok(())
+    Ok((response, None))
 }
 
 pub async fn finish_owner(owner: &mut Session, reason: Termination) {
@@ -733,16 +728,15 @@ pub async fn finish_owner(owner: &mut Session, reason: Termination) {
         let mut pending = false;
         if let Some(bootstrap) = &mut owner.bootstrap
             && bootstrap.retiring()
+            && !matches!(bootstrap.poll_retired(cx), Poll::Ready(Ok(())))
         {
-            if !matches!(bootstrap.poll_retired(cx), Poll::Ready(Ok(()))) {
-                pending = true;
-            }
+            pending = true;
         }
         #[cfg(feature = "managed")]
-        if let Some(data) = &mut owner.data {
-            if !matches!(data.poll_retired(cx), Poll::Ready(Ok(()))) {
-                pending = true;
-            }
+        if let Some(data) = &mut owner.data
+            && !matches!(data.poll_retired(cx), Poll::Ready(Ok(())))
+        {
+            pending = true;
         }
         #[cfg(feature = "managed")]
         if let Some(engine) = &mut owner.engine

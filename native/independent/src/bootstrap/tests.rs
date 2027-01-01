@@ -77,6 +77,7 @@ impl Fixture {
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
         private_root::create_test_root(&root, true)?;
+        private_root::check_test_object(&root)?;
         let mut ids = ["aa".repeat(16), "bb".repeat(16), String::new()];
         let path = root.join(&ids[0]);
         let result = (|| {
