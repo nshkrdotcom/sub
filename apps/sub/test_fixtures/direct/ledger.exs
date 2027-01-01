@@ -355,7 +355,7 @@ defmodule Sub.TestLedger do
 
       :persistent_term.erase({Ledger, :cut})
       restart(ledger)
-      assert_receive {:DOWN, ^ended, :process, ^actor, _}, 5000
+      assert_receive {:DOWN, ^ended, :process, ^actor, {:shutdown, :guardian_lost}}, 5000
       assert_receive {^result_ref, {:error, %Error{code: :guardian_lost}}}, 5000
 
       SubTest.Signals.await(

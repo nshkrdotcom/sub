@@ -234,7 +234,7 @@ defmodule Sub.Runtime.Session do
   # The caller can die after start_child succeeds but before sending :start.
   # No native acquisition is possible yet, so retire that reservation.
   def handle_info(:unclaimed_start, %{startup_timer: timer} = s) when not is_nil(timer) do
-    :ok = Ledger.release_unstarted(self(), s.grant)
+    committed!(Ledger.release_unstarted(self(), s.grant))
     {:stop, :normal, s}
   end
 
@@ -867,17 +867,17 @@ defmodule Sub.Runtime.Session do
   defp interpret({:close, _}, s), do: s
 
   defp interpret(:release_rejected, s) do
-    :ok = Ledger.release_rejected(self(), s.grant, s.client.start_operation)
+    committed!(Ledger.release_rejected(self(), s.grant, s.client.start_operation))
     s
   end
 
   defp interpret(:release_unstarted, s) do
-    :ok = Ledger.release_unstarted(self(), s.grant)
+    committed!(Ledger.release_unstarted(self(), s.grant))
     s
   end
 
   defp interpret({:shrink, proof}, s) do
-    :ok = Ledger.shrink(self(), s.grant, proof)
+    committed!(Ledger.shrink(self(), s.grant, proof))
     s
   end
 
@@ -889,12 +889,17 @@ defmodule Sub.Runtime.Session do
 
     # The namespace monitor may not have observed this actor's exit yet.
     # Retire an already inactive direct slot before acknowledging forget.
-    :ok = Ledger.release_terminal(self(), s.grant)
+    committed!(Ledger.release_terminal(self(), s.grant))
 
     %{s | stop?: true}
   end
 
   defp interpret(effect, s), do: SubCore.Effects.SessionEffects.interpret(effect, s)
+
+  # Stop before later effects can acknowledge a transition whose persistence
+  # is unknown. The caller observes guardian loss and the ledger owns recovery.
+  defp committed!(:ok), do: :ok
+  defp committed!({:error, %Error{code: :guardian_lost}}), do: exit({:shutdown, :guardian_lost})
 
   defp operation_id({:command, _, _, {:write, _, opts}, _}), do: opts[:op_id]
 
