@@ -29,11 +29,14 @@ defmodule SubBuild.Qualification do
     build_support
     native
     scripts/release.exs
+    scripts/sign.ps1
+    scripts/dev.ps1
     scripts/installation.ps1
     scripts/release-sign.ps1
     scripts/native_bundle.exs
     scripts/native_bundle_merge.exs
     scripts/package_witness.exs
+    scripts/rustc-sign-wrapper.rs
     LICENSE
     CHANGELOG.md
     README.md
