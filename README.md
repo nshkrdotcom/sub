@@ -8,15 +8,13 @@
 
 # Sub
 
-Sub runs native programs from Elixir on Linux and Windows. Start a command that should stop with the BEAM, or keep a worker running across controller restarts. Sub can carry bounded standard I/O or leave application traffic to a socket you control.
+Run a command from Elixir, stream its output, or keep a worker alive across BEAM restarts. Sub manages native processes on Linux and Windows, locally or through an authenticated agent.
 
-**[Choose an execution mode](apps/sub/guides/choosing-a-mode.md)** by workload, host and communication needs.
-
-> **Unreleased source.** Sub uses `0.2.0` across its five Mix packages and eight Rust crates. The corresponding Snakepit and SnakeBridge sources use `2.0.0`. See [development evidence](#development-evidence-through-january-1-2027) and [release status](docs/foundation.md#source-status).
+[Choose an execution mode](apps/sub/guides/choosing-a-mode.md) for a command, a streaming pipeline or a persistent service.
 
 ## Quick start
 
-Add `{:sub, path: "../sub/apps/sub"}` to a sibling Mix project while keeping the Sub workspace intact so Mix resolves internal cores and native Cargo inputs:
+Sub is in development and has no Hex release. Clone the repository next to your Mix project and add `{:sub, path: "../sub/apps/sub"}` to your dependencies. Keep the checkout intact so Mix can find the shared libraries and Rust sources.
 
 ```elixir
 # Stream compressed output under bounded backpressure with VM-tied Direct custody:

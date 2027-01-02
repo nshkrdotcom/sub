@@ -65,7 +65,7 @@ When `Local · Direct · Managed` is the right mode, pick the simplest call that
 
 ## When Sub is the wrong tool
 
-- **Interactive terminal applications (`vim`, `htop`, password prompts expecting a TTY):** PTY and ConPTY backends are outside `0.2.0`; terminal requests refuse cleanly before process creation (see [sessions](sessions.md#terminal-requests)).
+- **Interactive terminal applications (`vim`, `htop`, password prompts expecting a TTY):** Sub does not provide a PTY or ConPTY. It rejects [terminal requests](sessions.md#terminal-requests) before creating a process.
 - **Externally owned daemons (`systemd` units, Kubernetes pods, shared databases):** If another supervisor already owns the process lifetime, do not wrap a client proxy in Sub custody. Connect directly over your application transport (for example Snakepit's attached `Worker.Endpoint` over mutual TLS) without claiming a right to stop the remote process.
 
 ## Failure nuances worth designing around

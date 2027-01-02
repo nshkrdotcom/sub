@@ -9,7 +9,7 @@ defmodule CombinedConsumer.MixProject do
       version: "0.1.0",
       elixir: ">= 1.18.0",
       deps: [
-        {:sub, "== 0.2.0", path: "../../apps/sub", env: Mix.env()}
+        {:sub, "== 0.1.0", path: "../../apps/sub", env: Mix.env()}
       ],
       releases: [
         combined_consumer: [

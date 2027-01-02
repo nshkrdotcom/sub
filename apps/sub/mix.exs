@@ -10,7 +10,7 @@ defmodule Sub.MixProject do
   def project do
     [
       app: :sub,
-      version: "0.2.0",
+      version: "0.1.0",
       elixir: ">= 1.18.0",
       sub_source_root: if(@checkout, do: Path.expand("../..", __DIR__), else: __DIR__),
       sub_native_default: if(@checkout, do: :source, else: :prebuilt),
@@ -91,8 +91,8 @@ defmodule Sub.MixProject do
 
   defp family(name, path) do
     if @checkout,
-      do: {name, "== 0.2.0", path: path, env: Mix.env()},
-      else: {name, "== 0.2.0"}
+      do: {name, "== 0.1.0", path: path, env: Mix.env()},
+      else: {name, "== 0.1.0"}
   end
 
   defp deps do

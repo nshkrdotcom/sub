@@ -33,7 +33,7 @@ defmodule SubAgent.Direct do
                true <-
                  value["profile_id"] == profile and
                    value["profile_sha256"] == fields.profile_sha256,
-               true <- value["protocol"] == [3, 0] and value["native_version"] == "0.2.0",
+               true <- value["protocol"] == [3, 0] and value["native_version"] == "0.1.0",
                true <-
                  value["lease_ms"] in 1000..60_000 and value["platform"] in ["linux", "windows"] do
             {:ok,

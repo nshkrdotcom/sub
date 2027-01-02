@@ -10,8 +10,6 @@
 
 Use `Sub` for a command on this machine and `SubRemote` for one behind an authenticated agent. For a process that should survive a controller restart, use `SubInd` with a client from `SubInd.Local.client/0` or `SubIndRemote.client/1`.
 
-> **Unreleased source.** This checkout uses Sub `0.2.0` with Snakepit and SnakeBridge `2.0.0`. See [source status and development evidence](https://github.com/nshkrdotcom/sub/blob/main/docs/foundation.md#source-status).
-
 ## Choosing an interaction layout
 
 See [Choosing an execution mode](guides/choosing-a-mode.md) for a decision guide with examples for all four routes and three layouts. Sub allocates only the stream machinery you ask for:
@@ -20,7 +18,7 @@ See [Choosing an execution mode](guides/choosing-a-mode.md) for a decision guide
 - **Custody-only (`stdin` closed, both outputs discarded):** Instantiates zero managed stream threads or retention buffers. Your Elixir application talks directly to the worker over its own Unix socket, Windows Named Pipe, or mutual TLS endpoint while the guardian enforces containment and reports exit evidence.
 - **Hybrid (direct application channel + captured `stderr`):** Application RPC bypasses the guardian completely while `stderr` is captured inside a bounded diagnostic ring independently of that channel. Drain the capture or choose an explicit overflow policy.
 
-Interactive terminal programs require a PTY or ConPTY backend, which is refused cleanly before launch in `0.2.0` (see [terminal requests](guides/sessions.md#terminal-requests)).
+Sub rejects [terminal requests](guides/sessions.md#terminal-requests) before launch. Programs that require a PTY or ConPTY need a terminal backend.
 
 ## Choosing a Direct interface
 

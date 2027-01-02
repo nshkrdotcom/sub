@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "sub-agent"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "base64",
  "bytes",
@@ -393,11 +393,11 @@ dependencies = [
 
 [[package]]
 name = "sub-core"
-version = "0.2.0"
+version = "0.1.0"
 
 [[package]]
 name = "sub-custody"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "futures-util",
  "getrandom",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "sub-guardian"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "sub-independent"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "sub-interaction"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "sha2",
@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "sub-native"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "sub-wire"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",

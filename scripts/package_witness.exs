@@ -22,7 +22,7 @@ defmodule Sub.PackageWitness do
     versions =
       Map.new(@family, fn app ->
         version = app |> Application.spec(:vsn) |> to_string()
-        true = version == "0.2.0"
+        true = version == "0.1.0"
         {Atom.to_string(app), version}
       end)
 
@@ -73,7 +73,7 @@ defmodule Sub.PackageWitness do
         path: settings["path"],
         audit_dir: settings["audit_dir"],
         priv: :code.priv_dir(:sub) |> to_string(),
-        package_version: "0.2.0",
+        package_version: "0.1.0",
         sha256: input["artifacts"]["subd_ind"],
         mode: :current
       }

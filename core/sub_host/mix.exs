@@ -10,7 +10,7 @@ defmodule SubHost.MixProject do
   def project do
     [
       app: :sub_host,
-      version: "0.2.0",
+      version: "0.1.0",
       elixir: ">= 1.18.0",
       compilers: [:boundary] ++ Mix.compilers(),
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -62,8 +62,8 @@ defmodule SubHost.MixProject do
 
   defp family(name, path) do
     if @checkout,
-      do: {name, "== 0.2.0", path: path, env: Mix.env()},
-      else: {name, "== 0.2.0"}
+      do: {name, "== 0.1.0", path: path, env: Mix.env()},
+      else: {name, "== 0.1.0"}
   end
 
   defp deps do

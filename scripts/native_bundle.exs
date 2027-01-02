@@ -95,8 +95,8 @@ defmodule SubBuild.NativeBundle do
 
         expected =
           if binary == "sub-agent",
-            do: "sub-agent 0.2.0 agent 2.0 protocol 3.0",
-            else: "#{binary} 0.2.0 protocol 3.0"
+            do: "sub-agent 0.1.0 agent 2.0 protocol 3.0",
+            else: "#{binary} 0.1.0 protocol 3.0"
 
         {:ok, reported} =
           SubCore.Host.NativeCommand.run(
@@ -134,7 +134,7 @@ defmodule SubBuild.NativeBundle do
 
     manifest = %{
       "schema" => "sub.native/2",
-      "family_version" => "0.2.0",
+      "family_version" => "0.1.0",
       "protocol" => %{"major" => 3, "minor" => 0},
       "products" => entries
     }

@@ -33,7 +33,7 @@ defmodule SubBuild.NativeBundleMerge do
         raw = File.read!(path)
         true = digest(raw) == row["manifest_sha256"]
         {:ok, manifest} = NativeManifest.decode(raw)
-        "0.2.0" = manifest["family_version"]
+        "0.1.0" = manifest["family_version"]
         true = Enum.all?(manifest["products"], &(&1["target"] == row["target"]))
 
         selected =
@@ -81,7 +81,7 @@ defmodule SubBuild.NativeBundleMerge do
 
     manifest = %{
       "schema" => "sub.native/2",
-      "family_version" => "0.2.0",
+      "family_version" => "0.1.0",
       "protocol" => %{"major" => 3, "minor" => 0},
       "products" => Enum.map(rows, &elem(&1, 0))
     }

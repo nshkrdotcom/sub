@@ -4,7 +4,7 @@ defmodule Sub.Workspace.MixProject do
   def project do
     [
       app: :sub_workspace,
-      version: "0.2.0",
+      version: "0.1.0",
       elixir: ">= 1.18.0",
       elixirc_paths: [],
       deps: [{:blitz, "== 0.5.0", only: [:dev, :test], runtime: false}],

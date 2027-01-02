@@ -2,9 +2,9 @@
 
 ## Source status
 
-This checkout is an unreleased foundation source revision. All five Hex packages
-and eight private Rust crates use the coordinated `0.2.0` version boundary; no
-published Hex release is delivered by this tree.
+Sub is in development and has never been released. The five Mix packages and
+eight Rust crates share a build version so the controller can identify the
+matching native helpers.
 
 `SubAgent` (with physically separated control and data listeners) and the full
 `SubRemote` / `SubIndRemote` public lifecycles are implemented in source.
@@ -15,11 +15,8 @@ The record also covers control progress with a full 1,024-byte output window,
 8 MiB held-reader delivery and Independent takeover after controller loss.
 The reducer deadline regression ran separately at `4382d2f`.
 
-Regenerate SP3
-wire vectors with `elixir scripts/generate_sp3_vectors.exs`. Broad final-pin
-regression sweeps and detached thirteen-graph release artifact sign-off remain
-required before tagging a release; see the shared
-[conformance and qualification record](https://github.com/nshkrdotcom/docs/blob/main/snake-v2-architecture/qualification.md).
+See the [development record](https://github.com/nshkrdotcom/docs/blob/main/snake-v2-architecture/qualification.md) for the revisions and hosts covered.
+Regenerate SP3 wire vectors with `elixir scripts/generate_sp3_vectors.exs`.
 
 ## Products and native owners
 

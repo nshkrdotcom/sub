@@ -31,7 +31,7 @@ config :sub, :independent_namespaces, [
     id: namespace_id,
     path: namespace_path,
     priv: application_priv,
-    package_version: "0.2.0",
+    package_version: "0.1.0",
     sha256: verified_helper_digest,
     mode: :current,
     audit_dir: private_audit_directory
