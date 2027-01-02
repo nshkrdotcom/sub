@@ -236,12 +236,13 @@ defmodule SubCore.Host.Artifact do
     end
   end
 
-  # Keep the trust boundary per attempt. A full helper can be 64 MiB.
+  # Verify helper existence, size and executable mode on each check, while
+  # caching the full-file SHA-256 digest against the file's stat fingerprint.
   defp verify_helper(path, size, hash) do
-    case File.lstat(path) do
+    case File.lstat(path, time: :posix) do
       {:ok, %File.Stat{type: :regular, size: ^size} = stat} when size in 1..@max_bytes ->
         if executable_mode?(stat) do
-          verify_digest(path, size, hash)
+          verify_digest(path, size, hash, {stat.size, stat.mtime, stat.ctime, stat.inode})
         else
           integrity(:helper_mode)
         end
@@ -260,16 +261,32 @@ defmodule SubCore.Host.Artifact do
     end
   end
 
-  defp verify_digest(path, size, hash) do
-    case File.open(
-           path,
-           [:read, :binary, :raw],
-           &digest_file(&1, size, :crypto.hash_init(:sha256))
-         ) do
-      {:ok, ^hash} -> :ok
-      {:ok, :invalid} -> integrity({:helper, :read})
-      {:ok, _} -> integrity(:helper_digest)
-      _ -> integrity({:helper, :unavailable})
+  defp verify_digest(path, size, hash, fingerprint) do
+    key = {__MODULE__, :digest, path}
+
+    case :persistent_term.get(key, nil) do
+      {^fingerprint, ^hash} ->
+        :ok
+
+      _ ->
+        case File.open(
+               path,
+               [:read, :binary, :raw],
+               &digest_file(&1, size, :crypto.hash_init(:sha256))
+             ) do
+          {:ok, ^hash} ->
+            :persistent_term.put(key, {fingerprint, hash})
+            :ok
+
+          {:ok, :invalid} ->
+            integrity({:helper, :read})
+
+          {:ok, _} ->
+            integrity(:helper_digest)
+
+          _ ->
+            integrity({:helper, :unavailable})
+        end
     end
   end
 

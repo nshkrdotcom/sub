@@ -13,7 +13,6 @@ defmodule SubCore.Host.DataTransport do
           with true <-
                  String.starts_with?(endpoint, "\\\\.\\pipe\\sub-v3-") and
                    String.ends_with?(endpoint, "-data"),
-               :ok <- SubCore.Host.Artifact.recheck(artifact, binding.deadline),
                {:ok, remaining} <- remaining(binding.deadline) do
             SubCore.Host.NativeCommand.open_port(
               artifact.path,

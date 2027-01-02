@@ -416,7 +416,7 @@ defmodule SubInd.Local.Independent do
   end
 
   defp send_auth(conn, kind, req, payload, deadline, claim) do
-    ctx = SubCore.Context.new(claim[:trace], :crypto.strong_rand_bytes(40))
+    ctx = SubCore.Context.new(claim[:trace])
 
     with {:ok, frame} <- Wire.encode(kind, req, 0, payload, ctx, conn.subject),
          :ok <- Transport.send_frame(conn, frame, deadline),

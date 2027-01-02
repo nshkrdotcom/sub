@@ -177,7 +177,7 @@ defmodule SubCore.Effects.DataLane do
   defp submit(s, token, kind, payload, deadline, trace) do
     with {:ok, left} <- remaining(deadline),
          {:ok, bytes, sent} <-
-           Wire.propose(s.conn, kind, payload, Context.new(trace, :crypto.strong_rand_bytes(40))),
+           Wire.propose(s.conn, kind, payload, Context.new(trace)),
          :ok <- s.transport.send_frame(s.conn, bytes, left),
          :ok <- s.transport.rearm(s.conn) do
       timer = :erlang.start_timer(max(0, deadline - now()), self(), :data_timeout)

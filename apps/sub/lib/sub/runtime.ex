@@ -229,7 +229,7 @@ defmodule Sub.Runtime do
       owner: self(),
       id: :crypto.strong_rand_bytes(16),
       cwd: File.cwd!(),
-      env: System.get_env(),
+      env: &System.get_env/0,
       windows: match?({:win32, _}, :os.type()),
       transport: Application.get_env(:sub, :transport, :port)
     }

@@ -247,6 +247,7 @@ defmodule Sub.Runtime.Run do
     :ets.insert(table, {role, :starting, 0, at, at, :running})
 
     worker(fn ->
+      :proc_lib.set_label({:sub, h.id, role, 0, at})
       result = fun.({h, table, role})
 
       status =
@@ -260,9 +261,8 @@ defmodule Sub.Runtime.Run do
     end)
   end
 
-  defp advance({h, table, role}, operation, offset) do
+  defp advance({_, table, role}, operation, offset) do
     at = now()
-    :proc_lib.set_label({:sub, h.id, role, offset, at})
     :ets.insert(table, {role, operation, offset, at, at, :running})
   end
 

@@ -72,8 +72,6 @@ defmodule SubInd.Local.Artifacts do
 
   def for_namespace(namespace, access \\ :recover) do
     with {:ok, entry} <- binding_for(namespace, access),
-         {:ok, receipt} <- Artifact.receipt(entry.priv, entry.package_version, "subd_ind"),
-         true <- receipt["sha256"] == entry.sha256 || integrity(:namespace_binding),
          {:ok, selected} <- Artifact.verify(entry.priv, entry.package_version, "subd_ind") do
       if selected.sha256 == entry.sha256 do
         {:ok, Map.put(selected, :binding, entry)}

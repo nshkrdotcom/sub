@@ -107,7 +107,16 @@ defmodule SubInd.Local.Provider do
 
   @impl true
   def open_data(anchor, offer, owner, grant, deadline) do
-    with {:ok, artifact} <- Artifacts.for_namespace(anchor.handle.namespace, :recover),
+    artifact_result =
+      if match?({:win32, _}, :os.type()) do
+        Artifacts.for_namespace(anchor.handle.namespace, :recover)
+      else
+        with {:ok, entry} <- Artifacts.binding_for(anchor.handle.namespace, :recover) do
+          {:ok, %{sha256: entry.sha256}}
+        end
+      end
+
+    with {:ok, artifact} <- artifact_result,
          true <- artifact.sha256 == anchor.artifact and offer.deadline == deadline do
       SubCore.Effects.DataLane.start(SubCore.Host.DataTransport, %{
         owner: owner,

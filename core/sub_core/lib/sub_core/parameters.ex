@@ -326,14 +326,24 @@ defmodule SubCore.Parameters do
   defp environment(_, _, _, _), do: :error
 
   defp build_environment(mode, env, inherited, windows, norm) do
-    base =
-      base_environment(mode, inherited, windows)
+    base = base_environment(mode, inherited, windows)
 
     result =
-      Enum.reduce(env, base, fn {k, v}, acc ->
-        acc = Map.reject(acc, fn {key, _} -> norm.(key) == norm.(k) end)
-        if is_nil(v), do: acc, else: Map.put(acc, k, v)
-      end)
+      if windows do
+        indexed = Map.new(base, fn {k, v} -> {String.upcase(k), {k, v}} end)
+
+        env
+        |> Enum.reduce(indexed, fn {k, v}, acc ->
+          key = String.upcase(k)
+          if is_nil(v), do: Map.delete(acc, key), else: Map.put(acc, key, {k, v})
+        end)
+        |> Map.values()
+        |> Map.new()
+      else
+        Enum.reduce(env, base, fn {k, v}, acc ->
+          if is_nil(v), do: Map.delete(acc, k), else: Map.put(acc, k, v)
+        end)
+      end
 
     if map_size(result) <= 4096 and
          Enum.all?(
@@ -347,12 +357,14 @@ defmodule SubCore.Parameters do
     end
   end
 
-  defp base_environment(mode, inherited, windows) do
-    cond do
-      mode == :replace -> %{}
-      windows -> Map.reject(inherited, fn {k, _} -> k == "" or String.contains?(k, "=") end)
-      true -> inherited
-    end
+  defp base_environment(:replace, _inherited, _windows), do: %{}
+
+  defp base_environment(_mode, inherited, windows) do
+    map = if is_function(inherited, 0), do: inherited.(), else: inherited
+
+    if windows,
+      do: Map.reject(map, fn {k, _} -> k == "" or String.contains?(k, "=") end),
+      else: map
   end
 
   defp valid_environment?(env) do

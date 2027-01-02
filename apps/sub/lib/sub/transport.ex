@@ -60,7 +60,7 @@ defmodule Sub.Transport do
   defdelegate event(conn, frame), to: Wire
 
   def enqueue(conn, kind, payload, deadline, trace) do
-    context = SubCore.Context.new(trace, :crypto.strong_rand_bytes(40))
+    context = SubCore.Context.new(trace)
 
     with {:ok, frame, sent} <- Wire.propose(conn, kind, payload, context),
          :ok <- send_frame(conn, frame, deadline) do

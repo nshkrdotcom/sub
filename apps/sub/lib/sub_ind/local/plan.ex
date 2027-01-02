@@ -57,7 +57,7 @@ defmodule SubInd.Local.Plan do
       lifetime: :independent,
       id: nil,
       cwd: File.cwd!(),
-      env: System.get_env(),
+      env: &System.get_env/0,
       windows: match?({:win32, _}, :os.type()),
       transport: :port
     }
