@@ -228,7 +228,7 @@ defmodule SubInd.Runtime.Connection do
   def handle_info(message, %{conn: conn} = s) when not is_nil(conn) do
     case Transport.normalize(conn, message) do
       {:data, raw} -> packet(s, raw)
-      {:closed, _} -> {:noreply, disconnect(s, :guardian_lost)}
+      {:closed, reason} -> {:noreply, disconnect(s, :guardian_lost, close_reason(reason))}
       :ignore -> {:noreply, s}
     end
   end
@@ -540,7 +540,7 @@ defmodule SubInd.Runtime.Connection do
         {:noreply, s}
 
       _ ->
-        {:noreply, disconnect(s, :guardian_lost)}
+        {:noreply, disconnect(s, :guardian_lost, :rearm_failed)}
     end
   end
 
@@ -603,7 +603,13 @@ defmodule SubInd.Runtime.Connection do
     })
   end
 
-  defp disconnect(s, code) do
+  defp close_reason(reason) when reason in [:closed, :stdout_eof, :normal, :econnreset, :timeout],
+    do: reason
+
+  defp close_reason(status) when status in 0..4_294_967_295, do: {:exit_status, status}
+  defp close_reason(_), do: :closed
+
+  defp disconnect(s, code, reason \\ nil) do
     if s.conn do
       kind =
         case {s.pending, s.data_pending} do
@@ -617,7 +623,8 @@ defmodule SubInd.Runtime.Connection do
 
     Transport.close(s.conn)
     public = if code == :guardian_lost, do: :unreachable, else: code
-    error = Error.new(public, :transport, :reconcile, %{effect: :possible})
+    detail = if reason, do: %{effect: :possible, reason: reason}, else: %{effect: :possible}
+    error = Error.new(public, :transport, :reconcile, detail)
 
     for {token, kind, _, timer} <- s.pending do
       Process.cancel_timer(timer)
@@ -625,7 +632,7 @@ defmodule SubInd.Runtime.Connection do
     end
 
     if s.conn && Enum.all?(s.pending, fn {_, kind, _, _} -> kind == :unbind_data end),
-      do: send(s.owner, {:io_down, self(), s.generation})
+      do: send(s.owner, {:io_down, self(), s.generation, reason || code})
 
     next =
       %{s | conn: nil, generation: nil, pending: [], deadlines: %{}, data_retirement: nil}

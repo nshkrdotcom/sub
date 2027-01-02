@@ -207,7 +207,7 @@ defmodule NativeStartupTest do
       File.rm_rf!(dir)
     end
 
-    # Use the same installed helper and test-only signed witness as the other
+    # Use the same installed helper and startup fixture as the other
     # native integration cases. Failed placement roots are preserved locally.
     placement_root =
       Path.join(

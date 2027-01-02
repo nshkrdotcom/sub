@@ -22,7 +22,7 @@ procedure before starting the gate. Detached checks use fresh consumer builds.
 
 Use the pinned Rust toolchain and a fresh output directory. Set
 `SUB_QUALIFICATION_CARGO` or `RUSTC` only to select a specific executable.
-Keep build-time release signing separate via `scripts/release-sign.ps1`.
+Windows source builds run directly. For signed development builds and release bundles, see [Windows signing](#windows-signing).
 
 Build commands have an output limit and deadline. A closed Port cannot prove
 descendant exit. Run qualification inside an isolated host job, retain failed
@@ -69,13 +69,48 @@ external process. The source checks compile each product without its sibling.
 Use the narrower commands below to diagnose one phase. Record the full run
 separately from those partial results.
 
+## Windows signing
+
+Run `mix test` directly for an ordinary source build. The Mix installer uses
+Windows PowerShell to create the private helper directory and check its access
+rules. The default is `%LOCALAPPDATA%\Sub\native`. If you set
+`config :sub, :native_install_root`, choose a short absolute path. The installer
+adds two full digests to the path. On Windows the BEAM can read a deeply nested
+helper and still return `:enoent` when it tries to start it.
+
+If your machine requires signed binaries, start in the Sub repository with an
+existing code-signing certificate in `CurrentUser\My`.
+
+```powershell
+.\scripts\dev.ps1 -Thumbprint $thumbprint -Run {
+    mix.bat qualify --platform
+    if ($LASTEXITCODE) { throw "Sub qualification failed ($LASTEXITCODE)" }
+}
+```
+
+You can omit `-Thumbprint` if `%USERPROFILE%\.config\sub\development-signing.json`
+sets `certificate_thumbprint`. The wrapper selects a separate Cargo cache, then
+`rustc-sign-wrapper.rs` sends newly linked executables and DLLs to `sign.ps1`
+for signing and verification. Use `SUB_DEV_CACHE_ROOT` to move that cache.
+Leave `CARGO_TARGET_DIR` unset when entering the wrapper.
+
+Sub checks each selected helper against its manifest and SHA-256 digest in
+the BEAM. A local Direct launch shares that selection across the VM identity
+probe, guardian and data connection. Running the application requires
+neither PowerShell nor SignTool.
+
+Build release bundles outside the development wrapper. The Windows producer
+uses [release-sign.ps1](../scripts/release-sign.ps1) to verify the publisher
+and timestamp before it seals the final bytes. See [Windows release signing
+checks](signature-fixtures.md) for the inputs and failure cases.
+
 ## Supported deployment
 
 This workspace has one public application (`apps/sub`) and four supporting core Mix
 projects (`core/sub_core`, `core/sub_host`, `core/sub_agent`, `core/sub_ind_core`).
 Local Direct and Independent modes support native source builds on x86-64 Linux GNU
 and Windows MSVC. Remote-only controllers set `config :sub, native: :none` to start OTP TLS without Cargo or local helpers. The remote
-execution host separately installs verified `sub-agent` and `subd_ind`.
+execution host installs `sub-agent` and the helpers its profiles use.
 
 | Project | Native compiler | Installed native owner |
 | --- | --- | --- |
@@ -362,7 +397,11 @@ A validated Independent receipt or event is delivered at its original current
 epoch before opening the next receive window. If that rearm fails, transport
 loss follows as a separate ordered fact. Only still-pending requests fail;
 completed results and immutable final evidence remain known while connection
-freshness becomes stale.
+freshness becomes stale. If the next Independent call finds the connection
+already closed, check `detail.last_disconnect` on `:unreachable`. When available,
+it identifies a control closure, an invalid event or a failed event
+acknowledgment. The event sequence ties the failure to the last exchange.
+A new attachment clears the diagnostic.
 
 ## Native agent
 
@@ -374,9 +413,9 @@ cargo build --locked --release -p sub-independent --bin subd_ind
 cargo build --locked --release -p sub-agent --bin sub-agent
 ```
 
-Use the installed development signing environment on Windows. Verify the
-resulting executable hashes and signatures before staging. Install the independently pinned `subd` for Remote Direct and `subd_ind`
-for Independent custody alongside the agent. Use the .exe suffix on Windows.
+Verify the deployed hashes and release signatures before staging. Install
+the independently pinned `subd` for Remote Direct and `subd_ind` for
+Independent custody alongside the agent. Use the .exe suffix on Windows.
 The Remote Direct helper belongs to its original authenticated controller lease. The
 product compilers stage their own selected helper only. The service runs as
 `sub-agent /secure/host.json` or `sub-agent.exe C:\secure\host.json`.
@@ -486,7 +525,7 @@ profile authorization cannot forward START.
 
 ## Remote Direct qualification
 
-The full `mix qualify` startup gate runs the signed agent guardian against a
+The `mix qualify --platform` startup check runs the agent guardian against a
 real fixture. It checks protected first proof and duplicate nonextension, confirms a renewal,
 then observes exact root death on gateway
 EOF and silent lease expiry. This intentionally slow test is excluded from
@@ -504,7 +543,7 @@ cargo build --locked --release -p sub-agent --no-default-features --features dir
 cargo build --locked --release -p sub-agent --no-default-features --features independent --target-dir target/independent-agent
 ```
 
-Direct-only requires an empty namespaces map and explicit namespace grants on the client. Independent-only requires subd_ind and rejects Direct. The default build accepts both modes with separate rights. Use the signed environment on Windows.
+Direct-only requires an empty namespaces map and explicit namespace grants on the client. Independent-only requires subd_ind and rejects Direct. The default build accepts both modes with separate rights.
 
 ## Migration to one public application
 

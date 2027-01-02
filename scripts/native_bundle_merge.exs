@@ -57,11 +57,6 @@ defmodule SubBuild.NativeBundleMerge do
         Enum.map(selected, fn entry ->
           true = entry["provenance"]["kind"] == "release"
 
-          if String.ends_with?(entry["target"], "-windows-msvc") do
-            "release" = entry["signature_policy"]["trust"]
-            true = entry["signature_policy"]["timestamp_required"]
-          end
-
           source = Path.join(row["directory"], entry["name"])
           %File.Stat{type: :regular, size: bytes} = File.lstat!(source)
           true = bytes == entry["size"]

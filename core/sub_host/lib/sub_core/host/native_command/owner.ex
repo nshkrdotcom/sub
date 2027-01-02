@@ -10,18 +10,17 @@ defmodule SubCore.Host.NativeCommand.Owner do
   @progress 24..31
   @progress_commands ~w(independent-admission independent-inspect independent-claim independent-retire)
 
-  def run(kind, path, args, deadline, opts) do
+  def run(path, args, deadline, opts) do
     now = System.monotonic_time(:millisecond)
 
-    with :ok <- validate(kind, path, args, deadline, opts, now),
+    with :ok <- validate(path, args, deadline, opts, now),
          {:ok, owner, table} <- owner(deadline),
          :ok <- validate_end(deadline),
-         {:ok, slot, ticket} <- reserve(table, kind, args) do
+         {:ok, slot, ticket} <- reserve(table, args) do
       caller = self()
       reply_to = :erlang.alias()
 
       job = %{
-        kind: kind,
         path: path,
         args: args,
         deadline: deadline,
@@ -42,7 +41,7 @@ defmodule SubCore.Host.NativeCommand.Owner do
     end
   end
 
-  defp validate(kind, path, args, deadline, opts, now) do
+  defp validate(path, args, deadline, opts, now) do
     cond do
       not is_integer(deadline) or deadline <= now ->
         failure(:probe_timeout, :not_applied)
@@ -50,7 +49,7 @@ defmodule SubCore.Host.NativeCommand.Owner do
       deadline - now > 60_000 ->
         failure(:probe_budget, :not_applied)
 
-      kind not in [:native, :external] or not is_binary(path) or Path.type(path) != :absolute ->
+      not is_binary(path) or Path.type(path) != :absolute ->
         failure(:probe_options, :not_applied)
 
       not is_list(args) or length(args) > 256 or
@@ -65,14 +64,11 @@ defmodule SubCore.Host.NativeCommand.Owner do
         failure(:probe_options, :not_applied)
 
       not Keyword.keyword?(opts) or
-          Enum.any?(Keyword.keys(opts), &(&1 not in [:max_bytes, :controller, :env, :observer])) ->
+          Enum.any?(Keyword.keys(opts), &(&1 not in [:max_bytes, :controller, :observer])) ->
         failure(:probe_options, :not_applied)
 
       not is_integer(Keyword.get(opts, :max_bytes, 65_536)) or
           Keyword.get(opts, :max_bytes, 65_536) not in 1..1_048_576 ->
-        failure(:probe_options, :not_applied)
-
-      not valid_environment?(Keyword.get(opts, :env, [])) ->
         failure(:probe_options, :not_applied)
 
       not valid_pid?(Keyword.get(opts, :controller)) or
@@ -85,22 +81,6 @@ defmodule SubCore.Host.NativeCommand.Owner do
   end
 
   defp valid_pid?(pid), do: is_nil(pid) or is_pid(pid)
-
-  defp valid_environment?(pairs) when is_list(pairs) and length(pairs) <= 256 do
-    Enum.all?(pairs, fn
-      {key, value} when is_binary(key) and is_binary(value) ->
-        byte_size(key) in 1..4096 and byte_size(value) <= 65_536 and
-          :binary.match(key, [<<0>>, "="]) == :nomatch and :binary.match(value, <<0>>) == :nomatch
-
-      {key, false} when is_binary(key) ->
-        byte_size(key) in 1..4096 and :binary.match(key, [<<0>>, "="]) == :nomatch
-
-      _ ->
-        false
-    end)
-  end
-
-  defp valid_environment?(_), do: false
 
   defp validate_end(deadline) do
     if System.monotonic_time(:millisecond) < deadline,
@@ -129,8 +109,8 @@ defmodule SubCore.Host.NativeCommand.Owner do
     end
   end
 
-  defp reserve(table, kind, args) do
-    slots = if kind == :native and progress?(args), do: @progress, else: @ordinary
+  defp reserve(table, args) do
+    slots = if progress?(args), do: @progress, else: @ordinary
     ticket = make_ref()
 
     case Enum.find(slots, &:ets.insert_new(table, {&1, ticket, self()})) do

@@ -41,8 +41,8 @@ defmodule SubCore.Host.NativeManifest do
 
   def validate(_), do: {:error, :manifest_identity}
 
-  def select(manifest, product, target, variant, version) do
-    with :ok <- validate(manifest),
+  def select(raw, product, target, variant, version) do
+    with {:ok, manifest} <- decode(raw),
          true <- manifest["family_version"] == version,
          [entry] <-
            Enum.filter(
@@ -50,7 +50,7 @@ defmodule SubCore.Host.NativeManifest do
              &(&1["product"] == product and
                  &1["target"] == target and &1["variant"] == variant)
            ) do
-      {:ok, entry}
+      {:ok, manifest, entry}
     else
       _ -> {:error, :manifest_selection}
     end
@@ -78,7 +78,8 @@ defmodule SubCore.Host.NativeManifest do
       is_integer(entry["size"]) and entry["size"] in 1..67_108_864 and
       entry["name"] ==
         asset_name(entry["product"], entry["target"], entry["variant"], entry["sha256"]) and
-      provenance?(entry["provenance"]) and signature?(entry["target"], entry["signature_policy"])
+      provenance?(entry["provenance"]) and
+      signature?(entry["target"], entry["provenance"]["kind"], entry["signature_policy"])
   end
 
   defp entry?(_), do: false
@@ -111,21 +112,27 @@ defmodule SubCore.Host.NativeManifest do
 
   defp provenance?(_), do: false
 
-  defp signature?(_target, nil), do: true
+  defp signature?(target, kind, nil),
+    do: kind == "source" or not String.ends_with?(target, "-windows-msvc")
 
   defp signature?(
          target,
+         kind,
          %{
            "policy_id" => id,
-           "trust" => "release",
+           "trust" => trust,
            "publisher_thumbprint" => thumb,
-           "timestamp_required" => true
-         } = value
+           "timestamp_required" => timestamp
+         } = policy
        )
-       when map_size(value) == 4 do
-    String.ends_with?(target, "-windows-msvc") and identifier?(id) and
-      is_binary(thumb) and Regex.match?(~r/\A[0-9A-F]{40}\z/, thumb)
+       when map_size(policy) == 4 and is_binary(thumb) do
+    String.ends_with?(target, "-windows-msvc") and Regex.match?(~r/\A[0-9A-F]{40}\z/, thumb) and
+      case {kind, trust, timestamp} do
+        {"source", "development", false} -> id == "sub-development"
+        {"release", "release", true} -> identifier?(id)
+        _ -> false
+      end
   end
 
-  defp signature?(_, _), do: false
+  defp signature?(_, _, _), do: false
 end

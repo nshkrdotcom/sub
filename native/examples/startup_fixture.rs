@@ -23,7 +23,7 @@ use std::{
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
-        [mode, port, token] if mode == "held-command" => {
+        [mode, port, token, flag] if mode == "held-command" && flag == "--await-receipt" => {
             let addr = (
                 std::net::Ipv4Addr::LOCALHOST,
                 port.parse::<u16>().map_err(io::Error::other)?,
@@ -295,21 +295,21 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    if let [mode, path, gate] = args.as_slice() {
-        match mode.as_str() {
-            "orphan-parent" => {
-                // Deliberately leave the leaf to the guardian subreaper.
-                std::process::Command::new(env::current_exe()?)
-                    .args(["orphan-leaf", path, gate])
-                    .spawn()?;
-                return Ok(());
-            }
-            "orphan-leaf" => {
-                std::fs::write(path, format!("{:010}\n", std::process::id()))?;
-                return marker::wait(gate.as_ref(), 1, Duration::from_secs(20));
-            }
-            _ => (),
-        }
+    if args == ["orphan-parent"] {
+        // Deliberately leave the leaf and its inherited gate to the subreaper.
+        std::process::Command::new(env::current_exe()?)
+            .arg("orphan-leaf")
+            .spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if args == ["orphan-leaf"] {
+        io::stdout().write_all(&std::process::id().to_ne_bytes())?;
+        io::stdout().flush()?;
+        return match io::stdin().read(&mut [0])? {
+            0 => Ok(()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        };
     }
     let [mode, marker] = args.as_slice() else {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -341,7 +341,7 @@ fn main() -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     if mode == "orphan-root" {
-        orphan_burst(marker)?;
+        orphan_burst()?;
         std::fs::write(format!("{marker}.ready"), b"ready")?;
         marker::wait(
             format!("{marker}.release").as_ref(),
@@ -577,32 +577,36 @@ fn same_object(left: &str, right: &str) -> io::Result<bool> {
 // original root remains alive and does not own the adopted children's wait
 // status. A pidfd becomes readable on exit, but reports HUP only after reap.
 #[cfg(target_os = "linux")]
-fn orphan_burst(marker: &str) -> io::Result<()> {
+fn orphan_burst() -> io::Result<()> {
     use rustix::{
         event::{PollFd, PollFlags, Timespec, poll},
         process::{Pid, PidfdFlags, pidfd_open},
     };
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let remaining = || {
         deadline
             .checked_duration_since(std::time::Instant::now())
             .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
     };
-    let gate = format!("{marker}.exit");
+    // Each leaf announces its PID before the next is spawned. Closing the
+    // root endpoint releases all 65 readers together, using no per-leaf watches.
+    let (mut root, gate) = UnixStream::pair()?;
+    gate.set_read_timeout(Some(Duration::from_secs(20)))?;
     let mut children = Vec::with_capacity(65);
-    for index in 0..65 {
-        let path = format!("{marker}.{index}.leaf");
+    for _ in 0..65 {
         let status = std::process::Command::new(env::current_exe()?)
-            .args(["orphan-parent", &path, &gate])
+            .arg("orphan-parent")
+            .stdin(OwnedFd::from(gate.try_clone()?))
+            .stdout(OwnedFd::from(gate.try_clone()?))
             .status()?;
         if !status.success() {
             return Err(io::Error::other("orphan parent failed"));
         }
-        marker::wait(path.as_ref(), 11, remaining()?)?;
-        let pid = std::fs::read_to_string(path)?
-            .trim()
-            .parse::<i32>()
-            .map_err(io::Error::other)?;
+        let mut bytes = [0; 4];
+        root.set_read_timeout(Some(remaining()?))?;
+        root.read_exact(&mut bytes)?;
+        let pid = i32::from_ne_bytes(bytes);
         let fd = pidfd_open(
             Pid::from_raw(pid).ok_or(io::ErrorKind::InvalidInput)?,
             PidfdFlags::empty(),
@@ -619,7 +623,7 @@ fn orphan_burst(marker: &str) -> io::Result<()> {
         }
         children.push(fd);
     }
-    std::fs::write(gate, b"1")?;
+    drop(root);
     for fd in &children {
         let mut fds = [PollFd::new(fd, PollFlags::HUP)];
         let limit = remaining()?.try_into().map_err(io::Error::other)?;

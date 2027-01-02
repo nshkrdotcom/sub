@@ -13,6 +13,9 @@ defmodule SubBuild.NativeBundle do
   ]
 
   def run(argv) do
+    if System.get_env("SUB_DEV_SIGNING"),
+      do: raise("cannot seal a release bundle under development signing")
+
     {opts, [], []} =
       OptionParser.parse(argv,
         strict: [
@@ -44,7 +47,7 @@ defmodule SubBuild.NativeBundle do
     rustup = opts[:rustup] || System.find_executable("rustup") || raise("rustup unavailable")
     toolchain = File.read!(Path.join(native, "rust-toolchain")) |> String.trim()
     signing = signing!(opts[:signing], target, root)
-    source = Mix.Tasks.Compile.SubNative.Native.source_provenance!("source")
+    source = Mix.Tasks.Compile.SubNative.Native.source_provenance!()
 
     provenance = %{
       source
@@ -207,7 +210,9 @@ defmodule SubBuild.NativeBundle do
 
   defp signing_run!(config, args, root, audit) do
     signing_pins!(config, root)
-    result = run!(config["powershell"], args, root, audit)
+    # Let the selected PowerShell load its own signing modules even when Mix
+    # inherited the module path of a different PowerShell edition.
+    result = run!(config["powershell"], args, root, audit, [{"PSModulePath", nil}])
     signing_pins!(config, root)
     result
   end
@@ -284,14 +289,14 @@ defmodule SubBuild.NativeBundle do
       config["policy_id"]
     ]
 
-  defp run!(tool, args, cwd, audit) do
+  defp run!(tool, args, cwd, audit, env \\ [{"RUSTUP_AUTO_INSTALL", "0"}]) do
     result =
       Mix.Tasks.Compile.SubNative.Command.scope!(tool, args,
         cd: cwd,
         audit: Path.join(Path.dirname(audit), "commands"),
         timeout: 1_800_000,
         max_output: 8_388_608,
-        env: [{"RUSTUP_AUTO_INSTALL", "0"}]
+        env: env
       )
 
     File.write!(audit, JSON.encode!(Map.delete(result, :output)) <> "\n", [:append, :sync])

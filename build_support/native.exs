@@ -189,8 +189,11 @@ quote do
                target,
                variant()
              ) do
-          {:ok, verified} ->
+          {:ok, %{entry: %{"provenance" => %{"kind" => "release"}}} = verified} ->
             stage_entry!(File.read!(verified.path), raw, verified.entry, priv(), version())
+
+          {:ok, _} ->
+            Mix.raise("prebuilt helpers require release provenance")
 
           {:error, reason} ->
             Mix.raise("prebuilt #{defn.binary} verification failed: #{inspect(reason)}")
@@ -209,7 +212,6 @@ quote do
       case @prerequisites.check(%{}) do
         {:ok, report} ->
           target = report.target
-          provenance = "source"
 
           results =
             for defn <- @products do
@@ -229,7 +231,6 @@ quote do
                 install!(
                   File.read!(guardian),
                   target,
-                  provenance,
                   priv(),
                   version(),
                   defn.binary
@@ -243,8 +244,7 @@ quote do
                     fixture_source,
                     target_dir,
                     suffix,
-                    target,
-                    provenance
+                    target
                   )
                 else
                   :noop
@@ -312,8 +312,7 @@ quote do
          fixture_source,
          target_dir,
          suffix,
-         target,
-         provenance
+         target
        ) do
     fixture = Path.join([priv(), "test-fixtures", defn.fixture <> suffix])
     File.mkdir_p!(Path.dirname(fixture))
@@ -324,12 +323,12 @@ quote do
     mode = executable!(fixture)
 
     peers =
-      install_peers(report, defn, target_dir, suffix, target, provenance)
+      install_peers(report, defn, target_dir, suffix, target)
 
     status([copied, mode | peers])
   end
 
-  defp install_peers(report, defn, target_dir, suffix, target, provenance) do
+  defp install_peers(report, defn, target_dir, suffix, target) do
     if defn.binary == "subd_ind" and System.get_env("SUB_TEST_PEER_BUILD") == "1" do
       for {dir, label} <- [{"sub-peer", nil}, {"sub-peer-alt", version() <> "-fixture"}] do
         cargo!(
@@ -352,7 +351,6 @@ quote do
         install!(
           File.read!(peer),
           target,
-          provenance,
           Path.join(Mix.Project.build_path(), dir),
           label || version(),
           defn.binary
@@ -406,15 +404,7 @@ quote do
     end
   end
 
-  def install!(
-        binary,
-        target,
-        provenance,
-        destination \\ priv(),
-        label \\ version(),
-        binary_name \\ "subd",
-        installation_root \\ nil
-      )
+  def install!(binary, target, destination, label, binary_name, installation_root \\ nil)
       when byte_size(binary) in 1..@max_bytes and binary_name in ["subd", "subd_ind"] do
     hash = digest(binary)
     selected_variant = variant()
@@ -430,8 +420,8 @@ quote do
         if(selected_variant == "full", do: ["bootstrap", "managed_data"], else: ["bootstrap"]),
       "size" => byte_size(binary),
       "sha256" => hash,
-      "provenance" => source_provenance!(provenance),
-      "signature_policy" => nil
+      "provenance" => source_provenance!(),
+      "signature_policy" => development_policy()
     }
 
     manifest = %{
@@ -543,18 +533,18 @@ quote do
           "System32/WindowsPowerShell/v1.0/powershell.exe"
         )
 
-      case SubCore.Host.NativeCommand.run_external(
-             powershell,
-             ["-NoProfile", "-NonInteractive", "-File", script, "-Root", root],
-             System.monotonic_time(:millisecond) + 10_000,
-             max_bytes: 4096
-           ) do
-        {:ok, output} ->
-          unless String.trim(output) == "verified", do: Mix.raise("native store ACL validation")
+      %{output: output} =
+        @command.scope!(
+          powershell,
+          ["-NoProfile", "-NonInteractive", "-File", script, "-Root", root],
+          cd: Path.dirname(script),
+          timeout: 10_000,
+          max_output: 4096,
+          stderr_to_stdout: true
+        )
 
-        _ ->
-          Mix.raise("native store ACL creation/validation failed")
-      end
+      unless String.trim(output) == "verified",
+        do: Mix.raise("native store ACL validation failed: #{output}")
     else
       case File.lstat(root) do
         {:error, :enoent} ->
@@ -620,8 +610,25 @@ quote do
     end
   end
 
-  def source_provenance!(kind) do
-    unless kind in ["source", "source-development-signed"], do: Mix.raise("source provenance")
+  defp development_policy do
+    case System.get_env("SUB_DEV_SIGNING") do
+      nil ->
+        nil
+
+      "required" ->
+        %{
+          "policy_id" => "sub-development",
+          "trust" => "development",
+          "publisher_thumbprint" => System.fetch_env!("SUB_DEV_SIGN_THUMBPRINT"),
+          "timestamp_required" => false
+        }
+
+      _ ->
+        Mix.raise("use scripts/dev.ps1 for Windows development signing")
+    end
+  end
+
+  def source_provenance! do
     root = Path.join(Keyword.fetch!(project!(), :sub_source_root), "native")
     files = source_files!(root, "") |> Enum.sort()
 

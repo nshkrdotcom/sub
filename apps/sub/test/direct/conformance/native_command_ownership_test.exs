@@ -13,7 +13,7 @@ defmodule Sub.NativeCommandOwnershipTest do
 
     result =
       Task.async(fn ->
-        NativeCommand.run_external(
+        NativeCommand.run(
           Sub.TestFixture.path(),
           ["held-command", Integer.to_string(port), token],
           end_at,

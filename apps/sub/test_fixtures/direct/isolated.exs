@@ -499,6 +499,7 @@ defmodule Sub.IsolatedArtifacts do
 
       try do
         File.write!(manifest, JSON.encode!(fake))
+        assert {:ok, %{path: ^alternate}} = Artifacts.verified()
 
         File.write!(
           alternate,

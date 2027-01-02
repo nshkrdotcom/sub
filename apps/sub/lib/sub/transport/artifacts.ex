@@ -8,8 +8,7 @@ defmodule Sub.Transport.Artifacts do
     with {:ok, %{path: path}} <- verified(), do: {:ok, path}
   end
 
-  def verified(deadline \\ System.monotonic_time(:millisecond) + 10_000),
-    do: Artifact.installed(:sub, "subd", deadline)
+  def verified, do: Artifact.installed(:sub, "subd")
 
   defp budget(controller, deadline) do
     if is_pid(controller) and not Process.alive?(controller), do: exit(:shutdown)
@@ -18,22 +17,31 @@ defmodule Sub.Transport.Artifacts do
   end
 
   def vm_identity(controller, deadline \\ System.monotonic_time(:millisecond) + 5000) do
+    with {:ok, _, id} <- launch(controller, deadline), do: {:ok, id}
+  end
+
+  def launch(controller, deadline) do
+    with {:ok, _} <- budget(controller, deadline),
+         {:ok, binding} <- verified(),
+         {:ok, _} <- budget(controller, deadline),
+         {:ok, id} <- identity(binding.path, controller, deadline) do
+      {:ok, binding, id}
+    end
+  end
+
+  defp identity(path, controller, deadline) do
     key = {__MODULE__, :vm_identity, System.pid()}
 
-    with {:ok, _} <- budget(controller, deadline) do
-      case :persistent_term.get(key, nil) do
-        nil ->
-          with {:ok, %{path: path}} <- verified(deadline),
-               {:ok, _} <- budget(controller, deadline),
-               {:ok, id} <- probe_identity(path, deadline, controller),
-               {:ok, _} <- budget(controller, deadline) do
-            :persistent_term.put(key, id)
-            {:ok, id}
-          end
-
-        id ->
+    case :persistent_term.get(key, nil) do
+      nil ->
+        with {:ok, id} <- probe_identity(path, deadline, controller),
+             {:ok, _} <- budget(controller, deadline) do
+          :persistent_term.put(key, id)
           {:ok, id}
-      end
+        end
+
+      id ->
+        {:ok, id}
     end
   end
 

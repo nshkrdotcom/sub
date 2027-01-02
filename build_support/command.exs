@@ -9,16 +9,22 @@ quote do
       for {k, v} <- Keyword.get(opts, :env, []),
           do: {String.to_charlist(k), if(v, do: String.to_charlist(v), else: false)}
 
+    stderr = if opts[:stderr_to_stdout], do: [:stderr_to_stdout], else: []
+
     port =
-      Port.open({:spawn_executable, exe}, [
-        :binary,
-        :exit_status,
-        :use_stdio,
-        :hide,
-        args: args,
-        cd: cwd,
-        env: env
-      ])
+      Port.open(
+        {:spawn_executable, exe},
+        stderr ++
+          [
+            :binary,
+            :exit_status,
+            :use_stdio,
+            :hide,
+            args: args,
+            cd: cwd,
+            env: env
+          ]
+      )
 
     try do
       output = collect(port, deadline, limit, [])

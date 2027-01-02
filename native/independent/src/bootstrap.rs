@@ -1333,8 +1333,7 @@ fn prepare(
     // debt on errors, including uncertain rollback. The identity cannot be
     // silently recycled or retried. A witnessed exit below can release it.
     let (mut ready, notify) = io::pipe()?;
-    let mut child = platform::spawn(exe, &ns.root, args, reader, notify)
-        .map_err(|e| io::Error::new(e.kind(), format!("spawn owner: {e}")))?;
+    let mut child = platform::spawn(exe, &ns.root, args, reader, notify)?;
     writer.write_all(&launch)?;
     drop(writer);
     let pid = platform::child_pid(&child)?;

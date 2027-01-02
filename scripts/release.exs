@@ -49,7 +49,7 @@ defmodule SubBuild.Release do
     items =
       for product <- @products do
         {:ok, selected} = SubCore.Host.Artifact.verify(source, version, product)
-        {:ok, receipt} = SubCore.Host.Artifact.receipt(source, version, product)
+        receipt = selected.receipt
         pin = selected.manifest_sha256
         raw = regular!(Path.join([source, "manifests", pin <> ".json"]))
         true = digest(raw) == pin

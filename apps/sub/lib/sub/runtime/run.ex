@@ -228,7 +228,7 @@ defmodule Sub.Runtime.Run do
         workers: Map.put(readers, writer, :stdin)
       }
 
-      collect(state, clock.(deadline))
+      collect(state, clock.(state))
     else
       false -> {:error, Error.new(:timeout, :run)}
       error -> error
@@ -247,7 +247,6 @@ defmodule Sub.Runtime.Run do
     :ets.insert(table, {role, :starting, 0, at, at, :running})
 
     worker(fn ->
-      :proc_lib.set_label({:sub, h.id, role, 0, at})
       result = fun.({h, table, role})
 
       status =

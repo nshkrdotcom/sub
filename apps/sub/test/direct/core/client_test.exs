@@ -330,7 +330,10 @@ defmodule Sub.ClientTest do
   test "transport loss finishes a parked caller without reconnect or timer" do
     {s, [{:io, token, _, _}]} = read(connected())
     {s, []} = busy(s, token)
-    {s, [{:finish, :reader, {:error, %Error{code: :guardian_lost}}}]} = step(s, {:down, 1})
+
+    {s, [{:finish, :reader, {:error, %Error{code: :guardian_lost}}}]} =
+      step(s, {:down, 1, :guardian_lost})
+
     assert s.waiting == %{}
     assert s.connection == nil
   end

@@ -30,7 +30,9 @@ while ($subStoreCursor) {
     if ($subStoreCursor.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Installation path contains a reparse point.' }
     $subStoreCursor = $subStoreCursor.Parent
 }
-$subStoreObserved = Get-Acl -LiteralPath $subStoreRoot
+# Use the same .NET ACL API as creation. A pwsh parent can export modules
+# that the inbox Windows PowerShell process cannot load.
+$subStoreObserved = $subStoreItem.GetAccessControl()
 if ($subStoreObserved.GetOwner([Security.Principal.SecurityIdentifier]) -ne $subStoreUser -or
     -not $subStoreObserved.AreAccessRulesProtected) { throw 'Installation owner or inheritance mismatch.' }
 $subStoreRules = @($subStoreObserved.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))

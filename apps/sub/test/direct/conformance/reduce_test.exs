@@ -81,8 +81,8 @@ defmodule Sub.ReduceTest do
       Task.async(fn ->
         caller = self()
 
-        Process.put({Sub.Runtime.Run, :collection_clock}, fn deadline ->
-          send(parent, {:collect, self()})
+        Process.put({Sub.Runtime.Run, :collection_clock}, fn %{deadline: deadline, h: handle} ->
+          send(parent, {:collect, self(), handle.id})
 
           receive do
             :expire -> deadline
@@ -97,15 +97,14 @@ defmodule Sub.ReduceTest do
 
     ref = task.ref
 
-    coordinator =
+    {coordinator, id} =
       receive do
-        {:collect, pid} -> pid
+        {:collect, pid, id} -> {pid, id}
         {^ref, result} -> flunk("reduce returned before callback entry: #{inspect(result)}")
       end
 
     assert_receive {:blocked, :stdin, producer}, 15_000
     assert_receive {:blocked, :stdout, reader}, 15_000
-    {:sub, id, :stdout, 0, _} = :proc_lib.get_label(reader)
     send(coordinator, :expire)
 
     assert {:error,
@@ -143,6 +142,11 @@ defmodule Sub.ReduceTest do
 
     task =
       Task.async(fn ->
+        Process.put({Sub.Runtime.Run, :collection_clock}, fn state ->
+          send(parent, {:acquired, state.h.id, state.acquired - state.started, state.progress})
+          System.monotonic_time(:millisecond)
+        end)
+
         run(source, fn data, n ->
           if n == 0 do
             send(parent, {:held, self()})
@@ -156,9 +160,25 @@ defmodule Sub.ReduceTest do
         end)
       end)
 
-    assert_receive {:held, reader}, 5000
+    # Acquisition and first output share the original five-second budget.
+    ref = task.ref
+    assert_receive {:acquired, id, setup_ms, progress}, 5000
+    remaining = max(0, started + 5000 - System.monotonic_time(:millisecond))
+
+    reader =
+      receive do
+        {:held, pid} -> pid
+        {^ref, result} -> flunk("reduce ended before the first callback: #{inspect(result)}")
+      after
+        remaining ->
+          rows =
+            for {role, op, offset, _, _, status} <- :ets.tab2list(progress),
+                do: {role, op, offset, status}
+
+          flunk("no stdout callback, setup #{setup_ms}ms, streams #{inspect(rows)}")
+      end
+
     held = System.monotonic_time(:millisecond)
-    {:sub, id, :stdout, 0, _} = :proc_lib.get_label(reader)
     assert {:ok, handle} = Sub.lookup(id)
     assert {:ok, ref} = Sub.monitor(handle)
 
@@ -181,6 +201,7 @@ defmodule Sub.ReduceTest do
     if TestFixture.evidence?() or match?({:error, _}, outcome) do
       IO.inspect(
         %{
+          setup_ms: setup_ms,
           first_chunk_ms: held - started,
           fill_ms: full - held,
           sibling_ms: resumed - full,

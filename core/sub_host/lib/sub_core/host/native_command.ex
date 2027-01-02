@@ -49,8 +49,5 @@ defmodule SubCore.Host.NativeCommand do
   # absolute end through actual EOF, exit status and worker DOWN. Returning a
   # timeout never retires a live process or opens replacement capacity.
   def run(path, args, deadline, opts \\ []),
-    do: SubCore.Host.NativeCommand.Owner.run(:native, path, args, deadline, opts)
-
-  def run_external(path, args, deadline, opts \\ []),
-    do: SubCore.Host.NativeCommand.Owner.run(:external, path, args, deadline, opts)
+    do: SubCore.Host.NativeCommand.Owner.run(path, args, deadline, opts)
 end

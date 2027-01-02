@@ -5,6 +5,10 @@ defmodule SubInd.ConnectionTest do
   alias SubCore.Wire
   alias SubInd.Runtime.{Connection, Ledger}
 
+  setup_all do
+    :ok = SubInd.Runtime.ensure_started()
+  end
+
   setup do
     Process.flag(:trap_exit, true)
     grant = make_ref()
@@ -197,12 +201,12 @@ defmodule SubInd.ConnectionTest do
     close_before_delivery(c.owner)
 
     assert {:io_completed, _, ^token, {:ok, %{}, [_]}, :connected} = next_io(c.owner)
-    assert {:io_down, _, 1} = next_io(c.owner)
+    assert {:io_down, _, 1, :rearm_failed} = next_io(c.owner)
     assert %{conn: nil, pending: []} = :sys.get_state(c.owner)
     send(c.owner, {:wire_expired, token})
     :sys.get_state(c.owner)
     refute_received {:io_completed, _, ^token, _, _}
-    refute_received {:io_down, _, _}
+    refute_received {:io_down, _, _, _}
   end
 
   test "failed rearm keeps the completed front and fails only the remaining stop", c do
@@ -225,7 +229,7 @@ defmodule SubInd.ConnectionTest do
 
     assert %{conn: nil, pending: []} = :sys.get_state(c.owner)
     refute_received {:io_completed, _, _, _, _}
-    refute_received {:io_down, _, _}
+    refute_received {:io_down, _, _, _}
   end
 
   test "an already validated event precedes a failed rearm and transport-down", c do
@@ -238,10 +242,10 @@ defmodule SubInd.ConnectionTest do
     close_before_delivery(c.owner)
 
     assert {:io_event, _, 1, 1, %{"event_seq" => 1}} = next_io(c.owner)
-    assert {:io_down, _, 1} = next_io(c.owner)
+    assert {:io_down, _, 1, :rearm_failed} = next_io(c.owner)
     assert %{conn: nil, pending: []} = :sys.get_state(c.owner)
     refute_received {:io_event, _, _, _, _}
-    refute_received {:io_down, _, _}
+    refute_received {:io_down, _, _, _}
   end
 
   defp passive(owner) do
@@ -266,7 +270,7 @@ defmodule SubInd.ConnectionTest do
   defp next_io(owner) do
     receive do
       {tag, ^owner, _, _, _} = message when tag in [:io_completed, :io_event] -> message
-      {:io_down, ^owner, _} = message -> message
+      {:io_down, ^owner, _, _} = message -> message
     after
       1000 -> flunk("missing ordered connection observation")
     end

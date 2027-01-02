@@ -435,7 +435,7 @@ defmodule Sub.Runtime.Session do
     next = fail_pending(s, closed, Error.new(code, :transport, :reconcile))
 
     if Enum.all?(s.pending, fn {_, kind, _, _} -> kind in [:unbind_data, :ping] end),
-      do: transition(next, {:down, s.generation}),
+      do: transition(next, {:down, s.generation, code}),
       else: {:noreply, next}
   end
 

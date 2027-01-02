@@ -26,8 +26,7 @@ defmodule SubCore.Host.NativeCommand.Worker do
           published: false,
           eof: false,
           status: nil,
-          limit:
-            Keyword.get(job.opts, :max_bytes, if(job.kind == :native, do: 16_384, else: 65_536))
+          limit: Keyword.get(job.opts, :max_bytes, 16_384)
         })
 
       {:error, reason} ->
@@ -51,14 +50,11 @@ defmodule SubCore.Host.NativeCommand.Worker do
 
   defp open(job) do
     platform = if match?({:win32, _}, :os.type()), do: [:overlapped_io], else: []
-    merge = if job.kind == :external, do: [:stderr_to_stdout], else: []
-    args = if job.kind == :native, do: job.args ++ ["--await-receipt"], else: job.args
 
     port =
       Port.open(
         {:spawn_executable, String.to_charlist(job.path)},
         platform ++
-          merge ++
           [
             :binary,
             :eof,
@@ -67,8 +63,7 @@ defmodule SubCore.Host.NativeCommand.Worker do
             :hide,
             {:busy_limits_port, {65_536, 131_072}},
             {:busy_limits_msgq, {65_536, 131_072}},
-            args: args,
-            env: Keyword.get(job.opts, :env, [])
+            args: job.args ++ ["--await-receipt"]
           ]
       )
 
@@ -137,7 +132,7 @@ defmodule SubCore.Host.NativeCommand.Worker do
     # The one-byte receipt only lets an already completed command finish its
     # original exit path. It cannot acquire custody or renew a lease.
     state =
-      if state.job.kind == :native and not state.received and
+      if not state.received and
            :binary.match(chunk, "\n") != :nomatch do
         case receipt(state.port) do
           :ok -> %{state | received: true}
@@ -164,7 +159,7 @@ defmodule SubCore.Host.NativeCommand.Worker do
         state.status != 0 ->
           {:error, %{reason: :probe_exit, exit_status: state.status, effect: :possible}}
 
-        state.job.kind == :native and not state.received ->
+        not state.received ->
           {:error,
            %{
              reason: :probe_incomplete_response,

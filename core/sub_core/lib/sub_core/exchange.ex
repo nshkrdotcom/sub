@@ -26,6 +26,7 @@ defmodule SubCore.Exchange do
       owner: nil,
       owner_action: nil,
       connection: nil,
+      last_disconnect: nil,
       snapshot: nil,
       latest_write: nil,
       queue: [],
@@ -177,8 +178,9 @@ defmodule SubCore.Exchange do
 
   defp reduce(s, {:completed, _, _, _}, _f), do: {s, []}
 
-  defp reduce(%{connection: %{generation: gen}} = s, {:down, gen}, _f),
-    do: disconnected_waiters(stale(s))
+  defp reduce(%{connection: %{generation: gen}} = s, {:down, gen, reason}, _f) do
+    disconnected_waiters(stale(%{s | last_disconnect: %{operation: :control, reason: reason}}))
+  end
 
   defp reduce(
          %{retention_scheduled?: true} = s,
@@ -188,7 +190,7 @@ defmodule SubCore.Exchange do
        do: {%{s | stopping?: true}, [:stop]}
 
   defp reduce(s, :expire_direct, _f), do: {s, []}
-  defp reduce(s, {:down, _}, _f), do: {s, []}
+  defp reduce(s, {:down, _, _}, _f), do: {s, []}
 
   defp reduce(
          %{connection: %{generation: gen, epoch: epoch}} = s,
@@ -212,12 +214,20 @@ defmodule SubCore.Exchange do
       s = %{s | monitors: monitors, event_ack: {gen, seq}, last_event: seq}
       {resume_waiters(s), effects ++ notices}
     else
-      :stale -> {%{s | event_ack: {gen, seq}}, []}
-      _ -> disconnect(s)
+      :stale ->
+        {%{s | event_ack: {gen, seq}}, []}
+
+      _ ->
+        disconnect(%{
+          s
+          | last_disconnect: %{operation: :event, reason: :invalid_snapshot, event_seq: seq}
+        })
     end
   end
 
-  defp reduce(%{connection: %{generation: gen}} = s, {:event, gen, _, _}, _f), do: disconnect(s)
+  defp reduce(%{connection: %{generation: gen}} = s, {:event, gen, _, _}, _f),
+    do: disconnect(%{s | last_disconnect: %{operation: :event, reason: :invalid_event}})
+
   defp reduce(s, {:event, _, _, _}, _f), do: {s, []}
 
   defp reduce(%{owner: %{token: token}, lifetime: :independent} = s, {:owner_down, token}, _),
@@ -249,7 +259,12 @@ defmodule SubCore.Exchange do
 
   defp connected(s, generation, {:ok, snapshot, epoch}, next, f)
        when is_integer(epoch) and epoch > 0 do
-    s = %{s | connection: %{generation: generation, epoch: epoch}, event_ack: nil}
+    s = %{
+      s
+      | connection: %{generation: generation, epoch: epoch},
+        event_ack: nil,
+        last_disconnect: nil
+    }
 
     case accept_snapshot(s, snapshot) do
       {:ok, s, effects} ->
@@ -831,8 +846,22 @@ defmodule SubCore.Exchange do
   defp continue(s, {:event_ack, seq}, {:ok, %{"event_seq" => seq}, _}, f),
     do: finish(s, :ok, f)
 
-  defp continue(s, {:event_ack, _}, _, f),
-    do: finish(s, error(:protocol_mismatch, :transport, :reconcile), f)
+  defp continue(s, {:event_ack, seq}, result, f) do
+    reason =
+      case result do
+        {:error, %Error{detail: %{reason: reason}}} -> reason
+        {:error, %Error{code: code}} -> code
+        _ -> :protocol_mismatch
+      end
+
+    loss = %{operation: :event_ack, reason: reason, event_seq: seq}
+
+    finish(
+      %{s | last_disconnect: s.last_disconnect || loss},
+      error(:protocol_mismatch, :transport, :reconcile),
+      f
+    )
+  end
 
   defp continue(s, :internal, {:ok, value, frames}, f),
     do: continue(s, {:state_request, :cancel}, {:ok, value, frames}, f)
@@ -1140,8 +1169,10 @@ defmodule SubCore.Exchange do
            operation_id: s.start_operation || s.active.op_id
        }}
 
-  defp connection_error(%{lifetime: :independent}),
-    do: error(:unreachable, :transport, :reconcile)
+  defp connection_error(%{lifetime: :independent, last_disconnect: loss}) do
+    detail = if loss, do: %{last_disconnect: loss}, else: %{}
+    {:error, Error.new(:unreachable, :transport, :reconcile, detail)}
+  end
 
   defp connection_error(_), do: error(:guardian_lost, :transport, :reconcile)
 

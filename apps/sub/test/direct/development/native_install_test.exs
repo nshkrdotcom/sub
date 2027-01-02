@@ -1,6 +1,6 @@
 defmodule Sub.NativeInstallTest do
   use ExUnit.Case, async: true
-  alias Sub.Transport.Artifacts
+  alias SubCore.Host.{Artifact, NativeManifest}
   alias Mix.Tasks.Compile.SubNative.Native
 
   test "native cache accepts an external OS path and rejects the package and its descendants" do
@@ -15,55 +15,96 @@ defmodule Sub.NativeInstallTest do
     end
   end
 
-  @tag :slow
-  test "unchanged verified install is noop but missing or corrupt evidence is observed" do
+  test "Windows source signing is optional and cannot stand in for release signing" do
+    assert {:ok, %{entry: entry, manifest: manifest}} = Artifact.installed(:sub, "subd_ind")
+    target = "x86_64-pc-windows-msvc"
+    name = NativeManifest.asset_name(entry["product"], target, entry["variant"], entry["sha256"])
+
+    validate = fn kind, policy ->
+      row = %{entry | "target" => target, "name" => name, "signature_policy" => policy}
+
+      NativeManifest.validate(%{
+        manifest
+        | "products" => [put_in(row, ["provenance", "kind"], kind)]
+      })
+    end
+
+    dev = %{
+      "policy_id" => "sub-development",
+      "trust" => "development",
+      "publisher_thumbprint" => String.duplicate("A", 40),
+      "timestamp_required" => false
+    }
+
+    release = %{
+      dev
+      | "policy_id" => "publisher",
+        "trust" => "release",
+        "timestamp_required" => true
+    }
+
+    assert :ok = validate.("source", nil)
+    assert :ok = validate.("source", dev)
+    assert :ok = validate.("release", release)
+    assert {:error, :manifest_identity} = validate.("source", release)
+
+    for policy <- [nil, dev, %{release | "timestamp_required" => false}] do
+      assert {:error, :manifest_identity} = validate.("release", policy)
+    end
+  end
+
+  for product <- ~w(subd subd_ind) do
+    @tag :slow
+    test "#{product} installation preserves intact files, repairs missing files and refuses changed bytes" do
+      check_install(unquote(product))
+    end
+  end
+
+  defp check_install(product) do
     dir = Sub.TestFixture.private_dir!(:installation)
     store = Sub.TestFixture.private_dir!(:installation)
-    assert {:ok, %{path: source}} = Artifacts.verified()
+    assert {:ok, %{path: source, target: target}} = Artifact.installed(:sub, product)
     bytes = File.read!(source)
-    {:ok, target} = SubCore.Host.Artifact.target()
+    version = Mix.Project.config()[:version]
+    install = fn -> Native.install!(bytes, target, dir, version, product, store) end
 
-    args = [
-      bytes,
-      target,
-      "source",
-      dir,
-      Mix.Project.config()[:version],
-      "subd",
-      store
-    ]
-
-    assert :ok = apply(Native, :install!, args)
-    manifest = Path.join(dir, "installed-subd.json")
+    assert :ok = install.()
+    manifest = Path.join(dir, Artifact.manifest_name(product))
     fields = [:size, :mtime, :ctime, :mode, :inode]
     first = File.stat!(manifest, time: :posix) |> Map.take(fields)
 
-    %{"sha256" => hash, "variant" => _variant, "product" => "subd", "family_version" => version} =
-      JSON.decode!(File.read!(manifest))
+    receipt = JSON.decode!(File.read!(manifest))
 
-    assert version == Mix.Project.config()[:version]
-    installed = SubTest.NativeInstallation.helper(dir, JSON.decode!(File.read!(manifest)))
+    assert %{
+             "sha256" => hash,
+             "variant" => _,
+             "product" => ^product,
+             "family_version" => ^version
+           } =
+             receipt
+
+    installed = SubTest.NativeInstallation.helper(dir, receipt)
     first_binary = File.stat!(installed, time: :posix) |> Map.take(fields)
-    assert :noop = apply(Native, :install!, args)
+    assert :noop = install.()
     assert Map.take(File.stat!(manifest, time: :posix), fields) == first
     assert Map.take(File.stat!(installed, time: :posix), fields) == first_binary
 
     if not match?({:win32, _}, :os.type()) do
       File.chmod!(installed, 0o600)
-      assert :ok = apply(Native, :install!, args)
+      assert :ok = install.()
       assert :erlang.band(File.stat!(installed).mode, 0o7777) == 0o700
-      assert :noop = apply(Native, :install!, args)
+      assert :noop = install.()
     end
 
     File.rm!(manifest)
-    assert :ok = apply(Native, :install!, args)
+    assert :ok = install.()
     assert JSON.decode!(File.read!(manifest))["sha256"] == hash
     File.rm!(installed)
-    assert :ok = apply(Native, :install!, args)
+    assert :ok = install.()
     File.write!(installed, "corrupt")
 
     assert_raise Mix.Error, ~r/immutable native asset changed/, fn ->
-      apply(Native, :install!, args)
+      install.()
     end
   end
 

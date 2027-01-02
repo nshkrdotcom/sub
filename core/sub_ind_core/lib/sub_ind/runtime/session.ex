@@ -154,7 +154,8 @@ defmodule SubInd.Runtime.Session do
   def handle_info({:io_completed, worker, token, result, link}, %{worker: worker} = s),
     do: transition(s, {:completed, token, result, link})
 
-  def handle_info({:io_down, worker, gen}, %{worker: worker} = s), do: transition(s, {:down, gen})
+  def handle_info({:io_down, worker, gen, reason}, %{worker: worker} = s),
+    do: transition(s, {:down, gen, reason})
 
   def handle_info({:io_event, worker, gen, epoch, value}, %{worker: worker} = s),
     do: transition(s, {:event, gen, epoch, value})

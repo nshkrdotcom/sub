@@ -5,15 +5,14 @@ defmodule SubCore.Host.Artifact do
   alias SubCore.Host.NativeManifest
   @max_bytes 64 * 1024 * 1024
 
-  def installed(app, product, deadline \\ System.monotonic_time(:millisecond) + 10_000) do
+  def installed(app, product) do
     started = System.monotonic_time()
 
     result =
       verify(
         to_string(:code.priv_dir(app)),
         to_string(Application.spec(app, :vsn)),
-        product,
-        deadline
+        product
       )
 
     outcome =
@@ -71,16 +70,15 @@ defmodule SubCore.Host.Artifact do
   def manifest_name(product) when product in ["subd", "subd_ind", "sub-agent"],
     do: "installed-#{product}.json"
 
-  def verify(dir, version, product, deadline \\ System.monotonic_time(:millisecond) + 10_000) do
+  def verify(dir, version, product) do
     with {:ok, target} <- target(),
          {:ok, receipt} <- receipt(dir, version, product),
          pin = receipt["manifest_sha256"],
          {:ok, manifest_path} <- plain_path(dir, ["manifests", pin <> ".json"]),
-         {:ok, manifest_raw, _} <- read_regular(manifest_path, @max_manifest, :manifest),
+         {:ok, manifest_raw} <- read_regular(manifest_path, @max_manifest, :manifest),
          true <- digest(manifest_raw) == pin,
-         {:ok, manifest} <- NativeManifest.decode(manifest_raw),
-         {:ok, entry} <-
-           NativeManifest.select(manifest, product, target, receipt["variant"], version),
+         {:ok, manifest, entry} <-
+           NativeManifest.select(manifest_raw, product, target, receipt["variant"], version),
          true <- entry["sha256"] == receipt["sha256"],
          {:ok, store} <- store_root(dir, receipt),
          {:ok, path} <-
@@ -90,10 +88,11 @@ defmodule SubCore.Host.Artifact do
              entry["sha256"],
              NativeManifest.installed_name(entry)
            ]),
-         :ok <- recheck(%{path: path, target: target, entry: entry}, deadline) do
+         :ok <- verify_helper(path, entry["size"], entry["sha256"]) do
       {:ok,
        %{
          path: path,
+         receipt: receipt,
          sha256: entry["sha256"],
          manifest_sha256: pin,
          target: target,
@@ -108,17 +107,9 @@ defmodule SubCore.Host.Artifact do
     end
   end
 
-  # Revalidate the selected immutable installation when it is used again. A
-  # current package switch never substitutes a different helper for old work.
-  def recheck(%{path: path, entry: entry}, _deadline) do
-    verify_helper(path, entry["size"], entry["sha256"])
-  end
-
-  def recheck(_, _), do: integrity(:pinned_helper_identity)
-
-  def receipt(dir, version, product) do
+  defp receipt(dir, version, product) do
     with {:ok, target} <- target(),
-         {:ok, raw, _} <- read_regular(Path.join(dir, manifest_name(product)), 4096, :receipt),
+         {:ok, raw} <- read_regular(Path.join(dir, manifest_name(product)), 4096, :receipt),
          {:ok, receipt} <- SubCore.Wire.Codec.decode(raw),
          :ok <- receipt_identity(receipt, version, target, product) do
       {:ok, receipt}
@@ -132,8 +123,7 @@ defmodule SubCore.Host.Artifact do
   # separately approved digest as an explicit argument before reading assets.
   def verify_bundle(dir, raw, approved_digest, version, product, target, variant) do
     with true <- NativeManifest.hash?(approved_digest) and digest(raw) == approved_digest,
-         {:ok, manifest} <- NativeManifest.decode(raw),
-         {:ok, entry} <- NativeManifest.select(manifest, product, target, variant, version),
+         {:ok, manifest, entry} <- NativeManifest.select(raw, product, target, variant, version),
          {:ok, path} <- plain_path(dir, [entry["name"]]),
          :ok <- verify_helper(path, entry["size"], entry["sha256"]) do
       {:ok, %{path: path, entry: entry, manifest: manifest, manifest_sha256: approved_digest}}
@@ -209,8 +199,8 @@ defmodule SubCore.Host.Artifact do
 
   defp read_regular(path, limit, kind) do
     case File.lstat(path) do
-      {:ok, %File.Stat{type: :regular, size: size} = stat} when size > 0 and size <= limit ->
-        read_bytes(path, size, stat, kind)
+      {:ok, %File.Stat{type: :regular, size: size}} when size > 0 and size <= limit ->
+        read_bytes(path, size, kind)
 
       {:error, :enoent} ->
         {:error, Error.new(:artifact_missing, :artifact, :never, %{part: kind})}
@@ -226,23 +216,21 @@ defmodule SubCore.Host.Artifact do
     end
   end
 
-  defp read_bytes(path, size, stat, kind) do
+  defp read_bytes(path, size, kind) do
     case File.open(path, [:read, :binary], &IO.binread(&1, size + 1)) do
       {:ok, bytes} when is_binary(bytes) and byte_size(bytes) == size ->
-        {:ok, bytes, stat}
+        {:ok, bytes}
 
       _ ->
         integrity({kind, :read})
     end
   end
 
-  # Verify helper existence, size and executable mode on each check, while
-  # caching the full-file SHA-256 digest against the file's stat fingerprint.
   defp verify_helper(path, size, hash) do
     case File.lstat(path, time: :posix) do
       {:ok, %File.Stat{type: :regular, size: ^size} = stat} when size in 1..@max_bytes ->
         if executable_mode?(stat) do
-          verify_digest(path, size, hash, {stat.size, stat.mtime, stat.ctime, stat.inode})
+          verify_digest(path, size, hash)
         else
           integrity(:helper_mode)
         end
@@ -261,32 +249,16 @@ defmodule SubCore.Host.Artifact do
     end
   end
 
-  defp verify_digest(path, size, hash, fingerprint) do
-    key = {__MODULE__, :digest, path}
-
-    case :persistent_term.get(key, nil) do
-      {^fingerprint, ^hash} ->
-        :ok
-
-      _ ->
-        case File.open(
-               path,
-               [:read, :binary, :raw],
-               &digest_file(&1, size, :crypto.hash_init(:sha256))
-             ) do
-          {:ok, ^hash} ->
-            :persistent_term.put(key, {fingerprint, hash})
-            :ok
-
-          {:ok, :invalid} ->
-            integrity({:helper, :read})
-
-          {:ok, _} ->
-            integrity(:helper_digest)
-
-          _ ->
-            integrity({:helper, :unavailable})
-        end
+  defp verify_digest(path, size, hash) do
+    case File.open(
+           path,
+           [:read, :binary, :raw],
+           &digest_file(&1, size, :crypto.hash_init(:sha256))
+         ) do
+      {:ok, ^hash} -> :ok
+      {:ok, :invalid} -> integrity({:helper, :read})
+      {:ok, _} -> integrity(:helper_digest)
+      _ -> integrity({:helper, :unavailable})
     end
   end
 

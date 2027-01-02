@@ -321,11 +321,47 @@ defmodule SubIndTest do
         assert {:finish, :call, {:ok, observed.snapshot}} in effects
       end
 
-      {disconnected, _} = step(observed, {:down, gen})
+      {disconnected, _} = step(observed, {:down, gen, :closed})
       assert disconnected.connection == nil
       assert disconnected.snapshot.freshness == :stale
       assert disconnected.snapshot.final == observed.snapshot.final
       assert disconnected.snapshot.cleanup == {:confirmed, :root}
+    end
+  end
+
+  test "a write after control loss preserves the failing operation without replay" do
+    s = connected(:recover, 6)
+    gen = s.connection.generation
+
+    event = %{
+      "event_seq" => 1,
+      "tag" => "snapshot",
+      "snapshot" => %{snapshot(6, "running") | "event_seq" => 1}
+    }
+
+    {ack, [{:io, token, {:request, ^gen, :event_ack, _}, _}]} = step(s, {:event, gen, 6, event})
+    failure = {:error, Error.new(:busy, :transport, :safe, %{effect: :not_applied})}
+
+    for {input, state, expected} <- [
+          {{:down, gen, :stdout_eof}, s, %{operation: :control, reason: :stdout_eof}},
+          {{:completed, token, failure, :connected}, ack,
+           %{operation: :event_ack, reason: :busy, event_seq: 1}}
+        ] do
+      {lost, _} = step(state, input)
+
+      assert {_,
+              [
+                {:finish, :call,
+                 {:error,
+                  %Error{
+                    code: :unreachable,
+                    stage: :transport,
+                    retry: :reconcile,
+                    operation_id: @op,
+                    detail: %{last_disconnect: ^expected}
+                  }}}
+              ]} =
+               cmd(lost, {:write, "chunk", [op_id: @op, expected_offset: 0]})
     end
   end
 
@@ -334,7 +370,7 @@ defmodule SubIndTest do
     gen = s.connection.generation
     stale = %{"event_seq" => 0, "tag" => "snapshot", "snapshot" => snapshot(5, "running")}
     assert {^s, []} = step(s, {:event, gen - 1, 5, stale})
-    assert {^s, []} = step(s, {:down, gen - 1})
+    assert {^s, []} = step(s, {:down, gen - 1, :closed})
     {s, effects} = step(s, {:event, gen, 5, stale})
     assert s.connection == nil
     assert {:close, gen} in effects

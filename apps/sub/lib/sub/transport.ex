@@ -28,9 +28,7 @@ defmodule Sub.Transport do
 
     # A queued ticket can expire without ever needing a native command.
     # Pin the verified helper at launch and reuse that binding for the data lane.
-    with {:ok, identity} <- Artifacts.vm_identity(controller, deadline),
-         {:ok, binding} <- Artifacts.verified(deadline),
-         true <- Process.alive?(controller) and deadline > System.monotonic_time(:millisecond),
+    with {:ok, binding, identity} <- Artifacts.launch(controller, deadline),
          args = [
            "direct",
            hello.namespace_id,
