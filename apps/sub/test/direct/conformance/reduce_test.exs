@@ -67,24 +67,59 @@ defmodule Sub.ReduceTest do
   test "blocked user code cannot hold the run deadline" do
     parent = self()
 
-    block = fn ->
-      send(parent, {:blocked, self()})
+    block = fn role ->
+      send(parent, {:blocked, role, self()})
 
       receive do
         :never -> :ok
       end
     end
 
-    for {source, sink} <- [
-          {Stream.map([1], fn _ -> block.() end), &count/2},
-          {Stream.cycle([:binary.copy("z", 65_536)]), fn _, _ -> block.() end}
-        ] do
-      assert {:error, %{code: :timeout, detail: %{result: %{cleanup: {:confirmed, _}}}}} =
-               run(source, sink, timeout: 1500)
+    # The fixture writes before reading, so both workers can enter user code
+    # independently. Advance the coordinator only when both are held.
+    task =
+      Task.async(fn ->
+        caller = self()
 
-      assert_received {:blocked, worker}
-      refute Process.alive?(worker)
-    end
+        Process.put({Sub.Runtime.Run, :collection_clock}, fn deadline ->
+          send(parent, {:collect, self()})
+
+          receive do
+            :expire -> deadline
+            {:DOWN, _, :process, ^caller, _} -> deadline
+          end
+        end)
+
+        Sub.reduce([TestFixture.path(), "vm"], 0, fn _, _ -> block.(:stdout) end,
+          input: Stream.map([1], fn _ -> block.(:stdin) end)
+        )
+      end)
+
+    ref = task.ref
+
+    coordinator =
+      receive do
+        {:collect, pid} -> pid
+        {^ref, result} -> flunk("reduce returned before callback entry: #{inspect(result)}")
+      end
+
+    assert_receive {:blocked, :stdin, producer}, 15_000
+    assert_receive {:blocked, :stdout, reader}, 15_000
+    {:sub, id, :stdout, 0, _} = :proc_lib.get_label(reader)
+    send(coordinator, :expire)
+
+    assert {:error,
+            %{
+              code: :timeout,
+              stage: :run,
+              session_id: ^id,
+              detail: %{result: %{id: ^id, cleanup: {:confirmed, _}}}
+            }} =
+             Task.await(task, :infinity)
+
+    refute Process.alive?(producer)
+    refute Process.alive?(reader)
+    assert {:error, %{code: :not_found}} = Sub.lookup(id)
   end
 
   test "a stopped reader propagates backpressure and a sibling still runs" do

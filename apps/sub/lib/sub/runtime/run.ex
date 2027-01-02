@@ -152,11 +152,12 @@ defmodule Sub.Runtime.Run do
 
   defp coordinate(exe, args, spec, input, cap, deadline, sink) do
     caller = self()
+    clock = collection_clock()
 
     spawn_monitor(fn ->
       Process.flag(:trap_exit, true)
       monitor = Process.monitor(caller)
-      result = execute(exe, args, spec, input, cap, deadline, monitor, sink)
+      result = execute(exe, args, spec, input, cap, deadline, monitor, sink, clock)
       send(caller, {self(), result})
     end)
   end
@@ -172,7 +173,7 @@ defmodule Sub.Runtime.Run do
     end
   end
 
-  defp execute(exe, args, spec, input, cap, deadline, monitor, sink) do
+  defp execute(exe, args, spec, input, cap, deadline, monitor, sink, clock) do
     left = deadline - now()
 
     opts =
@@ -192,7 +193,7 @@ defmodule Sub.Runtime.Run do
 
       writer = worker(fn -> produce(h, input, deadline, sink == :capture) end)
 
-      collect(%{
+      state = %{
         h: h,
         monitor: monitor,
         deadline: deadline,
@@ -202,7 +203,9 @@ defmodule Sub.Runtime.Run do
         stdout: {[], [], 0},
         stderr: {[], [], 0},
         workers: Map.put(readers, writer, :stdin)
-      })
+      }
+
+      collect(state, clock.(deadline))
     else
       false -> {:error, Error.new(:timeout, :run)}
       error -> error
@@ -333,11 +336,12 @@ defmodule Sub.Runtime.Run do
     end
   end
 
-  defp collect(%{workers: workers} = s) when map_size(workers) == 0, do: finish(s)
+  defp collect(s, at \\ now())
+  defp collect(%{workers: workers} = s, _) when map_size(workers) == 0, do: finish(s)
 
-  defp collect(s) do
+  defp collect(s, at) do
     monitor = s.monitor
-    left = s.deadline - now()
+    left = s.deadline - at
 
     if left <= 0 do
       expire(s)
@@ -495,6 +499,10 @@ defmodule Sub.Runtime.Run do
   end
 
   if Application.compile_env(:sub, :run_cleanup_test_hook, false) do
+    # Only the first collection sample is controllable. Startup, the workers
+    # and cleanup keep their real clocks and the original ownership rules.
+    defp collection_clock, do: Process.get({__MODULE__, :collection_clock}, fn _ -> now() end)
+
     defp bounded_observe(stage, helper, operation) do
       case :persistent_term.get({__MODULE__, :observer}, nil) do
         nil -> :ok
@@ -502,6 +510,7 @@ defmodule Sub.Runtime.Run do
       end
     end
   else
+    defp collection_clock, do: fn _ -> now() end
     defp bounded_observe(_, _, _), do: :ok
   end
 
