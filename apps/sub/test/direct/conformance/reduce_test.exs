@@ -113,7 +113,15 @@ defmodule Sub.ReduceTest do
               code: :timeout,
               stage: :run,
               session_id: ^id,
-              detail: %{result: %{id: ^id, cleanup: {:confirmed, _}}}
+              detail: %{
+                trigger: :coordinator,
+                progress: %{
+                  stdin: %{operation: :source, offset: 0, status: :running},
+                  stdout: %{operation: :reducer, offset: 0, status: :running},
+                  stderr: %{offset: 0}
+                },
+                result: %{id: ^id, cleanup: {:confirmed, _}}
+              }
             }} =
              Task.await(task, :infinity)
 
@@ -124,6 +132,8 @@ defmodule Sub.ReduceTest do
 
   test "a stopped reader propagates backpressure and a sibling still runs" do
     parent = self()
+
+    started = System.monotonic_time(:millisecond)
 
     source =
       Stream.map(1..128, fn n ->
@@ -147,6 +157,7 @@ defmodule Sub.ReduceTest do
       end)
 
     assert_receive {:held, reader}, 5000
+    held = System.monotonic_time(:millisecond)
     {:sub, id, :stdout, 0, _} = :proc_lib.get_label(reader)
     assert {:ok, handle} = Sub.lookup(id)
     assert {:ok, ref} = Sub.monitor(handle)
@@ -159,11 +170,27 @@ defmodule Sub.ReduceTest do
       &(&1.retained_bytes == 4 * 65_536)
     )
 
+    full = System.monotonic_time(:millisecond)
     assert :ok = Sub.demonitor(ref)
     assert {:ok, %{stdout: 1}} = run(["s"], &count/2)
     refute_received :exhausted
+    resumed = System.monotonic_time(:millisecond)
     send(reader, :continue)
-    assert {:ok, %{stdout: 8_388_608, result: result}} = Task.await(task, :infinity)
+    outcome = Task.await(task, :infinity)
+
+    if TestFixture.evidence?() or match?({:error, _}, outcome) do
+      IO.inspect(
+        %{
+          first_chunk_ms: held - started,
+          fill_ms: full - held,
+          sibling_ms: resumed - full,
+          after_resume_ms: System.monotonic_time(:millisecond) - resumed
+        },
+        label: "Sub.reduce backpressure"
+      )
+    end
+
+    assert {:ok, %{stdout: 8_388_608, result: result}} = outcome
     assert result.output_complete?
     assert {:confirmed, _} = result.cleanup
     assert_received :exhausted

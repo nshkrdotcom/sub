@@ -48,6 +48,22 @@ then call `Sub.wait/2` and check `cleanup` against the scope you requested.
 A wait timeout only ends the wait. Keep the handle until you can confirm
 cleanup and finish reading the output you need, then call `Sub.forget/1`.
 
+## Diagnosing a command timeout
+
+After acquisition, a timeout from `Sub.reduce/4` or `Sub.run/3` includes
+`detail.trigger` and a `detail.progress` entry for each of stdin, stdout
+and stderr, even if a worker has already exited. The trigger tells you
+which worker or deadline the coordinator observed first. A reader can
+legitimately wait a long time for EOF while another stream moves.
+
+Compare `setup_ms` with `elapsed_ms` in the error detail. Both use the
+caller's monotonic clock from entry. The native result measures a separate
+lifetime. Each stream records the last confirmed byte offset, its age in
+`idle_ms`, the current or last operation, its duration in `operation_ms`
+and the worker status. An output offset advances only after acknowledgement.
+An input offset advances after a confirmed write. A long `:reducer` operation
+points to the consumer. A long `:ack` means the consumer already returned.
+
 ## Sending an interrupt
 
 On Linux, `Sub.interrupt/2` sends SIGINT to the root process or to the

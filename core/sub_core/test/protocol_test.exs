@@ -133,6 +133,41 @@ defmodule SubCore.ProtocolTest do
     end
   end
 
+  test "busy reads wake on their own bytes, gaps or EOF on either side of parking" do
+    read = %{id: 1, op: {:read, :stderr, 300_000, 65_536}, observed_event: 1, deadline: 100}
+    write = %{id: 2, op: {:await_write, <<1::128>>}, deadline: 90}
+
+    snapshot = fn tail, closed ->
+      %{
+        freshness: :authoritative,
+        streams: %{
+          "stderr" => %{"next" => tail, "closed" => closed},
+          "stdout" => %{"next" => "65536", "closed" => false}
+        }
+      }
+    end
+
+    s = %{
+      active: read,
+      last_event: 2,
+      snapshot: snapshot.("300000", false),
+      waiting: %{2 => write},
+      queue: []
+    }
+
+    assert {parked, []} = Calls.park_call(s)
+    assert %{waiting: %{1 => ^read}, queue: [^write]} = Calls.resume_waiters(parked)
+
+    for next <- [snapshot.("300001", false), snapshot.("300000", true)] do
+      assert {%{queue: [^read]}, []} = Calls.park_call(%{s | snapshot: next})
+
+      assert %{waiting: waiting, queue: [^write, ^read]} =
+               Calls.resume_waiters(%{parked | snapshot: next})
+
+      assert waiting == %{}
+    end
+  end
+
   test "write and status replies share progress but only a pending wait parks" do
     op = <<1::128>>
     s = %{latest_write: nil}

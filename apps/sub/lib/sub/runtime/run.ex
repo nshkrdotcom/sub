@@ -10,7 +10,7 @@ defmodule Sub.Runtime.Run do
 
     with {:ok, spec, input, cap, timeout} <- Core.run_options(opts),
          {:ok, at} <- original_end(timeout, start, 60_000) do
-      coordinate(exe, args, spec, input, cap, at, :capture) |> await()
+      coordinate(exe, args, spec, input, cap, {start, at}, :capture) |> await()
     end
   end
 
@@ -19,7 +19,15 @@ defmodule Sub.Runtime.Run do
 
     with {:ok, spec, input, cap, timeout} <- Core.run_options(opts),
          {:ok, at} <- original_end(timeout, start, 60_000) do
-      coordinate({:remote, client, namespace, profile}, args, spec, input, cap, at, :capture)
+      coordinate(
+        {:remote, client, namespace, profile},
+        args,
+        spec,
+        input,
+        cap,
+        {start, at},
+        :capture
+      )
       |> await()
     end
   end
@@ -36,7 +44,7 @@ defmodule Sub.Runtime.Run do
          true <- is_function(fun, 2) and not is_nil(Enumerable.impl_for(input)),
          true <- String.valid?(exe) and not String.contains?(exe, <<0>>),
          path when is_binary(path) <- resolve(exe) do
-      {:ok, coordinate(path, args, spec, input, cap, at, {fun, acc})}
+      {:ok, coordinate(path, args, spec, input, cap, {start, at}, {fun, acc})}
     else
       {:error, _} = error -> error
       nil -> {:error, Error.new(:not_found, :spawn)}
@@ -150,14 +158,14 @@ defmodule Sub.Runtime.Run do
   defp finish_stream({:ok, output}),
     do: raise(Error.new(:nonzero_exit, :run, :never, Map.take(output, [:result, :stderr])))
 
-  defp coordinate(exe, args, spec, input, cap, deadline, sink) do
+  defp coordinate(exe, args, spec, input, cap, timing, sink) do
     caller = self()
     clock = collection_clock()
 
     spawn_monitor(fn ->
       Process.flag(:trap_exit, true)
       monitor = Process.monitor(caller)
-      result = execute(exe, args, spec, input, cap, deadline, monitor, sink, clock)
+      result = execute(exe, args, spec, input, cap, timing, monitor, sink, clock)
       send(caller, {self(), result})
     end)
   end
@@ -173,7 +181,7 @@ defmodule Sub.Runtime.Run do
     end
   end
 
-  defp execute(exe, args, spec, input, cap, deadline, monitor, sink, clock) do
+  defp execute(exe, args, spec, input, cap, {started, deadline}, monitor, sink, clock) do
     left = deadline - now()
 
     opts =
@@ -186,15 +194,30 @@ defmodule Sub.Runtime.Run do
 
     with true <- left > 0,
          {:ok, h} <- acquire(exe, args, opts, min(deadline, now() + 60_000)) do
+      acquired = now()
+      progress = :ets.new(:run_progress, [:set, :public])
       owner = self()
 
       readers =
-        readers(owner, h, deadline, sink)
+        for role <- [:stdout, :stderr], into: %{} do
+          consumer = if role == :stdout, do: sink, else: :capture
+          pid = transfer(h, progress, role, fn io -> read(owner, io, 0, deadline, consumer) end)
+          {pid, role}
+        end
 
-      writer = worker(fn -> produce(h, input, deadline, sink == :capture) end)
+      capture = sink == :capture
+
+      writer =
+        transfer(h, progress, :stdin, fn io ->
+          advance(io, :source, 0)
+          produce(io, input, deadline, capture)
+        end)
 
       state = %{
         h: h,
+        started: started,
+        acquired: acquired,
+        progress: progress,
         monitor: monitor,
         deadline: deadline,
         error: nil,
@@ -217,12 +240,34 @@ defmodule Sub.Runtime.Run do
 
   defp acquire(exe, args, opts, deadline), do: Runtime.spawn_until(exe, args, opts, deadline)
 
-  defp readers(owner, h, deadline, sink) do
-    for ch <- [:stdout, :stderr], into: %{} do
-      consumer = if ch == :stdout, do: sink, else: :capture
-      pid = worker(fn -> read(owner, h, ch, 0, deadline, consumer) end)
-      {pid, ch}
-    end
+  # One row per stream, owned by the coordinator. A worker can finish before
+  # its EXIT is collected, or while another worker is reporting a timeout.
+  defp transfer(h, table, role, fun) do
+    at = now()
+    :ets.insert(table, {role, :starting, 0, at, at, :running})
+
+    worker(fn ->
+      result = fun.({h, table, role})
+
+      status =
+        case result do
+          :ok -> :completed
+          {:error, e} -> {:error, e.code}
+        end
+
+      :ets.update_element(table, role, {6, {status, now()}})
+      result
+    end)
+  end
+
+  defp advance({h, table, role}, operation, offset) do
+    at = now()
+    :proc_lib.set_label({:sub, h.id, role, offset, at})
+    :ets.insert(table, {role, operation, offset, at, at, :running})
+  end
+
+  defp phase({_, table, role}, operation) do
+    :ets.update_element(table, role, [{2, operation}, {5, now()}])
   end
 
   defp worker(fun) do
@@ -234,15 +279,15 @@ defmodule Sub.Runtime.Run do
     end)
   end
 
-  defp produce(h, bytes, deadline, true) do
-    with {:ok, _} <- write(h, bytes, 0, deadline), do: close(h, deadline)
+  defp produce(io, bytes, deadline, true) do
+    with {:ok, _} <- write(io, bytes, 0, deadline), do: close(io, deadline)
   end
 
-  defp produce(h, source, deadline, false) do
+  defp produce(io, source, deadline, false) do
     result =
       Enum.reduce_while(source, {:ok, 0}, fn
         bytes, {:ok, offset} when is_binary(bytes) ->
-          case write(h, bytes, offset, deadline) do
+          case write(io, bytes, offset, deadline) do
             {:ok, _} = ok -> {:cont, ok}
             error -> {:halt, error}
           end
@@ -251,27 +296,27 @@ defmodule Sub.Runtime.Run do
           {:halt, {:error, Error.new(:invalid_input, :write)}}
       end)
 
-    with {:ok, _} <- result, do: close(h, deadline)
+    with {:ok, _} <- result, do: close(io, deadline)
   catch
     _, _ -> {:error, Error.new(:source_failed, :write)}
   end
 
-  defp close(h, deadline) do
-    with {:ok, _} <- call(h, {:close_stdin, []}, deadline), do: :ok
+  defp close(io, deadline) do
+    with {:ok, _} <- call(io, {:close_stdin, []}, deadline), do: :ok
   end
 
   defp write(_, <<>>, offset, _), do: {:ok, offset}
 
-  defp write(h, input, offset, deadline) do
-    :proc_lib.set_label({:sub, h.id, :stdin, offset, now()})
+  defp write({h, _, _} = io, input, offset, deadline) do
     size = min(byte_size(input), @block)
     <<chunk::binary-size(^size), rest::binary>> = input
     op = :crypto.strong_rand_bytes(16)
 
     with {:ok, receipt} <-
-           call(h, {:write, chunk, [op_id: op, expected_offset: offset]}, deadline),
-         :ok <- delivered(h, receipt, deadline) do
-      write(h, rest, offset + size, deadline)
+           call(io, {:write, chunk, [op_id: op, expected_offset: offset]}, deadline),
+         :ok <- delivered(io, receipt, deadline) do
+      advance(io, :source, offset + size)
+      write(io, rest, offset + size, deadline)
     else
       {:error, e} -> {:error, %{e | operation_id: op, session_id: h.id}}
     end
@@ -279,9 +324,9 @@ defmodule Sub.Runtime.Run do
 
   defp delivered(_, %{state: :written}, _), do: :ok
 
-  defp delivered(h, %{state: :accepted, op_id: op}, deadline) do
-    with {:ok, status} <- call(h, {:await_write, op}, deadline),
-         do: delivered(h, status, deadline)
+  defp delivered(io, %{state: :accepted, op_id: op}, deadline) do
+    with {:ok, status} <- call(io, {:await_write, op}, deadline),
+         do: delivered(io, status, deadline)
   end
 
   defp delivered(_, %{state: :unknown}, _),
@@ -290,8 +335,8 @@ defmodule Sub.Runtime.Run do
   defp delivered(_, _, _), do: {:error, Error.new(:stdin_closed, :write)}
 
   # No next read until the coordinator has charged this chunk and ACK has returned.
-  defp read(owner, h, ch, cursor, deadline, sink) do
-    :proc_lib.set_label({:sub, h.id, ch, cursor, now()})
+  defp read(owner, {h, _, ch} = io, cursor, deadline, sink) do
+    advance(io, :read, cursor)
 
     case call(h, {:read, ch, cursor, @block}, deadline) do
       {:ok, %{eof?: true}} ->
@@ -299,9 +344,11 @@ defmodule Sub.Runtime.Run do
         :ok
 
       {:ok, %{gap: nil, data: data, next_cursor: next}} ->
+        phase(io, if(sink == :capture, do: :capture, else: :reducer))
+
         with {:ok, sink, deadline} <- consume(sink, owner, data, deadline),
-             :ok <- call(h, {:ack, ch, next}, deadline),
-             do: read(owner, h, ch, next, deadline, sink)
+             :ok <- call(io, {:ack, ch, next}, deadline),
+             do: read(owner, io, next, deadline, sink)
 
       {:ok, _} ->
         {:error, Error.new(:output_gap, :read)}
@@ -327,6 +374,11 @@ defmodule Sub.Runtime.Run do
     end
   catch
     _, _ -> {:error, Error.new(:sink_failed, :read)}
+  end
+
+  defp call({h, _, _} = io, op, deadline) do
+    phase(io, elem(op, 0))
+    call(h, op, deadline)
   end
 
   defp call(h, op, deadline) do
@@ -359,12 +411,13 @@ defmodule Sub.Runtime.Run do
           collect(fail(s, Error.new(:cancelled, :run)))
 
         {:EXIT, pid, reason} when is_map_key(s.workers, pid) ->
-          s = %{s | workers: Map.delete(s.workers, pid)}
+          {role, workers} = Map.pop!(s.workers, pid)
+          s = %{s | workers: workers}
 
           case reason do
             :normal -> collect(s)
-            {:run_error, e} -> collect(fail(s, e))
-            _ -> collect(fail(s, Error.new(:worker_failed, :run)))
+            {:run_error, e} -> collect(fail(s, e, role))
+            _ -> collect(fail(s, Error.new(:worker_failed, :run), role))
           end
       after
         left -> expire(s)
@@ -406,28 +459,43 @@ defmodule Sub.Runtime.Run do
     unresolved(s, Error.new(:cleanup_unconfirmed, :wait, :reconcile))
   end
 
-  # Capture only confirmed offsets and the age of the last progress before
-  # cancellation. Neither command bytes nor reducer state belong in an error.
-  defp run_error(%Error{code: :timeout} = e, %{h: %{id: id}, workers: workers}) do
+  defp run_error(%Error{code: :timeout} = e, s, trigger) do
+    rows = :ets.tab2list(s.progress)
     at = now()
 
     progress =
-      for {pid, role} <- workers,
-          {:sub, ^id, ^role, offset, since} <- [:proc_lib.get_label(pid)],
-          is_integer(offset) and is_integer(since),
-          into: %{},
-          do: {role, %{offset: offset, idle_ms: max(at - since, 0)}}
+      for {role, operation, offset, since, entered, status} <- rows, into: %{} do
+        {status, ended} = if status == :running, do: {:running, at}, else: status
 
-    %{e | session_id: id, detail: Map.put(e.detail, :progress, progress)}
+        {role,
+         %{
+           operation: operation,
+           offset: offset,
+           idle_ms: at - since,
+           operation_ms: ended - entered,
+           status: status
+         }}
+      end
+
+    detail =
+      Map.merge(e.detail, %{
+        trigger: trigger,
+        setup_ms: s.acquired - s.started,
+        elapsed_ms: at - s.started,
+        progress: progress
+      })
+
+    %{e | session_id: s.h.id, detail: detail}
   end
 
-  defp run_error(e, _), do: e
+  defp run_error(e, _, _), do: e
 
-  defp fail(%{error: %Error{}} = s, _), do: s
+  defp fail(s, e, trigger \\ :coordinator)
+  defp fail(%{error: %Error{}} = s, _, _), do: s
 
-  defp fail(s, e) do
+  defp fail(s, e, trigger) do
     deadline = now() + @cleanup
-    e = run_error(e, s)
+    e = run_error(e, s, trigger)
 
     for {pid, role} <- s.workers,
         role == :stdin or (s.reducing and role == :stdout),
@@ -529,7 +597,7 @@ defmodule Sub.Runtime.Run do
         unresolved(s, Error.new(:cleanup_unconfirmed, :wait))
 
       {:error, e} when is_nil(s.error) ->
-        collect(fail(s, e))
+        collect(fail(s, e, :wait))
 
       {:error, e} ->
         unresolved(s, e)
@@ -549,7 +617,11 @@ defmodule Sub.Runtime.Run do
     do: {:error, %{e | detail: Map.put(e.detail, :result, result)}}
 
   defp outcome(%{error: %Error{} = e}, _), do: {:error, e}
-  defp outcome(_, %{termination_reason: :deadline}), do: {:error, Error.new(:timeout, :run)}
+
+  defp outcome(s, %{termination_reason: :deadline} = result) do
+    outcome(%{s | error: run_error(Error.new(:timeout, :run), s, :native)}, result)
+  end
+
   defp outcome(_, %{output_complete?: false}), do: {:error, Error.new(:output_gap, :read)}
 
   defp outcome(%{stdout: {:reduced, acc}} = s, result),
@@ -571,7 +643,11 @@ defmodule Sub.Runtime.Run do
        | retry: :reconcile,
          session_id: s.h.id,
          operation_id: cause.operation_id,
-         detail: %{handle: s.h, cause: cause.code, stage: e.stage}
+         detail:
+           Map.merge(
+             Map.take(cause.detail, [:trigger, :progress, :elapsed_ms, :setup_ms]),
+             %{handle: s.h, cause: cause.code, stage: e.stage}
+           )
      }}
   end
 

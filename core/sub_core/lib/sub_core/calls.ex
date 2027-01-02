@@ -169,8 +169,28 @@ defmodule SubCore.Calls do
     prepend(disconnected_waiters(stale(s), result), effects)
   end
 
+  # A busy read at the live tail needs new bytes, a gap or an end. Events
+  # for the other channel and stdin cannot change that answer. Apply the
+  # same predicate when an event races the busy reply and after parking.
+  defp wake?(%{op: {:read, channel, cursor, _}}, %{freshness: :authoritative, streams: streams}) do
+    case streams[Atom.to_string(channel)] do
+      %{"closed" => false, "next" => tail} -> tail != Integer.to_string(cursor)
+      _ -> true
+    end
+  end
+
+  defp wake?(_, _), do: true
+
+  def resume_waiters(%{waiting: waiting} = s) when map_size(waiting) == 0, do: s
+
+  def resume_waiters(s) do
+    {ready, parked} = Enum.split_with(s.waiting, fn {_, call} -> wake?(call, s.snapshot) end)
+    resumed = ready |> Enum.map(&elem(&1, 1)) |> Enum.sort_by(& &1.deadline)
+    %{s | waiting: Map.new(parked), queue: s.queue ++ resumed}
+  end
+
   def park_call(s) do
-    if s.last_event > Map.get(s.active, :observed_event, -1) do
+    if s.last_event > Map.get(s.active, :observed_event, -1) and wake?(s.active, s.snapshot) do
       {%{s | active: nil, queue: s.queue ++ [s.active]}, []}
     else
       {%{s | active: nil, waiting: Map.put(s.waiting, s.active.id, s.active)}, []}

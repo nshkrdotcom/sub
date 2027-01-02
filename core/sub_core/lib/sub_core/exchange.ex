@@ -209,16 +209,8 @@ defmodule SubCore.Exchange do
       event = %Event{tag: tag, snapshot: snap, detail: value["data"]}
       {monitors, notices} = Monitors.notify(s.monitors, seq, event)
 
-      resumed = s.waiting |> Map.values() |> Enum.sort_by(& &1.deadline)
-
-      {%{
-         s
-         | monitors: monitors,
-           event_ack: {gen, seq},
-           last_event: seq,
-           waiting: %{},
-           queue: s.queue ++ resumed
-       }, effects ++ notices}
+      s = %{s | monitors: monitors, event_ack: {gen, seq}, last_event: seq}
+      {resume_waiters(s), effects ++ notices}
     else
       :stale -> {%{s | event_ack: {gen, seq}}, []}
       _ -> disconnect(s)
