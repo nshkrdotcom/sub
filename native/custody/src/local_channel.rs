@@ -481,6 +481,25 @@ mod endpoint {
                 released: false,
             })
         }
+        pub(super) async fn bridge(
+            &mut self,
+            input: &mut Pipe,
+            output: &mut Pipe,
+        ) -> io::Result<()> {
+            let peer = self.stream.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+            // Each pipe already owns its overlapped buffers. Forward a ready
+            // prefix directly, without fragmenting it through an 8 KiB copy.
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(result) = input.poll_forward(cx, peer) {
+                    return Poll::Ready(
+                        result.map_err(|e| io::Error::new(e.kind(), format!("data to owner: {e}"))),
+                    );
+                }
+                peer.poll_forward(cx, output)
+                    .map_err(|e| io::Error::new(e.kind(), format!("data to client: {e}")))
+            })
+            .await
+        }
         pub fn begin_retirement(&mut self) {
             if let Some(pipe) = self.stream.as_mut() {
                 pipe.begin_retirement();
@@ -626,30 +645,7 @@ pub async fn data_bridge(endpoint: &str, connect_ms: u64) -> io::Result<()> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(connect_ms);
     let mut pipe = Peer::connect(endpoint, deadline).await?;
     let (mut input, mut output) = inherited()?;
-    let result = {
-        let (mut native_read, mut native_write) = tokio::io::split(&mut pipe);
-        let mut upstream = std::pin::pin!(tokio::io::copy(&mut input, &mut native_write));
-        let mut downstream = std::pin::pin!(tokio::io::copy(&mut native_read, &mut output));
-        std::future::poll_fn(|cx| {
-            use std::{future::Future, task::Poll};
-            if let Poll::Ready(result) = upstream.as_mut().poll(cx) {
-                return Poll::Ready(
-                    result
-                        .map(|_| ())
-                        .map_err(|e| io::Error::new(e.kind(), format!("data to owner: {e}"))),
-                );
-            }
-            if let Poll::Ready(result) = downstream.as_mut().poll(cx) {
-                return Poll::Ready(
-                    result
-                        .map(|_| ())
-                        .map_err(|e| io::Error::new(e.kind(), format!("data to client: {e}"))),
-                );
-            }
-            Poll::Pending
-        })
-        .await
-    };
+    let result = pipe.bridge(&mut input, &mut output).await;
     input.begin_retirement();
     output.begin_retirement();
     pipe.begin_retirement();

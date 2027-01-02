@@ -503,20 +503,15 @@ impl Drop for Pipe {
         }
     }
 }
-impl AsyncRead for Pipe {
-    fn poll_read(
-        self: Pin<&mut Self>,
+impl Pipe {
+    // Offer the completed read in place. A pending sink keeps the original
+    // bytes and cursor until it reports the exact prefix it accepted.
+    fn poll_drain(
+        &mut self,
         cx: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if output.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let state = self
-            .get_mut()
-            .inner
-            .as_mut()
-            .ok_or(io::ErrorKind::NotConnected)?;
+        sink: impl FnOnce(&mut Context<'_>, &[u8]) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        let state = self.inner.as_mut().ok_or(io::ErrorKind::NotConnected)?;
         if state.retiring || !state.connected {
             return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
         }
@@ -544,7 +539,7 @@ impl AsyncRead for Pipe {
                     state.read_position = 0;
                     return Poll::Ready(
                         if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-                            Ok(())
+                            Ok(0)
                         } else {
                             Err(error)
                         },
@@ -563,7 +558,7 @@ impl AsyncRead for Pipe {
                             state.read_length = 0;
                             return Poll::Ready(
                                 if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-                                    Ok(())
+                                    Ok(0)
                                 } else {
                                     Err(error)
                                 },
@@ -573,14 +568,49 @@ impl AsyncRead for Pipe {
                 }
             }
         }
-        let length = output
-            .remaining()
-            .min(state.read_length - state.read_position);
-        // SAFETY: completion Acquire preceded this original read-buffer access.
-        let buffer = unsafe { &*state.read.buffer.get() };
-        output.put_slice(&buffer[state.read_position..state.read_position + length]);
+        if state.read_position == state.read_length {
+            return Poll::Ready(Ok(0));
+        }
+        let buffer = &state.read.buffer.get_mut()[state.read_position..state.read_length];
+        let length = std::task::ready!(sink(cx, buffer))?;
+        if length == 0 {
+            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        }
         state.read_position += length;
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(length))
+    }
+
+    pub(crate) fn poll_forward(
+        &mut self,
+        cx: &mut Context<'_>,
+        output: &mut Pipe,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            let sent = std::task::ready!(self.poll_drain(cx, |cx, bytes| {
+                Pin::new(&mut *output).poll_write(cx, bytes)
+            }))?;
+            if sent == 0 {
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+}
+impl AsyncRead for Pipe {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        self.get_mut()
+            .poll_drain(cx, |_, bytes| {
+                let length = output.remaining().min(bytes.len());
+                output.put_slice(&bytes[..length]);
+                Poll::Ready(Ok(length))
+            })
+            .map_ok(|_| ())
     }
 }
 impl AsyncWrite for Pipe {
@@ -669,9 +699,54 @@ mod tests {
     use super::*;
     use std::{
         future::poll_fn,
+        io::{Read, Write},
         sync::{Arc, mpsc::sync_channel},
         time::Duration,
     };
+
+    #[test]
+    fn forwarding_keeps_a_full_read_until_its_one_write_completes() -> io::Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let (mut input, mut source) = Pipe::stdio_pair(true)?;
+                let (mut output, mut sink) = Pipe::stdio_pair(false)?;
+                let held = output.hold_write_completion()?;
+                let bytes: Vec<u8> = (0..BUFFER).map(|n| n as u8).collect();
+                source.write_all(&bytes)?;
+                drop(source);
+
+                // Stop at a real pending write. Polling again must offer the
+                // same bytes without advancing or starting another operation.
+                poll_fn(|cx| {
+                    assert!(input.poll_forward(cx, &mut output).is_pending());
+                    if output.evidence()[1].0 == 1 {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                held.entered(Duration::from_secs(5))?;
+                assert!(
+                    input
+                        .poll_forward(&mut Context::from_waker(Waker::noop()), &mut output)
+                        .is_pending()
+                );
+                assert_eq!(input.evidence()[0].0, 1);
+                assert_eq!(output.evidence()[1], (1, 0, 0, 0, true));
+                held.release();
+                poll_fn(|cx| input.poll_forward(cx, &mut output)).await?;
+                assert_eq!(output.evidence()[1], (1, 1, 0, 0, false));
+                input.retire().await?;
+                output.retire().await?;
+                let mut received = Vec::new();
+                sink.read_to_end(&mut received)?;
+                assert_eq!(bytes, received);
+                Ok(())
+            })
+    }
 
     #[test]
     fn original_write_storage_survives_cancelled_future_until_callback_join() -> io::Result<()> {

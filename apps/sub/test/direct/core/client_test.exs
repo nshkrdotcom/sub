@@ -117,12 +117,14 @@ defmodule Sub.ClientTest do
 
   defp read(s), do: step(s, {:command, :reader, self(), {:read, :stdout, 0, 8}, 100})
 
-  defp event(s, seq),
-    do:
-      step(
-        s,
-        {:event, 1, 1, %{"event_seq" => seq, "tag" => "snapshot", "snapshot" => snapshot(seq, 1)}}
-      )
+  defp event(s, seq, bytes \\ 0) do
+    status =
+      snapshot(seq, 1, %{"retained_bytes" => bytes})
+      |> put_in(["streams", "stdout", "next"], to_string(bytes))
+      |> put_in(["streams", "stdout", "retained_end"], to_string(bytes))
+
+    step(s, {:event, 1, 1, %{"event_seq" => seq, "tag" => "snapshot", "snapshot" => status}})
+  end
 
   defp busy(s, token),
     do: step(s, {:completed, token, {:error, Error.new(:busy, :read, :safe)}, :connected})
@@ -300,21 +302,24 @@ defmodule Sub.ClientTest do
     end
   end
 
-  test "parked read has no retry timer and wakes on the next native event" do
+  test "a parked read acknowledges unrelated events and wakes on new stdout without a timer" do
     {s, [{:io, token, {:request, 1, :credit, _}, 100}]} = read(connected())
     {s, []} = busy(s, token)
     assert Map.has_key?(s.waiting, :reader)
     {s, [{:io, ack, {:request, 1, :event_ack, %{event_seq: 2}}, _}]} = event(s, 2)
+    {s, []} = step(s, {:completed, ack, {:ok, %{"event_seq" => 2}, []}, :connected})
+    assert Map.has_key?(s.waiting, :reader)
+    {s, [{:io, ack, {:request, 1, :event_ack, %{event_seq: 3}}, _}]} = event(s, 3, 1)
 
     {s, [{:io, _, {:request, 1, :credit, _}, 100}]} =
-      step(s, {:completed, ack, {:ok, %{"event_seq" => 2}, []}, :connected})
+      step(s, {:completed, ack, {:ok, %{"event_seq" => 3}, []}, :connected})
 
     assert s.waiting == %{}
   end
 
-  test "event arriving before a busy response cannot lose a wakeup" do
+  test "stdout arriving before a busy response cannot lose a wakeup" do
     {s, [{:io, token, _, _}]} = read(connected())
-    {s, []} = event(s, 2)
+    {s, []} = event(s, 2, 1)
     {s, [{:io, ack, {:request, 1, :event_ack, _}, _}]} = busy(s, token)
     assert s.waiting == %{}
 
