@@ -8,7 +8,6 @@ defmodule SubCore.Host do
       Artifact,
       NativeCommand,
       NativeManifest,
-      Signature,
       DataTransport,
       ControlBridge
     ]

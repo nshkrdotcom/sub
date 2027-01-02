@@ -61,7 +61,6 @@ defmodule SubCore.Host.NativeManifest do
   def targets, do: @targets
 
   # The immutable installation directory already binds target and digest.
-  # Keep the operational basename short enough for Windows signature checks.
   def installed_name(%{"product" => product, "target" => target}) do
     if String.ends_with?(target, "-windows-msvc"), do: product <> ".exe", else: product
   end
@@ -112,22 +111,20 @@ defmodule SubCore.Host.NativeManifest do
 
   defp provenance?(_), do: false
 
-  defp signature?(target, nil), do: not String.ends_with?(target, "-windows-msvc")
+  defp signature?(_target, nil), do: true
 
   defp signature?(
          target,
          %{
            "policy_id" => id,
-           "trust" => trust,
+           "trust" => "release",
            "publisher_thumbprint" => thumb,
-           "timestamp_required" => timestamp
+           "timestamp_required" => true
          } = value
        )
        when map_size(value) == 4 do
     String.ends_with?(target, "-windows-msvc") and identifier?(id) and
-      trust in ["development", "release"] and is_binary(thumb) and
-      Regex.match?(~r/\A[0-9A-F]{40}\z/, thumb) and is_boolean(timestamp) and
-      (trust != "release" or timestamp)
+      is_binary(thumb) and Regex.match?(~r/\A[0-9A-F]{40}\z/, thumb)
   end
 
   defp signature?(_, _), do: false

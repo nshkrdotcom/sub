@@ -15,7 +15,6 @@ defmodule SubInd.Local.NativeInstallTest do
       bytes,
       target,
       "source",
-      Native.development_signing!(),
       dir,
       Mix.Project.config()[:version],
       "subd_ind",

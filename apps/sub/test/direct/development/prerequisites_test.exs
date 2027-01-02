@@ -53,9 +53,7 @@ defmodule Sub.PrerequisitesTest do
     assert message =~ "pinned native toolchain"
   end
 
-  defp signed_context(signing, verification) do
-    parent = self()
-
+  defp windows_context do
     run = fn _, args, _ ->
       case args do
         ["run", _, "rustc", "--print", "host-tuple"] ->
@@ -63,20 +61,6 @@ defmodule Sub.PrerequisitesTest do
 
         ["run", _, "cargo", "--version"] ->
           {:ok, ""}
-
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-File",
-          "sign.ps1",
-          "-Path",
-          "rustc-sign-wrapper.exe",
-          "-Thumbprint",
-          _,
-          "-VerifyOnly"
-        ] ->
-          send(parent, :wrapper_verified)
-          verification
 
         _ ->
           flunk("unexpected prerequisite command: #{inspect(args)}")
@@ -86,34 +70,14 @@ defmodule Sub.PrerequisitesTest do
     Map.merge(@base, %{
       os: {:win32, :nt},
       arch: "x86_64-pc-windows-msvc",
-      signing: {:ok, signing},
       find: fn _ -> "rustup.exe" end,
       run: run
     })
   end
 
-  @signing %{
-    script: "sign.ps1",
-    powershell: "powershell.exe",
-    wrapper: "rustc-sign-wrapper.exe",
-    thumbprint: String.duplicate("A", 40)
-  }
-
   test "source builds admit Elixir 1.18 on OTP 28" do
-    context = signed_context(nil, {:error, "unexpected signer"})
+    context = windows_context()
     minimum = %{context | elixir: "1.18.0", otp: "28", otp_version: "28.0", compiled_otp: "28"}
     assert {:ok, _} = P.check(minimum)
-  end
-
-  test "native build preflight verifies the signed wrapper without a probe build" do
-    assert {:ok, %{signing: @signing}} = P.check(signed_context(@signing, {:ok, "verified"}))
-    assert_received :wrapper_verified
-
-    assert {:error, message} = P.check(signed_context(@signing, {:error, "signature refused"}))
-    assert message =~ "signature refused"
-    assert_received :wrapper_verified
-
-    assert {:ok, %{signing: nil}} = P.check(signed_context(nil, {:error, "unexpected signer"}))
-    refute_received :wrapper_verified
   end
 end

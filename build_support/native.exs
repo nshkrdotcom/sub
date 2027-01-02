@@ -209,8 +209,7 @@ quote do
       case @prerequisites.check(%{}) do
         {:ok, report} ->
           target = report.target
-          signing = report.signing
-          provenance = if signing, do: "source-development-signed", else: "source"
+          provenance = "source"
 
           results =
             for defn <- @products do
@@ -231,7 +230,6 @@ quote do
                   File.read!(guardian),
                   target,
                   provenance,
-                  signing,
                   priv(),
                   version(),
                   defn.binary
@@ -246,8 +244,7 @@ quote do
                     target_dir,
                     suffix,
                     target,
-                    provenance,
-                    signing
+                    provenance
                   )
                 else
                   :noop
@@ -274,8 +271,6 @@ quote do
   end
 
   defp build!(report, defn, target, build_fixture?) do
-    workspace = report.workspace
-    signing = report.signing
     cargo = fn args -> cargo!(report, args) end
 
     source_root = Keyword.fetch!(project!(), :sub_source_root) |> Path.expand()
@@ -285,14 +280,8 @@ quote do
         do: Path.join(System.get_env("LOCALAPPDATA") || System.user_home!(), "Sub/build"),
         else: Path.join(System.user_home!(), ".cache/sub/build")
 
-    output =
-      System.get_env("CARGO_TARGET_DIR") || (signing && signing.target_dir) ||
-        Path.join(cache_root, digest(source_root))
-
+    output = System.get_env("CARGO_TARGET_DIR") || Path.join(cache_root, digest(source_root))
     target_dir = build_target!(source_root, output)
-
-    if signing && target_dir != Path.expand(signing.target_dir),
-      do: Mix.raise("CARGO_TARGET_DIR must equal the approved signing target directory")
 
     build = [
       "build",
@@ -314,8 +303,6 @@ quote do
     suffix = if String.contains?(target, "windows"), do: ".exe", else: ""
     guardian = Path.join(base, defn.binary <> suffix)
     fixture_source = Path.join([base, "examples", defn.fixture <> suffix])
-    verify_development_artifact!(signing, guardian)
-    if build_fixture?, do: verify_development_artifact!(signing, fixture_source)
     {target_dir, suffix, guardian, fixture_source}
   end
 
@@ -326,8 +313,7 @@ quote do
          target_dir,
          suffix,
          target,
-         provenance,
-         signing
+         provenance
        ) do
     fixture = Path.join([priv(), "test-fixtures", defn.fixture <> suffix])
     File.mkdir_p!(Path.dirname(fixture))
@@ -335,16 +321,15 @@ quote do
     copied = write_if_changed!(fixture, bytes)
 
     unless same_file?(fixture, bytes), do: Mix.raise("native fixture copy mismatch")
-    verify_development_artifact!(signing, fixture)
     mode = executable!(fixture)
 
     peers =
-      install_peers(report, defn, target_dir, suffix, target, provenance, signing)
+      install_peers(report, defn, target_dir, suffix, target, provenance)
 
     status([copied, mode | peers])
   end
 
-  defp install_peers(report, defn, target_dir, suffix, target, provenance, signing) do
+  defp install_peers(report, defn, target_dir, suffix, target, provenance) do
     if defn.binary == "subd_ind" and System.get_env("SUB_TEST_PEER_BUILD") == "1" do
       for {dir, label} <- [{"sub-peer", nil}, {"sub-peer-alt", version() <> "-fixture"}] do
         cargo!(
@@ -363,13 +348,11 @@ quote do
         )
 
         peer = Path.join([target_dir, target, "debug", defn.binary <> suffix])
-        verify_development_artifact!(signing, peer)
 
         install!(
           File.read!(peer),
           target,
           provenance,
-          signing,
           Path.join(Mix.Project.build_path(), dir),
           label || version(),
           defn.binary
@@ -392,15 +375,6 @@ quote do
         ] do
       unless File.regular?(path),
         do: Mix.raise("source build requires #{Path.relative_to(path, workspace)}")
-    end
-  end
-
-  defp verify_development_artifact!(nil, _), do: :ok
-
-  defp verify_development_artifact!(signing, path) do
-    case @prerequisites.verify_artifact(signing, path) do
-      :ok -> :ok
-      {:error, reason} -> Mix.raise(reason)
     end
   end
 
@@ -436,7 +410,6 @@ quote do
         binary,
         target,
         provenance,
-        signing \\ nil,
         destination \\ priv(),
         label \\ version(),
         binary_name \\ "subd",
@@ -445,22 +418,6 @@ quote do
       when byte_size(binary) in 1..@max_bytes and binary_name in ["subd", "subd_ind"] do
     hash = digest(binary)
     selected_variant = variant()
-
-    signature =
-      if String.ends_with?(target, "-windows-msvc") do
-        unless signing,
-          do:
-            Mix.raise(
-              "Windows source installation requires the approved development signing wrapper"
-            )
-
-        %{
-          "policy_id" => "sub-development",
-          "trust" => "development",
-          "publisher_thumbprint" => signing.thumbprint,
-          "timestamp_required" => false
-        }
-      end
 
     entry = %{
       "product" => binary_name,
@@ -474,7 +431,7 @@ quote do
       "size" => byte_size(binary),
       "sha256" => hash,
       "provenance" => source_provenance!(provenance),
-      "signature_policy" => signature
+      "signature_policy" => nil
     }
 
     manifest = %{
@@ -495,7 +452,6 @@ quote do
       destination,
       label,
       fn installed ->
-        verify_development_artifact!(signing, installed)
         deadline = System.monotonic_time(:millisecond) + 5000
 
         case SubCore.Host.NativeCommand.run(installed, ["version"], deadline) do
@@ -509,13 +465,6 @@ quote do
       end,
       installation_root
     )
-  end
-
-  def development_signing! do
-    case @prerequisites.check(%{}) do
-      {:ok, report} -> report.signing
-      {:error, reason} -> Mix.raise("native signing prerequisites: #{reason}")
-    end
   end
 
   defp stage_entry!(

@@ -29,15 +29,11 @@ defmodule SubBuild.Qualification do
     build_support
     native
     scripts/release.exs
-    scripts/sign.ps1
-    scripts/dev.ps1
     scripts/installation.ps1
     scripts/release-sign.ps1
-    scripts/signature-fixtures.ps1
     scripts/native_bundle.exs
     scripts/native_bundle_merge.exs
     scripts/package_witness.exs
-    scripts/rustc-sign-wrapper.rs
     LICENSE
     CHANGELOG.md
     README.md
@@ -100,16 +96,6 @@ defmodule SubBuild.Qualification do
         ] do
       run!("cargo", args, native)
     end
-
-    for binary <- [
-          bin.("subd"),
-          bin.("subd_ind"),
-          bin.("sub-agent"),
-          fixture,
-          bin.("examples/bootstrap_reader"),
-          bin.("examples/beam")
-        ],
-        do: verify_development!(binary)
 
     for args <- [
           ~w(-p sub-custody --lib bootstrap_histories),
@@ -364,16 +350,7 @@ defmodule SubBuild.Qualification do
 
   defp verify_local_release!(dir, fixture) do
     build = fresh_output!("local-release-build")
-
-    extra_env =
-      if windows?() and System.get_env("SUB_DEV_SIGNING") == "required" and
-           is_nil(System.get_env("SUB_DEV_CACHE_ROOT")) do
-        [{"SUB_DEV_CACHE_ROOT", Path.dirname(System.fetch_env!("CARGO_TARGET_DIR"))}]
-      else
-        []
-      end
-
-    env = [{"MIX_ENV", "prod"}, {"HEX_OFFLINE", "1"}, {"MIX_BUILD_PATH", build} | extra_env]
+    env = [{"MIX_ENV", "prod"}, {"HEX_OFFLINE", "1"}, {"MIX_BUILD_PATH", build}]
     run!("mix", ~w(deps.get --check-locked), dir, env)
     run!("mix", ~w(release --overwrite), dir, env)
 
@@ -568,37 +545,6 @@ defmodule SubBuild.Qualification do
 
     System.put_env("CARGO_BUILD_TARGET", selected)
     selected
-  end
-
-  defp verify_development!(path) do
-    if windows?() and System.get_env("SUB_DEV_SIGNING") == "required" do
-      script = System.fetch_env!("SUB_DEV_SIGN_SCRIPT")
-      thumb = System.fetch_env!("SUB_DEV_SIGN_THUMBPRINT")
-
-      ps =
-        Path.join(
-          System.get_env("SystemRoot", ""),
-          "System32/WindowsPowerShell/v1.0/powershell.exe"
-        )
-
-      run!(
-        ps,
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-File",
-          script,
-          "-Path",
-          path,
-          "-Thumbprint",
-          thumb,
-          "-VerifyOnly"
-        ],
-        @root
-      )
-    else
-      :ok
-    end
   end
 
   def copy_sources!(root, destination, paths) do

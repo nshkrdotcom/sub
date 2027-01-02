@@ -22,8 +22,7 @@ procedure before starting the gate. Detached checks use fresh consumer builds.
 
 Use the pinned Rust toolchain and a fresh output directory. Set
 `SUB_QUALIFICATION_CARGO` or `RUSTC` only to select a specific executable.
-On Windows use `scripts/dev.ps1 -Run { ... }` for development signing.
-Keep release signing separate. See [signature fixtures](signature-fixtures.md).
+Keep build-time release signing separate via `scripts/release-sign.ps1`.
 
 Build commands have an output limit and deadline. A closed Port cannot prove
 descendant exit. Run qualification inside an isolated host job, retain failed

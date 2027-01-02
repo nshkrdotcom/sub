@@ -92,7 +92,7 @@ For workloads that must survive a full BEAM restart or deployment, construct a c
 
 ## Building and testing from source
 
-Source builds target x86-64 Linux (GNU) and Windows (MSVC) using the pinned versions in `.tool-versions` and `native/rust-toolchain`. On Windows, run inside the signed development session (`scripts/dev.ps1`).
+Source builds target x86-64 Linux (GNU) and Windows (MSVC) using the pinned versions in `.tool-versions` and `native/rust-toolchain`.
 
 Keep the full Sub workspace intact and reference `{:sub, path: "../sub/apps/sub"}` from sibling consumers. Remote-only controllers skip Cargo and native helper installation with `config :sub, native: :none`.
 
@@ -102,7 +102,7 @@ mix deps.get --only test --check-locked
 mix test --warnings-as-errors
 ```
 
-Tests allocate isolated temporary directories. For a dedicated single-writer Cargo cache, set `CARGO_TARGET_DIR` on Linux or `SUB_DEV_CACHE_ROOT` on Windows. See [`docs/maintenance.md`](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md) for release packaging and artifact verification.
+Tests allocate isolated temporary directories. For a dedicated single-writer Cargo cache, set `CARGO_TARGET_DIR`. See [`docs/maintenance.md`](https://github.com/nshkrdotcom/sub/blob/main/docs/maintenance.md) for release packaging and artifact verification.
 
 ## License
 

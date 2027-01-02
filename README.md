@@ -119,7 +119,7 @@ Recorded across x86-64 Linux (WSL) and development-signed Windows in the shared 
 
 ## Verification commands
 
-Native builds use the pinned Elixir, OTP, and Rust toolchains in `.tool-versions` and `native/rust-toolchain` (on Windows, run inside the signed `scripts/dev.ps1` shell):
+Native builds use the pinned Elixir, OTP, and Rust toolchains in `.tool-versions` and `native/rust-toolchain`:
 
 ```sh
 mix setup

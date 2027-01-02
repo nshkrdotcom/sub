@@ -38,16 +38,13 @@ quote do
          true <-
            String.trim(host) == target or
              {:error, "wrong host for pinned native toolchain #{toolchain}"},
-         {:ok, _} <- run.(rustup, ["run", toolchain, "cargo", "--version"], 10_000),
-         {:ok, signing} <- Map.get_lazy(context, :signing, fn -> signing_context(os, root) end),
-         :ok <- verify_wrapper(signing, run) do
+         {:ok, _} <- run.(rustup, ["run", toolchain, "cargo", "--version"], 10_000) do
       {:ok,
        %{
          target: target,
          toolchain: toolchain,
          rustup: rustup,
-         workspace: root,
-         signing: signing
+         workspace: root
        }}
     else
       {:error, reason} -> {:error, reason}
@@ -106,101 +103,6 @@ quote do
       {:ok, pin}
     else
       _ -> {:error, "invalid rust-toolchain"}
-    end
-  end
-
-  # This configuration exists only during an explicitly enabled Windows checkout
-  # build. Packaged/precompiled runtime consumers do not invoke the signer.
-  defp signing_context({:win32, _}, root) do
-    case System.get_env("SUB_DEV_SIGNING") do
-      nil ->
-        {:ok, nil}
-
-      "required" ->
-        script = System.get_env("SUB_DEV_SIGN_SCRIPT")
-        expected = Path.expand("../scripts/sign.ps1", root)
-
-        signed_root =
-          System.get_env("SUB_DEV_CACHE_ROOT") ||
-            Path.join(System.fetch_env!("LOCALAPPDATA"), "Sub/dev-signed")
-
-        target = System.get_env("CARGO_TARGET_DIR")
-        wrapper = System.get_env("RUSTC_WRAPPER")
-        thumb = System.get_env("SUB_DEV_SIGN_THUMBPRINT")
-
-        powershell =
-          Path.join(
-            System.get_env("SystemRoot", ""),
-            "System32/WindowsPowerShell/v1.0/powershell.exe"
-          )
-
-        if signer?(script, expected, powershell) and
-             signed_cache?(target, signed_root, wrapper) and is_binary(thumb) and
-             Regex.match?(~r/^[0-9A-F]{40}$/, thumb) do
-          {:ok,
-           %{
-             script: script,
-             powershell: powershell,
-             target_dir: Path.expand(target),
-             wrapper: wrapper,
-             thumbprint: thumb
-           }}
-        else
-          {:error,
-           "invalid signed development session; run scripts/dev.ps1 from a Windows checkout"}
-        end
-
-      _ ->
-        {:error, "SUB_DEV_SIGNING must be unset or required"}
-    end
-  end
-
-  defp signing_context(_, _), do: {:ok, nil}
-
-  defp signer?(script, expected, powershell) do
-    is_binary(script) and Path.type(script) == :absolute and File.regular?(script) and
-      File.regular?(expected) and File.read!(script) == File.read!(expected) and
-      Path.type(powershell) == :absolute and
-      File.regular?(powershell)
-  end
-
-  defp signed_cache?(target, signed_root, wrapper) do
-    is_binary(target) and Path.type(target) == :absolute and
-      same_path?(Path.dirname(target), signed_root) and
-      Regex.match?(~r/^[a-f0-9]{32}$/, Path.basename(target)) and
-      same_path?(System.get_env("CARGO_BUILD_TARGET_DIR"), target) and
-      same_path?(System.get_env("CARGO_BUILD_BUILD_DIR"), target) and
-      same_path?(wrapper, Path.join(target, "rustc-sign-wrapper.exe")) and
-      File.regular?(wrapper)
-  end
-
-  defp same_path?(a, b) when is_binary(a) and is_binary(b),
-    do: String.downcase(Path.expand(a)) == String.downcase(Path.expand(b))
-
-  defp same_path?(_, _), do: false
-
-  defp verify_wrapper(nil, _), do: :ok
-  defp verify_wrapper(config, run), do: verify_signature(config, config.wrapper, run)
-
-  def verify_artifact(nil, _), do: :ok
-  def verify_artifact(config, path), do: verify_signature(config, path, &command/3)
-
-  defp verify_signature(config, path, run) do
-    args = [
-      "-NoProfile",
-      "-NonInteractive",
-      "-File",
-      config.script,
-      "-Path",
-      path,
-      "-Thumbprint",
-      config.thumbprint,
-      "-VerifyOnly"
-    ]
-
-    case run.(config.powershell, args, 60_000) do
-      {:ok, _} -> :ok
-      {:error, reason} -> {:error, "development artifact verification failed: #{reason}"}
     end
   end
 

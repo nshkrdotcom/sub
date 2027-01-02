@@ -43,14 +43,6 @@ defmodule SubBuild.NativeBundle do
     %File.Stat{type: :regular} = File.lstat!(Path.join(native, "Cargo.lock"))
     rustup = opts[:rustup] || System.find_executable("rustup") || raise("rustup unavailable")
     toolchain = File.read!(Path.join(native, "rust-toolchain")) |> String.trim()
-    # Development signatures are a distinct trust policy and cannot become
-    # production signatures by hashing or copying their existing bytes.
-    if System.get_env("SUB_DEV_SIGNING"),
-      do:
-        raise(
-          "production bundle requires its release build environment; development signing is active"
-        )
-
     signing = signing!(opts[:signing], target, root)
     source = Mix.Tasks.Compile.SubNative.Native.source_provenance!("source")
 

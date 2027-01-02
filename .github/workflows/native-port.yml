@@ -42,14 +42,5 @@ jobs:
             mix qualify $gate
             exit $LASTEXITCODE
           }
-          # Disposable hosted publisher. Never add it to a trust store or use
-          # the resulting binaries as release artifacts.
-          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Sub CI $env:GITHUB_RUN_ID" -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable
-          try {
-            & ./scripts/dev.ps1 -Thumbprint $cert.Thumbprint -Run {
-              & mix.bat qualify $gate
-              if ($LASTEXITCODE) { throw "Sub qualification failed ($LASTEXITCODE)" }
-            }
-          } finally {
-            Remove-Item -LiteralPath $cert.PSPath -DeleteKey
-          }
+          & mix.bat qualify $gate
+          if ($LASTEXITCODE) { throw "Sub qualification failed ($LASTEXITCODE)" }

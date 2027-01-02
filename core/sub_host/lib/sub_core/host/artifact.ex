@@ -2,7 +2,7 @@ defmodule SubCore.Host.Artifact do
   @moduledoc false
   alias SubCore.Contract.Error
   @max_manifest 65_536
-  alias SubCore.Host.{NativeManifest, Signature}
+  alias SubCore.Host.NativeManifest
   @max_bytes 64 * 1024 * 1024
 
   def installed(app, product, deadline \\ System.monotonic_time(:millisecond) + 10_000) do
@@ -110,14 +110,8 @@ defmodule SubCore.Host.Artifact do
 
   # Revalidate the selected immutable installation when it is used again. A
   # current package switch never substitutes a different helper for old work.
-  def recheck(%{path: path, target: target, entry: entry}, deadline) do
-    with :ok <- verify_helper(path, entry["size"], entry["sha256"]),
-         :ok <- Signature.verify(path, entry["signature_policy"], target, deadline) do
-      :ok
-    else
-      {:error, :signature_policy} -> integrity(:signature_policy)
-      error -> error
-    end
+  def recheck(%{path: path, entry: entry}, _deadline) do
+    verify_helper(path, entry["size"], entry["sha256"])
   end
 
   def recheck(_, _), do: integrity(:pinned_helper_identity)
@@ -141,14 +135,7 @@ defmodule SubCore.Host.Artifact do
          {:ok, manifest} <- NativeManifest.decode(raw),
          {:ok, entry} <- NativeManifest.select(manifest, product, target, variant, version),
          {:ok, path} <- plain_path(dir, [entry["name"]]),
-         :ok <- verify_helper(path, entry["size"], entry["sha256"]),
-         :ok <-
-           Signature.verify(
-             path,
-             entry["signature_policy"],
-             target,
-             System.monotonic_time(:millisecond) + 10_000
-           ) do
+         :ok <- verify_helper(path, entry["size"], entry["sha256"]) do
       {:ok, %{path: path, entry: entry, manifest: manifest, manifest_sha256: approved_digest}}
     else
       {:error, %Error{}} = error -> error
