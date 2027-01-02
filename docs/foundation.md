@@ -2,15 +2,24 @@
 
 ## Source status
 
-This is an unreleased and incomplete foundation source revision. The five Hex
-packages and eight private Rust crates use the coordinated `0.2.0` version, but
-no qualified release is delivered by this tree. Agent2 and the complete Remote
-Direct facade are now implemented in source; their native/BEAM integration has
-not compiled or executed in this environment.
-Rust, Elixir, native Windows, mTLS and installed-package execution have not been
-performed for the replacement. Regenerate SP3 vectors with `elixir scripts/generate_sp3_vectors.exs`.
-Native containment, saturated control, remote lease failure, package closure
-and Windows signatures require live qualification on the actual target.
+This checkout is an unreleased foundation source revision. All five Hex packages
+and eight private Rust crates use the coordinated `0.2.0` version boundary; no
+published Hex release is delivered by this tree.
+
+`SubAgent` (with physically separated control and data listeners) and the full
+`SubRemote` / `SubIndRemote` public lifecycles are implemented in source.
+The January 1, 2027 development record covers x86-64 Linux under WSL and
+development-signed Windows. Sub `0a79366` was the final Sub revision in
+the 48-case Python and Rust matrix and the 20 direct cross-host follow-ups.
+The record also covers control progress with a full 1,024-byte output window,
+8 MiB held-reader delivery and Independent takeover after controller loss.
+The reducer deadline regression ran separately at `4382d2f`.
+
+Regenerate SP3
+wire vectors with `elixir scripts/generate_sp3_vectors.exs`. Broad final-pin
+regression sweeps and detached thirteen-graph release artifact sign-off remain
+required before tagging a release; see the shared
+[conformance and qualification record](https://github.com/nshkrdotcom/docs/blob/main/snake-v2-architecture/qualification.md).
 
 ## Products and native owners
 

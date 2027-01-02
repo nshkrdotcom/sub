@@ -31,7 +31,7 @@ config :sub, :independent_namespaces, [
     id: namespace_id,
     path: namespace_path,
     priv: application_priv,
-    package_version: "0.1.0",
+    package_version: "0.2.0",
     sha256: verified_helper_digest,
     mode: :current,
     audit_dir: private_audit_directory
@@ -110,11 +110,12 @@ to return credit as you consume, or use `SubInd.read/4` and `SubInd.ack/3`
 to acknowledge contiguous bytes yourself. Save the cursor for each channel
 and handle gaps explicitly.
 
-Finite workloads support blocking capture for up to 24 hours. Indefinite
-workloads require an explicit infinite deadline and either discarded stdout
-with a bounded drop-oldest stderr tail, or full discard with blocking overflow.
-Full discard reserves zero output bytes. Each session still occupies a slot.
-Final retention ranges from 1 to 60,000 ms.
+Set `deadline_ms` to a finite budget of up to 24 hours or explicitly use
+`:infinity` for an indefinite service. Choose the overflow policy for the
+selected streams. Blocking capture needs a reader that keeps returning
+credit. A drop-oldest tail lets a service keep logging during a disconnect
+at the cost of older bytes. Full discard reserves zero output bytes.
+Each session still occupies a slot. Final retention ranges from 1 to 60,000 ms.
 
 To stop a running worker, follow the [shutdown sequence](https://github.com/nshkrdotcom/sub/blob/main/core/sub_ind_core/guides/recovery.md#stop-a-running-worker).
 When the workload finishes, use `SubInd.wait/2` and verify the exit, output
@@ -134,13 +135,17 @@ never removes the native custody charge.
 
 For diagnostics over the guardian while application RPC stays external,
 select `stdin: :closed, stdout: :discard, stderr: :capture` with a positive
-output byte limit. An indefinite service requires `overflow: :drop_oldest`;
-a finite workload can use blocking capture. The application is responsible
+output byte limit. Use `overflow: :drop_oldest` if the worker must keep
+writing when no controller is attached. The application is responsible
 for authenticating its own endpoint and fencing stale callers independently
 of an Independent attachment. Sub never interprets a write receipt as
 application acceptance.
 
-If startup requires a one-use stdin bootstrap, keep `stdin: :pipe`, save the
+Use `bootstrap: bytes` for a cooperating worker that reads a one-shot record
+of up to 4,096 bytes from the inherited bootstrap descriptor or handle.
+This works with closed stdin. Protect the saved launch bytes as sensitive data.
+
+If the worker instead reads startup instructions from stdin, keep `stdin: :pipe`, save the
 original write operation ID and interval, await its write evidence, then
 explicitly close stdin. Disconnect does not close input. Lost write or close
 replies require reconciliation of that same operation.
